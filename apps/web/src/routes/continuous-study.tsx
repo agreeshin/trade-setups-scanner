@@ -9,6 +9,7 @@ import { Switch } from "../components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../components/ui/dialog";
 import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
+import { Select } from "../components/ui/select";
 import { InfoNote } from "../components/ui/info-note";
 import { IconButton } from "../components/ui/icon-button";
 import { Tooltip } from "../components/ui/tooltip";
@@ -253,7 +254,10 @@ function ProfileControl({ profile, controller }: { profile: AdaptiveProfile; con
 }
 
 function ContinuousForm({ algorithm, controller, onSaved }: { algorithm: Algorithm; controller: ContinuousController; onSaved: () => void }) {
-  const saved = controller.process?.pendingConfig ?? controller.process?.config;
+  const { pendingConfig, config } = controller.process ?? {};
+  const saved = algorithm.geometryDraft
+    ? [pendingConfig, config].find(item => item?.study.algorithmVersion === algorithm.version)
+    : pendingConfig ?? config;
   const baseline = saved ? { ...algorithm, params: saved.study.algorithmParams } : algorithm;
   const [scope, setScope] = useState<ScopeDraft>(() => saved ? { ...initialScope(), symbols: saved.study.instruments.map((item) => item.symbol).join("\n"), direction: restoreStudyDirection(algorithm.studyDirections, saved.study.direction),
     horizonMinutes: String(saved.study.horizonMinutes), tpLevels: saved.study.tpLevels.join(", "), slLevels: saved.study.slLevels.join(", "), minClosedPerCell: String(saved.study.minClosedPerCell), seed: String(saved.study.seed), maxTrials: String(saved.study.maxTrials), maxSeconds: String(saved.study.maxSeconds), trendMode: saved.study.trendMode ?? "mean", trendBendDays: saved.study.trendBendDays ?? "linear",
@@ -269,10 +273,10 @@ function ContinuousForm({ algorithm, controller, onSaved }: { algorithm: Algorit
   const locked = controller.process !== null && controller.process.status !== "stopped";
   const storedDraft = useRef<OptimizationFormDraft | null>(null);
   const initialValues = useRef({ scope, algorithmDomains, analyticsDomains });
-  const draftSave = useOptimizationDraftSave(algorithm.id);
+  const draftSave = useOptimizationDraftSave(algorithm.id, algorithm.version);
   useEffect(() => {
     const request = new AbortController();
-    void Promise.all([fetchPlatform<{ instruments: CatalogInstrument[] }>("/v1/instruments", request.signal), fetchPlatform<{ value: { replay?: { symbols?: string } } }>("/v1/settings/ui", request.signal), getOptimizationDraft(algorithm.id, request.signal)]).then(([instruments, preferences, rawDraft]) => {
+    void Promise.all([fetchPlatform<{ instruments: CatalogInstrument[] }>("/v1/instruments", request.signal), fetchPlatform<{ value: { replay?: { symbols?: string } } }>("/v1/settings/ui", request.signal), getOptimizationDraft(algorithm.id, request.signal, algorithm.version)]).then(([instruments, preferences, rawDraft]) => {
       if (request.signal.aborted) return;
       if (instruments.kind !== "ready" || preferences.kind !== "ready") { setError("Historical-каталог или сохранённый выбор недоступны. Сохранение заблокировано; повторите загрузку."); return; }
       const items = instruments.data.instruments.filter((item) => item.exchange === "bybit" && item.category === "linear");
@@ -353,7 +357,10 @@ export function ContinuousResearch({ controller, children }: { algorithm?: Algor
 
 /** Control block in Continuous Research. Commands here affect research only. */
 export function ContinuousControls({ algorithm, controller, children }: { algorithm: Algorithm; controller: ContinuousController; children?: ReactNode }) {
-  const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState<Algorithm | null>(null);
+  function editVersion(version: string) {
+    setEditing(algorithm.geometryDraft?.version === version ? { ...algorithm, ...algorithm.geometryDraft } : algorithm);
+  }
   const [stopOpen, setStopOpen] = useState(false);
   const [stopPending, setStopPending] = useState(false);
   const [pauseOpen, setPauseOpen] = useState(false);
@@ -391,7 +398,7 @@ export function ContinuousControls({ algorithm, controller, children }: { algori
   return <section id={controlsId} tabIndex={-1} aria-label="Управление непрерывным исследованием" className="grid min-w-0 gap-3">
     <div className="flex flex-wrap items-center justify-start gap-3">
       <IconButton label="Обновить статус непрерывного процесса" icon={RefreshCw} onClick={controller.refresh} disabled={controller.busy !== null} />
-      <IconButton label="Настроить непрерывное исследование" icon={Settings} onClick={() => setOpen(true)} disabled={!controller.available || controller.busy !== null} />
+      <IconButton label="Настроить непрерывное исследование" icon={Settings} onClick={() => editVersion((process?.pendingConfig ?? process?.config)?.study.algorithmVersion ?? algorithm.version)} disabled={!controller.available || controller.busy !== null} />
       <IconButton id={pauseTriggerId} label="Приостановить непрерывное исследование" icon={Pause} filled disabled={!canCommandPause || paused} onClick={() => setPauseOpen(true)} />
       {process && process.status !== "stopped" ? <IconButton id={stopTriggerId} label={process.status === "stopping" ? "Остановка запрошена · ожидаем drain" : "Остановить непрерывное исследование"} icon={Square} filled disabled={!canStop} onClick={() => setStopOpen(true)} />
         : <IconButton id={stopTriggerId} label="Запустить непрерывное исследование" icon={Play} filled disabled={!controller.available || !process?.config || controller.busy !== null} onClick={() => { void controller.start(); }} />}
@@ -429,10 +436,15 @@ export function ContinuousControls({ algorithm, controller, children }: { algori
         </div>
       </DialogContent>
     </Dialog>
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={editing !== null} onOpenChange={next => { if (!next) setEditing(null); }}>
       <DialogContent className="max-w-4xl">
         <DialogHeader><div className="flex items-center gap-2"><DialogTitle>Непрерывное исследование · {algorithmDisplayName(algorithm)}</DialogTitle><InfoNote>Сохранение не запускает исследование и не включает live. Сервер фиксирует последние N суток при фактическом старте, без lag; вся цепочка использует один период и снимок. Включённая кластеризация выбирает только первый сетап.</InfoNote></div><DialogDescription>Метаданные и домены как в ручной оптимизации. Даты и зрелость первого сетапа фиксирует сервер.</DialogDescription></DialogHeader>
-        <div className="grid min-w-0 gap-4">{open && <ContinuousForm algorithm={algorithm} controller={controller} onSaved={() => setOpen(false)} />}</div>
+        {editing && algorithm.geometryDraft && <Field label="Версия треугольников" hint="У каждой версии свой черновик. Версия исследования изменится только после сохранения параметров.">
+          {control => <Select {...control} value={editing.version} disabled={controller.busy !== null} onChange={event => editVersion(event.target.value)}>
+            <option value="1">v1</option><option value="2">v2 · Геометрия</option>
+          </Select>}
+        </Field>}
+        <div className="grid min-w-0 gap-4">{editing && <ContinuousForm key={editing.version} algorithm={editing} controller={controller} onSaved={() => setEditing(null)} />}</div>
       </DialogContent>
     </Dialog>
   </section>;

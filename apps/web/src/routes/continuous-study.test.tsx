@@ -109,6 +109,39 @@ async function configure() {
   return dialog;
 }
 
+it.each(["long", "short"] as const)("keeps %s pending geometry and current v1 continuous drafts separate", async direction => {
+  const id = direction === "long" ? "triangles_bullish" : "triangles_bearish";
+  const card: Algorithm = { ...algorithm, id, studyDirections: [direction], geometryDraft: { version: "2", params: { minQuality: 0 },
+    fields: [{ key: "minQuality", type: "integer", label: "Качество", unit: "", optimization: { enabledByDefault: false, values: [0, 60] } }] } };
+  const config = { lookbackDays: 30, minSetupsPerDay: [4], minMeanExpectancy: 0.15, adaptiveEnabled: false,
+    study: { ...spec, algorithmId: id, direction } };
+  const pendingConfig = { ...config, lookbackDays: 14, study: { ...config.study, algorithmVersion: "2", algorithmParams: { minQuality: 65 } } };
+  const controller = profileController({}, { algorithmId: id, config, pendingConfig });
+  render(<ContinuousControls algorithm={card} controller={controller} />);
+  const dialog = await configure();
+  const version = dialog.getByLabelText("Версия треугольников");
+  expect(version).toHaveValue("2");
+  const quality = dialog.getByLabelText("Baseline: Качество");
+  expect(quality).toHaveValue("65");
+  fireEvent.change(quality, { target: { value: "77" } });
+  fireEvent.blur(quality);
+  await waitFor(() => expect(drafts[`${id}?algorithmVersion=2`]).toBeDefined());
+  fireEvent.change(version, { target: { value: "1" } });
+  await waitFor(() => expect(dialog.getByText("Сохранить параметры")).toBeEnabled());
+  expect(dialog.queryByLabelText("Baseline: Качество")).toBeNull();
+  const days = dialog.getByLabelText("Последние N дней");
+  expect(days).toHaveValue(30);
+  fireEvent.blur(days);
+  await waitFor(() => expect(drafts[id]).toBeDefined());
+  fireEvent.change(version, { target: { value: "2" } });
+  await waitFor(() => expect(dialog.getByLabelText("Baseline: Качество")).toHaveValue("77"));
+  expect(controller.save).not.toHaveBeenCalled();
+  fireEvent.click(dialog.getByText("Сохранить параметры"));
+  await waitFor(() => expect(controller.save).toHaveBeenCalledWith(expect.objectContaining({ lookbackDays: 14, adaptiveEnabled: false,
+    study: expect.objectContaining({ algorithmId: id, algorithmVersion: "2", direction, algorithmParams: { minQuality: 77 } }) })));
+  expect(controller.start).not.toHaveBeenCalled();
+});
+
 it("restores native resistance config and saves its nested baseline, subset domains and separate profiles unchanged", async () => {
   const original = globalThis.fetch;
   const config: ContinuousConfig = { lookbackDays: 30, minSetupsPerDay: [0, 0.6, 4], minMeanExpectancy: 0.15, adaptiveEnabled: false,
