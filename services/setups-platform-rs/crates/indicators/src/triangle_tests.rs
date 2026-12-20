@@ -560,14 +560,29 @@ fn bounded_warmup_is_per_timeframe_and_includes_cross_frame_gap() {
     };
     let target = 1_797_734_220; // 2026-12-20 02:37:00 UTC
     let frames = p.warmup_frames(target).unwrap();
+    let expected_bars = u32::try_from(p.max_bars + p.max_pole_bars).unwrap();
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[0].timeframe, "4h");
-    assert_eq!(frames[0].bars, 192);
+    assert_eq!(frames[0].bars, expected_bars);
     assert_eq!(frames[0].start_unix, 1_794_960_000); // 2026-11-18 00:00:00 UTC
     assert_eq!(frames[1].timeframe, "15m");
-    assert_eq!(frames[1].bars, 192);
+    assert_eq!(frames[1].bars, expected_bars);
     assert_eq!(frames[1].start_unix, 1_797_553_800); // 2026-12-18 00:30:00 UTC
     assert!(TriangleParams { timeframes: vec!["1m".into()], ..p }.warmup_frames(target).is_ok());
+}
+
+#[test]
+fn bounded_warmup_uses_atr_period_when_it_exceeds_triangle_and_pole() {
+    let p = TriangleParams {
+        timeframes: vec!["1m".into()],
+        max_bars: 8,
+        max_pole_bars: 4,
+        atr_period: 14,
+        ..params()
+    };
+    let frames = p.warmup_frames(60).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].bars, p.atr_period);
 }
 
 #[test]
