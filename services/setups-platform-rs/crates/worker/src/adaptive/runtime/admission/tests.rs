@@ -1921,6 +1921,11 @@ async fn mixed_pages(runtime: &mut AdaptiveLiveRuntime, pool: &PgPool, generatio
 
 #[cfg(feature = "replay-test-support")]
 async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations:&[i64],base:i64) {
+    // Avoid a large tick future temporary at every await site in this debug fixture.
+    fn tick<'a>(runtime: &'a mut AdaptiveLiveRuntime, pool: &'a PgPool, market: &'a MarketDataClient,
+        stopped: &'a AtomicBool, target: i64) -> impl std::future::Future<Output=Result<(),WorkerError>> + 'a {
+        Box::pin(runtime.tick_at(pool,market,stopped,target))
+    }
     use axum::{Json,Router,extract::Query,routing::{get,post}};
     use setups_detector::triangles::TriangleDetector;
     let start=base-1004*60;
@@ -1985,7 +1990,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             }
         };
         for (index,&generation) in generations.iter().enumerate() {
-            runtime.tick_at(pool,&market,&stopped,base).await.unwrap();
+            tick(runtime,pool,&market,&stopped,base).await.unwrap();
             let owner=runtime.warmup.as_ref().unwrap();
             assert_eq!(owner.lease.generation_id,generation);
             assert!(owner.native.is_none() && owner.plans.is_empty());
@@ -2003,7 +2008,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             let minute=directional_rows::<true>()[1];
             for i in 0..1004 {assert!(reference.step(start+i*60,Some(minute)).unwrap().is_empty());}
             let expected=live::triangle_body(reference.encode_checkpoint(&head.source).unwrap(),Some(12),generation,None);
-            runtime.tick_at(pool,&market,&stopped,base+60).await.unwrap();
+            tick(runtime,pool,&market,&stopped,base+60).await.unwrap();
             // Interrupt after the last page, before the next turn can promote.
             assert!(runtime.shutdown_warmup(pool).await.unwrap());
             assert!(runtime.warmup.is_none() && permit.check().is_err());
@@ -2019,13 +2024,13 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
         permission(false).await;
         let before=snapshot(pool,generations[0]).await;
         *runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
-        runtime.tick_at(pool,&market,&stopped,base+120).await.unwrap();
+        tick(runtime,pool,&market,&stopped,base+120).await.unwrap();
         assert!(runtime.warmup.is_none());
         assert_eq!(snapshot(pool,generations[0]).await,before);
         permission(true).await;
         let profiles=async || continuous::active_adaptive_slots(pool,continuous::ADMIN_OWNER).await.unwrap();
         for count in 1..=2 {
-            runtime.tick_at(pool,&market,&stopped,base+120).await.unwrap();
+            tick(runtime,pool,&market,&stopped,base+120).await.unwrap();
             assert_eq!(profiles().await.len(),count);
             assert!(runtime.warmup.is_none());
         }
@@ -2035,7 +2040,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             tx.commit().await.unwrap();
             old
         };
-        for _ in 0..2 {runtime.tick_at(pool,&market,&stopped,base+120).await.unwrap();}
+        for _ in 0..2 {tick(runtime,pool,&market,&stopped,base+120).await.unwrap();}
         let initial=profiles().await;
         for (p,generation) in initial.iter().zip(generations) {
             assert_eq!(p.generation_id,*generation);
@@ -2045,7 +2050,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
         }
         *runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
         permission(false).await;
-        runtime.tick_at(pool,&market,&stopped,base+180).await.unwrap();
+        tick(runtime,pool,&market,&stopped,base+180).await.unwrap();
         assert_eq!(runtime.retained_history_epochs(),0);
         assert!(profiles().await.is_empty());
         permission(true).await;
@@ -2060,7 +2065,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             // warm up, but a failed incumbent guard must never switch ownership.
             fault.send(old.cursor).unwrap();
             runtime.directional_cursor=i;
-            runtime.tick_at(pool,&market,&stopped,target).await.unwrap();
+            tick(runtime,pool,&market,&stopped,target).await.unwrap();
             assert!(runtime.warmup.is_none());
             assert_eq!(position(p).await,old);
             let ready=live::pending_adaptive_slots(pool,continuous::ADMIN_OWNER).await.unwrap();
@@ -2068,7 +2073,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             assert_eq!(ready[0].readiness_frontier,Some(target));
             fault.send(-1).unwrap();
             for _ in 0..3 {
-                runtime.tick_at(pool,&market,&stopped,target+60).await.unwrap();
+                tick(runtime,pool,&market,&stopped,target+60).await.unwrap();
                 if profiles().await.iter().any(|a|a.generation_id==pending.profile.generation_id) {break;}
             }
             let next=profiles().await.into_iter().find(|a|a.slot_id==p.slot_id).unwrap();
@@ -2079,13 +2084,13 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             assert!(runtime.warmup.is_none());
         }
         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_pending_checkpoints").fetch_one(pool).await.unwrap(),0);
-        for _ in 0..2 {runtime.tick_at(pool,&market,&stopped,base+360).await.unwrap();}
+        for _ in 0..2 {tick(runtime,pool,&market,&stopped,base+360).await.unwrap();}
         // Fresh, aligned winners switch on the same tick as the final warmup page.
         winner["minCompressionPct"]=json!(25);
         for p in profiles().await {
             let (_,outcome)=directional_outcome(p.spec.clone(),winner.clone(),setups_optimizer::TrendMode::Mean,false,Some(12));
             let pending=triangle_handoff(pool,&p,outcome).await;
-            runtime.tick_at(pool,&market,&stopped,base+360).await.unwrap();
+            tick(runtime,pool,&market,&stopped,base+360).await.unwrap();
             let next=profiles().await.into_iter().find(|a|a.slot_id==p.slot_id).unwrap();
             assert_eq!(next.generation_id,pending.profile.generation_id);
             assert_eq!(position(&next).await.winner,winner);
@@ -2099,7 +2104,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
         assert!(signal.to_string().contains("requires atomic publication"),"{signal}");
         permission(false).await;
         runtime.directional_cursor=0;
-        runtime.tick_at(pool,&market,&stopped,base+1080).await.unwrap();
+        tick(runtime,pool,&market,&stopped,base+1080).await.unwrap();
         permission(true).await;
         assert_eq!(position(&long).await,before);
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox)")
@@ -2107,7 +2112,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
         let active=profiles().await;
         let start_reads=*observed.borrow();
         for target in [base+1080,base+2040] {
-            for _ in 0..2 {runtime.tick_at(pool,&market,&stopped,target).await.unwrap();}
+            for _ in 0..2 {tick(runtime,pool,&market,&stopped,target).await.unwrap();}
             for p in &active {assert_eq!(position(p).await.cursor,target);}
         }
         assert_eq!(*observed.borrow(),start_reads+4,"one scan per profile and page");
@@ -2137,7 +2142,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             if restart {
                 *runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
             }
-            for _ in 0..2 {runtime.tick_at(pool,&market,&stopped,base+2040).await.unwrap();}
+            for _ in 0..2 {tick(runtime,pool,&market,&stopped,base+2040).await.unwrap();}
             assert_eq!(setups().await,published);
             assert_eq!(*observed.borrow(),start_reads+4);
         }
@@ -2155,7 +2160,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
                 let p=profiles().await.into_iter().find(|p|p.slot_id==slot).unwrap();
                 if position(&p).await.cursor==frontier {break;}
                 runtime.directional_cursor=i;
-                runtime.tick_at(pool,&market,&stopped,frontier).await.unwrap();
+                tick(runtime,pool,&market,&stopped,frontier).await.unwrap();
             }
             let p=profiles().await.into_iter().find(|p|p.slot_id==slot).unwrap();
             let old=position(&p).await;
@@ -2167,7 +2172,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             let mut ready=false;
             for _ in 0..4 {
                 runtime.directional_cursor=i;
-                runtime.tick_at(pool,&market,&stopped,frontier).await.unwrap();
+                tick(runtime,pool,&market,&stopped,frontier).await.unwrap();
                 let current=profiles().await.into_iter().find(|active|active.slot_id==slot).unwrap();
                 assert_eq!(current.generation_id,p.generation_id);
                 assert_eq!(position(&current).await,old,"warmup must preserve the incumbent");
@@ -2191,14 +2196,14 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             let old=position(&incumbent).await;
             let reads_before=*observed.borrow();
             runtime.directional_cursor=i;
-            runtime.tick_at(pool,&market,&stopped,target).await.unwrap();
+            tick(runtime,pool,&market,&stopped,target).await.unwrap();
             let still_old=profiles().await.into_iter().find(|active|active.slot_id==slot).unwrap();
             assert_eq!(still_old.generation_id,p.generation_id);
             assert_eq!(position(&still_old).await,old,"first candidate page must preserve the incumbent");
             assert_eq!(*observed.borrow(),reads_before+1,"first candidate page must be read once");
             assert_eq!(*requested.borrow(),(frontier,1000));
             runtime.directional_cursor=i;
-            runtime.tick_at(pool,&market,&stopped,target).await.unwrap();
+            tick(runtime,pool,&market,&stopped,target).await.unwrap();
             assert!(runtime.warmup.is_none());
             assert_eq!(*observed.borrow(),reads_before+2,"second candidate page must be read once");
             assert_eq!(*requested.borrow(),(frontier+1000*60,5));
