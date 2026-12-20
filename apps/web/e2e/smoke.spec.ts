@@ -20,6 +20,7 @@ test.beforeEach(async ({ page }) => {
 });
 test.describe("application smoke", () => {
   test("new snapshot distinguishes a triangle from the previous minute on the same instrument", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 1080 });
     const old = { id: 41, exchange: "bybit", category: "linear", symbol: "BTCUSDT", algorithmId: "triangles_bullish",
       algorithmVersion: "2", openTimeUnix: 1_700_000_040, closeTimeUnix: 1_700_000_100, closePrice: "100" };
     const next = { ...old, id: 42, openTimeUnix: old.closeTimeUnix, closeTimeUnix: old.closeTimeUnix + 60 };
@@ -33,10 +34,35 @@ test.describe("application smoke", () => {
     await expect(signal(old.id)).toBeVisible();
     await expect(signal(next.id)).toHaveCount(0);
     rows = [next, old];
+    await page.addInitScript(({ id, symbol }) => {
+      performance.setResourceTimingBufferSize(2000);
+      const observe = () => {
+        const row = document.getElementById(`setup-details-${id}`)?.closest("tr");
+        const cell = Array.from(row?.cells ?? []).find(c => c.textContent === symbol);
+        if (cell && document.visibilityState === "visible") {
+          const box = cell.getBoundingClientRect();
+          if (document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.closest("td") === cell) {
+            performance.mark("triangle-visible");
+            return;
+          }
+        }
+        requestAnimationFrame(observe);
+      };
+      requestAnimationFrame(observe);
+    }, { id: next.id, symbol: next.symbol });
     await page.reload();
     await expect(signal(next.id)).toBeInViewport();
     await expect(signal(next.id)).toBeVisible();
     await expect(signal(old.id)).toBeVisible();
+    await page.waitForFunction(() => performance.getEntriesByName("triangle-visible").length > 0);
+    const elapsed = await page.evaluate(() => {
+      const visible = performance.getEntriesByName("triangle-visible")[0]!.startTime;
+      const requests = performance.getEntriesByType("resource").filter(entry =>
+        new URL(entry.name).pathname === "/v1/setups" && entry.startTime <= visible);
+      if (requests.length !== 1) throw new Error(`Ambiguous snapshot: ${requests.length} requests`);
+      return visible - requests[0]!.startTime;
+    });
+    test.info().annotations.push({ type: "snapshot-to-visible-ms", description: elapsed.toFixed(1) });
   });
 
   test("live CSV is downloaded by the browser without a fetch Blob", async ({ page }) => {
