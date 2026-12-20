@@ -1466,11 +1466,15 @@ async fn directional_scope(scope: DirectionalScope) {
                     let search=if shared {Some(search_probe::start().await)} else {None};
                     use std::sync::{Arc,atomic::{AtomicI64,Ordering}};
                     let clock=AtomicI64::new(base);
+                    let starts=std::sync::Mutex::new(Vec::new());
                     let stop=Arc::new(AtomicBool::new(false));
                     let notify=Arc::new(tokio::sync::Notify::new());
                     let mut scan=ws.then(|| {
                         let owner=std::mem::replace(&mut runtime,AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default()));
-                        Box::pin(super::super::scan_loop(owner,pool.clone(),pool.clone(),market.clone(),stop.clone(),notify.clone(),||clock.load(Ordering::SeqCst)))
+                        Box::pin(super::super::scan_loop(owner,pool.clone(),pool.clone(),market.clone(),stop.clone(),notify.clone(),|| {
+                            starts.lock().unwrap().push(chrono::Utc::now().timestamp_millis());
+                            clock.load(Ordering::SeqCst)
+                        }))
                     });
                     let started=Instant::now();
                     for target in (base+60..=latest).step_by(60) {
@@ -1485,6 +1489,7 @@ async fn directional_scope(scope: DirectionalScope) {
                             saved
                         });
                         let dispatched=Instant::now();
+                        starts.lock().unwrap().clear();
                         let advance=async {
                             let start=Instant::now();
                             clock.store(target,Ordering::SeqCst);
@@ -1509,7 +1514,28 @@ async fn directional_scope(scope: DirectionalScope) {
                             }
                             panic!("missing checkpoint at {target}");
                         };
-                        let (tick,http,(db,_))=tokio::join!(advance,probe(),read());
+                        let mut first=None;
+                        let mut absent=receipt.as_ref().map(|r|r["received"].as_i64().unwrap()).unwrap_or_default();
+                        let observe=async {
+                            loop {
+                                let sent=chrono::Utc::now().timestamp_millis();
+                                let page=client.get(&feed).header("x-api-key",key).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+                                if let Some(row)=page["setups"].as_array().unwrap().iter().find(|r|r["closeTimeUnix"]==target) {
+                                    first=Some((row["id"].as_i64().unwrap(),chrono::Utc::now().timestamp_millis()));
+                                    return;
+                                }
+                                absent=sent;
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            }
+                        };
+                        let measured=async {
+                            tokio::pin!(advance);
+                            tokio::select! {
+                                tick=&mut advance=>tick,
+                                _=observe, if ws=>advance.await,
+                            }
+                        };
+                        let (tick,http,(db,_))=tokio::join!(measured,probe(),read());
                         let body=client.get(&feed).header("x-api-key",key).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
                         let elapsed=dispatched.elapsed().as_micros();
                         let observed=chrono::Utc::now().timestamp_millis();
@@ -1530,6 +1556,11 @@ async fn directional_scope(scope: DirectionalScope) {
                                 let entry=receipt.as_ref().unwrap();
                                 assert_eq!(row["openTimeUnix"],entry["start"].as_i64().unwrap()/1000);
                                 let received=entry["received"].as_i64().unwrap();
+                                let (seen_id,seen)=first.unwrap_or((id,observed));
+                                assert_eq!(seen_id,id);
+                                assert!(received<=absent && absent<=seen && seen<=observed);
+                                let passes:Vec<_>=starts.lock().unwrap().iter().map(|t|t-received).collect();
+                                eprintln!("visibility_ms {algorithm} id={id} absent={} first={} both={} scan_starts={passes:?}",absent-received,seen-received,observed-received);
                                 let ack=entry["ack"].as_i64().unwrap();
                                 assert!(received<=ack && ack<=observed);
                                 eprintln!("ws_to_feed_ms {algorithm} id={id} ack={} total={}",ack-received,observed-received);
