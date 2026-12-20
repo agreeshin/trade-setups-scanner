@@ -1,5 +1,5 @@
 use super::{CONTROL_BYTES, JobError, Reader, SnapshotBudget, TailReadToken, invalid};
-use setups_domain::triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams};
+use setups_domain::triangles::{DirectionalTrianglesParams, GeometryTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams, VersionedTrianglesParams};
 use setups_mdclient::InstrumentsResponse;
 use setups_optimizer::{ExactOhlcv, TrianglePrefix, exact_minutes};
 use std::mem::size_of;
@@ -24,6 +24,8 @@ pub(crate) enum TriangleReplay {
     Legacy(TrianglesParams),
     Long(DirectionalTrianglesParams<true>),
     Short(DirectionalTrianglesParams<false>),
+    Bull(GeometryTrianglesParams<true>),
+    Bear(GeometryTrianglesParams<false>),
 }
 
 impl TriangleReplay {
@@ -32,11 +34,17 @@ impl TriangleReplay {
             Self::Legacy(p) => &p.indicator,
             Self::Long(p) => p.indicator.params(),
             Self::Short(p) => p.indicator.params(),
+            Self::Bull(p) => p.indicator.params(),
+            Self::Bear(p) => p.indicator.params(),
         }
     }
 
     pub(crate) fn scratch_bytes(&self, output: usize, intervals: u64) -> u64 {
+        let tracking = if matches!(self, Self::Bull(_) | Self::Bear(_)) {
+            self.indicator().timeframes.len() * setups_optimizer::GEOMETRY_TRACKING_BYTES_PER_FRAME
+        } else { 0 };
         (output as u64).saturating_mul(16)
+            .saturating_add(tracking as u64)
             .saturating_add(intervals * 128)
             .saturating_add((self.indicator().timeframes.len() as u64 + 1) << 21)
     }
@@ -227,6 +235,10 @@ impl ExactSnapshot {
             let rows = ((to - reserved_start) / 60) as usize;
             resident = resident.min(rows.saturating_mul(2 * size_of::<(i64, ExactOhlcv)>()).saturating_add(CONTROL_BYTES));
             io_limit = io_limit.min(resident.saturating_mul(2).saturating_add(8 << 20));
+        }
+        // Nested v2 figures can share touches; the exclusion bound only applies to v1.
+        if matches!(source, ReplaySource::Market(..)) && matches!(params, TriangleReplay::Long(_) | TriangleReplay::Short(_)) {
+            let rows = ((to - reserved_start) / 60) as usize;
             // step_index fences new figures across all TFs at reserved_to. Each consumes
             // min_touches distinct minutes. Allow one pre-window tracking slot per TF.
             let touches = indicator.min_touches;
@@ -398,15 +410,15 @@ impl ExactSnapshot {
         -> Result<TriangleReplay, setups_optimizer::StudyError> {
         use setups_analytics::TradeDirection::{Long, Short};
         let (id, version, side) = identity;
-        let expected = match side {
-            Long => DirectionalTrianglesParams::<true>::IDENTITY,
-            Short => DirectionalTrianglesParams::<false>::IDENTITY,
-        };
         let invalid = || setups_optimizer::StudyError::InvalidInput("invalid directional triangle replay binding".into());
-        if (id, version) != (expected.algorithm_id, expected.version) { return Err(invalid()); }
+        use VersionedTrianglesParams::{V1, V2};
         let replay = match side {
-            Long => TriangleReplay::Long(serde_json::from_value(params.clone()).map_err(|_| invalid())?),
-            Short => TriangleReplay::Short(serde_json::from_value(params.clone()).map_err(|_| invalid())?),
+            Long => match VersionedTrianglesParams::<true>::decode(id, version, params.clone()).map_err(|_| invalid())? {
+                V1(p) => TriangleReplay::Long(p), V2(p) => TriangleReplay::Bull(p),
+            },
+            Short => match VersionedTrianglesParams::<false>::decode(id, version, params.clone()).map_err(|_| invalid())? {
+                V1(p) => TriangleReplay::Short(p), V2(p) => TriangleReplay::Bear(p),
+            },
         };
         if serde_json::json!(replay) != *params { return Err(invalid()); }
         Ok(replay)
@@ -417,11 +429,13 @@ impl ExactSnapshot {
         max_setups: usize, max_bytes: usize, stopped: impl FnMut() -> bool,
         assessed: impl FnMut(i64, bool),
     ) -> Result<Option<Vec<serde_json::Value>>, setups_optimizer::StudyError> {
-        use setups_optimizer::{StudyError, replay_triangle_prefix, replay_directional_observed};
+        use setups_optimizer::{GeometryReplay, StudyError, replay_triangle_prefix, replay_directional_observed, replay_geometry_observed};
         let identity = match replay {
             TriangleReplay::Legacy(_) => TRIANGLES_IDENTITY,
             TriangleReplay::Long(_) => DirectionalTrianglesParams::<true>::IDENTITY,
             TriangleReplay::Short(_) => DirectionalTrianglesParams::<false>::IDENTITY,
+            TriangleReplay::Bull(_) => GeometryTrianglesParams::<true>::IDENTITY,
+            TriangleReplay::Bear(_) => GeometryTrianglesParams::<false>::IDENTITY,
         };
 
         // Replay runs select minute opens, whereas the detector selects signal closes.
@@ -449,7 +463,7 @@ impl ExactSnapshot {
                             resource: "triangle_replay_setups".into(), limit: max_setups, requested: setups.len() + 1,
                         });
                     }
-                    let setup = serde_json::json!({
+                    let mut setup = serde_json::json!({
                         "algorithmId": identity.algorithm_id,
                         "algorithmVersion": identity.version,
                         "params": replay,
@@ -462,6 +476,9 @@ impl ExactSnapshot {
                             "figure": signal.figure,
                         },
                     });
+                    if let Some(quality) = signal.quality {
+                        setup["details"]["quality"] = serde_json::json!(quality);
+                    }
                     let len = serde_json::to_vec(&setup).map_err(|e| StudyError::Execution(e.to_string()))?.len();
                     bytes = bytes.saturating_add(usize::from(!setups.is_empty())).saturating_add(len);
                     check_bytes(bytes)?;
@@ -474,6 +491,8 @@ impl ExactSnapshot {
             TriangleReplay::Legacy(p) => collect!(replay_triangle_prefix, p),
             TriangleReplay::Long(p) => collect!(replay_directional_observed, p, assessed),
             TriangleReplay::Short(p) => collect!(replay_directional_observed, p, assessed),
+            TriangleReplay::Bull(p) => collect!(replay_geometry_observed, GeometryReplay::Long(p), assessed),
+            TriangleReplay::Bear(p) => collect!(replay_geometry_observed, GeometryReplay::Short(p), assessed),
         }?;
         Ok(complete.map(|_| setups))
     }
@@ -923,6 +942,43 @@ mod evaluation_tests {
             snapshot.rows[index].1.close = Fixed::from_units(100*Fixed::SCALE+units).unwrap();
         }
         (snapshot, spec)
+    }
+
+    #[test]
+    fn triangle_replay_geometry_matches_direct_detector_and_enforces_binding() {
+        use setups_analytics::TradeDirection::{Long, Short};
+        fn check<const B: bool>(snapshot: &ExactSnapshot) {
+            let (side, other) = if B { (Long, Short) } else { (Short, Long) };
+            let id = GeometryTrianglesParams::<B>::IDENTITY.algorithm_id;
+            for mode in ["recognition", "breakout", "retest"] {
+                let params: GeometryTrianglesParams<B> = serde_json::from_value(json!({
+                    "signalMode":mode,"timeframes":["1m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
+                    "minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20,
+                    "multiScale":true,"useWicks":true,"minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0
+                })).unwrap();
+                let mut detector = setups_detector::triangles::GeometryDetector::new(&params, snapshot.canonical_start).unwrap();
+                let direct: Vec<_> = snapshot.minutes().flat_map(|(at,row)| detector.step(at,row.map(Into::into)).unwrap()).collect();
+                assert_eq!(direct.len(), 1, "{id} {mode}");
+                let signal = &direct[0];
+                let open = signal.open_time_unix;
+                let value = json!(params);
+                let run = |opens, bytes| snapshot.directional_triangle_replay_setups((id,"2",side), &value, opens, 1, bytes, ||false);
+                let all = run(0..snapshot.cutoff, 65536).unwrap().unwrap();
+                assert_eq!(all, vec![json!({"algorithmId":id,"algorithmVersion":"2","params":params,
+                    "openTimeUnix":open,"closeTimeUnix":open+60,"closePrice":signal.close_price.to_string(),
+                    "details":{"direction":side,"signalMode":mode,"quality":signal.quality.unwrap(),"figure":signal.figure}})]);
+                let bytes = serde_json::to_vec(&all).unwrap().len();
+                assert_eq!(run(open..open+60, bytes).unwrap().unwrap(), all);
+                assert!(run(open-60..open, bytes).unwrap().unwrap().is_empty());
+                assert!(matches!(run(open..open+60, bytes-1), Err(StudyError::ResourceLimit{..})));
+                for binding in [(id,"1",side),(id,"2",other),(id,"3",side)] {
+                    assert!(ExactSnapshot::directional_params(binding, &value).is_err());
+                }
+            }
+        }
+        let (snapshot, _) = directional_replay_fixture();
+        check::<true>(&snapshot);
+        check::<false>(&snapshot);
     }
 
     #[test]

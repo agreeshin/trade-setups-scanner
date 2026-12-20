@@ -68,6 +68,22 @@ pub fn replay_directional_observed<const B: bool, I: Iterator<Item = (i64, Optio
     replay(prefix, closes, stopped, emit, |start| TriangleDetector::new_directional(params.clone(), start).map(ReplayDetector::V1), assessed, None)
 }
 
+pub enum GeometryReplay<'a> {
+    Long(&'a GeometryTrianglesParams<true>),
+    Short(&'a GeometryTrianglesParams<false>),
+}
+
+pub fn replay_geometry_observed<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    prefix: &TrianglePrefix<I>, params: GeometryReplay<'_>, closes: std::ops::Range<i64>,
+    stopped: impl FnMut() -> bool, emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
+    assessed: impl FnMut(i64, bool),
+) -> Result<Option<TriangleReplayStats>, StudyError> {
+    replay(prefix, closes, stopped, emit, |start| match params {
+        GeometryReplay::Long(p) => GeometryDetector::new(p, start).map(ReplayDetector::Bull),
+        GeometryReplay::Short(p) => GeometryDetector::new(p, start).map(ReplayDetector::Bear),
+    }, assessed, None)
+}
+
 enum ReplayDetector {
     V1(TriangleDetector),
     Bull(GeometryDetector<true>),
@@ -779,6 +795,9 @@ fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     )
 }
 
+pub const GEOMETRY_TRACKING_BYTES_PER_FRAME: usize =
+    256 * (size_of::<TriangleSetup>() + 256 + 512 * size_of::<TriangleTouch>());
+
 fn detector_bytes(params: &DetectorParams) -> usize {
     let p = match params {
         DetectorParams::Legacy(p) => &p.indicator,
@@ -789,7 +808,7 @@ fn detector_bytes(params: &DetectorParams) -> usize {
     };
     // v2 tracks up to 256 concurrent figures and their selection fingerprints per frame.
     let tracking = if matches!(params, DetectorParams::Bull(_) | DetectorParams::Bear(_)) {
-        256 * (size_of::<TriangleSetup>() + 256 + 512 * size_of::<TriangleTouch>())
+        GEOMETRY_TRACKING_BYTES_PER_FRAME
     } else { 0 };
     p.timeframes.len()
         * (4096 + tracking
