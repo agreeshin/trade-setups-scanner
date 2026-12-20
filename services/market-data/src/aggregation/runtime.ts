@@ -629,7 +629,7 @@ export class AggregationWorker {
       // Include all consumed trailing/entirely empty buckets, even when this
       // page has no real candle. Checkpoint the one remaining partial bucket.
       while(acc.endTimeUnix<=Math.min(through,ceiling))advance();
-      if(job.kind==="live"&&finished&&availableEnd<=through&&acc.endTimeUnix<=now) {
+      if(job.kind==="live"&&finished&&availableEnd<=through&&acc.endTimeUnix<=through) {
         if(relevant(tf,acc.openTimeUnix,acc.endTimeUnix))publish(acc);
         acc=createAccumulator(tf,now);
         states.markedReal![tf]=0;
