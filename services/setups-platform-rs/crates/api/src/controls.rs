@@ -1807,6 +1807,11 @@ mod tests {
             assert_eq!(card["geometryDraft"]["fields"], (geometry.fields)());
             assert_eq!(card["geometryDraft"]["version"], "2");
             assert!(card["params"].get("minQuality").is_none());
+            let fixed_update = |params| algorithm_update_value(id, AlgorithmUpdateBody {
+                params: Some(params), enabled: None, external_name: None,
+            });
+            assert_eq!(fixed_update(card["params"].clone()).unwrap()["params"], card["params"]);
+            assert_eq!(fixed_update(geometry.defaults()), Err("invalid_body"));
             assert_eq!(card["id"], id);
             assert_eq!(card["name"], name);
             assert_eq!(card["externalName"], name);
