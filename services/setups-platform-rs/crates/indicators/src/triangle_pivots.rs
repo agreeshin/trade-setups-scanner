@@ -4,6 +4,10 @@ use super::*;
 mod geometry;
 pub use geometry::TriangleGeometry;
 
+#[path = "triangle_tracking.rs"]
+mod tracking;
+pub use tracking::GeometryStream;
+
 #[derive(Clone)]
 struct Scale {
     left: usize,

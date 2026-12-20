@@ -69,18 +69,60 @@ impl<const B: bool> GeometrySelection<B> {
     pub fn select(
         &mut self,
         at: i64,
-        mut batch: Vec<(usize, TriangleGeometry)>,
+        batch: Vec<(usize, TriangleGeometry)>,
     ) -> Result<Vec<(usize, TriangleGeometry)>, Error> {
+        self.choose(at, batch, |g| {
+            (
+                g.direction,
+                g.quality,
+                Footprint {
+                    start: g.touches.first().map_or(-1, |t| t.at),
+                    end: at,
+                    upper: [g.upper_start, g.upper_end],
+                    lower: [g.lower_start, g.lower_end],
+                },
+            )
+        })
+    }
+
+    pub(super) fn register(
+        &mut self,
+        at: i64,
+        batch: Vec<(usize, (Tracking, u8))>,
+    ) -> Result<Vec<(usize, (Tracking, u8))>, Error> {
+        self.choose(at, batch, |(tracking, quality)| {
+            let f = &tracking.figure;
+            (
+                f.direction,
+                *quality,
+                Footprint {
+                    start: f.start_at,
+                    end: at,
+                    upper: [f.upper_start, f.upper_end],
+                    lower: [f.lower_start, f.lower_end],
+                },
+            )
+        })
+    }
+
+    fn choose<T>(
+        &mut self,
+        at: i64,
+        mut batch: Vec<(usize, T)>,
+        describe: impl Fn(&T) -> (TriangleDirection, u8, Footprint),
+    ) -> Result<Vec<(usize, T)>, Error> {
         if at <= 0 || self.last.is_some_and(|last| last >= at) {
             return Err(Error::InvalidTimestamp);
         }
         let direction = if B { Bullish } else { Bearish };
         if batch.iter().any(|(i, g)| {
+            let (side, _, f) = describe(g);
             *i >= self.recent.len()
-                || g.direction != direction
-                || g.touches.first().is_none_or(|t| t.at < 0 || t.at >= at)
-                || g.upper_start <= g.lower_start
-                || g.upper_end <= g.lower_end
+                || side != direction
+                || f.start < 0
+                || f.start >= at
+                || f.upper[0] <= f.lower[0]
+                || f.upper[1] <= f.lower[1]
         }) {
             return Err(Error::InvalidParams);
         }
@@ -88,14 +130,9 @@ impl<const B: bool> GeometrySelection<B> {
         for q in &mut self.recent {
             q.retain(|f| at - f.end <= 2 * (f.end - f.start) + self.left + self.right);
         }
-        batch.sort_by_key(|(i, g)| (std::cmp::Reverse(g.quality), *i));
+        batch.sort_by_key(|(i, g)| (std::cmp::Reverse(describe(g).1), *i));
         batch.retain(|(i, g)| {
-            let new = Footprint {
-                start: g.touches[0].at,
-                end: at,
-                upper: [g.upper_start, g.upper_end],
-                lower: [g.lower_start, g.lower_end],
-            };
+            let new = describe(g).2;
             if self.recent.iter().enumerate().any(|(j, q)| {
                 let (left, right) = if *i == j {
                     (0, 0)
