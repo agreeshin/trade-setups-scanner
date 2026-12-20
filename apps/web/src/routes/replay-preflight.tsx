@@ -14,7 +14,7 @@ export interface PreflightResponse {
   results: (ReplayInstrument & {
     cacheHit: boolean; status: "cached" | "ready" | "unavailable" | "not_found" | "no_usable_data";
     computedAt?: string; quality?: ReplayQuality | null; setupCount?: number; error?: string | null;
-    coverage?: { instrumentId: number; fromUnix: number; toUnix: number; splitUnix: number; canonicalStart?: number | null; expectedMinutes: number; presentMinutes: number; missingMinutes: number; warmupExpectedMinutes: number; warmupPresentMinutes: number; signalExpectedMinutes: number; signalPresentMinutes: number; gaps: { fromUnix: number; toUnix: number }[]; gapCount: number; offset: number; limit: number; checkedAt: string; frames?: { timeframe: string; requiredBars: number; completeBars: number; startUnix: number | null }[] } | null;
+    coverage?: { instrumentId: number; fromUnix: number; toUnix: number; splitUnix: number; canonicalStart?: number | null; expectedMinutes: number; presentMinutes: number; missingMinutes: number; warmupExpectedMinutes: number; warmupPresentMinutes: number; signalExpectedMinutes: number; signalPresentMinutes: number; gaps: { fromUnix: number; toUnix: number }[]; gapCount: number; offset: number; limit: number; checkedAt: string; frames?: { timeframe: string; requiredBars: number; completeBars: number; latestComplete: boolean; startUnix: number | null }[] } | null;
   })[];
 }
 

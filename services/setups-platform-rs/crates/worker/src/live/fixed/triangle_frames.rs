@@ -275,7 +275,7 @@ async fn process_item<const B: bool>(
     let ready = snapshot
         .readiness
         .iter()
-        .all(|frame| frame.complete_bars >= frame.required_bars);
+        .all(|frame| frame.complete_bars >= frame.required_bars && frame.latest_complete);
     let mut result = Ok((ready, None::<String>));
     if ready {
         let bytes = snapshot.retained_bytes as u64 + SCRATCH_BYTES;

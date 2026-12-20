@@ -28,6 +28,7 @@ pub struct TriangleFrameReadiness {
     pub timeframe: String,
     pub required_bars: u32,
     pub complete_bars: u32,
+    pub latest_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -308,6 +309,7 @@ pub async fn load_directional_triangle_frames<const B: bool>(
             }
         }
         let mut complete = 0u32;
+        let mut latest_complete = false;
         let mut expected_open = frame.start_unix;
         let mut ordered = Vec::with_capacity(expected.len());
         for close_at in expected {
@@ -318,6 +320,9 @@ pub async fn load_directional_triangle_frames<const B: bool>(
                 && event.bar.is_some()
             {
                 complete = complete.saturating_add(1);
+                latest_complete = true;
+            } else {
+                latest_complete = false;
             }
             ordered.push(TriangleFrameEvent {
                 frame_index,
@@ -335,6 +340,7 @@ pub async fn load_directional_triangle_frames<const B: bool>(
             timeframe: frame.timeframe.clone(),
             required_bars: frame.bars,
             complete_bars: complete,
+            latest_complete,
         });
         snapshot_tokens.push(token);
         retained_bytes = retained_bytes.saturating_add(retained);

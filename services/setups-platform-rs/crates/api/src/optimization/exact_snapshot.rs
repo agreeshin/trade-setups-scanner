@@ -107,6 +107,7 @@ fn frame_coverage(snapshot: &triangle_frames::TriangleFrameSnapshot, from: i64, 
         "frames": snapshot.readiness.iter().map(|frame| json!({
             "timeframe": frame.timeframe, "requiredBars": frame.required_bars,
             "completeBars": frame.complete_bars,
+            "latestComplete": frame.latest_complete,
             "startUnix": snapshot.warmup.iter().find(|item| item.timeframe == frame.timeframe)
                 .map(|item| item.start_unix),
         })).collect::<Vec<_>>(),
