@@ -1262,7 +1262,14 @@ async fn directional_geometry_upgrade_pg() {
 }
 
 #[cfg(feature = "replay-test-support")]
-enum DirectionalScope { Legacy, Geometry, Upgrade }
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn directional_geometry_tick_pg() {
+    directional_scope(DirectionalScope::Tick).await;
+}
+
+#[cfg(feature = "replay-test-support")]
+enum DirectionalScope { Legacy, Geometry, Upgrade, Tick }
 
 #[cfg(feature = "replay-test-support")]
 async fn directional_scope(scope: DirectionalScope) {
@@ -1383,6 +1390,33 @@ async fn directional_scope(scope: DirectionalScope) {
         runtime.state.limits.warmup_pages_per_turn=1;
         let stopped=AtomicBool::new(false);
         let profiles=async ||continuous::active_adaptive_slots(&pool,owner).await.unwrap();
+        if matches!(scope, DirectionalScope::Tick) {
+            for _ in 0..24 {
+                Box::pin(runtime.tick_at(&pool,&market,&stopped,base)).await.unwrap();
+                if profiles().await.len()==2 {break;}
+            }
+            let active=profiles().await;
+            assert_eq!(active.len(),2);
+            for target in [base,latest] {
+                if target==latest {
+                    for _ in 0..4 {
+                        Box::pin(runtime.tick_at(&pool,&market,&stopped,target)).await.unwrap();
+                    }
+                }
+                let mut tx=pool.begin().await.unwrap();
+                for p in &active {
+                    assert_eq!(p.spec["algorithmVersion"],"2");
+                    let head=live::read_active_triangle(&mut tx,p,42).await.unwrap().unwrap();
+                    assert_eq!((head.cursor,head.emit_from),(target,base+60));
+                    assert_eq!(head.winner,p.params);
+                    let count:i64=sqlx::query_scalar("select count(*) from live_setups where adaptive_generation_id=$1")
+                        .bind(p.generation_id).fetch_one(&mut *tx).await.unwrap();
+                    assert_eq!(count,i64::from(target==latest));
+                }
+                tx.commit().await.unwrap();
+            }
+            return;
+        }
         if geometry {
             // Both mirrored events must still be eligible for the outbox rollback test.
             setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":3600})).await.unwrap();
@@ -1418,8 +1452,7 @@ async fn directional_scope(scope: DirectionalScope) {
             assert_eq!(candidates.len(),2);
             let promote=async |runtime:&mut AdaptiveLiveRuntime,mut pending:live::PendingAdaptiveSlot,
                 active:&[std::sync::Arc<ActiveAdaptiveSlot>],target:i64| {
-                assert!(live::claim_directional_warmup_at(&pool,&pending,"ordinary",base).await.unwrap().is_none());
-                let lease=live::claim_directional_fixture(&pool,&pending,"geometry",base).await.unwrap().unwrap();
+                let lease=live::claim_directional_warmup_at(&pool,&pending,"ordinary",base).await.unwrap().unwrap();
                 pending.profile.live_initialization=Some(lease.initialization.clone());
                 let supervisor=supervision::Supervisor::start(&pool,&lease).unwrap();
                 let started=Instant::now();

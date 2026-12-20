@@ -87,7 +87,7 @@ pub fn directional_warmup_registration(
     version: &str,
 ) -> Option<DirectionalWarmupRegistration> {
     // A readable schema alone does not grant live warmup capability.
-    let description = DIRECTIONAL_DESCRIPTIONS.into_iter().find(|schema| {
+    let description = DIRECTIONAL_DESCRIPTIONS.into_iter().chain(GEOMETRY_DESCRIPTIONS).find(|schema| {
         (schema.identity.algorithm_id, schema.identity.version) == (id, version)
     })?;
     let (_, direction) = description.directional_metadata()?;
@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn geometry_description_is_readable_without_live_admission() {
+    fn geometry_description_registers_exact_directional_warmup() {
         fn check<const B: bool>(direction: RecommendationDirection) {
             let identity = GeometryTrianglesParams::<B>::IDENTITY;
             let id = identity.algorithm_id;
@@ -354,7 +354,8 @@ mod tests {
             assert_eq!(schema.decode(defaults.clone()).unwrap(), defaults);
             assert!(schema.decode(legacy.defaults()).is_err());
             assert!(legacy.decode(defaults).is_err());
-            assert!(directional_warmup_registration(id, "2").is_none());
+            let registration = directional_warmup_registration(id, "2").unwrap();
+            assert_eq!((registration.identity, registration.direction), (identity, direction));
             assert_eq!(crate::triangles::manual_triangle_identity(id), Some(legacy.identity));
             assert_eq!(actual_algorithms().filter(|a| a.algorithm_id == id).collect::<Vec<_>>(), [legacy.identity]);
         }

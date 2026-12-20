@@ -3676,7 +3676,7 @@ mod tests {
                 selected_cell:Value::Null, mean_expectancy:0., external_name:String::new(),
                 live_initialization:None, live_readiness:vec![],
             };
-            assert!(!directional_warmup_supported(&p));
+            assert!(directional_warmup_supported(&p));
             assert_eq!(directional_initialization_at(&p,60).unwrap().unwrap().emit_from_close_unix,120);
             let mut wrong = p.clone();
             wrong.spec["direction"] = json!(if B { "short" } else { "long" });
