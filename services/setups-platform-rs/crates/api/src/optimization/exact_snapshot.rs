@@ -5817,6 +5817,47 @@ mod evaluation_tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires fresh triangle_geometry_winner_test on native-http-admission socket"]
+    async fn directional_geometry_winner_pg() {
+        use setups_db::continuous::{self as db, scheduler};
+        let pool = crate::optimization::native_http_admission_tests::isolated_pool("triangle_geometry_winner_test").await;
+        let mut runtime = crate::continuous::ContinuousRuntimeConfig::default();
+        runtime.optimizer.max_working_bytes = 32 << 20;
+        runtime.optimizer.max_snapshot_bytes = 8 << 30;
+        for (id,side,quality,shift) in [("triangles_bullish","long",1,0),("triangles_bearish","short",2,1)] {
+            let market = mixed_market().1;
+            let mut params = json!(market.algorithm_params);
+            params.as_object_mut().unwrap().extend(json!({"multiScale":true,"useWicks":true,
+                "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":quality}).as_object().unwrap().clone());
+            let config = serde_json::from_value(json!({"minMeanExpectancy":1.125,"lookbackDays":1.0/64.0,
+                "minSetupsPerDay":[0.6],"adaptiveEnabled":false,"study":{"algorithmId":id,"algorithmVersion":"2",
+                "direction":side,"seed":42,"maxSeconds":120,"maxTrials":2,"analyticsSearch":{"timeShiftMinutes":[0,1]},
+                "tpLevels":[5,10],"slLevels":[5,10],"minClosedPerCell":1,"horizonMinutes":2,
+                "instruments":market.instruments,"algorithmParams":params,"analyticsParams":market.analytics_params}})).unwrap();
+            let config = crate::continuous::normalize_config(config,id,&runtime.optimizer).unwrap();
+            assert!(db::configure(&pool,id,id,&json!(config),&[0.6]).await.unwrap());
+            assert!(db::start(&pool,id,id).await.unwrap());
+            let lease = scheduler::claim_owner(&pool,"geometry").await.unwrap().unwrap();
+            let job = tokio::time::timeout(std::time::Duration::from_secs(30),
+                Box::pin(first_queued_study(&pool,&lease,&runtime))).await.unwrap();
+            let best = sqlx::query_scalar::<_,serde_json::Value>("select s.result->'best' from optimization_studies s
+                join replay_batches b on b.continuous_generation_id=s.continuous_generation_id
+                where s.id=$1 and s.algorithm_id=$2 and s.spec->>'algorithmVersion'='2'
+                and b.algorithm_id=s.algorithm_id and b.algorithm_version=s.spec->>'algorithmVersion'
+                and b.params=s.result#>'{best,params}'")
+                .bind(job.study_id).bind(id).fetch_one(&pool).await.unwrap();
+            assert_eq!(best["params"],config.study["algorithmParams"]);
+            assert_eq!(best["params"]["minQuality"],quality);
+            assert_eq!(best["analytics"]["timeShiftMinutes"],shift);
+            assert!(!db::profiles::permission(&pool,id,id).await.unwrap());
+            assert!(db::stop(&pool,id,id).await.unwrap());
+            scheduler::drain_stops(&pool,&lease).await.unwrap();
+            scheduler::release(&pool,&lease).await.unwrap();
+        }
+        pool.close().await;
+    }
+
     async fn first_queued_study(pool:&sqlx::PgPool, lease:&setups_db::continuous::scheduler::OwnerLease,
         runtime:&crate::continuous::ContinuousRuntimeConfig) -> setups_db::continuous::scheduler::ChainJob {
         use setups_db::continuous::recovery;
