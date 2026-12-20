@@ -419,10 +419,18 @@ fn directional_card(identity: AlgorithmIdentity, stored: Option<Value>) -> Optio
     let id = identity.algorithm_id;
     let schema = parameter_metadata::algorithm_description(id, identity.version)?;
     let (name, direction) = schema.directional_metadata()?;
-    let params = match stored.as_ref().and_then(|value| value.get("params")) {
-        Some(params) => schema.decode(params.clone()).ok()?,
-        None => schema.defaults(),
+    let fixed_version = match stored.as_ref().and_then(|v| v.get("algorithmVersion")) {
+        None => identity.version,
+        Some(v) => v.as_str()?,
     };
+    let fixed = parameter_metadata::algorithm_description(id, fixed_version)?;
+    let fixed_params = match stored.as_ref().and_then(|value| value.get("params")) {
+        Some(params) => fixed.decode(params.clone()).ok()?,
+        None if fixed_version == identity.version => schema.defaults(),
+        None => return None,
+    };
+    // The shared catalog remains a v1 baseline for manual and historical clients.
+    let params = if fixed_version == identity.version { fixed_params.clone() } else { schema.defaults() };
     let external_name = stored
         .as_ref()
         .and_then(|value| value.get("externalName"))
@@ -432,6 +440,7 @@ fn directional_card(identity: AlgorithmIdentity, stored: Option<Value>) -> Optio
     let geometry = parameter_metadata::algorithm_description(id, "2")?;
     Some(json!({
         "id": id, "version": identity.version, "name": name,
+        "fixedVersion": fixed_version, "fixedParams": fixed_params,
         "geometryDraft": {"version":"2", "params":geometry.defaults(), "fields":(geometry.fields)()},
         "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
         "studyDirections": [direction], "params": params, "fields": (schema.fields)(),
@@ -547,6 +556,7 @@ async fn update_algorithm(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
+    let legacy_params = directional_identity(&id).is_some() && parsed.params.is_some() && parsed.algorithm_version.is_none();
     let value = match algorithm_update_value(&id, parsed) {
         Ok(value) => value,
         Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
@@ -559,15 +569,17 @@ async fn update_algorithm(
     let stored = sqlx::query_scalar::<_, Value>(
         "insert into settings (key, value, updated_at) values ($1, $3::jsonb || $2::jsonb, now()) \
          on conflict (key) do update set value = $3::jsonb || settings.value || $2::jsonb, \
-         updated_at = now() returning value",
+         updated_at = now() where not $4 or coalesce(settings.value->'algorithmVersion','\"1\"'::jsonb)='\"1\"'::jsonb returning value",
     )
     .bind(format!("algorithm:{id}"))
     .bind(value)
     .bind(defaults)
-    .fetch_one(&state.pool)
+    .bind(legacy_params)
+    .fetch_optional(&state.pool)
     .await;
     match stored {
-        Ok(value) => match algorithm_registration(&id) {
+        Ok(None) => error_response(StatusCode::CONFLICT, "algorithm_version_required"),
+        Ok(Some(value)) => match algorithm_registration(&id) {
             Some(_) => Json(algorithm_dto(&id, Some(value))).into_response(),
             None => match directional_identity(&id)
                 .and_then(|identity| directional_card(identity, Some(value)))
@@ -583,9 +595,15 @@ async fn update_algorithm(
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AlgorithmUpdateBody {
+    #[serde(default, deserialize_with = "deserialize_version")]
+    algorithm_version: Option<String>,
     params: Option<Value>,
     enabled: Option<bool>,
     external_name: Option<String>,
+}
+
+fn deserialize_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(d).map(Some)
 }
 
 fn algorithm_update_value(id: &str, body: AlgorithmUpdateBody) -> Result<Value, &'static str> {
@@ -593,12 +611,18 @@ fn algorithm_update_value(id: &str, body: AlgorithmUpdateBody) -> Result<Value, 
         return Err("native_live_unavailable");
     }
     let mut value = serde_json::Map::new();
+    if let Some(version) = &body.algorithm_version {
+        if directional_identity(id).is_none() || body.params.is_none() || !matches!(version.as_str(), "1" | "2") {
+            return Err("invalid_body");
+        }
+        value.insert("algorithmVersion".into(), json!(version));
+    }
     if let Some(raw) = body.params {
         let params = if let Some(identity) = directional_identity(id) {
             if !raw.is_object() {
                 return Err("invalid_body");
             }
-            parameter_metadata::algorithm_description(identity.algorithm_id, identity.version)
+            parameter_metadata::algorithm_description(identity.algorithm_id, body.algorithm_version.as_deref().unwrap_or(identity.version))
                 .ok_or("invalid_body")?
                 .decode(raw)
                 .map_err(|_| "invalid_body")?
@@ -1808,7 +1832,7 @@ mod tests {
             assert_eq!(card["geometryDraft"]["version"], "2");
             assert!(card["params"].get("minQuality").is_none());
             let fixed_update = |params| algorithm_update_value(id, AlgorithmUpdateBody {
-                params: Some(params), enabled: None, external_name: None,
+                params: Some(params), enabled: None, external_name: None, algorithm_version: None,
             });
             assert_eq!(fixed_update(card["params"].clone()).unwrap()["params"], card["params"]);
             assert_eq!(fixed_update(geometry.defaults()), Err("invalid_body"));

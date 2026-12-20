@@ -422,7 +422,21 @@ async fn triangle_catalog_pg_manual_and_drafts() {
             assert_eq!(send(GET,manual,Value::Null,StatusCode::OK).await,expected);
             assert!(!setups_db::continuous::profiles::permission(&pool,"admin",id).await.unwrap());
             assert_eq!(toggle(false).await,saved);
-            assert_eq!(&send(PUT,&settings,json!({"params":params}),StatusCode::OK).await,triangle);
+            let mut geometry=triangle["geometryDraft"]["params"].clone();
+            geometry["minQuality"]=json!(73);
+            let selected=send(PUT,&settings,json!({"algorithmVersion":"2","params":geometry}),StatusCode::OK).await;
+            assert_eq!(selected["fixedVersion"],"2");
+            assert_eq!(selected["fixedParams"],geometry);
+            assert_eq!(selected["enabled"],false);
+            assert_eq!(selected["params"],params);
+            assert_eq!(selected["geometryDraft"],triangle["geometryDraft"]);
+            for bad in [json!({"algorithmVersion":"1"}),json!({"algorithmVersion":null,"params":params}),
+                json!({"algorithmVersion":"1","params":geometry}),json!({"algorithmVersion":"3","params":params})] {
+                send(PUT,&settings,bad,StatusCode::BAD_REQUEST).await;
+            }
+            send(PUT,&settings,json!({"params":params}),StatusCode::CONFLICT).await;
+            assert_eq!(toggle(false).await,selected);
+            assert_eq!(&send(PUT,&settings,json!({"algorithmVersion":"1","params":params}),StatusCode::OK).await,triangle);
             let path = format!("/v1/optimization-drafts/{id}");
             assert!(send(GET, &path, Value::Null, StatusCode::OK).await["value"].is_null());
             let (own, foreign, opposite, frames) = if direction == "long" {

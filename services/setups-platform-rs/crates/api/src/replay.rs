@@ -1199,12 +1199,12 @@ async fn directional_preflight(state: &ReplayState, body: &ReplayRequestBody,
     }
     let (from, to) = (body.from_unix, body.to_unix);
     let mut params = schema.defaults();
-    // Fixed settings belong to v1. A v2 preview starts from its own schema defaults.
+    // Only legacy v1 previews inherit matching fixed settings.
     let stored = if version == "1" {
         let Ok(value) = settings_get(&state.pool, &format!("algorithm:{algorithm_id}")).await else {
             return internal_error();
         };
-        value
+        value.filter(|v| v.get("algorithmVersion").is_none_or(|version| version == "1"))
     } else { None };
     for overlay in [stored.as_ref().and_then(|v| v.get("params")), body.params.as_ref()].into_iter().flatten() {
         if !overlay.is_object() { return bad("invalid_params"); }
