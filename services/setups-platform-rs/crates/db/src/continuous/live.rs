@@ -3678,6 +3678,18 @@ mod tests {
             };
             assert!(!directional_warmup_supported(&p));
             assert_eq!(directional_initialization_at(&p,60).unwrap().unwrap().emit_from_close_unix,120);
+            let mut wrong = p.clone();
+            wrong.spec["direction"] = json!(if B { "short" } else { "long" });
+            assert!(directional_initialization_at(&wrong,60).unwrap().is_none());
+            let mut wrong = p.clone();
+            wrong.spec["algorithmId"] = json!(if B { "triangles_bearish" } else { "triangles_bullish" });
+            assert!(directional_initialization_at(&wrong,60).unwrap().is_none());
+            let mut wrong = p.clone();
+            wrong.params["minQuality"] = json!(if p.params["minQuality"] == 0 { 1 } else { 0 });
+            assert!(directional_initialization_at(&wrong,60).unwrap().is_none());
+            let mut wrong = p.clone();
+            wrong.spec["algorithmVersion"] = json!("3");
+            assert!(directional_initialization_at(&wrong,60).unwrap().is_none());
             let source = setups_indicators::Identity {venue:"test".into(), instrument:"linear:ABC".into(),
                 source:"closed".into(),snapshot:"ft:42:fixture:1".into(),timeframe:setups_indicators::Timeframe::MINUTE,canonical_start:0};
             let mut detector = setups_detector::triangles::GeometryDetector::new(&params,0).unwrap();
