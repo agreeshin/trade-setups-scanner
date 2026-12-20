@@ -1309,6 +1309,7 @@ async fn directional_scope(scope: DirectionalScope) {
     let tail_state=late_catalog.clone();
     let candle_state=late_catalog.clone();
     let ws=matches!(scope,DirectionalScope::SharedSearch) && std::env::var_os("TRIANGLE_WS_TEST_URL").is_some();
+    let ready_only=ws && std::env::var("TRIANGLE_WS_READY_ONLY").as_deref()==Ok("1");
     let (port,market_port)=tokio::sync::watch::channel(0u16);
     let app=Router::new().route("/v1/instruments",get(move || {
         let connected=*catalog_state.borrow();
@@ -1389,6 +1390,7 @@ async fn directional_scope(scope: DirectionalScope) {
                 "fromUnix":0,"seed":7,"algorithmParams":{},"instruments":[
                     {"exchange":"test","category":"linear","symbol":"READY"},
                     {"exchange":"test","category":"linear","symbol":"LATE"}]});
+            if ready_only {spec["instruments"].as_array_mut().unwrap().truncate(1);}
             let mut winner=directional_winner();
             if geometry {
                 winner["timeframes"]=json!(["1m"]);
@@ -1426,6 +1428,13 @@ async fn directional_scope(scope: DirectionalScope) {
             }
             let active=profiles().await;
             assert_eq!(active.len(),2);
+            if ready_only {
+                for p in &active {
+                    assert_eq!(p.live_readiness.len(),1);
+                    assert_eq!(p.live_readiness[0].instrument_key,"test/linear/READY");
+                    assert_eq!(p.live_readiness[0].status,"ready");
+                }
+            }
             if shared || matches!(scope, DirectionalScope::Latency) {
                 use setups_api::controls::{ControlsState,controls_router};
                 let key="local-latency-fixture";
