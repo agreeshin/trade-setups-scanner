@@ -19,6 +19,26 @@ test.beforeEach(async ({ page }) => {
   });
 });
 test.describe("application smoke", () => {
+  test("new snapshot distinguishes a triangle from the previous minute on the same instrument", async ({ page }) => {
+    const old = { id: 41, exchange: "bybit", category: "linear", symbol: "BTCUSDT", algorithmId: "triangles_bullish",
+      algorithmVersion: "2", openTimeUnix: 1_700_000_040, closeTimeUnix: 1_700_000_100, closePrice: "100" };
+    const next = { ...old, id: 42, openTimeUnix: old.closeTimeUnix, closeTimeUnix: old.closeTimeUnix + 60 };
+    let rows = [old];
+    await page.route("**/v1/setups?*", route => route.fulfill({ json: {
+      setups: rows, offset: 0, limit: 25, total: rows.length, snapshotId: rows[0]!.id,
+    } }));
+    await page.goto("/setups");
+    const history = page.getByRole("region", { name: "История сохранённых сетапов" });
+    const signal = (id: number) => history.locator(`tbody tr:has(#setup-details-${id})`).getByText(old.symbol, { exact: true });
+    await expect(signal(old.id)).toBeVisible();
+    await expect(signal(next.id)).toHaveCount(0);
+    rows = [next, old];
+    await page.reload();
+    await expect(signal(next.id)).toBeInViewport();
+    await expect(signal(next.id)).toBeVisible();
+    await expect(signal(old.id)).toBeVisible();
+  });
+
   test("live CSV is downloaded by the browser without a fetch Blob", async ({ page }) => {
     const csv = "exchange,category,symbol,algorithmId,algorithmVersion,openTimeUnix,closeTimeUnix,closePrice\r\nbybit,linear,BTCUSDT,price_volume_spike,1.1.1,100,160,0.000000000123456789\r\n";
     let resourceType: string | undefined;
