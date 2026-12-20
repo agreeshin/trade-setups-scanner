@@ -268,6 +268,30 @@ it.each(["bullish", "bearish"])("keeps %s geometry v2 edits separate from v1 and
   ]);
 });
 
+it.each(["bullish", "bearish"])("isolates fixed %s versions until save", async side => {
+  const id = `triangles_${side}`;
+  listedAlgorithms = [{ ...triangles, id, version: "1", manualOnly: true, manualSupported: true, enabled: false,
+    liveSupport: { fixed: true, adaptive: false }, fixedVersion: "2", fixedParams: { minQuality: 73 },
+    params: { atrPeriod: 7 }, fields: [{ key: "atrPeriod", type: "integer", label: "ATR", unit: "" }],
+    geometryDraft: { version: "2", params: { minQuality: 0 }, fields: [{ key: "minQuality", type: "integer", label: "Качество", unit: "" }] } }];
+  render(<AlgorithmsPage />);
+  const version = await screen.findByLabelText("Версия треугольников");
+  expect(version).toHaveValue("2");
+  fireEvent.change(screen.getByDisplayValue("73"), { target: { value: "81" } });
+  fireEvent.change(version, { target: { value: "1" } });
+  expect(screen.getByDisplayValue("7")).toBeVisible();
+  fireEvent.change(version, { target: { value: "2" } });
+  expect(screen.getByDisplayValue("81")).toBeVisible();
+  expect(requests.filter(r => r.method !== "GET")).toHaveLength(0);
+  for (const [algorithmVersion, params] of [["2", { minQuality: 81 }], ["1", { atrPeriod: 7 }]] as const) {
+    fireEvent.change(version, { target: { value: algorithmVersion } });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
+    await screen.findByText("Настройки алгоритма сохранены.");
+    expect(requests.filter(r => r.method !== "GET").at(-1)).toMatchObject({ path: `/v1/algorithms/${id}`, method: "PUT" });
+    expect(requests.filter(r => r.method !== "GET").at(-1)?.body).toEqual({ algorithmVersion, params, enabled: false });
+  }
+});
+
 it.each(["bullish", "bearish"])("saves fixed %s without opening adaptive or continuous controls", async (side) => {
   const fixed = { ...triangles, id: `triangles_${side}`, manualOnly: true, manualSupported: true,
     liveSupport: { fixed: true, adaptive: false }, params: { signalMode: "recognition" },

@@ -5,6 +5,7 @@ import { StatusDot } from "../components/ui/badge";
 import { Checkbox } from "../components/ui/checkbox";
 import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
+import { Select } from "../components/ui/select";
 import { PageSidebar, PageSidebarPanel } from "../components/ui/page-sidebar";
 import { InfoNote } from "../components/ui/info-note";
 import { Separator } from "../components/ui/separator";
@@ -57,7 +58,13 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   useEffect(() => { onActivity(algorithm.id, continuousActive); }, [algorithm.id, continuousActive, onActivity]);
   useEffect(() => { if (adaptiveSaved !== undefined) onSaved(algorithm.id, { adaptiveEnabled: adaptiveSaved }); }, [adaptiveSaved, algorithm.id, onSaved]);
   useEffect(() => { if (continuous.revision > 0) refreshOptimization(); }, [continuous.revision, refreshOptimization]);
-  const [params, setParams] = useState(() => Object.fromEntries(algorithm.fields.map((field) => [field.key, parameterText(getParameter(algorithm.params, field))])));
+  const geometry = algorithm.fixedVersion && algorithm.geometryDraft;
+  const [version, setVersion] = useState(algorithm.fixedVersion ?? "1");
+  const schema = version === "2" && geometry ? geometry : algorithm;
+  const { fields } = schema;
+  const initial = version === algorithm.fixedVersion && algorithm.fixedParams ? algorithm.fixedParams : schema.params;
+  const [drafts, setDrafts] = useState<Partial<Record<"1" | "2", Record<string, string>>>>({});
+  const params = drafts[version] ?? Object.fromEntries(fields.map(field => [field.key, parameterText(getParameter(initial, field))]));
   const [baseline, setBaseline] = useState(algorithm.params);
   const optimizerAlgorithm = useMemo(() => ({ ...algorithm, params: baseline }), [algorithm, baseline]);
   const { history, dialogs, optimizerTriggerId } = useResearchPanel(algorithm, optimization, selected && liveMode === "flexible", cleanupRevision, optimizerAlgorithm);
@@ -67,14 +74,14 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const [saved, setSaved] = useState(false);
   const side = triangleSide(algorithm.id);
   const triangles = side !== undefined || algorithm.id === "triangles" || algorithm.fields.some((field) => field.key === "signalMode" && field.options?.includes("retest"));
-  const indicatorParameters = triangles ? groupTriangleParameters(algorithm.fields, side) : groupIndicatorParameters(algorithm.fields);
+  const indicatorParameters = triangles ? groupTriangleParameters(fields, side) : groupIndicatorParameters(fields);
   const indicatorKeys = new Set(indicatorParameters.groups.flatMap((group) => group.fields.map((field) => field.key)));
   const general = triangles ? [] : groups;
   const ungrouped = indicatorParameters.ungrouped.filter((field) => !general.some((group) => group.keys.includes(field.key)));
   const fieldGroups = [...general, ...(ungrouped.length ? [{ title: "Другие параметры", keys: ungrouped.map((field) => field.key) }] : [])];
   const renderParameter = (field: Algorithm["fields"][number]) => {
     const props = { field, label: algorithmParameterDisplayLabel(field), value: params[field.key] ?? "",
-      onChange: (value: string) => { setParams({ ...params, [field.key]: value }); setSaved(false); } };
+      onChange: (value: string) => { setDrafts({ ...drafts, [version]: { ...params, [field.key]: value } }); setSaved(false); } };
     if (triangles && field.type === "boolean") return <TriangleFlag key={field.key} {...props} />;
     return <Field key={field.key} label={props.label}>{(control) => <ParameterInput {...control} {...props} numeric />}</Field>;
   };
@@ -83,13 +90,13 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     if (!fixed || liveMode !== "constant") return;
     setError(null);
     setSaved(false);
-    let values = baseline;
-    try { for (const field of algorithm.fields) values = setParameter(values, field, parseParameter(field, params[field.key] ?? "")); }
+    let values = initial;
+    try { for (const field of fields) values = setParameter(values, field, parseParameter(field, params[field.key] ?? "")); }
     catch (cause) { setError(errorText(cause)); return; }
     setBusy(true);
     try {
-      await writePlatform(`/v1/algorithms/${encodeURIComponent(algorithm.id)}`, { params: values, enabled });
-      setBaseline(values);
+      await writePlatform(`/v1/algorithms/${encodeURIComponent(algorithm.id)}`, { params: values, enabled, algorithmVersion: geometry ? version : undefined });
+      if (version === "1") setBaseline(values);
       onSaved(algorithm.id, { enabled });
       setSaved(true);
     } catch (cause) { setError(errorText(cause)); }
@@ -115,7 +122,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     ...(fixed ? [{ id: "constant", label: "Live-сканирование с постоянными параметрами", enabled: algorithm.enabled }] : []),
   ];
   return <><form onSubmit={(event) => { void save(event); }} className="grid min-w-0 gap-4">
-    <AlgorithmHeading algorithm={algorithm} />
+    <AlgorithmHeading algorithm={geometry && liveMode === "constant" ? { ...algorithm, version } : algorithm} />
     {fixed && <>
     <Field label="Внешнее название алгоритма" hint="До 120 символов. Сохраняется при потере фокуса. Отдельная пользовательская подпись; служебное имя, ID, версия и старые сетапы не меняются.">{(control) => <Input {...control} maxLength={240} disabled={nameBusy} value={externalName} onChange={(event) => { setExternalName(event.target.value); setNameSaved(false); setNameError(null); }} onBlur={() => { void saveName(); }} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur(); } }} />}</Field>
     {nameBusy && <p role="status" className="text-sm">Сохранение названия…</p>}
@@ -134,12 +141,17 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     {fixed && <TabsContent value="constant" forceMount hidden={liveMode !== "constant"} className="mt-0 min-w-0">
     <section className="grid min-w-0 gap-4">
     <div className="flex items-center justify-center gap-2 text-center"><h4 className="font-semibold">Live-сканирование с постоянными параметрами</h4>
-    <InfoNote>{triangles ? "Выберите формы и условия отбора фигур. Параметры можно сохранить и при выключенном сканировании. " : algorithm.id === "resistance_short" ? "Сопротивления и медвежья дивергенция рассчитываются сервером. Направление алгоритма фиксировано: SHORT. " : "Порог цены задаётся в процентах — рост или падение, зависит от алгоритма; окно в минутах. Множитель объёма 3 означает 3× (300% базового объёма). "}Изменения общие для live и новых исторических запусков; завершённые запуски сохраняют свой снимок параметров.</InfoNote></div>
+    <InfoNote>{triangles ? "Выберите формы и условия отбора фигур. Параметры можно сохранить и при выключенном сканировании. " : algorithm.id === "resistance_short" ? "Сопротивления и медвежья дивергенция рассчитываются сервером. Направление алгоритма фиксировано: SHORT. " : "Порог цены задаётся в процентах — рост или падение, зависит от алгоритма; окно в минутах. Множитель объёма 3 означает 3× (300% базового объёма). "}{geometry && version === "2" ? "Для истории v2 параметры задаются отдельно." : "Изменения общие для live и новых исторических запусков; завершённые запуски сохраняют свой снимок параметров."}</InfoNote></div>
+    {geometry && <Field label="Версия треугольников" hint="При сохранении выбранная версия и её параметры заменят текущие настройки постоянного сканирования.">
+      {control => <Select {...control} value={version} disabled={busy} onChange={event => {
+        setVersion(event.target.value === "2" ? "2" : "1"); setSaved(false); setError(null);
+      }}><option value="1">v1</option><option value="2">v2 · Геометрия</option></Select>}
+    </Field>}
     {triangles ? <TriangleCheckbox label="Включён для live-сканирования" hint="После сохранения искать фигуры на новых закрытых свечах." checked={enabled} onChange={(next) => { setEnabled(next); setSaved(false); }} />
       : <label className="flex items-center gap-2 text-sm"><Checkbox checked={enabled} onCheckedChange={(checked) => { setEnabled(checked === true); setSaved(false); }} />Включён для live-сканирования</label>}
-    {fieldGroups.filter((group) => algorithm.fields.some((field) => group.keys.includes(field.key))).map((group) => <fieldset key={group.title} className="grid gap-3 sm:grid-cols-2">
+    {fieldGroups.filter((group) => fields.some((field) => group.keys.includes(field.key))).map((group) => <fieldset key={group.title} className="grid gap-3 sm:grid-cols-2">
       <legend className="mb-2 font-medium">{group.title}</legend>
-      {algorithm.fields.filter((field) => !indicatorKeys.has(field.key) && group.keys.includes(field.key)).map(renderParameter)}
+      {fields.filter((field) => !indicatorKeys.has(field.key) && group.keys.includes(field.key)).map(renderParameter)}
     </fieldset>)}
     {indicatorParameters.groups.map((group) => <section key={group.id} role="group" aria-label={`Настройки индикатора ${group.title}`} className="grid min-w-0 gap-3 rounded-lg border border-input p-3">
       <h4 className="font-semibold">{group.title}</h4>

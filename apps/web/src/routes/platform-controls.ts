@@ -16,6 +16,8 @@ export interface Algorithm {
   liveSupport?: { fixed: boolean; adaptive: boolean };
   manualSupported?: boolean;
   draftSupported?: boolean;
+  fixedVersion?: "1" | "2";
+  fixedParams?: AlgorithmParams;
   geometryDraft?: { version: "2"; params: AlgorithmParams; fields: ParameterField[] };
   version: string;
   description: string;
