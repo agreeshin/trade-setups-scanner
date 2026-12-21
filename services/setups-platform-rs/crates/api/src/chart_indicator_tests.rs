@@ -101,6 +101,7 @@ async fn saved(
         .filter(|r| {
             let at = r["openTimeUnix"].as_i64().unwrap();
             at >= from && at < to && after.is_none_or(|after| at > after)
+                && (!agg || r["endTimeUnix"].as_i64().unwrap() <= to)
         })
         .take(limit + 1)
         .cloned()
@@ -315,6 +316,67 @@ async fn triangle_joint_cache_reuses_both_streams_and_only_steps_the_tail() {
     }
     assert_eq!(get(1560).await, extended);
     assert_eq!(cache.lock().await.steps, 104);
+}
+
+#[tokio::test]
+async fn triangle_mixed_chart_matches_live() {
+    use setups_detector::triangles::TriangleFrameDetector;
+    use setups_domain::triangles::VersionedTrianglesParams;
+    use setups_indicators::{Fixed, TriangleBar};
+    async fn compare<const B: bool>(version: u8) {
+        let mut p = json!({"timeframes":["2m","1m"],"leftBars":1,"rightBars":1,"atrPeriod":2,
+            "minWaveAtr":0.2,"breakoutAtr":0.0,"minHeightAtr":1.0,"minCompressionPct":20.0});
+        let params = if version == 2 {
+            p.as_object_mut().unwrap().extend(json!({"multiScale":true,"minAmplitudePct":60,
+                "minWaveTransitions":2,"useWicks":true,"minQuality":0}).as_object().unwrap().clone());
+            VersionedTrianglesParams::<B>::V2(serde_json::from_value(p.clone()).unwrap())
+        } else { VersionedTrianglesParams::<B>::V1(serde_json::from_value(p.clone()).unwrap()) };
+        let mut detector = TriangleFrameDetector::new_versioned(&params).unwrap();
+        let mut raw = Vec::new();
+        let mut saved = Vec::new();
+        let mut figures = Vec::<ChartTriangle>::new();
+        let mut expected = Vec::new();
+        let fixed = |v:i128| Fixed::from_units(v*Fixed::SCALE).unwrap();
+        for i in 0..13 {
+            let at = i*120;
+            let (h,l,c) = match i {
+                0 => (72,68,70), 2|6|10 => (120,98,100), 4 => (102,80,100),
+                8 => (102,88,100), 12 => (145,55,140), _ => (102,98,100),
+            };
+            let (h,l,c) = if B {(h,l,c)} else {(200-l,200-h,200-c)};
+            let mut row = aggregate(at,at+120,"2m",&c.to_string());
+            row["candle"]["high"] = json!(h.to_string());
+            row["candle"]["low"] = json!(l.to_string());
+            row["candle"]["volume"] = json!("2");
+            row["highTimeUnix"] = json!(at);
+            row["lowTimeUnix"] = json!(at);
+            saved.push(row);
+            for t in [at,at+60] {
+                raw.push(candle_low(t,&l.to_string(),&h.to_string(),&c.to_string()));
+                let bar = TriangleBar {open_at:t,open:fixed(c),high:fixed(h),low:fixed(l),close:fixed(c),volume:fixed(1)};
+                let mut group = vec![];
+                if t != at { group.push(("2m",Some(TriangleBar {open_at:at,volume:fixed(2),..bar}),Some((at,at)))); }
+                group.push(("1m",Some(bar),Some((t,t))));
+                detector.step_group(t+60,&group).unwrap();
+                for (figure,quality) in detector.figures() {
+                    let item = ChartTriangle {figure:figure.clone(),quality:*quality};
+                    if let Some(old) = figures.iter_mut().find(|f| f.figure.id == figure.id) { *old=item; }
+                    else { figures.push(item); }
+                }
+                if i>=11 { expected.push((t+60,json!(figures))); }
+            }
+        }
+        assert!(figures.iter().any(|f| f.figure.timeframe=="2m"),"{B} v{version}");
+        let f = fixture(raw,saved,0).await;
+        let id = if B {"triangles_bullish"} else {"triangles_bearish"};
+        let node = json!({"definitionId":id,"instanceId":id,"version":version,"params":p});
+        for (at,want) in expected {
+            let (code,r) = request(&f,body("1h",0,3600,at,vec![node.clone()])).await;
+            assert_eq!(code,StatusCode::OK,"{r}");
+            assert_eq!(r["instances"][0]["triangles"],want,"{B} v{version} at {at}");
+        }
+    }
+    for version in [1,2] { compare::<true>(version).await; compare::<false>(version).await; }
 }
 
 #[tokio::test]
