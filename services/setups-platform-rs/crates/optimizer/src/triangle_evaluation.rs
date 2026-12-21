@@ -37,7 +37,8 @@ where
         .map_err(|e| StudyError::Detector(e.to_string()))?;
     let mut last = 0;
     let mut previous = None;
-    let frames = &params.indicator_params().timeframes;
+    let frames = params.indicator_params().warmup_frames(closes.start)
+        .map_err(|e| StudyError::Detector(e.to_string()))?;
     let mut selected = Vec::with_capacity(frames.len());
     let mut seen = vec![false; frames.len()];
     for (close, group) in groups {
@@ -48,8 +49,10 @@ where
         }
         last = close;
         selected.clear();
-        for (index, tf) in frames.iter().enumerate() {
-            let mut matching = group.as_ref().iter().filter(|bar| bar.0 == tf);
+        for (index, frame) in frames.iter().enumerate() {
+            // The shared snapshot can start earlier for a longer candidate.
+            if close <= frame.start_unix { continue; }
+            let mut matching = group.as_ref().iter().filter(|bar| bar.0 == frame.timeframe);
             if let Some(bar) = matching.next() {
                 if matching.next().is_some() { return Err(StudyError::InvalidInput("duplicate saved frame".into())); }
                 selected.push(*bar);
@@ -1012,7 +1015,7 @@ mod tests {
             "minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20
         })).unwrap();
         p.signal_mode = Recognition;
-        let warmup = i64::from(p.indicator.params().warmup_frames(0).unwrap()[0].bars);
+        let warmup = i64::from(p.indicator.params().warmup_frames(0).unwrap()[0].bars) + 72;
         let close = warmup*120 + 1440;
         let mut flat = prefix((0..close/60).map(|i| (i*60, rows[1].1)));
         flat.cutoff = close;
@@ -1030,6 +1033,18 @@ mod tests {
             Ok(())
         }).unwrap();
         assert_eq!(signals, [close]);
+        let short = params.indicator_params().warmup_frames(close).unwrap()[0].start_unix;
+        let mut longer = params.indicator_params().clone();
+        longer.max_bars += 12;
+        let long = longer.warmup_frames(close).unwrap()[0].start_unix;
+        assert!(long < short);
+        let mut separate = Vec::new();
+        replay_saved_triangle_groups(&params, groups.clone().filter(|(t,_)| *t > short),
+            close..close+60, || false, |s| { separate.push(s.close_time_unix); Ok(()) }).unwrap();
+        assert_eq!(signals, separate);
+        assert!(matches!(replay_saved_triangle_groups(&params,
+            groups.clone().filter(|(t,_)| *t > long && *t <= short), close..close+60, || false, |_| unreachable!()),
+            Err(StudyError::InvalidInput(message)) if message == "missing candidate timeframe"));
         let bars: Vec<_> = groups.clone().take((close/120) as usize).collect();
         let frames: Vec<_> = bars.iter().map(|(t,b)| (*t,b.as_slice())).collect();
         let saved = BTreeMap::from([(42, frames.as_slice())]);
