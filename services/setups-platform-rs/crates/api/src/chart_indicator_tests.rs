@@ -30,6 +30,7 @@ struct Source {
     hostile: AtomicBool,
     heads: AtomicBool,
     incomplete: AtomicBool,
+    full_pages: AtomicBool,
 }
 struct Fixture {
     app: axum::Router,
@@ -88,7 +89,7 @@ async fn saved(
     if !agg && from == 0 && after == Some(4999 * 60) {
         source.second_page.notify_one();
     }
-    let limit: usize = q["limit"].parse::<usize>().unwrap().min(if source.raw.len() > MAX_INPUTS { 5000 } else { 2 });
+    let limit: usize = q["limit"].parse::<usize>().unwrap().min(if source.raw.len() > MAX_INPUTS || source.full_pages.load(Ordering::SeqCst) { 5000 } else { 2 });
     let rows = if agg { &source.aggregates } else { &source.raw };
     // The fixture is ordered, except deliberately malformed small test cases.
     let candidates = if source.raw.len() > MAX_INPUTS && !agg {
@@ -397,7 +398,7 @@ async fn triangle_mixed_chart_matches_live() {
 
 #[tokio::test]
 async fn triangle_saved_closes_and_missing_extrema() {
-    for warm in [0, 60] {
+    for warm in [0, 60, 600] {
         check_saved_closes(warm).await;
     }
 }
@@ -422,11 +423,10 @@ async fn check_saved_closes(warm: i64) {
         let mut v1 = json!({"definitionId":"triangles_bullish","instanceId":"old","version":1,
             "params":{"timeframes":["2m"],"leftBars":1,"rightBars":1,"atrPeriod":2,
             "minWaveAtr":0.2,"breakoutAtr":0.0,"minHeightAtr":1.0,"minCompressionPct":20.0}});
-        let old = v1.clone();
+        let mut old = v1.clone();
         v1["version"] = json!(2);
         v1["instanceId"] = json!("geometry");
-        let mut old = old;
-        if warm > 0 {
+        if warm == 60 {
             for item in [&mut old,&mut v1] {
                 item["params"]["maxBars"] = json!(32);
                 item["params"]["maxPoleBars"] = json!(16);
@@ -435,6 +435,11 @@ async fn check_saved_closes(warm: i64) {
         v1["params"].as_object_mut().unwrap().extend(json!({"multiScale":true,"minAmplitudePct":60,
             "minWaveTransitions":2,"useWicks":true,"minQuality":0}).as_object().unwrap().clone());
         for at in [1440,1560] {
+            if warm == 600 && at == 1440 {
+                let (_,error) = request(&f,body("1h",offset,offset+3600,offset+at,vec![old.clone(),v1.clone()])).await;
+                assert_eq!(error["error"],"indicator_resource_limit");
+                f.source.full_pages.store(true,Ordering::SeqCst);
+            }
             let (code,r) = request(&f,body("1h",offset,offset+3600,offset+at,vec![old.clone(),v1.clone()])).await;
             assert_eq!(code,StatusCode::OK,"{r}");
             let items = &r["instances"];
