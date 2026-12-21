@@ -14,7 +14,8 @@ use std::mem::size_of;
 
 const PAGE_BARS: u32 = 1000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TriangleFrameEvent {
     pub frame_index: usize,
     pub timeframe: String,
@@ -32,20 +33,52 @@ pub struct TriangleFrameReadiness {
     pub latest_complete: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TriangleFrameSnapshot {
     pub instrument_id: i64,
     pub target_unix: i64,
     pub warmup_target_unix: i64,
     pub warmup: Vec<TriangleWarmupFrame>,
+    #[serde(skip)]
     pub readiness: Vec<TriangleFrameReadiness>,
     pub events: Vec<TriangleFrameEvent>,
     pub snapshot_tokens: Vec<TailReadToken>,
     pub ranges: Vec<(usize, i64, i64)>,
+    #[serde(skip)]
     pub retained_bytes: usize,
 }
 
 impl TriangleFrameSnapshot {
+    /// Separate attachment; only publish the returned prefix after a successful write.
+    pub fn write_study_frames(&self, mut out: &mut [u8]) -> Result<usize, WorkerError> {
+        let capacity = out.len();
+        serde_json::to_writer(&mut out, &(1u8, self)).map_err(|e| source(e.to_string()))?;
+        Ok(capacity - out.len())
+    }
+
+    pub fn read_study_frames(
+        bytes: &[u8],
+        minute_digest: &[u8; 32],
+        expected: &[u8; 32],
+        max_encoded: usize,
+        max_retained: usize,
+    ) -> Result<Self, WorkerError> {
+        if bytes.len() > max_encoded {
+            return Err(source("triangle attachment too large"));
+        }
+        let (version, mut input): (u8, Self) =
+            serde_json::from_slice(bytes).map_err(|e| source(e.to_string()))?;
+        if version != 1 || input.study_digest(minute_digest)? != *expected {
+            return Err(source("triangle study attachment mismatch"));
+        }
+        input.finish_metadata()?;
+        if input.retained_bytes > max_retained {
+            return Err(source("triangle snapshot exceeds memory budget"));
+        }
+        Ok(input)
+    }
+
     /// Bind validated groups to the existing study input without changing its codec.
     pub fn study_digest(&self, minute_digest: &[u8; 32]) -> Result<[u8; 32], WorkerError> {
         use sha2::{Digest, Sha256};
@@ -54,20 +87,38 @@ impl TriangleFrameSnapshot {
         }
         let mut hash = Sha256::new();
         let encode = |error: serde_json::Error| source(error.to_string());
-        serde_json::to_writer(&mut hash, &(
-            "triangle-study-frames-v1", minute_digest, self.instrument_id,
-            self.warmup_target_unix, self.target_unix, self.warmup.len(),
-            &self.ranges, &self.snapshot_tokens, self.events.len(),
-        )).map_err(encode)?;
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                "triangle-study-frames-v1",
+                minute_digest,
+                self.instrument_id,
+                self.warmup_target_unix,
+                self.target_unix,
+                self.warmup.len(),
+                &self.ranges,
+                &self.snapshot_tokens,
+                self.events.len(),
+            ),
+        )
+        .map_err(encode)?;
         for frame in &self.warmup {
             serde_json::to_writer(&mut hash, &(&frame.timeframe, frame.start_unix, frame.bars))
                 .map_err(encode)?;
         }
         for event in &self.events {
-            serde_json::to_writer(&mut hash, &(
-                event.frame_index, &event.timeframe, event.open_at, event.close_at,
-                event.bar, event.extrema,
-            )).map_err(encode)?;
+            serde_json::to_writer(
+                &mut hash,
+                &(
+                    event.frame_index,
+                    &event.timeframe,
+                    event.open_at,
+                    event.close_at,
+                    event.bar,
+                    event.extrema,
+                ),
+            )
+            .map_err(encode)?;
         }
         Ok(hash.finalize().into())
     }
@@ -109,7 +160,14 @@ async fn read_complete_frame(
     page_permit: &mut (dyn FnMut() -> Result<(), WorkerError> + Send),
 ) -> Result<(Vec<TriangleFrameEvent>, TailReadToken, usize), WorkerError> {
     if timeframe == "1m" {
-        return read_complete_minute_frame(market, instrument_id, from_unix, target_unix, page_permit).await;
+        return read_complete_minute_frame(
+            market,
+            instrument_id,
+            from_unix,
+            target_unix,
+            page_permit,
+        )
+        .await;
     }
     let mut rows = BTreeMap::new();
     let mut after = None;
@@ -344,7 +402,6 @@ pub async fn load_indicator_frames(
         .warmup_frames(warmup_target_unix)
         .map_err(|error| source(error.to_string()))?;
     let mut events = Vec::new();
-    let mut readiness = Vec::with_capacity(warmup.len());
     let mut snapshot_tokens = Vec::with_capacity(warmup.len());
     let mut ranges = Vec::new();
     for (frame_index, frame) in warmup.iter_mut().enumerate() {
@@ -373,8 +430,15 @@ pub async fn load_indicator_frames(
                     .filter(|&&t| t > start)
                     .ok_or_else(|| source("unbounded frame interval"))?
             };
-            let (page, token, _) =
-                read_complete_frame(market, instrument_id, &frame.timeframe, start, end, page_permit).await?;
+            let (page, token, _) = read_complete_frame(
+                market,
+                instrument_id,
+                &frame.timeframe,
+                start,
+                end,
+                page_permit,
+            )
+            .await?;
             for event in page {
                 if by_close.insert(event.close_at, event).is_some() {
                     return Err(source("duplicate triangle aggregate boundary"));
@@ -384,8 +448,6 @@ pub async fn load_indicator_frames(
             snapshot_tokens.push(token);
             start = end;
         }
-        let mut complete = 0u32;
-        let mut latest_complete = false;
         let mut expected_open = frame.start_unix;
         let mut ordered = Vec::with_capacity(expected.len());
         for close_at in expected {
@@ -399,14 +461,6 @@ pub async fn load_indicator_frames(
             let bar = event
                 .and_then(|e| e.bar)
                 .filter(|_| extrema.is_some() || !require_extrema);
-            if close_at <= warmup_target_unix {
-                latest_complete = bar.is_some();
-                complete = if latest_complete {
-                    complete.saturating_add(1)
-                } else {
-                    0
-                };
-            }
             ordered.push(TriangleFrameEvent {
                 frame_index,
                 timeframe: frame.timeframe.clone(),
@@ -420,42 +474,76 @@ pub async fn load_indicator_frames(
             return Err(source("unmapped triangle aggregate boundary"));
         }
         events.extend(ordered);
-        readiness.push(TriangleFrameReadiness {
-            timeframe: frame.timeframe.clone(),
-            required_bars: frame.bars,
-            complete_bars: complete,
-            latest_complete,
-        });
     }
     events.sort_by(|left, right| {
         (left.close_at, left.frame_index).cmp(&(right.close_at, right.frame_index))
     });
-    let retained_bytes = events.capacity() * size_of::<TriangleFrameEvent>()
-        + events.iter().map(|e| e.timeframe.capacity()).sum::<usize>()
-        + warmup.capacity() * size_of::<TriangleWarmupFrame>()
-        + warmup.iter().map(|f| f.timeframe.capacity()).sum::<usize>()
-        + readiness.capacity() * size_of::<TriangleFrameReadiness>()
-        + readiness
-            .iter()
-            .map(|f| f.timeframe.capacity())
-            .sum::<usize>()
-        + ranges.capacity() * size_of::<(usize, i64, i64)>()
-        + snapshot_tokens.capacity() * size_of::<TailReadToken>()
-        + snapshot_tokens
-            .iter()
-            .map(|t| t.epoch.capacity() + t.revision.capacity())
-            .sum::<usize>();
-    Ok(TriangleFrameSnapshot {
+    let mut input = TriangleFrameSnapshot {
         instrument_id,
         target_unix,
         warmup_target_unix,
         warmup,
-        readiness,
         events,
         snapshot_tokens,
         ranges,
-        retained_bytes,
-    })
+        readiness: Vec::new(),
+        retained_bytes: 0,
+    };
+    input.finish_metadata()?;
+    Ok(input)
+}
+
+impl TriangleFrameSnapshot {
+    fn finish_metadata(&mut self) -> Result<(), WorkerError> {
+        let Self {
+            events,
+            warmup,
+            readiness,
+            ranges,
+            snapshot_tokens,
+            ..
+        } = self;
+        *readiness = warmup
+            .iter()
+            .map(|frame| TriangleFrameReadiness {
+                timeframe: frame.timeframe.clone(),
+                required_bars: frame.bars,
+                complete_bars: 0,
+                latest_complete: false,
+            })
+            .collect();
+        for event in events.iter() {
+            let state = readiness
+                .get_mut(event.frame_index)
+                .filter(|s| s.timeframe == event.timeframe)
+                .ok_or_else(|| source("invalid triangle event frame"))?;
+            if event.close_at > self.warmup_target_unix {
+                continue;
+            }
+            state.latest_complete = event.bar.is_some();
+            state.complete_bars = if state.latest_complete {
+                state.complete_bars.saturating_add(1)
+            } else {
+                0
+            };
+        }
+        self.retained_bytes = events.capacity() * size_of::<TriangleFrameEvent>()
+            + events.iter().map(|e| e.timeframe.capacity()).sum::<usize>()
+            + warmup.capacity() * size_of::<TriangleWarmupFrame>()
+            + warmup.iter().map(|f| f.timeframe.capacity()).sum::<usize>()
+            + readiness.capacity() * size_of::<TriangleFrameReadiness>()
+            + readiness
+                .iter()
+                .map(|f| f.timeframe.capacity())
+                .sum::<usize>()
+            + ranges.capacity() * size_of::<(usize, i64, i64)>()
+            + snapshot_tokens.capacity() * size_of::<TailReadToken>()
+            + snapshot_tokens
+                .iter()
+                .map(|t| t.epoch.capacity() + t.revision.capacity())
+                .sum::<usize>();
+        Ok(())
+    }
 }
 
 pub async fn validate_versioned_frames<const B: bool>(
