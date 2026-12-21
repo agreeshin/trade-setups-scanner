@@ -67,6 +67,14 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
       WHERE instrument_id=${id} AND timeframe='2m'`.execute(db);
     await worker(BASE + 120, () => false).pollOnce();
     expect((await row()).revision).toBe(before.revision);
+    // The 5m stream sorts before 2m in descending primary-key order. Its empty
+    // buckets must neither trigger repair nor hide the real candle on the next poll.
+    await sql`INSERT INTO aggregated_candles(instrument_id,timeframe,open_time_unix,end_time_unix,
+      real_minutes,expected_minutes,quality,provenance)
+      SELECT ${id},'5m',${BASE}::bigint-i*300,${BASE}::bigint-(i-1)*300,0,5,'{}','{}'
+      FROM generate_series(1,256) i`.execute(db);
+    await runner.pollOnce();
+    expect((await row()).revision).toBe(before.revision);
     await runner.pollOnce();
     const fixed = await row();
     expect(fixed.provenance).toMatchObject({ highTimeUnix: BASE, lowTimeUnix: BASE });

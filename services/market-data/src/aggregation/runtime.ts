@@ -96,6 +96,7 @@ export class AggregationWorker {
   private liveStreak=0;
   private backgroundTurns=0;
   private refillTurns=0;
+  private extremaCursor: {instrument_id:number;timeframe:string;lo:string}|undefined;
   constructor(private readonly db: Kysely<MarketDataDB>, private readonly limits: AggregationLimits=DEFAULT_AGGREGATION_LIMITS,
     private readonly now: ()=>number=()=>Math.floor(Date.now()/1000),
     private readonly onError:(error:unknown)=>void=(error)=>console.error("aggregation worker failed",error),
@@ -450,22 +451,30 @@ export class AggregationWorker {
     });
     return true;
   }
-  /** Queue one legacy bucket only while ordinary source repair is idle. Enabled
-   * recent targets win; the fallback advances persisted history one bucket per
-   * background turn. No request path scans or rebuilds raw history. */
+  /** Walk the primary key newest-first within each stream. Limit before filtering:
+   * even an empty repair queue must not scan the full history on every poll. */
   private async enqueueExtremaRepair():Promise<boolean> {
-    const candidate=await sql<{instrument_id:number;lo:string;hi:string}>`WITH candidates AS (
-      SELECT c.instrument_id,c.open_time_unix lo,c.end_time_unix hi,t.enabled
-      FROM aggregated_candles c LEFT JOIN aggregation_targets t
+    const cursor=this.extremaCursor;
+    const candidate=await sql<{instrument_id:number;timeframe:string;lo:string;hi:string;repair:boolean}>`WITH page AS MATERIALIZED (
+      SELECT instrument_id,timeframe,open_time_unix,end_time_unix,real_minutes,provenance
+      FROM aggregated_candles
+      ${cursor?sql`WHERE (instrument_id,timeframe,open_time_unix)<(${cursor.instrument_id},${cursor.timeframe},${cursor.lo}::bigint)`:sql``}
+      ORDER BY instrument_id DESC,timeframe DESC,open_time_unix DESC LIMIT 256
+    ), candidates AS (
+      SELECT c.instrument_id,c.timeframe,c.open_time_unix lo,c.end_time_unix hi,true AS repair
+      FROM page c LEFT JOIN aggregation_targets t
         ON t.instrument_id=c.instrument_id AND t.timeframe=c.timeframe
-      WHERE (c.provenance->>'highTimeUnix' IS NULL OR c.provenance->>'lowTimeUnix' IS NULL)
+      WHERE c.real_minutes>0 AND (c.provenance->>'highTimeUnix' IS NULL OR c.provenance->>'lowTimeUnix' IS NULL)
         AND NOT EXISTS(SELECT 1 FROM aggregation_dirty d WHERE d.instrument_id=c.instrument_id
           AND d.spans && int8multirange(int8range(c.open_time_unix,c.end_time_unix,'[)')))
         AND NOT EXISTS(SELECT 1 FROM aggregation_jobs j WHERE j.instrument_id=c.instrument_id
           AND j.kind='repair' AND j.status IN ('queued','running'))
       ORDER BY coalesce(t.enabled,false) DESC,c.end_time_unix DESC,c.instrument_id,c.timeframe LIMIT 1
-    ) SELECT instrument_id,lo::text,hi::text FROM candidates`.execute(this.db);
-    const row=candidate.rows[0];if(!row)return false;
+    ) SELECT instrument_id,timeframe,lo::text,hi::text,repair FROM candidates
+      UNION ALL (SELECT instrument_id,timeframe,open_time_unix::text,end_time_unix::text,false FROM page
+        ORDER BY instrument_id DESC,timeframe DESC,page.open_time_unix DESC OFFSET 255 LIMIT 1)`.execute(this.db);
+    const row=candidate.rows.find(r=>r.repair);
+    if(!row){this.extremaCursor=candidate.rows[0];return false;}
     await sql`INSERT INTO aggregation_dirty(instrument_id,spans)
       VALUES(${row.instrument_id},int8multirange(int8range(${row.lo}::bigint,${row.hi}::bigint,'[)')))
       ON CONFLICT(instrument_id) DO UPDATE SET spans=aggregation_dirty.spans+excluded.spans,
