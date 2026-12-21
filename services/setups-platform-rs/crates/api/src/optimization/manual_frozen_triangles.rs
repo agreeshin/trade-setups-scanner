@@ -99,6 +99,61 @@ impl<T:Read> Read for Bundle<T> {
 
 fn bundle_error(e:impl std::fmt::Display)->core::StudyError { core::StudyError::InvalidInput(e.to_string()) }
 
+const CONTINUOUS_V3: &[u8; 8] = b"CTFRM003";
+
+impl ExactSnapshot {
+    pub(crate) fn write_continuous_bundle(
+        input: &Input, frames: &[TriangleFrameSnapshot], spec: &core::StudyRequest, binding: [u8;32],
+        writer: &mut impl Write, limits: &core::FrozenInputCodecLimits,
+    ) -> Result<core::FrozenInputDigest,core::StudyError> {
+        if frames.len()!=input.0.len() { return Err(bundle_error("missing continuous frames")); }
+        let minutes=Self::write_bound(&input.0,&input.1,spec,binding,&mut io::sink(),limits)?;
+        let mut out=Bundle::new(writer);
+        out.write_all(CONTINUOUS_V3).map_err(bundle_error)?;
+        out.write_all(&minutes.encoded_bytes.to_le_bytes()).map_err(bundle_error)?;
+        out.write_all(&minutes.sha256).map_err(bundle_error)?;
+        Self::write_bound(&input.0,&input.1,spec,binding,&mut out,limits)?;
+        let mut remaining=input.0.iter().fold(limits.max_decoded_bytes,|n,s|n.saturating_sub(s.retained_bytes()));
+        for (s,f) in input.0.iter().zip(frames) {
+            if f.instrument_id!=s.instrument_id || f.target_unix!=s.cutoff {return Err(bundle_error("continuous frame mismatch"));}
+            out.write_all(&f.study_digest(&minutes.sha256).map_err(bundle_error)?).map_err(bundle_error)?;
+            write_frame_record(&mut out,f,&minutes.sha256,remaining).map_err(bundle_error)?;
+            remaining=remaining.checked_sub(f.retained_bytes).ok_or_else(||bundle_error("continuous frame budget"))?;
+        }
+        if out.bytes>limits.max_encoded_bytes {return Err(bundle_error("continuous bundle too large"));}
+        Ok(core::FrozenInputDigest{encoded_bytes:out.bytes,sha256:out.hash.finalize().into()})
+    }
+
+    pub(crate) fn read_continuous_bundle(
+        reader: &mut impl Read, spec: &core::StudyRequest, binding: [u8;32],
+        expected: &core::FrozenInputDigest, limits: &core::FrozenInputCodecLimits,
+    ) -> Result<(Input,Vec<TriangleFrameSnapshot>),core::StudyError> {
+        if expected.encoded_bytes>limits.max_encoded_bytes {return Err(bundle_error("continuous bundle too large"));}
+        let mut stream=Bundle::new(reader.take(expected.encoded_bytes));
+        let mut magic=[0;8]; let mut len=[0;8]; let mut sha256=[0;32];
+        stream.read_exact(&mut magic).map_err(bundle_error)?;
+        if &magic!=CONTINUOUS_V3 {return Err(bundle_error("unknown continuous bundle"));}
+        stream.read_exact(&mut len).map_err(bundle_error)?;
+        stream.read_exact(&mut sha256).map_err(bundle_error)?;
+        let minutes=core::FrozenInputDigest{sha256,encoded_bytes:u64::from_le_bytes(len)};
+        let input=Self::read_bound(&mut (&mut stream).take(minutes.encoded_bytes),spec,binding,&minutes,limits)?;
+        let mut remaining=input.0.iter().fold(limits.max_decoded_bytes,|n,s|n.saturating_sub(s.retained_bytes()));
+        let mut frames=Vec::new();
+        for s in &input.0 {
+            let mut digest=[0;32];
+            stream.read_exact(&mut digest).map_err(bundle_error)?;
+            let f=read_frame_record(&mut stream,&sha256,&digest,remaining).map_err(bundle_error)?;
+            if f.instrument_id!=s.instrument_id || f.target_unix!=s.cutoff {return Err(bundle_error("continuous frame mismatch"));}
+            remaining-=f.retained_bytes;
+            frames.push(f);
+        }
+        if stream.bytes!=expected.encoded_bytes || stream.hash.finalize()[..]!=expected.sha256 {
+            return Err(bundle_error("continuous bundle digest mismatch"));
+        }
+        Ok((input,frames))
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) async fn persist_bundle(pool:&PgPool,job:&Job,input:Input,frames:Vec<TriangleFrameSnapshot>,spec:&core::StudyRequest,max:usize,limits:&Limits,stop:&CancellationToken)->Result<SnapshotManifest,JobError>{
     let cutoff=input.0.first().ok_or_else(||error("empty triangle scope"))?.cutoff;

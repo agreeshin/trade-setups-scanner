@@ -3152,16 +3152,7 @@ mod evaluation_tests {
         db::create(&pool,"admin",&spec.algorithm_id,&json!(spec),&json!({}),None,&limits).await.unwrap();
         let job=db::claim(&pool,Some(&json!(config))).await.unwrap().unwrap();
         let stop=CancellationToken::new();
-        let frames=data.iter().map(|s| setups_worker::triangle_frames::TriangleFrameSnapshot {
-            instrument_id:s.instrument_id,target_unix:960,warmup_target_unix:0,
-            warmup:vec![setups_indicators::TriangleWarmupFrame{timeframe:"2m".into(),bars:2,start_unix:0}],
-            readiness:vec![],retained_bytes:0,ranges:vec![(0,0,960)],
-            snapshot_tokens:vec![setups_mdclient::TailReadToken{epoch:"fixture".into(),revision:"1".into()}],
-            events:(0..960).step_by(120).map(|at|setups_worker::triangle_frames::TriangleFrameEvent{
-                frame_index:0,timeframe:"2m".into(),open_at:at,close_at:at+120,
-                bar:Some(setups_indicators::TriangleBar{open_at:at,open:"2".parse().unwrap(),high:"3".parse().unwrap(),
-                    low:"1".parse().unwrap(),close:"2".parse().unwrap(),volume:"2".parse().unwrap()}),extrema:Some((at,at+60))}).collect(),
-        }).collect();
+        let frames=bundle_frames(&data);
         let manifest=storage::persist_bundle(&pool,&job,(data.into(),catalog()),frames,&spec,8<<20,&limits,&stop).await.unwrap();
         let (input,frames,pin)=storage::load_bundle(&pool,&job,&spec,960,8<<20,&limits,&stop).await.unwrap();
         assert_eq!(manifest,pin.manifest);
@@ -3177,6 +3168,41 @@ mod evaluation_tests {
         let resumed=storage::search_claimed(&pool,&job,960,&compute,&limits,&CancellationToken::new(),|_|{}).await.unwrap().unwrap();
         let setups_optimizer::ManualSearchExit::Completed{outcome,..}=resumed else {panic!("not resumed")};
         assert_eq!(outcome.progress.evaluated_candidates,3);
+    }
+
+    fn bundle_frames(data:&[ExactSnapshot])->Vec<triangle_frames::TriangleFrameSnapshot> {
+        data.iter().map(|s| setups_worker::triangle_frames::TriangleFrameSnapshot {
+            instrument_id:s.instrument_id,target_unix:960,warmup_target_unix:0,
+            warmup:vec![setups_indicators::TriangleWarmupFrame{timeframe:"2m".into(),bars:2,start_unix:0}],
+            readiness:vec![],retained_bytes:0,ranges:vec![(0,0,960)],
+            snapshot_tokens:vec![setups_mdclient::TailReadToken{epoch:"fixture".into(),revision:"1".into()}],
+            events:(0..960).step_by(120).map(|at|setups_worker::triangle_frames::TriangleFrameEvent{
+                frame_index:0,timeframe:"2m".into(),open_at:at,close_at:at+120,
+                bar:Some(setups_indicators::TriangleBar{open_at:at,open:"2".parse().unwrap(),high:"3".parse().unwrap(),
+                    low:"1".parse().unwrap(),close:"2".parse().unwrap(),volume:"2".parse().unwrap()}),extrema:Some((at,at+60))}).collect(),
+        }).collect()
+    }
+
+    #[test]
+    fn triangle_continuous_bundle_roundtrip() {
+        let (data,mut spec)=mixed_market();
+        spec.algorithm_id="triangles_bullish".into();
+        let frames=bundle_frames(&data);
+        let input=(data.into(),catalog());
+        let limits=setups_optimizer::FrozenInputCodecLimits{max_encoded_bytes:65536,max_decoded_bytes:131072,max_records:64,max_record_bytes:1024};
+        let mut bytes=Vec::new();
+        let digest=ExactSnapshot::write_continuous_bundle(&input,&frames,&spec,[1;32],&mut bytes,&limits).unwrap();
+        let read=|mut b:&[u8],key|ExactSnapshot::read_continuous_bundle(&mut b,&spec,key,&digest,&limits);
+        let (restored,groups)=read(&bytes,[1;32]).unwrap();
+        assert_eq!(restored.0.len(),2);
+        assert_eq!(groups.len(),2);
+        for (actual,expected) in groups.iter().zip(&frames) {
+            assert_eq!(actual.study_digest(&[0;32]).unwrap(),expected.study_digest(&[0;32]).unwrap());
+        }
+        assert!(read(&bytes,[2;32]).is_err());
+        assert!(read(&bytes[..bytes.len()-1],[1;32]).is_err());
+        bytes[7]=b'2';
+        assert!(read(&bytes,[1;32]).is_err());
     }
 
     #[test]
