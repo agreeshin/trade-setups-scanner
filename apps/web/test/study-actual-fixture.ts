@@ -79,7 +79,7 @@ export function havanaActualDetailFixture(): StudyActualDetail {
         daily: original.display!.daily.map((point, index) => ({ ...point, dayUnix: display.daily[index]!.dayUnix, date: display.daily[index]!.date })) } } });
 }
 export function actualSetupFixture(id = 1, patch: Partial<StudyActualSetup> = {}): StudyActualSetup {
-  return { id, symbol: `ACTUAL${id}USDT`, exchange: "bybit", slotId: null, studyId: 49, direction: "short", setupTimeUnix: actualDay + 13 * 3600,
+  return { id, symbol: `ACTUAL${id}USDT`, exchange: "bybit", category: "linear", slotId: null, studyId: 49, direction: "short", setupTimeUnix: actualDay + 13 * 3600,
     entryTimeUnix: actualDay + 13 * 3600 + 300, entryPrice: 100, gateThreshold: 98, tpPrice: 90, slPrice: 105,
     closeTimeUnix: actualDay + 14 * 3600, closePrice: 90, riskReturn: 2, status: "tp", ...patch };
 }

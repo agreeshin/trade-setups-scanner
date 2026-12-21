@@ -35,6 +35,7 @@ export interface SetupsAnalyticsSetup {
   id: number;
   symbol: string;
   exchange: string;
+  category: string;
   slotId: number;
   studyId: number | null;
   direction: "short" | "long";
@@ -123,6 +124,7 @@ function isSetup(value: unknown): value is SetupsAnalyticsSetup {
   return isId(value.id)
     && typeof value.symbol === "string"
     && typeof value.exchange === "string"
+    && typeof value.category === "string"
     && isId(value.slotId)
     && (value.studyId === null || isId(value.studyId))
     && isDirection(value.direction)

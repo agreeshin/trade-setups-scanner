@@ -4,7 +4,7 @@ import { SetupsAnalyticsApiError, evaluateIssuedStudyExpectancy, fetchExpectancy
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const studyMeta = { studyId: 40, externalName: "Всплеск цены и оборота", setupCount: 12, generationId: 36, artifactId: 900 };
 const setup = {
-  id: 9, symbol: "BTCUSDT", exchange: "bybit", slotId: 1, studyId: 40, direction: "short",
+  id: 9, symbol: "BTCUSDT", exchange: "bybit", category: "linear", slotId: 1, studyId: 40, direction: "short",
   setupTimeUnix: 100, entryTimeUnix: 400, entryPrice: 98.5, gateThreshold: 98, tpPrice: 78.8,
   slPrice: 104.41, closeTimeUnix: 900, riskReturn: -1, status: "sl",
 };

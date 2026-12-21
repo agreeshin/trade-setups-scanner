@@ -289,10 +289,11 @@ export async function getStudyActual(studyId: number, signal: AbortSignal, timeZ
 function parseSetup(value: unknown, studyId: number): StudyActualSetup {
   const statuses: readonly unknown[] = ["tp", "sl", "unclosed", "no_data", "gate_failed"];
   if (!record(value) || !count(value.id) || value.id < 1 || value.studyId !== studyId || typeof value.symbol !== "string"
-    || typeof value.exchange !== "string" || !(value.slotId === null || (count(value.slotId) && value.slotId > 0))
+    || typeof value.exchange !== "string" || typeof value.category !== "string"
+    || !(value.slotId === null || (count(value.slotId) && value.slotId > 0))
     || !(value.direction === "short" || value.direction === "long") || !count(value.setupTimeUnix) || !statuses.includes(value.status)
     || ![value.entryTimeUnix, value.entryPrice, value.gateThreshold, value.tpPrice, value.slPrice, value.closeTimeUnix, value.closePrice, value.riskReturn].every((field) => field === null || finite(field))) throw invalidReport();
-  return { id: value.id, studyId, symbol: value.symbol, exchange: value.exchange, slotId: value.slotId, direction: value.direction,
+  return { id: value.id, studyId, symbol: value.symbol, exchange: value.exchange, category: value.category, slotId: value.slotId, direction: value.direction,
     setupTimeUnix: value.setupTimeUnix, entryTimeUnix: value.entryTimeUnix as number | null, entryPrice: value.entryPrice as number | null,
     gateThreshold: value.gateThreshold as number | null, tpPrice: value.tpPrice as number | null, slPrice: value.slPrice as number | null,
     closeTimeUnix: value.closeTimeUnix as number | null, closePrice: value.closePrice as number | null,

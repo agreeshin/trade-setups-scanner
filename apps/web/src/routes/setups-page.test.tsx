@@ -25,7 +25,7 @@ const outcomeRow = (id: number, status: SetupTradeOutcomeStatus): SetupRow => ({
   evaluatedAtUnix: loadedAt, observedThroughUnix: loadedAt - 60, isFinal: status === "tp" || status === "gate_failed",
 } });
 const analyticsResult: SetupsAnalyticsResult = { totals: { selected: 2, gatePassed: 1, closed: 1, meanR: 2 }, studies: [], setups: [{
-  id: 6, symbol: "BTC6", exchange: "bybit", slotId: 1, studyId: 40, direction: "short", setupTimeUnix: loadedAt - 3600,
+  id: 6, symbol: "BTC6", exchange: "bybit", category: "linear", slotId: 1, studyId: 40, direction: "short", setupTimeUnix: loadedAt - 3600,
   entryTimeUnix: loadedAt - 3600, entryPrice: 100, gateThreshold: null, tpPrice: 90, slPrice: 105, closeTimeUnix: loadedAt - 1800, closePrice: 90, riskReturn: 2, status: "tp",
 }] };
 const options = { studies: [{ studyId: 40, externalName: "Исходное исследование", setupCount: 2, generationId: 36, artifactId: null }] };

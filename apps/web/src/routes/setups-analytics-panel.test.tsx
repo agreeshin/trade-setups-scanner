@@ -16,7 +16,7 @@ const requestPath = (input: RequestInfo | URL): string => typeof input === "stri
 const studyMeta1 = { studyId: 40, externalName: "Всплеск цены и оборота", setupCount: 3, generationId: 36, artifactId: 900 };
 const studyMeta2 = { studyId: 41, externalName: "Всплеск цены и оборота", setupCount: 2, generationId: 37, artifactId: null };
 const setupRow = (id: number, slotId: number, status: string, riskReturn: number | null) => ({
-  id, symbol: `SYM${id}`, exchange: "bybit", slotId, studyId: 40, direction: "short",
+  id, symbol: `SYM${id}`, exchange: "bybit", category: "linear", slotId, studyId: 40, direction: "short",
   setupTimeUnix: 1794000000, entryTimeUnix: 1794000300, entryPrice: 98.5, gateThreshold: 98,
   tpPrice: 78.8, slPrice: 104.41, closeTimeUnix: 1794003600, riskReturn, status,
 });

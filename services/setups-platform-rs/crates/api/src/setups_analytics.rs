@@ -1045,6 +1045,7 @@ fn analytics_result(
                 "id": row.id,
                 "symbol": row.symbol,
                 "exchange": row.exchange_code,
+                "category": row.category,
                 "slotId": row.slot_id,
                 "studyId": study_id,
                 "direction": recommendation.direction_raw,
@@ -1935,6 +1936,7 @@ mod tests {
         let (state, market, server) = market_fixture().await;
         let first = calculated_payload(&state).await;
         assert_eq!(first["setups"][0]["status"], "no_data");
+        assert_eq!(first["setups"][0]["category"], "linear");
         assert_eq!(
             first["totals"],
             json!({"selected": 1, "gatePassed": 0, "closed": 0, "meanR": null})
