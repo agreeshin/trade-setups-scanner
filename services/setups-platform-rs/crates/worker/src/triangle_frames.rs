@@ -100,6 +100,15 @@ async fn read_complete_frame(
             })
             .await
             .map_err(|error| source(error.to_string()))?;
+        page.snapshot
+            .validate()
+            .map_err(|e| source(e.to_string()))?;
+        if snapshot
+            .as_ref()
+            .is_some_and(|expected| expected != &page.snapshot)
+        {
+            return Err(source("triangle aggregate snapshot changed"));
+        }
         if page.candles.len() > PAGE_BARS as usize
             || (page.next_cursor_unix.is_some()
                 && page.next_cursor_unix != page.candles.last().map(|row| row.open_time_unix))
@@ -475,7 +484,7 @@ pub async fn validate_indicator_frames(
             }
             continue;
         }
-        market
+        let proof = market
             .chart_aggregate_page(&AggregateChartQuery {
                 instrument_id,
                 timeframe: &frame.timeframe,
@@ -489,6 +498,9 @@ pub async fn validate_indicator_frames(
             })
             .await
             .map_err(|error| source(error.to_string()))?;
+        if &proof.snapshot != token {
+            return Err(source("triangle aggregate snapshot changed"));
+        }
     }
     Ok(())
 }

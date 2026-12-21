@@ -985,7 +985,8 @@ mod tests {
                 "current":false,"quality":{},"candle":{"open":"2","high":"3","low":"1",
                 "close":"2","volume":"2","quoteTurnover":"4"}
             })).collect::<Vec<_>>();
-            Json(json!({"candles":candles,"heads":[],"snapshot":{"epoch":"fixture","revision":"42"},
+            let changed = (id == 4 && after.is_some()) || (id == 5 && q["limit"] == "1");
+            Json(json!({"candles":candles,"heads":[],"snapshot":{"epoch":"fixture","revision":if changed {"43"} else {"42"}},
                 "nextCursorUnix":(stop<end).then_some(stop-120),"checkedAt":"fixture"}))
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -998,6 +999,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snapshot.events.len(), 2001);
+        assert!(
+            matches!(load_versioned_frames(&market,4,&params,start,end,false).await,
+            Err(WorkerError::Source(msg)) if msg == "triangle aggregate snapshot changed")
+        );
+        let stale = load_versioned_frames(&market, 5, &params, start, end, false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(validate_versioned_frames(&market,5,&params,&stale).await,
+            Err(WorkerError::Source(msg)) if msg == "triangle aggregate snapshot changed")
+        );
         for require_extrema in [false, true] {
             let input = crate::triangle_frames::load_indicator_frames(
                 &market,
