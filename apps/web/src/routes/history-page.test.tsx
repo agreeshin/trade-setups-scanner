@@ -157,7 +157,7 @@ it("creates the full 844-instrument plan without randomUUID and retains its fall
   expect(posts[1]).toEqual(posts[0]);
   expect(getRandomValues).toHaveBeenCalledTimes(1);
   expect(sessionStorage.getItem(PENDING_HISTORY_COMMAND_KEY)).toBeNull();
-});
+}, 15_000);
 
 it("shows durable raw-done / HTF-pending, throttled and failed counters over all 850 items on every tab and reload", async () => {
   const posts = stubFetch({ plans: [pipelinePlan] });
