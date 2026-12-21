@@ -804,8 +804,11 @@ pub(crate) async fn run(
 mod tests {
     use super::*;
 
-    #[test]
-    fn late_pair_after_restart_preserves_minute_signal_and_floor() {
+    fn late_fixture() -> (
+        VersionedTrianglesParams<true>,
+        CatalogInstrument,
+        TriangleFrameSnapshot,
+    ) {
         use crate::triangle_frames::TriangleFrameEvent;
         use setups_indicators::{Fixed, TriangleBar};
         let params = VersionedTrianglesParams::<true>::V2(
@@ -824,7 +827,6 @@ mod tests {
             symbol: "ABC".into(),
             status: "active".into(),
         };
-        let hash = config_hash(&params).unwrap();
         let warm = i64::from(params.indicator_params().warmup_frames(0).unwrap()[0].bars) * 2;
         let target = (warm + 12) * 60;
         let floor = target - 60;
@@ -888,6 +890,96 @@ mod tests {
                 extrema: Some((at, at)),
             });
         }
+        (params, instrument, snapshot)
+    }
+
+    #[test]
+    fn late_pair_recognition_respects_original_close_and_ttl() {
+        let (mut params, instrument, mut snapshot) = late_fixture();
+        let mut config = serde_json::to_value(&params).unwrap();
+        config["timeframes"] = json!(["2m"]);
+        params = VersionedTrianglesParams::V2(serde_json::from_value(config).unwrap());
+        let hash = config_hash(&params).unwrap();
+        // Stretch the minute recognition pattern to one pair per source bar.
+        snapshot.events.retain(|e| e.timeframe == "1m");
+        for event in &mut snapshot.events {
+            event.timeframe = "2m".into();
+            event.frame_index = 0;
+            event.open_at *= 2;
+            event.close_at *= 2;
+            event.bar.as_mut().unwrap().open_at = event.open_at;
+            event.extrema = Some((event.open_at, event.open_at));
+        }
+        let close = snapshot.target_unix * 2;
+        let floor = close - 60;
+        snapshot.target_unix = close;
+        snapshot.warmup_target_unix = floor;
+        let run = |s: &TriangleFrameSnapshot| {
+            evaluate(
+                TriangleFrameDetector::new_versioned(&params).unwrap(),
+                s,
+                &instrument,
+                &params,
+                &hash,
+                floor,
+                close,
+                120,
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let baseline = run(&snapshot);
+        assert_eq!(baseline.setups.len(), 1);
+        assert_eq!(baseline.setups[0].close_time_unix, close);
+        let last = snapshot.events.last_mut().unwrap();
+        let late = last.clone();
+        last.bar = None;
+        last.extrema = None;
+        let missing = run(&snapshot);
+        assert!(missing.setups.is_empty());
+        let bytes = serde_json::to_vec(&missing.state).unwrap();
+        let state = decode_state(&bytes, floor, &hash).unwrap().unwrap();
+        let pending = state.pending.as_ref().unwrap();
+        snapshot.events = vec![late];
+        for delay in [60, 120, 180] {
+            snapshot.target_unix = close + delay;
+            let detector = TriangleFrameDetector::from_checkpoint(
+                &unhex(&pending.detector_hex).unwrap(),
+                &pending.source,
+                &params,
+            )
+            .unwrap();
+            let retry = evaluate(
+                detector,
+                &snapshot,
+                &instrument,
+                &params,
+                &hash,
+                floor,
+                close + delay,
+                120,
+                Some(&state),
+                Some(pending),
+                false,
+            )
+            .unwrap();
+            if delay <= 120 {
+                assert_eq!(retry.setups, baseline.setups);
+            } else {
+                assert!(retry.setups.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn late_pair_after_restart_preserves_minute_signal_and_floor() {
+        use crate::triangle_frames::TriangleFrameEvent;
+        let (params, instrument, mut snapshot) = late_fixture();
+        let hash = config_hash(&params).unwrap();
+        let target = snapshot.target_unix;
+        let floor = snapshot.warmup_target_unix;
         let run = |s: &TriangleFrameSnapshot| {
             evaluate(
                 TriangleFrameDetector::new_versioned(&params).unwrap(),
