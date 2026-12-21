@@ -327,13 +327,24 @@ async fn frozen_triangles(pool:&PgPool,job:&Job,spec:&StudyRequest,config:&Optim
             .fetch_one(pool).await.map_err(setups_db::DbError::from).map_err(database)?;
         let closed=start.timestamp().div_euclid(60)*60;
         let cutoff=core::triangle_input_codec::acquisition_cutoff(spec,closed).map_err(engine)?;
-        let expected=super::manual_frozen::triangles::identity(job,spec,cutoff,config.max_snapshot_bytes,&config.manual)?;
+        use super::manual_frozen::triangles as frozen;
+        let mut expected=frozen::identity(job,spec,cutoff,config.max_snapshot_bytes,&config.manual)?;
+        // An interrupted v2 reservation must keep its original codec.
+        let directional=spec.algorithm_id!=setups_domain::triangles::TRIANGLES_IDENTITY.algorithm_id
+            && state.as_ref().is_none_or(|a|a.identity["codec"]==storage::triangles::FRAME_CODEC);
+        if directional { expected["codec"]=storage::triangles::FRAME_CODEC.into(); }
         if state.is_some_and(|a|job.epoch<=1 || a.identity!=expected || a.checkpoint.is_some() || a.observation_cutoff.is_some()) {
             return Err(JobError::new("manual_frozen_input","Incompatible unfinished triangle input"));
         }
         let deadline=tokio::time::Instant::now()+remaining_budget(spec.max_seconds,job.elapsed_ms());
-        let input={
-            let acquiring=snapshot::exact::acquire_scope(spec,cutoff,url,key,config.max_snapshot_bytes,stop);
+        let (input,frames)={
+            let acquiring=async {
+                let input=snapshot::exact::acquire_scope(spec,cutoff,url,key,config.max_snapshot_bytes,stop).await?;
+                let frames=if directional {
+                    Some(snapshot::exact::acquire_study_frames(spec,&input.0,cutoff,url,key,config.max_snapshot_bytes,stop).await?)
+                } else {None};
+                Ok::<_,JobError>((input,frames))
+            };
             tokio::pin!(acquiring);
             let mut poll=tokio::time::interval(POLL);
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -352,7 +363,11 @@ async fn frozen_triangles(pool:&PgPool,job:&Job,spec:&StudyRequest,config:&Optim
             }
         };
         // Move the sole input into the joined encoder before reloading the sealed stream.
-        if let Err(e)=super::manual_frozen::triangles::persist(pool,job,Arc::new(input),spec,config.max_snapshot_bytes,&config.manual,stop).await {
+        let persisted=match frames {
+            Some(frames)=>frozen::persist_bundle(pool,job,input,frames,spec,config.max_snapshot_bytes,&config.manual,stop).await,
+            None=>frozen::persist(pool,job,Arc::new(input),spec,config.max_snapshot_bytes,&config.manual,stop).await,
+        };
+        if let Err(e)=persisted {
             if e.code=="manual_snapshot_cancelled" {return Ok(Exit::Completed(empty_outcome(latest,TerminationReason::Cancelled),None));}
             return Err(e);
         }

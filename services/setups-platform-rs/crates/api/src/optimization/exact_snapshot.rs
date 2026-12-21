@@ -797,7 +797,6 @@ fn study_frame_plan(spec: &setups_optimizer::StudyRequest) -> Result<setups_indi
     Ok(plan)
 }
 
-#[allow(dead_code)]
 pub(crate) async fn acquire_study_frames(
     spec: &setups_optimizer::StudyRequest, minutes: &[ExactSnapshot], cutoff: i64,
     url: &str, key: &str, limit: usize, cancel: &CancellationToken,
@@ -4457,6 +4456,8 @@ mod evaluation_tests {
                 body["direction"] = json!(side);
                 body["instruments"][0]["symbol"] = json!(symbol);
                 body["algorithmParams"]["timeframes"] = json!(frames);
+                body["fromUnix"] = json!(48720);
+                body["toUnix"] = json!(48780);
                 body["maxTrials"] = json!(2);
                 body["analyticsSearch"] = json!({"timeShiftMinutes":[0,1]});
                 let queued = post(&first, "", body).await;
@@ -4476,6 +4477,7 @@ mod evaluation_tests {
                 assert_eq!(record.spec["direction"], side);
                 assert_eq!(record.spec["algorithmParams"]["timeframes"], json!(frames));
                 let saved = checkpoint(id).await;
+                assert_eq!(saved.2["version"],3);
                 assert_eq!(setups_optimizer::triangle_checkpoint_sequence(&saved.3).unwrap(), 0);
                 paused.push((id, record.spec, rev + 1, saved));
             }
@@ -6511,6 +6513,17 @@ mod evaluation_tests {
         use serde_json::Value;
         let app=Router::new()
             .route("/ready",get(||async {"ok"}))
+            .route("/v1/aggregates/candles",get(|Query(q):Query<std::collections::HashMap<String,String>>|async move {
+                let id=q["instrumentId"].parse::<i64>().unwrap();
+                let from=q["fromUnix"].parse::<i64>().unwrap();
+                let to=q["toUnix"].parse::<i64>().unwrap();
+                let rows=(from..to).step_by(120).take(if q.contains_key("snapshotRevision") {1} else {406}).map(|at|json!({
+                    "instrumentId":id,"timeframe":"2m","openTimeUnix":at,"endTimeUnix":at+120,
+                    "highTimeUnix":at,"lowTimeUnix":at+60,"timeClosed":true,"realComplete":true,"current":false,
+                    "quality":{},"candle":{"open":"2","high":"3","low":"1","close":"2","volume":"2","quoteTurnover":"4"}
+                })).collect::<Vec<_>>();
+                Json(json!({"candles":rows,"heads":[],"snapshot":{"epoch":"fixture","revision":"2"},"checkedAt":"now"}))
+            }))
             .route("/v1/instruments",get(move ||async move {
                 let mut data = catalog();
                 if bybit { for instrument in &mut data.instruments {instrument.exchange="bybit".into();} }
@@ -6519,26 +6532,29 @@ mod evaluation_tests {
             .route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>|async move {
                 let guard=&body["readGuards"][0];
                 let to=guard["toUnix"].as_i64().unwrap();
-                if !relative { assert!(matches!(to,900|12720|48660|48720|48780|48840|48900|84900)); }
+                if !relative { assert!(matches!(to,720|900|12720|48660|48720|48780|48840|48900|84900)); }
                 let origin=if relative {to-48900} else {0};
                 Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":[{
                     "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":origin,
+                    "candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                     "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
             }))
             .route("/v1/candles",get(move|Query(query):Query<std::collections::HashMap<String,i64>>| {
                 let pause=pause.clone();
                 let gate=gate.clone();
                 async move {
-                    if let Some(gate) = gate {
+                    let pause_is_gated=gate.is_some();
+                    let warm=pause_is_gated && query["toUnix"]==48720;
+                    if let Some(gate) = gate.filter(|_|!warm) {
                         let (release, wait) = tokio::sync::oneshot::channel();
                         gate.send(release).await.unwrap();
                         if wait.await.is_err() {return Json(json!({"cancelled":true}));}
                     }
                     let source=query["instrumentId"];
                     let to=query["toUnix"];
-                    if !relative { assert!(matches!(to,900|12720|48660|48720|48780|48840|48900|84900)); }
+                    if !relative { assert!(matches!(to,720|900|12720|48660|48720|48780|48840|48900|84900)); }
                     let origin=if relative {to-48900} else {0};
-                    assert_eq!(query["fromUnix"],origin);
+                    if !warm {assert_eq!(query["fromUnix"],origin);}
                     let directional_short=source==43 && pause.is_none();
                     if let Some((connection,id,rev,reading))=pause {
                         if source==42 && !reading.load(std::sync::atomic::Ordering::SeqCst) {
@@ -6546,11 +6562,17 @@ mod evaluation_tests {
                         }
                     }
                     let snapshot=if directional_short { mixed_market().0.into_iter().nth(1).unwrap() } else { fixture().0 };
-                    let rows:Vec<_>=[0,12000,48000,84000].into_iter().flat_map(|offset|snapshot.rows.iter().map(move |(at,r)|(at+offset+origin,r)))
+                    let rows:Vec<_>=if warm || (to==48900 && !relative && pause_is_gated) {
+                        (query["fromUnix"]..to).step_by(60).map(|at| {
+                            let r=&snapshot.rows[if at<48000 {1} else {((at-48000)/60) as usize}].1;
+                            json!({"instrumentId":source,"openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),
+                                "low":r.low.to_string(),"close":r.close.to_string(),"volume":r.volume.to_string(),"quoteTurnover":"2.00"})
+                        }).collect()
+                    } else {[0,12000,48000,84000].into_iter().flat_map(|offset|snapshot.rows.iter().map(move |(at,r)|(at+offset+origin,r)))
                         .filter(|(at,_)|*at<to).map(|(at,r)|json!({
                         "instrumentId":source,"openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),
                         "low":r.low.to_string(),"close":r.close.to_string(),"volume":r.volume.to_string(),"quoteTurnover":"2.00"
-                    })).collect();
+                    })).collect()};
                     Json(json!({"candles":rows,"nextCursorUnix":null}))
                 }
             }));
