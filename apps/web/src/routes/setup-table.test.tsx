@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render as renderTest, screen, within } from "@testing-library/react";
 import type { ReactElement } from "react";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { SetupTable } from "./setup-table";
@@ -11,7 +11,7 @@ import { RouteActiveContext } from "./route-active";
 import type { SetupTradeOutcome } from "../lib/setup-outcomes-api";
 import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
 
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); applyInterfaceSettings({ timezone: "auto" }); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); applyInterfaceSettings({ timezone: "auto" }); });
 const setup: SetupRow = { exchange: "bybit", category: "linear", symbol: "BTCUSDT", algorithmId: "price_volume_spike", openTimeUnix: 100, closeTimeUnix: 200, closePrice: "100" };
 const tradeOutcome: SetupTradeOutcome = { status: "tp", entryTimeUnix: 200, entryPrice: 100, gateThreshold: null, tpPrice: 110, slPrice: 95, closeTimeUnix: Date.parse("2026-11-19T23:30:00Z") / 1000, closePrice: 0.00007421, riskReturn: 2, evaluatedAtUnix: 1795125600, observedThroughUnix: 1795125540, isFinal: true };
 const render = (ui: ReactElement) => renderTest(ui, { wrapper: MemoryRouter });
@@ -79,28 +79,53 @@ it("never coerces an opaque or numeric-looking native replay ID into a saved cha
   render(<SetupTable setups={[nativeReplaySetup, { ...nativeReplaySetup, id: "41", symbol: "STRINGUSDT" }, { ...setup, id: 42, symbol: "SAVEDUSDT" }]} />);
   expect(screen.queryByRole("link", { name: "График BTCUSDT" })).not.toBeInTheDocument();
   expect(screen.queryByRole("link", { name: "График STRINGUSDT" })).not.toBeInTheDocument();
-  expect(screen.getByRole("link", { name: "График SAVEDUSDT" })).toHaveAttribute("href", "/chart?setupId=42");
+  expect(screen.getByRole("button", { name: "Открыть график SAVEDUSDT" })).toBeInTheDocument();
 });
 
-it("renders a nested resistance snapshot including false without blocking the published chart link", async () => {
+it("renders a nested resistance snapshot including false without blocking chart navigation", async () => {
   render(<SetupTable setups={[{ ...setup, id: 41, algorithmId: resistanceAlgorithm.id, params: { ...resistanceAlgorithm.params, requireDivergence: false } }]} />);
   await userEvent.click(screen.getByText("Подробности BTCUSDT"));
   expect(screen.getByText(JSON.stringify(resistanceAlgorithm.params.pivot))).toBeVisible();
   expect(screen.getByText("false")).toBeVisible();
-  expect(screen.getByRole("link", { name: "График BTCUSDT" })).toHaveAttribute("href", "/chart?setupId=41");
+  expect(screen.getByRole("button", { name: "Открыть график BTCUSDT" })).toBeInTheDocument();
 });
 
-it("links every saved algorithm to the internal chart by identity without requiring causes, a recommendation or an outcome", () => {
+it("offers chart navigation by instrument identity without requiring a saved setup ID, causes, a recommendation or an outcome", () => {
   const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
   render(<SetupTable setups={[
     { ...setup, id: 41, algorithmId: "future-short", exchange: "other", symbol: "UNKNOWNUSDT", recommendation: null, tradeOutcome: null, details: null },
     { ...setup, id: 42, symbol: "OLDUSDT", algorithmId: "legacy-watch" },
     { ...setup, symbol: "REPLAYUSDT" }, { ...setup, id: 2147483648, symbol: "INVALIDUSDT" },
   ]} />);
-  expect(screen.getByRole("link", { name: "График UNKNOWNUSDT" })).toHaveAttribute("href", "/chart?setupId=41");
-  expect(screen.getByRole("link", { name: "График OLDUSDT" })).toHaveAttribute("href", "/chart?setupId=42");
-  expect(screen.queryByRole("link", { name: "График REPLAYUSDT" })).toBeNull(); expect(screen.queryByRole("link", { name: "График INVALIDUSDT" })).toBeNull();
+  for (const symbol of ["UNKNOWNUSDT", "OLDUSDT", "REPLAYUSDT", "INVALIDUSDT"]) {
+    expect(screen.getByRole("button", { name: `Открыть график ${symbol}` })).toBeInTheDocument();
+  }
+  expect(screen.queryByRole("link", { name: /График/ })).toBeNull();
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it("opens the ordinary chart from the instrument name, remembers the chosen timeframe and centers the setup moment", async () => {
+  localStorage.setItem("trade-setups-setup-chart-timeframe", "5m");
+  const fetch = vi.fn((): Promise<Response> => Promise.resolve(new Response(JSON.stringify({
+    instruments: [{ id: 42, exchange: "bybit", category: "linear", symbol: "BTCUSDT", status: "active" }],
+  }), { status: 200 })));
+  vi.stubGlobal("fetch", fetch);
+  const ChartProbe = () => <output aria-label="Chart URL">{useLocation().pathname}{useLocation().search}</output>;
+  render(<Routes>
+    <Route path="/" element={<SetupTable setups={[setup]} />} />
+    <Route path="/chart" element={<ChartProbe />} />
+  </Routes>);
+  const instrument = screen.getByRole("button", { name: "Открыть график BTCUSDT" });
+  expect(instrument).toHaveClass("cursor-pointer", "text-primary");
+  await userEvent.click(instrument);
+  expect(screen.getByRole("dialog", { name: "Переход к графику BTCUSDT" })).toBeVisible();
+  expect(screen.getByLabelText("Таймфрейм")).toHaveValue("5m");
+  fireEvent.change(screen.getByLabelText("Таймфрейм"), { target: { value: "15m" } });
+  await userEvent.click(screen.getByRole("button", { name: "Перейти" }));
+  expect(await screen.findByLabelText("Chart URL")).toHaveTextContent("/chart?mode=workspace&instrumentId=42&tf=15m&from=0&to=360000");
+  expect(localStorage.getItem("trade-setups-setup-chart-timeframe")).toBe("15m");
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("dialog", { name: "Переход к графику BTCUSDT" })).not.toBeInTheDocument();
 });
 
 it.each([
@@ -198,6 +223,8 @@ it("exposes the immutable recommendation on hover/focus and tap dialog without r
   await userEvent.unhover(trigger);
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   await userEvent.tab();
+  expect(screen.getByRole("button", { name: "Открыть график BTCUSDT" })).toHaveFocus();
+  await userEvent.tab();
   expect(trigger).toHaveFocus(); expect(screen.getByRole("tooltip")).toBeInTheDocument();
   await userEvent.keyboard("{Escape}");
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
@@ -276,6 +303,7 @@ it("renders semantic bold/code snapshot text on keyboard and touch without any c
   const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
   render(<SetupTable setups={[{ ...setup, closeTimeUnix: signalAt, recommendation: { ...recommendation, rawSignalAt: signalAt, expectancy } }]} />);
   const trigger = screen.getByRole("button", { name: /Условия сетапа BTCUSDT.*исследование 42/ });
+  await userEvent.tab(); expect(screen.getByRole("button", { name: "Открыть график BTCUSDT" })).toHaveFocus();
   await userEvent.tab(); expect(trigger).toHaveFocus();
   const tooltip = screen.getByRole("tooltip");
   expect([...tooltip.querySelectorAll("strong")].map((node) => node.textContent)).toEqual(["Условия сделки:", "Матожидание торговли:"]);

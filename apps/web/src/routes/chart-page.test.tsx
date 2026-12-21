@@ -1,16 +1,16 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
+import { Link, MemoryRouter, useLocation, useNavigate } from "react-router";
 import { ChartPage } from "./chart-page";
 import { RouteActiveContext } from "./route-active";
 import { chartSetupContextFixture } from "../../test/chart-setup-context-fixture";
 import type { ChartAdapter, ChartAdapterOptions, ChartStatus } from "../lib/chart-adapter";
 import type { ChartIndicator } from "../lib/chart-indicators";
 import { DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_BYTES, defaultDrawingStyle, type ChartWorkspace, type ChartWorkspaceOperation } from "../lib/chart-workspace";
-import { SetupTable } from "./setup-table";
 import { bucketAt } from "../lib/chart-api";
 import { setupChartNavigation } from "../lib/chart-setup-context";
+import { setupChartPath, setupChartWindow } from "../lib/setup-chart-navigation";
 
 type Tools = Parameters<ChartAdapter["setTools"]>;
 const engine = vi.hoisted(() => ({ indicatorRetries: 0, instances: [] as { tools?: Tools; instrumentId: number; timeframe: string; options: ChartAdapterOptions; disposed: boolean; active: boolean; indicators: readonly ChartIndicator[]; indicatorRatio: number; report: (status: ChartStatus) => void }[] }));
@@ -71,7 +71,8 @@ it("centers the magnifier even on the current timeframe and restores cursor with
   const server = { ...workspace, drawingsByInstrument: { 1: drawings } };
   workspaceResponse = (init) => {
     if (init?.method !== "PATCH") return json(server);
-    const { operation } = JSON.parse(init.body as string) as { operation: ChartWorkspaceOperation };
+    const body = JSON.parse(init.body as string) as { operation: ChartWorkspaceOperation };
+    const { operation } = body;
     if (operation.kind !== "view") throw new Error("Unexpected operation");
     return json({ ...server, revision: 8, views: { 1: operation.view } });
   };
@@ -343,6 +344,7 @@ it("direct chart opens only the exact authorized identity/window with read-only 
 });
 it.each([
   "?instrumentId=2", "?tf=5m", "?from=0&to=600", `${directSearch()}&tf=5m`, `${directSearch()}&instrumentId=2`,
+  "?mode=workspace&tf=5m", `?mode=direct${directSearch()}`,
   directSearch({ from: String(directView.from + 1) }), directSearch({ to: String(directView.from + 1001 * 300) }),
   directSearch({ tf: "1w", from: "345600", to: String(345600 + 262 * 604800) }),
 ])("direct chart rejects invalid query %s before reading any catalog/workspace", async (search) => {
@@ -479,19 +481,39 @@ it("opens saved entry identity/view without forced cause/position rendering, ign
   fireEvent.click(screen.getByText("Сохранённые причины: сохранено"));
   expect(JSON.parse(screen.getByLabelText("Сохранённые причины").textContent)).toEqual(saved.causes.status === "available" ? saved.causes.value : null);
 });
-it("navigates an arbitrary algorithm's Graph action without saved view or cause geometry, using only saved recommended entry and shared indicators", async () => {
-  const saved = chartSetupContextFixture(); const at = saved.signalAt + 3 * 60;
-  saved.algorithm.id = "night-short-v1"; saved.view = { status: "unavailable", reason: "not_saved" }; saved.causes = { status: "unavailable", reason: "not_saved" };
-  saved.outcome = { status: "unavailable", reason: "not_saved" }; saved.recommendation = { status: "available", value: { recommendedEntryAt: at } };
-  const original = JSON.stringify(saved); contextResponse = () => json(saved); workspaceResponse = () => json(personalDocument());
-  render(<MemoryRouter initialEntries={["/setups"]}><Routes><Route path="/setups" element={<SetupTable setups={[{ id: 41, algorithmId: saved.algorithm.id, exchange: "other", symbol: "ETHUSDT", openTimeUnix: saved.signalAt - 60, closeTimeUnix: saved.signalAt, closePrice: "100" }]} />} /><Route path="/chart" element={<ChartPage />} /></Routes></MemoryRouter>);
-  expect(calls).toHaveLength(0); fireEvent.click(screen.getByRole("link", { name: "График ETHUSDT" }));
-  await screen.findByRole("img", { name: /ETHUSDT, other, 1m/ }); await waitFor(() => expect(engine.instances.at(-1)?.indicatorRatio).toBe(0.41));
+it("opens a setup target in the ordinary workspace and persists the selected instrument and centered view", async () => {
+  const at = bucketAt(directView.from, "5m") + 15 * 300;
+  const view = setupChartWindow(at, "5m");
+  const target = { instrumentId: 2, timeframe: "5m" as const, ...view };
+  let server = workspace;
+  workspaceResponse = (init) => {
+    if (init?.method !== "PATCH") return json(server);
+    const { operation } = JSON.parse(init.body as string) as { operation: ChartWorkspaceOperation };
+    server = { ...server, revision: server.revision + 1,
+      selectedInstrumentId: operation.kind === "select" ? operation.instrumentId : server.selectedInstrumentId,
+      views: operation.kind === "view" ? { ...server.views, [operation.instrumentId]: operation.view } : server.views };
+    return json(server);
+  };
+  mount(setupChartPath(target.instrumentId, target.timeframe, view));
+  await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ });
+  await waitFor(() => expect(mutations()).toHaveLength(2));
   const item = engine.instances.at(-1)!;
-  expect(item.options.initialView).toEqual({ from: bucketAt(at, "1m") - 200 * 60, to: bucketAt(at, "1m") + 200 * 60, priceRange: null });
-  expect(item.options).not.toHaveProperty("savedPosition"); expect(item.options).not.toHaveProperty("savedCauses"); expect(item.indicators).toEqual(personalDocument().indicators);
-  expect(screen.getByLabelText("Момент открытия графика")).toHaveTextContent("Рекомендуемый вход"); expect(screen.getByText(/не подтверждает исполнение сделки/)).toBeVisible();
-  expect(calls.map(({ path }) => path)).toEqual(["/v1/chart/setup-context/41", "/v1/chart/workspace"]); expect(mutations()).toHaveLength(0); expect(JSON.stringify(saved)).toBe(original);
+  expect(item.instrumentId).toBe(2); expect(item.timeframe).toBe("5m"); expect(item.options.initialView).toEqual({ ...view, priceRange: null });
+  expect(item.options.exactInitialView).toBe(true); expect(item.options.live).toBe(true);
+  expect(screen.getByLabelText("Current URL")).toHaveTextContent("/chart");
+  expect(screen.getByLabelText("Таймфрейм")).toHaveValue("5m");
+  expect(screen.getByRole("button", { name: "Индикаторы" })).toBeEnabled();
+  expect(screen.queryByLabelText("Момент открытия графика")).toBeNull();
+  const operations = mutations().map((call) => {
+    const body = JSON.parse(call.init!.body as string) as { operation: ChartWorkspaceOperation };
+    return body.operation;
+  });
+  expect(operations).toEqual([
+    { kind: "view", instrumentId: 2, view: { timeframe: "5m", ...view, priceRange: null } },
+    { kind: "select", instrumentId: 2 },
+  ]);
+  expect(server).toMatchObject({ revision: 9, selectedInstrumentId: 2, views: { 2: { timeframe: "5m", ...view, priceRange: null } } });
+  expect(calls.map(({ path }) => path)).toEqual(["/v1/chart/workspace", "/v1/instruments", "/v1/chart/workspace", "/v1/chart/workspace"]);
 });
 it("opens a WATCH signal without inventing an entry or requiring cause geometry", async () => {
   const saved = chartSetupContextFixture(); saved.outcome = { status: "unavailable", reason: "not_saved" }; saved.recommendation = { status: "unavailable", reason: "not_saved" }; saved.causes = { status: "unavailable", reason: "not_saved" };

@@ -1,8 +1,6 @@
 import { useRef, useState, useSyncExternalStore } from "react";
-import { Link } from "react-router";
 import { localTime, localTimezoneLabel, type ReplaySetupRow } from "./platform-controls";
 import { Badge } from "../components/ui/badge";
-import { Button } from "../components/ui/button";
 import { SetupOutcomeBadge } from "../components/entity-status-badge";
 import { EmptyState } from "../components/ui/empty-state";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
@@ -10,6 +8,8 @@ import { formatSetupRecommendation } from "../lib/setup-recommendation";
 import { interfaceSettings, subscribeInterfaceSettings } from "../lib/datetime-format";
 import { formatParameter } from "../lib/algorithm-parameters";
 import { SetupRecommendationDialog, SetupRecommendationPreview, type SelectedSetupRecommendation } from "./setup-recommendation-preview";
+import { SetupChartNavigationDialog } from "./setup-chart-navigation-dialog";
+import type { SetupChartNavigationTarget } from "../lib/setup-chart-navigation";
 
 const riskText = (value: number | null): string => value === null ? "—" : `${value >= 0 ? "+" : ""}${value.toFixed(2)} R`;
 const riskClass = (value: number | null): string => value === null || value === 0 ? "text-muted-foreground" : value > 0 ? "text-success" : "text-danger";
@@ -68,6 +68,7 @@ function SetupDetails({ setup, showOutcome }: { setup: ReplaySetupRow; showOutco
 export function SetupTable({ setups, showOutcomes = false }: { setups: ReplaySetupRow[]; showOutcomes?: boolean }) {
   useSyncExternalStore(subscribeInterfaceSettings, interfaceSettings, interfaceSettings);
   const [selection, setSelection] = useState<SelectedSetupRecommendation | null>(null);
+  const [chartTarget, setChartTarget] = useState<SetupChartNavigationTarget | null>(null);
   const container = useRef<HTMLDivElement>(null);
   return <div ref={container} role="region" aria-label="Список сетапов" tabIndex={-1} className="min-w-0">
     {selection && <SetupRecommendationDialog selection={selection} onClose={() => setSelection(null)} onRestoreFocus={() => (document.getElementById(selection.triggerId) ?? container.current)?.focus()} />}
@@ -83,11 +84,11 @@ export function SetupTable({ setups, showOutcomes = false }: { setups: ReplaySet
           <TableHead className="text-right">Опорная цена close</TableHead>
           {showOutcomes && <TableHead numeric>Результат сделки</TableHead>}
           <TableHead>Алгоритм</TableHead>
-          <TableHead>График</TableHead>
+          <TableHead>Ссылки</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>{setups.map((setup, index) => <TableRow key={setup.id ?? `${setup.exchange}-${setup.symbol}-${setup.algorithmId}-${setup.closeTimeUnix}-${index}`}>
-        <TableCell className="font-medium">{setup.exchange} · {setup.symbol}</TableCell>
+        <TableCell className="font-medium"><span className="whitespace-nowrap">{setup.exchange} · </span><button type="button" className="cursor-pointer font-medium text-primary underline-offset-4 transition-colors hover:text-foreground hover:underline" aria-label={`Открыть график ${setup.symbol}`} onClick={() => setChartTarget({ exchange: setup.exchange, ...(setup.category === undefined ? {} : { category: setup.category }), symbol: setup.symbol, atUnix: setup.closeTimeUnix })}>{setup.symbol}</button></TableCell>
         <TableCell><div className="flex flex-wrap gap-1">
           <DetectorBadge setup={setup} />
           {setup.recommendation && formatSetupRecommendation(setup)?.kind === "ready" && <Badge variant={setup.recommendation.direction === "short" ? "danger" : "success"} aria-label={`Рекомендация ${setup.recommendation.direction.toUpperCase()}`}>{setup.recommendation.direction.toUpperCase()}</Badge>}
@@ -98,11 +99,11 @@ export function SetupTable({ setups, showOutcomes = false }: { setups: ReplaySet
         {showOutcomes && <TableCell numeric><div className={`font-medium ${riskClass(setup.tradeOutcome?.riskReturn ?? null)}`}>{riskText(setup.tradeOutcome?.riskReturn ?? null)}</div><SetupOutcomeBadge status={setup.tradeOutcome?.status} recommended={!!setup.recommendation} /></TableCell>}
         <TableCell><SetupRecommendationPreview setup={setup} onOpen={setSelection} dialogOpen={selection !== null} /><SetupDetails setup={setup} showOutcome={showOutcomes} /></TableCell>
         <TableCell><div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          {typeof setup.id === "number" && Number.isSafeInteger(setup.id) && setup.id > 0 && setup.id <= 2147483647 && <Button asChild variant="outline" size="sm"><Link to={`/chart?setupId=${setup.id}`} aria-label={`График ${setup.symbol}`}>График</Link></Button>}
           {setup.exchange === "bybit" && setup.category === "linear" ? <><a className="text-primary underline-offset-4 hover:underline" href={`https://www.tradingview.com/chart/?symbol=${encodeURIComponent(`BYBIT:${setup.symbol}.P`)}`} target="_blank" rel="noopener noreferrer">TradingView</a><a className="text-primary underline-offset-4 hover:underline" href={`https://www.bybit.com/trade/usdt/${encodeURIComponent(setup.symbol)}`} target="_blank" rel="noopener noreferrer">Bybit</a></> : <span className="text-muted-foreground">Нет внешних ссылок</span>}
         </div></TableCell>
       </TableRow>)}</TableBody>
     </Table>
     </div>}
+    {chartTarget !== null && <SetupChartNavigationDialog target={chartTarget} onClose={() => setChartTarget(null)} restoreFocus={() => container.current?.focus()} />}
   </div>;
 }

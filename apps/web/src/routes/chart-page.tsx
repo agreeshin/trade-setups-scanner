@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { Link, useLocation } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 import { ChevronDown, Flag, List, Pin, Plus, RotateCcw, Search, X, ZoomIn } from "lucide-react";
 import { ColorPicker } from "../components/ui/color-picker";
 import { DrawingPalette, DrawingStyleBar } from "./chart-drawing-tools";
@@ -19,7 +19,7 @@ import { fetchPlatform, type PlatformState } from "../lib/platform-api";
 import type { CatalogInstrument } from "./instrument-picker";
 import { useRouteActive } from "./route-active";
 import { ChartIndicatorsDialog } from "./chart-indicators-dialog";
-import { getChartSetupContext, parseChartContextQuery, setupChartNavigation, type ChartDirectContext, type ChartSetupContext, type SavedSection } from "../lib/chart-setup-context";
+import { getChartSetupContext, parseChartContextQuery, setupChartNavigation, type ChartDirectContext, type ChartSetupContext, type ChartWorkspaceTargetContext, type SavedSection } from "../lib/chart-setup-context";
 import { formatUnix } from "../lib/datetime-format";
 
 function ChartInstrumentPicker({ instruments, selected, onSelect, add = false }: { instruments: CatalogInstrument[]; selected: CatalogInstrument | undefined; onSelect: (instrument: CatalogInstrument) => void; add?: boolean }) {
@@ -56,7 +56,8 @@ function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { i
   }
   function dropIndex(button: HTMLElement, x: number, y: number) {
     const row = document.elementFromPoint(x, y)?.closest("li");
-    return row && row.parentElement === button.closest("ol") ? Array.from(row.parentElement!.children).indexOf(row) : -1;
+    const list = button.closest("ol");
+    return row?.parentElement === list ? Array.from(row.parentElement!.children).indexOf(row) : -1;
   }
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
     <div className="flex shrink-0 items-center justify-between gap-1"><h2 className="text-xs font-medium">Закреплённые</h2><ChartInstrumentPicker instruments={instruments} selected={undefined} add onSelect={(instrument) => { if (!pins.some((pin) => pin.instrumentId === instrument.id)) onPins([...pins, { instrumentId: instrument.id, color: null }]); }} /></div>
@@ -84,7 +85,9 @@ function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { i
             }}
             onPointerMove={event => {
               const start = drag.current;
-              if (!event.buttons || !start || start.pointer !== event.pointerId || (!start.moved && Math.abs(event.clientY - start.y) < 5)) return;
+              if (!event.buttons || !start) return;
+              if (start.pointer !== event.pointerId) return;
+              if (!start.moved && Math.abs(event.clientY - start.y) < 5) return;
               start.moved = true;
               setTarget(dropIndex(event.currentTarget, event.clientX, event.clientY));
             }}
@@ -148,8 +151,9 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
   </div>;
 }
 
-function WorkspaceChartPage() {
+function WorkspaceChartPage({ target }: { target?: ChartWorkspaceTargetContext }) {
   const active = useRouteActive();
+  const navigate = useNavigate();
   const workspace = useChartWorkspace();
   const [catalog, setCatalog] = useState<PlatformState<{ instruments: CatalogInstrument[] }>>({ kind: "loading" });
   const [revision, setRevision] = useState(0);
@@ -159,6 +163,7 @@ function WorkspaceChartPage() {
   function chooseTool(next: ChartTool) { setSelectedId(null); setTool(next); }
   const [zoomRevision, setZoomRevision] = useState(0);
   const controlsRef = useRef<ChartAdapter | null>(null);
+  const appliedTarget = useRef<string | null>(null);
   const needsCatalog = catalog.kind !== "ready";
   useEffect(() => {
     if (!active || !needsCatalog) return;
@@ -173,17 +178,21 @@ function WorkspaceChartPage() {
   const instruments = catalog.kind === "ready" ? catalog.data.instruments : [];
   const document = workspace.workspace;
   const pins = document?.pins ?? [];
-  const selected = instruments.find((instrument) => instrument.id === document?.selectedInstrumentId)
+  const targetInstrument = target && catalog.kind === "ready" ? instruments.find((instrument) => instrument.id === target.instrumentId) : undefined;
+  const targetMissing = target !== undefined && catalog.kind === "ready" && targetInstrument === undefined;
+  const selected = target !== undefined ? targetInstrument : instruments.find((instrument) => instrument.id === document?.selectedInstrumentId)
     ?? pins.map((pin) => instruments.find((instrument) => instrument.id === pin.instrumentId)).find((instrument) => instrument !== undefined) ?? instruments[0];
-  const savedView = selected ? document?.views[selected.id] : undefined;
-  const timeframe = savedView?.timeframe ?? "1m";
+  const savedView = target !== undefined && selected !== undefined
+    ? { timeframe: target.timeframe, from: target.from, to: target.to, priceRange: null }
+    : selected ? document?.views[selected.id] : undefined;
+  const timeframe = target !== undefined ? target.timeframe : savedView?.timeframe ?? "1m";
   const zoomTimeframe = document?.zoomTimeframe ?? "1m";
   const instrumentId = selected?.id;
   const drawings = instrumentId ? document?.drawingsByInstrument?.[instrumentId] : undefined;
   const selection = drawings?.find((drawing) => drawing.id === selectedId);
   const defaults = document?.drawingDefaults;
   // An accepted single bucket must survive ordinary workspace restoration without navigation padding.
-  const exactInitialView = savedView?.from !== undefined && savedView.from !== null && bucketAt(savedView.from, timeframe) === savedView.from && savedView.to === shiftBucket(savedView.from, timeframe, 1);
+  const exactInitialView = target !== undefined || (savedView?.from !== undefined && savedView.from !== null && bucketAt(savedView.from, timeframe) === savedView.from && savedView.to === shiftBucket(savedView.from, timeframe, 1));
   const pinned = pins.some((pin) => pin.instrumentId === selected?.id);
   const client = workspace.client;
   const saveView = useCallback((instrumentId: number, tf: ChartTimeframe, view: ChartViewport) => client.update({ kind: "view", instrumentId, view: { timeframe: tf, ...view } }), [client]);
@@ -209,6 +218,16 @@ function WorkspaceChartPage() {
   useEffect(() => {
     if (workspace.kind === "ready" && selected && document?.selectedInstrumentId === null) client.update({ kind: "select", instrumentId: selected.id });
   }, [workspace.kind, selected, document?.selectedInstrumentId, client]);
+  const targetKey = target ? `${target.instrumentId}:${target.timeframe}:${target.from}:${target.to}` : null;
+  useEffect(() => {
+    if (!active || target === undefined || targetKey === null || targetInstrument === undefined || workspace.kind !== "ready") return;
+    if (appliedTarget.current === targetKey) return;
+    appliedTarget.current = targetKey;
+    // A setup link enters the ordinary workspace writer, not a detached context page.
+    client.update({ kind: "select", instrumentId: targetInstrument.id });
+    client.update({ kind: "view", instrumentId: targetInstrument.id, view: { timeframe: target.timeframe, from: target.from, to: target.to, priceRange: null } });
+    void navigate("/chart", { replace: true });
+  }, [active, client, navigate, target, targetInstrument, targetKey, workspace.kind]);
   const select = (instrument: CatalogInstrument) => { chooseTool("cursor"); client.update({ kind: "select", instrumentId: instrument.id }); setWatchlistOpen(false); };
   const changePins = (next: ChartPin[]) => client.update({ kind: "pins", pins: next });
   const watchlist = <ChartWatchlist instruments={instruments} selectedId={selected?.id} pins={pins} onPins={changePins} onSelect={select} />;
@@ -231,6 +250,8 @@ function WorkspaceChartPage() {
     {workspace.saveError && <Alert variant="destructive" role="alert" className="flex shrink-0 flex-wrap items-center gap-2">{workspace.saveError}<Button variant="outline" size="sm" onClick={client.retry}>Повторить сохранение</Button></Alert>}
     {workspace.notice && <Alert role="status" className="flex shrink-0 flex-wrap items-center gap-2">{workspace.notice}<Button variant="ghost" size="sm" onClick={client.dismissNotice}>Понятно</Button></Alert>}
     {catalog.kind === "unreachable" && <Alert variant="destructive" role="alert" className="flex shrink-0 flex-wrap items-center gap-2">Каталог недоступен: {catalog.detail}<Button size="sm" variant="outline" onClick={() => setRevision((value) => value + 1)}>Повторить</Button></Alert>}
+    {target !== undefined && catalog.kind === "loading" && <p role="status" className="shrink-0 px-3 py-2 text-xs text-muted-foreground">Поиск инструмента сетапа…</p>}
+    {targetMissing && <Alert variant="destructive" role="alert">Инструмент сетапа (ID {target?.instrumentId}) отсутствует в каталоге. Другой инструмент не открыт.</Alert>}
     {catalog.kind === "ready" && !selected && <EmptyState title="Нет доступных инструментов" description="В каталоге платформы пока нет инструментов." />}
     <div className="flex min-h-0 min-w-0 flex-1">
       {selected && document && workspace.kind === "ready" && <>
@@ -398,6 +419,7 @@ export function ChartPage() {
   const query = parseChartContextQuery(active ? location.search : lastSearch);
   if (query.kind === "workspace") return <WorkspaceChartPage />;
   if (query.kind === "invalid") return <section aria-label="Ошибка контекста графика"><Alert role="alert" variant="destructive">{query.error} Другой инструмент не открыт.</Alert><Link to="/chart">Обычное рабочее место</Link></section>;
+  if (query.kind === "workspace-target") return <WorkspaceChartPage target={query} />;
   if (query.kind === "direct") return <DirectContextChartPage key={`direct:${query.instrumentId}:${query.timeframe}:${query.from}:${query.to}`} context={query} />;
   return <SetupContextChartPage key={query.setupId} setupId={query.setupId} />;
 }

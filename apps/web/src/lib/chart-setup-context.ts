@@ -13,8 +13,9 @@ export interface ChartSetupContext {
   view: SetupChartView; recommendation: SavedSection; outcome: SavedSection; causes: SavedSection;
 }
 export interface ChartDirectContext { instrumentId: number; timeframe: ChartTimeframe; from: number; to: number }
+export type ChartWorkspaceTargetContext = ChartDirectContext;
 export type SetupChartNavigation = { status: "available"; at: number; source: "outcome" | "recommendation" | "signal"; view: { timeframe: ChartTimeframe; from: number; to: number } } | { status: "unavailable"; reason: string };
-export type ChartContextQuery = { kind: "workspace" } | { kind: "setup"; setupId: number } | ({ kind: "direct" } & ChartDirectContext) | { kind: "invalid"; error: string };
+export type ChartContextQuery = { kind: "workspace" } | { kind: "setup"; setupId: number } | ({ kind: "direct" } & ChartDirectContext) | ({ kind: "workspace-target" } & ChartWorkspaceTargetContext) | { kind: "invalid"; error: string };
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const id = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 2147483647;
 const byteLength = (value: string): number => new TextEncoder().encode(value).byteLength;
@@ -24,6 +25,24 @@ const identity = (value: unknown): value is string => typeof value === "string" 
 const unix = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 4_102_444_800;
 const keys = (value: Record<string, unknown>, expected: readonly string[]) => Object.keys(value).length === expected.length && expected.every((key) => Object.hasOwn(value, key));
 const invalid = (detail = "Некорректный сохранённый контекст сетапа."): never => { throw new Error(detail); };
+
+type TargetQuery = { status: "absent" } | { status: "invalid"; error: string } | { status: "ready"; value: ChartDirectContext };
+function parseTargetQuery(query: URLSearchParams, label: string): TargetQuery {
+  const fields = ["instrumentId", "tf", "from", "to"] as const;
+  if (!fields.some((field) => query.has(field))) return { status: "absent" };
+  if (fields.some((field) => query.getAll(field).length !== 1)) return { status: "invalid", error: `Некорректная ${label} графика: instrumentId, tf, from и to нужны ровно по одному.` };
+  const instrument = query.get("instrumentId")!; const tf = query.get("tf")!;
+  const start = query.get("from")!; const end = query.get("to")!;
+  const instrumentId = Number(instrument); const from = Number(start); const to = Number(end);
+  if (!/^[1-9]\d{0,9}$/.test(instrument) || !id(instrumentId)) return { status: "invalid", error: `Некорректный instrumentId: нужен один ID инструмента от 1 до 2147483647.` };
+  if (!CHART_TIMEFRAMES.includes(tf as ChartTimeframe)) return { status: "invalid", error: `Некорректный таймфрейм ${label} графика.` };
+  if (!/^(?:0|[1-9]\d{0,9})$/.test(start) || !/^(?:0|[1-9]\d{0,9})$/.test(end) || !unix(from) || !unix(to) || from >= to) return { status: "invalid", error: `Некорректные UTC-границы ${label} графика: нужны целые секунды от 0 до 4102444800 и from < to.` };
+  const timeframe = tf as ChartTimeframe;
+  if (bucketAt(from, timeframe) !== from || bucketAt(to, timeframe) !== to) return { status: "invalid", error: `Границы ${label} графика не выровнены по таймфрейму.` };
+  const count = bucketDistance(from, to, timeframe);
+  if (count < 1 || count > 1000 || to - from > 1830 * 86400) return { status: "invalid", error: `Окно ${label} графика превышает лимит: от 1 до 1000 свечей и не более 1830 суток.` };
+  return { status: "ready", value: { instrumentId, timeframe, from, to } };
+}
 
 /** Local navigation only: no position/causes, price inference, current settings or writes.
  * Retain a saved view's timeframe/offsets, moving its anchor from signal to saved entry. */
@@ -60,20 +79,13 @@ export function parseChartContextQuery(search: string): ChartContextQuery {
     if (values.length !== 1 || !/^[1-9]\d{0,9}$/.test(value) || !id(Number(value))) return { kind: "invalid", error: "Некорректный setupId: нужен один ID сетапа от 1 до 2147483647." };
     return { kind: "setup", setupId: Number(value) };
   }
-  const fields = ["instrumentId", "tf", "from", "to"] as const;
-  if (!fields.some((field) => query.has(field))) return { kind: "workspace" };
-  if (fields.some((field) => query.getAll(field).length !== 1)) return { kind: "invalid", error: "Некорректная прямая ссылка графика: instrumentId, tf, from и to нужны ровно по одному." };
-  const instrument = query.get("instrumentId")!; const tf = query.get("tf")!;
-  const start = query.get("from")!; const end = query.get("to")!;
-  const instrumentId = Number(instrument); const from = Number(start); const to = Number(end);
-  if (!/^[1-9]\d{0,9}$/.test(instrument) || !id(instrumentId)) return { kind: "invalid", error: "Некорректный instrumentId: нужен один ID инструмента от 1 до 2147483647." };
-  if (!CHART_TIMEFRAMES.includes(tf as ChartTimeframe)) return { kind: "invalid", error: "Некорректный таймфрейм прямой ссылки графика." };
-  if (!/^(?:0|[1-9]\d{0,9})$/.test(start) || !/^(?:0|[1-9]\d{0,9})$/.test(end) || !unix(from) || !unix(to) || from >= to) return { kind: "invalid", error: "Некорректные UTC-границы прямой ссылки графика: нужны целые секунды от 0 до 4102444800 и from < to." };
-  const timeframe = tf as ChartTimeframe;
-  if (bucketAt(from, timeframe) !== from || bucketAt(to, timeframe) !== to) return { kind: "invalid", error: "Границы прямой ссылки графика не выровнены по таймфрейму." };
-  const count = bucketDistance(from, to, timeframe);
-  if (count < 1 || count > 1000 || to - from > 1830 * 86400) return { kind: "invalid", error: "Прямая ссылка графика превышает лимит окна: от 1 до 1000 свечей и не более 1830 суток." };
-  return { kind: "direct", instrumentId, timeframe, from, to };
+  const modes = query.getAll("mode");
+  if (modes.length > 1 || (modes.length === 1 && modes[0] !== "workspace")) return { kind: "invalid", error: "Некорректный режим ссылки графика: поддерживается только mode=workspace." };
+  const target = parseTargetQuery(query, modes.length === 1 ? "ссылку перехода" : "прямую ссылку");
+  if (target.status === "invalid") return { kind: "invalid", error: target.error };
+  if (target.status === "absent") return { kind: "workspace" };
+  if (modes.length === 1) return { kind: "workspace-target", ...target.value };
+  return { kind: "direct", ...target.value };
 }
 function savedJson(value: unknown): asserts value is SavedJson {
   let nodes = 0;

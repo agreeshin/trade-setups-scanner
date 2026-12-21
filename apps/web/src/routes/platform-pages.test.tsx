@@ -747,8 +747,9 @@ describe("platform screens", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Результаты запуска 7" }));
     await screen.findByText("Всего сетапов: 101. Страница 1 из 2");
     await userEvent.click(screen.getByRole("button", { name: "Следующая страница" }));
-    await screen.findByText("bybit · PAGE_TWO");
-    expect(screen.queryByText("bybit · PAGE_ONE")).not.toBeInTheDocument();
+    await screen.findByRole("button", { name: "Открыть график PAGE_TWO" });
+    expect(screen.getByRole("row", { name: /PAGE_TWO/ })).toHaveTextContent("bybit · PAGE_TWO");
+    expect(screen.queryByRole("button", { name: "Открыть график PAGE_ONE" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Следующая страница" })).toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: "Обновить" }));
     await waitFor(() => expect(detailRequests.filter((path) => path === "/v1/replay-runs/7?offset=100&limit=100")).toHaveLength(2));
@@ -829,7 +830,8 @@ describe("platform screens", () => {
       expect(dialog.getByText(/· Частично выполнено$/)).toBeVisible();
       expect(dialog.getByText(counts)).toBeVisible();
     }
-    expect(dialog.getByText("bybit · AAAUSDT")).toBeVisible();
+    expect(dialog.getByRole("button", { name: "Открыть график AAAUSDT" })).toBeVisible();
+    expect(dialog.getByRole("row", { name: /AAAUSDT/ })).toHaveTextContent("bybit · AAAUSDT");
     expect(dialog.queryByText("WATCH")).not.toBeInTheDocument();
     expect(dialog.getByLabelText(`Исходный сетап ${direction.toUpperCase()}`)).toHaveTextContent(direction.toUpperCase());
     await userEvent.click(dialog.getByText("Подробности AAAUSDT"));

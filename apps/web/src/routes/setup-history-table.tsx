@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Link } from "react-router";
 import { Badge } from "../components/ui/badge";
 import { SetupOutcomeBadge } from "../components/entity-status-badge";
 import { Button } from "../components/ui/button";
@@ -13,6 +12,8 @@ import { useRouteActive } from "./route-active";
 import { formatOutcomeRisk, outcomeMeanClass } from "./setup-outcomes-table";
 import { SetupSavedDetails } from "./setup-table";
 import { TelegramDeliveries } from "./telegram-channels";
+import { SetupChartNavigationDialog } from "./setup-chart-navigation-dialog";
+import type { SetupChartNavigationTarget } from "../lib/setup-chart-navigation";
 
 function TelegramText({ message }: { message: NonNullable<SetupDetailsResponse["telegramMessage"]> }) {
   const parts: ReactNode[] = [];
@@ -69,6 +70,7 @@ export function SetupHistoryTable({ filter, revision = 0 }: { filter: SetupHisto
   const [state, setState] = useState<{ page: SetupHistoryPage; identity: string; offset: number; readAt: number } | null>(null);
   const [settled, setSettled] = useState<{ key: string; error: string | null } | null>(null);
   const [selection, setSelection] = useState<{ id: number; symbol: string } | null>(null);
+  const [chartTarget, setChartTarget] = useState<SetupChartNavigationTarget | null>(null);
   const container = useRef<HTMLDivElement>(null);
   const pinnedSnapshot = useRef<{ identity: string; id: number } | null>(null);
   const requestKey = JSON.stringify([identity, offset, snapshotId, revision]);
@@ -107,7 +109,7 @@ export function SetupHistoryTable({ filter, revision = 0 }: { filter: SetupHisto
         const outcome = setup.tradeOutcome;
         const direction = setup.recommendation?.direction;
         const recommended = direction === "long" || direction === "short";
-        return <TableRow key={setup.id}><TableCell>{setup.exchange}</TableCell><TableCell className="font-medium">{setup.symbol}</TableCell>
+        return <TableRow key={setup.id}><TableCell>{setup.exchange}</TableCell><TableCell className="font-medium"><button type="button" className="cursor-pointer font-medium text-primary underline-offset-4 transition-colors hover:text-foreground hover:underline" aria-label={`Открыть график ${setup.symbol}`} onClick={() => setChartTarget({ exchange: setup.exchange, ...(setup.category === undefined ? {} : { category: setup.category }), symbol: setup.symbol, atUnix: setup.closeTimeUnix })}>{setup.symbol}</button></TableCell>
           <TableCell><Badge variant={direction === "long" ? "success" : direction === "short" ? "danger" : "neutral"}>{recommended ? direction.toUpperCase() : "WATCH"}</Badge></TableCell>
           <TableCell className="whitespace-nowrap">{localTime(setup.closeTimeUnix)}</TableCell><TableCell numeric>{price(outcome?.entryPrice)}</TableCell><TableCell numeric>{price(outcome?.tpPrice)}</TableCell><TableCell numeric>{price(outcome?.slPrice)}</TableCell>
           <TableCell className="whitespace-nowrap">{outcome?.closeTimeUnix === null || outcome?.closeTimeUnix === undefined ? "—" : localTime(outcome.closeTimeUnix)}</TableCell><TableCell numeric>{price(outcome?.closePrice)}</TableCell>
@@ -115,7 +117,6 @@ export function SetupHistoryTable({ filter, revision = 0 }: { filter: SetupHisto
           <TableCell><SetupOutcomeBadge status={outcome?.status} recommended={!!setup.recommendation} /></TableCell>
           <TableCell>{setup.recommendation?.studyId ? `№${setup.recommendation.studyId}` : "—"}</TableCell>
           <TableCell><div className="flex items-center gap-2"><Button id={`setup-details-${setup.id}`} variant="outline" size="sm" aria-label={`Подробности ${setup.symbol}`} onClick={() => { if (setup.id !== undefined) setSelection({ id: setup.id, symbol: setup.symbol }); }}>Подробности</Button>
-            {setup.id !== undefined && Number.isSafeInteger(setup.id) && setup.id > 0 && setup.id <= 2147483647 && <Button asChild variant="outline" size="sm"><Link to={`/chart?setupId=${setup.id}`} aria-label={`График ${setup.symbol}`}>График</Link></Button>}
           </div></TableCell></TableRow>;
       })}</TableBody>
     </Table></div>}
@@ -123,5 +124,6 @@ export function SetupHistoryTable({ filter, revision = 0 }: { filter: SetupHisto
       prevDisabled={busy || stale || page.offset === 0} nextDisabled={busy || stale || page.offset + page.limit >= page.total}
       onPrev={() => go(page.offset - page.limit)} onNext={() => go(page.offset + page.limit)} />}
     {selection !== null && <SetupDetailsDialog key={selection.id} selection={selection} close={() => setSelection(null)} restoreFocus={restoreFocus} />}
+    {chartTarget !== null && <SetupChartNavigationDialog target={chartTarget} onClose={() => setChartTarget(null)} restoreFocus={restoreFocus} />}
   </div>;
 }

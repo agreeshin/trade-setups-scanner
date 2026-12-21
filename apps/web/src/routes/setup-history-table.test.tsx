@@ -32,7 +32,8 @@ it("keeps WATCH/null outcomes visible and pins paging and route-return reads to 
   const view = render(<RouteActiveContext.Provider value><SetupHistoryTable filter={filter} /></RouteActiveContext.Provider>);
   await settle();
   expect(screen.getByText("WATCH1")).toBeInTheDocument(); expect(screen.getByText("Неприменимо")).toHaveAttribute("data-slot", "badge");
-  expect(screen.getByRole("link", { name: "График WATCH1" })).toHaveAttribute("href", "/chart?setupId=1");
+  expect(screen.getByRole("button", { name: "Открыть график WATCH1" })).toHaveClass("cursor-pointer", "text-primary");
+  expect(screen.queryByRole("link", { name: /График/ })).toBeNull();
   expect(screen.queryByText("+0.00R")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Далее" })); await settle();
   expect(screen.getByText("WATCH2")).toBeInTheDocument(); expect(screen.queryByText("WATCH1")).toBeNull();
@@ -41,6 +42,17 @@ it("keeps WATCH/null outcomes visible and pins paging and route-return reads to 
   view.rerender(<RouteActiveContext.Provider value><SetupHistoryTable filter={filter} /></RouteActiveContext.Provider>); await settle();
   const params = new URL(calls.at(-1)!.path, "http://fixture").searchParams;
   expect(params.get("snapshotId")).toBe("90"); expect(params.get("offset")).toBe("25");
+});
+
+it("opens chart navigation from the instrument name without reading the chart catalog", async () => {
+  render(<RouteActiveContext.Provider value><SetupHistoryTable filter={filter} /></RouteActiveContext.Provider>);
+  await settle();
+  fireEvent.click(screen.getByRole("button", { name: "Открыть график WATCH1" }));
+  expect(screen.getByRole("dialog", { name: "Переход к графику WATCH1" })).toBeVisible();
+  expect(calls).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Закрыть" }));
+  await settle();
+  expect(screen.queryByRole("dialog", { name: "Переход к графику WATCH1" })).not.toBeInTheDocument();
 });
 
 it("aborts stale queries and retains last confirmed rows on an operational error", async () => {

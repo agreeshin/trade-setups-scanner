@@ -50,6 +50,8 @@ import { buildForecastRecipe, forecastRecipeLabel, type ForecastRecipeDraft } fr
 import { buildObservedForecastDays } from "../lib/forecast-observations";
 import type { ForecastCurveRequest } from "../lib/forecast-api";
 import { isTrendBlendLambda } from "../lib/optimization-api";
+import { SetupChartNavigationDialog } from "./setup-chart-navigation-dialog";
+import type { SetupChartNavigationTarget } from "../lib/setup-chart-navigation";
 
 function parseNumberInput(value: string): number | null {
   const normalized = value.trim().replace(",", ".");
@@ -610,8 +612,10 @@ function TradesSection({ setId, description, direction, clusterize, maturity, cl
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const [error, setError] = useState<string | null>(null);
+  const [chartTarget, setChartTarget] = useState<SetupChartNavigationTarget | null>(null);
   const runIdRef = useRef(0);
   const runRequest = useRef<AbortController | null>(null);
+  const tableContainer = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     reportState?.({ tpInput, slInput, riskPctInput });
@@ -802,7 +806,7 @@ function TradesSection({ setId, description, direction, clusterize, maturity, cl
       {visibleRows.length === 0 && !running && <p className="text-xs text-muted-foreground">График появится после ручного расчёта строк с закрытыми TP/SL сделками.</p>}
       {rows.length === 0 && !running && !error && <EmptyState title="Нет рассчитанных сделок" description="Выберите параметры и нажмите «Рассчитать». Сначала загружаются кешированные строки, затем досчитываются остальные." />}
       {rows.length > 0 && (
-        <div className="overflow-x-auto">
+        <div ref={tableContainer} tabIndex={-1} className="overflow-x-auto">
           <Table>
             <TableHeader>
               <TableRow>
@@ -820,7 +824,7 @@ function TradesSection({ setId, description, direction, clusterize, maturity, cl
             <TableBody>
               {visibleRows.map((row) => (
                 <TableRow key={`${row.setup.symbol}:${row.setup.closeTimeUnix}`}>
-                  <TableCell className="font-medium">{row.setup.symbol}</TableCell>
+                  <TableCell className="font-medium"><button type="button" className="cursor-pointer font-medium text-primary underline-offset-4 transition-colors hover:text-foreground hover:underline" aria-label={`Открыть график ${row.setup.symbol}`} onClick={() => setChartTarget({ exchange: row.setup.exchange, category: row.setup.category, symbol: row.setup.symbol, atUnix: row.setup.closeTimeUnix })}>{row.setup.symbol}</button></TableCell>
                   <TableCell>{formatTime(row.setup.closeTimeUnix)}</TableCell>
                   <TableCell numeric>{formatPrice(row.entryPrice)}</TableCell>
                   <TableCell numeric className="text-success">{formatPrice(row.tpPrice)}</TableCell>
@@ -839,6 +843,7 @@ function TradesSection({ setId, description, direction, clusterize, maturity, cl
           </Table>
         </div>
       )}
+      {chartTarget !== null && <SetupChartNavigationDialog target={chartTarget} onClose={() => setChartTarget(null)} restoreFocus={() => tableContainer.current?.focus()} />}
   </section>;
 }
 

@@ -427,6 +427,7 @@ it("keeps the published matrix and list for exact range B when range A resolves 
   await userEvent.click(listButton!);
   expect(await panel.findByText("Матожидание: +1.00R по 1 закрытым")).toBeVisible();
   expect(panel.getByText(current.setup.symbol)).toBeVisible();
+  expect(panel.getByRole("button", { name: `Открыть график ${current.setup.symbol}` })).toHaveClass("cursor-pointer", "text-primary");
   expect(panel.queryByRole("button", { name: "Остановить" })).not.toBeInTheDocument();
 
   await act(async () => {
