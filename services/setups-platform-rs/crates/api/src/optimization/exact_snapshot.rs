@@ -2997,6 +2997,36 @@ mod evaluation_tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_bundle_test on private native-http-admission Unix socket"]
+    async fn manual_triangle_bundle_pg_offline() {
+        use crate::optimization::manual_frozen::triangles as storage;
+        use setups_db::optimization::manual as db;
+        let pool=crate::optimization::native_http_admission_tests::isolated_pool("triangle_bundle_test").await;
+        let (data,mut spec)=mixed_market();
+        spec.algorithm_id="triangles_bullish".into();
+        spec.direction=setups_analytics::TradeDirection::Long;
+        spec.max_trials=1;
+        let limits=db::Limits::default();
+        db::create(&pool,"admin",&spec.algorithm_id,&json!(spec),&json!({}),None,&limits).await.unwrap();
+        let job=db::claim(&pool,None).await.unwrap().unwrap();
+        let stop=CancellationToken::new();
+        let frames=data.iter().map(|s| setups_worker::triangle_frames::TriangleFrameSnapshot {
+            instrument_id:s.instrument_id,target_unix:960,warmup_target_unix:0,
+            warmup:vec![setups_indicators::TriangleWarmupFrame{timeframe:"2m".into(),bars:2,start_unix:0}],
+            readiness:vec![],retained_bytes:0,ranges:vec![(0,0,960)],
+            snapshot_tokens:vec![setups_mdclient::TailReadToken{epoch:"fixture".into(),revision:"1".into()}],
+            events:(0..960).step_by(120).map(|at|setups_worker::triangle_frames::TriangleFrameEvent{
+                frame_index:0,timeframe:"2m".into(),open_at:at,close_at:at+120,bar:None,extrema:None}).collect(),
+        }).collect();
+        let manifest=storage::persist_bundle(&pool,&job,(data.into(),catalog()),frames,&spec,8<<20,&limits,&stop).await.unwrap();
+        let (input,frames,pin)=storage::load_bundle(&pool,&job,&spec,960,8<<20,&limits,&stop).await.unwrap();
+        assert_eq!(manifest,pin.manifest);
+        assert_eq!(frames.len(),2);
+        for (s,f) in input.0.iter().zip(frames) {assert_eq!((s.instrument_id,8),(f.instrument_id,f.events.len()));}
+        assert!(storage::load(&pool,&job,&spec,960,8<<20,&limits,&stop).await.is_err());
+    }
+
     #[test]
     fn triangle_directional_candidate_selects_own_snapshot_in_mixed_market() {
         use setups_analytics::TradeDirection::{Long, Short};

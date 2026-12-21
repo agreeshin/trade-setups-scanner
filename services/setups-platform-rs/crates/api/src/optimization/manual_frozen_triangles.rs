@@ -78,6 +78,97 @@ fn manual_frame_records_offline() {
     assert_eq!(limited.len(),bytes.len()-8);
 }
 
+use sha2::{Digest, Sha256};
+
+struct Bundle<T> { stream: T, hash: Sha256, bytes: u64 }
+impl<T> Bundle<T> {
+    fn new(stream:T) -> Self { Self {stream,hash:Sha256::new(),bytes:0} }
+    fn account(&mut self, data:&[u8]) { self.hash.update(data); self.bytes += data.len() as u64; }
+}
+impl<T:Write> Write for Bundle<T> {
+    fn write(&mut self,data:&[u8])->io::Result<usize>{
+        let n=self.stream.write(data)?; self.account(&data[..n]); Ok(n)
+    }
+    fn flush(&mut self)->io::Result<()> { self.stream.flush() }
+}
+impl<T:Read> Read for Bundle<T> {
+    fn read(&mut self,data:&mut[u8])->io::Result<usize>{
+        let n=self.stream.read(data)?; self.account(&data[..n]); Ok(n)
+    }
+}
+
+fn bundle_error(e:impl std::fmt::Display)->core::StudyError { core::StudyError::InvalidInput(e.to_string()) }
+
+#[allow(dead_code)]
+pub(crate) async fn persist_bundle(pool:&PgPool,job:&Job,input:Input,frames:Vec<TriangleFrameSnapshot>,spec:&core::StudyRequest,max:usize,limits:&Limits,stop:&CancellationToken)->Result<SnapshotManifest,JobError>{
+    let cutoff=input.0.first().ok_or_else(||error("empty triangle scope"))?.cutoff;
+    let mut id=identity(job,spec,cutoff,max,limits)?;
+    id["codec"]=store::FRAME_CODEC.into();
+    store::check_job(pool,job).await.map_err(database)?;
+    let cap=db::reserve(pool,job,&id,max.saturating_mul(3),limits).await.map_err(database)?;
+    let spec=spec.clone();
+    let cancel=stop.clone();
+    let ((bytes,sha256,captured_at,observed),chunks)=encode(pool,job,max,cap,limits,stop,Some(&id),move|writer,codec| {
+        if frames.len()!=input.0.len(){return Err(bundle_error("missing triangle attachments"));}
+        let (_,captured_at,observed)=provenance(&input,&spec,&cancel)?;
+        let minutes=ExactSnapshot::write_frozen(&input.0,&input.1,&spec,&mut io::sink(),codec)?;
+        let mut out=Bundle::new(writer);
+        out.write_all(&minutes.encoded_bytes.to_le_bytes()).map_err(bundle_error)?;
+        out.write_all(&minutes.sha256).map_err(bundle_error)?;
+        ExactSnapshot::write_frozen(&input.0,&input.1,&spec,&mut out,codec)?;
+        let mut remaining=input.0.iter().fold(max,|n,s|n.saturating_sub(s.retained_bytes()));
+        for (s,f) in input.0.iter().zip(frames) {
+            if cancel.is_cancelled() || f.instrument_id!=s.instrument_id || f.target_unix>cutoff {return Err(bundle_error("invalid triangle attachment"));}
+            let digest=f.study_digest(&minutes.sha256).map_err(bundle_error)?;
+            out.write_all(&digest).map_err(bundle_error)?;
+            write_frame_record(&mut out,&f,&minutes.sha256,remaining).map_err(bundle_error)?;
+            remaining=remaining.saturating_sub(f.retained_bytes);
+        }
+        Ok((out.bytes,format!("{:x}",out.hash.finalize()),captured_at,observed))
+    }).await?;
+    let manifest=SnapshotManifest{version:3,codec:store::FRAME_CODEC.into(),chunks,encoded_bytes:bytes,
+        snapshot_hash:sha256.clone(),sha256,captured_at};
+    store::seal(pool,job,&id,manifest.clone(),observed,limits).await.map_err(database)?;
+    Ok(manifest)
+}
+
+#[allow(dead_code)]
+pub(crate) async fn load_bundle(pool:&PgPool,job:&Job,spec:&core::StudyRequest,cutoff:i64,max:usize,limits:&Limits,stop:&CancellationToken)->Result<(Input,Vec<TriangleFrameSnapshot>,store::Pin),JobError>{
+    let mut id=identity(job,spec,cutoff,max,limits)?;
+    id["codec"]=store::FRAME_CODEC.into();
+    store::check_job(pool,job).await.map_err(database)?;
+    let (manifest,observed)=store::manifest(pool,job,&id,max.saturating_mul(3),limits).await.map_err(database)?;
+    let spec=spec.clone();
+    let cancel=stop.clone();
+    let expected=manifest.clone();
+    let (input,frames)=decode(pool,job,&manifest,max,stop,Some(&id),move|reader,codec|{
+        let mut stream=Bundle::new(reader);
+        let mut len=[0;8]; let mut sha256=[0;32];
+        stream.read_exact(&mut len).map_err(bundle_error)?;
+        stream.read_exact(&mut sha256).map_err(bundle_error)?;
+        let minutes=core::FrozenInputDigest{sha256,encoded_bytes:u64::from_le_bytes(len)};
+        let input=ExactSnapshot::read_frozen(&mut (&mut stream).take(minutes.encoded_bytes),&spec,&minutes,codec)?;
+        let (_,captured,actual)=provenance(&input,&spec,&cancel)?;
+        let mut remaining=input.0.iter().fold(max,|n,s|n.saturating_sub(s.retained_bytes()));
+        let mut frames=Vec::new();
+        for s in &input.0 {
+            let mut digest=[0;32];
+            stream.read_exact(&mut digest).map_err(bundle_error)?;
+            let f=read_frame_record(&mut stream,&sha256,&digest,remaining).map_err(bundle_error)?;
+            if cancel.is_cancelled() || f.instrument_id!=s.instrument_id || s.cutoff!=cutoff || f.target_unix>cutoff {return Err(bundle_error("triangle attachment mismatch"));}
+            remaining-=f.retained_bytes;
+            frames.push(f);
+        }
+        if stream.bytes!=expected.encoded_bytes || format!("{:x}",stream.hash.finalize())!=expected.sha256
+            || expected.snapshot_hash!=expected.sha256 || actual!=observed || captured!=expected.captured_at {
+            return Err(bundle_error("triangle bundle mismatch"));
+        }
+        Ok((input,frames))
+    }).await?;
+    store::check_job(pool,job).await.map_err(database)?;
+    Ok((input,frames,store::Pin{identity:id,manifest,observed}))
+}
+
 pub(crate) type Input = (Vec<ExactSnapshot>, InstrumentsResponse);
 
 pub(crate) fn identity(job:&Job, spec:&core::StudyRequest, cutoff:i64, max_decoded:usize, limits:&Limits)->Result<Value,JobError>{
