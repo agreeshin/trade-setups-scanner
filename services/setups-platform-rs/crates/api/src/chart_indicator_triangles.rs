@@ -6,8 +6,8 @@ use super::{
     source::{MinutePrefix, Prepared, SourceBar},
 };
 use setups_indicators::{GeometryStream, TriangleMinute, TriangleStream};
-#[cfg(test)]
 use setups_indicators::TriangleParams;
+use setups_worker::triangle_frames::TriangleFrameSnapshot;
 use std::{collections::BTreeMap, sync::Arc};
 
 fn minute(row: &SourceBar) -> Result<TriangleMinute, setups_indicators::Error> {
@@ -111,6 +111,100 @@ impl Cache {
         }
         self.entries.push_back(Arc::new(history));
     }
+}
+
+pub(super) fn saved_params(instance: &Instance) -> Option<(&TriangleParams, bool)> {
+    let (params, geometry) = match instance {
+        Instance::Bullish { params, .. } => (params.params(), matches!(params, DirectionalParams::V2(_))),
+        Instance::Bearish { params, .. } => (params.params(), matches!(params, DirectionalParams::V2(_))),
+        _ => return None,
+    };
+    params.timeframes.iter().any(|tf| tf != "1m").then_some((params, geometry))
+}
+
+pub(super) async fn prepare_saved(
+    state: &ChartState, scope: &Scope, instrument: &setups_mdclient::CatalogInstrument,
+    earliest: i64, params: &TriangleParams, geometry: bool, budget: &mut super::source::Budget,
+) -> Result<(TriangleFrameSnapshot, Manifest), ChartError> {
+    use sha2::{Digest, Sha256};
+    use super::source::hex;
+    let anchor = scope.from.min(scope.as_of).div_euclid(60) * 60;
+    for frame in params.warmup_frames(anchor).map_err(core_error)? {
+        budget.reserve(frame.boundaries_until(scope.as_of).map_err(core_error)?.len())?;
+    }
+    let input = setups_worker::triangle_frames::load_indicator_frames(
+        &state.market, instrument.id, params, geometry, anchor, scope.as_of, true,
+    ).await.map_err(|_| ChartError::source())?;
+    let mut digest = Sha256::new();
+    budget.digest(&mut digest, &(geometry, &input.ranges, &input.snapshot_tokens))?;
+    for e in &input.events {
+        budget.digest(&mut digest, &(&e.timeframe, e.open_at, e.close_at, e.bar, e.extrema))?;
+    }
+    let start = input.warmup.iter().map(|f| f.start_unix).min().ok_or_else(unavailable)?;
+    let mut manifest = Manifest {
+        id: String::new(), instrument_id: instrument.id, venue: instrument.exchange.clone(),
+        category: instrument.category.clone(), symbol: instrument.symbol.clone(),
+        source: "saved-triangle-frames-v1", timeframe: params.timeframes.join(","),
+        raw_earliest_open_at: earliest, canonical_start: Some(start), canonical_end: scope.as_of,
+        read_from: start, read_to: scope.as_of,
+        token: input.snapshot_tokens.first().cloned().ok_or_else(unavailable)?,
+        ordered_input_digest: hex(digest.finalize()), input_count: input.events.len(),
+        missing_buckets: input.events.iter().filter(|e| e.bar.is_none()).count(),
+    };
+    manifest.id = hex(Sha256::digest(serde_json::to_vec(&manifest).map_err(|_| ChartError::source())?));
+    Ok((input, manifest))
+}
+
+pub(super) async fn calculate_saved(instance: &Instance, scope: &Scope, input: &TriangleFrameSnapshot, manifest: &Manifest)
+    -> Result<ResultInstance, ChartError> {
+    let (params, _) = saved_params(instance).ok_or_else(unavailable)?;
+    let mut legacy = None;
+    let mut bull = None;
+    let mut bear = None;
+    match instance {
+        Instance::Bullish { params: DirectionalParams::V2(p), .. } => bull = Some(p.stream(0).map_err(core_error)?),
+        Instance::Bearish { params: DirectionalParams::V2(p), .. } => bear = Some(p.stream(0).map_err(core_error)?),
+        _ => legacy = Some(setups_indicators::TriangleEngine::directional(params.clone()).map_err(core_error)?),
+    }
+    let mut figures = BTreeMap::new();
+    let mut counts = vec![0u32; input.warmup.len()];
+    for (i, group) in input.events.chunk_by(|a,b| a.close_at == b.close_at).enumerate() {
+        if i % 512 == 0 { tokio::task::yield_now().await; }
+        let close = group[0].close_at;
+        let bars = group.iter().map(|e| {
+            let n = &mut counts[e.frame_index];
+            *n = if e.bar.is_some() { *n + 1 } else { 0 };
+            (e.timeframe.as_str(), e.bar, e.extrema)
+        }).collect::<Vec<_>>();
+        let mut updates = Vec::new();
+        if let Some(engine) = &mut legacy {
+            for (tf, bar, _) in bars {
+                updates.extend(engine.step(tf, close, bar).map_err(core_error)?.into_iter().map(|figure| ChartTriangle {figure,quality:None}));
+            }
+        } else {
+            let scored = if let Some(s) = &mut bull { s.step_saved(close, &bars) }
+                else { bear.as_mut().unwrap().step_saved(close, &bars) }.map_err(core_error)?;
+            updates.extend(scored.into_iter().map(|(figure,q)| ChartTriangle {figure,quality:Some(q)}));
+        }
+        for item in updates {
+            if item.figure.available_at > close { return Err(ChartError::source()); }
+            if visible(&item, scope) {
+                let next = figures.len();
+                let slot = figures.entry(item.figure.id.clone()).or_insert((next, None));
+                slot.1 = Some(item);
+                if figures.len() > MAX_OUTPUT_ITEMS { return Err(limit()); }
+            }
+        }
+    }
+    let mut result = super::compute::empty_manifest(instance.clone(), &manifest.id);
+    let mut ordered: Vec<_> = figures.into_values().collect();
+    ordered.sort_unstable_by_key(|(i,_)| *i);
+    result.triangles = Some(ordered.into_iter().filter_map(|(_,item)| item).collect());
+    let observed = counts.into_iter().min().unwrap_or(0);
+    let required = params.atr_period as u32;
+    result.quality = if observed == 0 && manifest.missing_buckets > 0 { Readiness::Unavailable {reason:"missing_bucket"} }
+        else if observed < required { Readiness::Warmup {observed,required} } else { Readiness::Ready };
+    Ok(result)
 }
 
 fn visible(item: &ChartTriangle, scope: &Scope) -> bool {

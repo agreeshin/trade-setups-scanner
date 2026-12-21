@@ -103,7 +103,14 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
     let instrument = source::instrument(state, request.scope.instrument_id).await?;
     let mut budget = source::Budget::default();
     let mut prepared = Vec::new();
-    for instance in &request.instances {
+    let mut saved = Vec::new();
+    for (index, instance) in request.instances.iter().enumerate() {
+        if let Some((params, geometry)) = triangles::saved_params(instance) {
+            if request.instances[..index].iter().any(|i| i.compatible(instance)) { continue; }
+            let input = triangles::prepare_saved(state, &request.scope, &instrument, earliest, params, geometry, &mut budget).await?;
+            saved.push((index, input));
+            continue;
+        }
         let timeframe = instance.input_timeframe(&request.scope.timeframe);
         if !prepared
             .iter()
@@ -129,6 +136,11 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
             source::validate_aggregate(state, &request.scope, input).await?;
         }
     }
+    for (index, (snapshot, _)) in &saved {
+        let (params, _) = triangles::saved_params(&request.instances[*index]).unwrap();
+        setups_worker::triangle_frames::validate_indicator_frames(&state.market, instrument.id, params, snapshot)
+            .await.map_err(|_| ChartError::changed())?;
+    }
     let (after, after_earliest) =
         source::guard(&state.market, &request.scope, Some(before)).await?;
     if earliest != after_earliest {
@@ -136,10 +148,12 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
     }
     let mut results: Vec<ResultInstance> = Vec::new();
     let mut output_items = 0;
-    for instance in &request.instances {
+    for (index, instance) in request.instances.iter().enumerate() {
         let mut result =
             if let Some(previous) = results.iter().find(|r| r.instance.compatible(instance)) {
                 previous.clone()
+            } else if let Some((_, (snapshot, manifest))) = saved.iter().find(|(i, _)| *i == index) {
+                triangles::calculate_saved(instance, &request.scope, snapshot, manifest).await?
             } else {
                 let input = prepared
                     .iter()
@@ -208,7 +222,7 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
         scope: request.scope,
         computed_at: crate::now_ms() / 1000,
         raw_guard: after,
-        manifests: prepared.into_iter().map(|p| p.manifest).collect(),
+        manifests: prepared.into_iter().map(|p| p.manifest).chain(saved.into_iter().map(|(_, (_, m))| m)).collect(),
         instances: results,
         next_cursor: None,
     })

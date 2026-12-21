@@ -49,10 +49,14 @@ fn object(ray: Ray, end: Option<i64>, from: i64) -> RayObject {
     }
 }
 pub(super) fn empty(instance: Instance, input: &Prepared) -> ResultInstance {
+    empty_manifest(instance, &input.manifest.id)
+}
+
+pub(super) fn empty_manifest(instance: Instance, id: &str) -> ResultInstance {
     ResultInstance {
         instance,
         outputs: Vec::new(),
-        source_manifest_id: Some(input.manifest.id.clone()),
+        source_manifest_id: Some(id.to_owned()),
         quality: Readiness::Unavailable {
             reason: "missing_bucket",
         },
