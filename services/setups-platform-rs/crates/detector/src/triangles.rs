@@ -245,6 +245,27 @@ impl TriangleDetector {
 }
 
 impl TriangleFrameDetector {
+    // The last closed HTF bucket can precede the adaptive minute cursor.
+    // Bind that cursor separately from the market snapshot and detector context.
+    fn adaptive_source(source: &Identity, cursor: i64) -> Result<Identity, Error> {
+        if cursor <= source.canonical_start || cursor % 60 != 0 || source.snapshot.is_empty() {
+            return Err(Error::IncompatibleCheckpoint);
+        }
+        let mut bound = source.clone();
+        bound.snapshot = format!("adaptive-frames-v1/{cursor}/{}", source.snapshot);
+        Ok(bound)
+    }
+
+    pub fn encode_adaptive_checkpoint(&self, source: &Identity, cursor: i64) -> Result<Vec<u8>, Error> {
+        self.encode_checkpoint(&Self::adaptive_source(source, cursor)?)
+    }
+
+    pub fn from_adaptive_checkpoint<const B: bool>(
+        bytes: &[u8], source: &Identity, params: &VersionedTrianglesParams<B>, cursor: i64,
+    ) -> Result<Self, Error> {
+        Self::from_checkpoint(bytes, &Self::adaptive_source(source, cursor)?, params)
+    }
+
     pub fn new_versioned<const B: bool>(
         params: &VersionedTrianglesParams<B>,
     ) -> Result<Self, Error> {
@@ -790,7 +811,13 @@ mod tests {
         }))
         .unwrap();
         let mut minute_detector = TriangleDetector::new_directional(params.clone(), 0).unwrap();
-        let mut frame_detector = TriangleFrameDetector::new_directional(params).unwrap();
+        let versioned = VersionedTrianglesParams::V1(params);
+        let mut frame_detector = TriangleFrameDetector::new_versioned(&versioned).unwrap();
+        let source = Identity {
+            venue: "test".into(), instrument: "abc".into(), source: "closed".into(),
+            snapshot: "revision-1".into(), timeframe: setups_indicators::Timeframe::MINUTE,
+            canonical_start: 0,
+        };
         let mut expected = Vec::new();
         for i in 0..40 {
             let row = minute(i, false, false);
@@ -821,6 +848,15 @@ mod tests {
                 volume,
             };
             actual.extend(frame_detector.step("2m", (i + 1) * 120, Some(bar)).unwrap());
+            if i == 9 {
+                let bytes = frame_detector.encode_adaptive_checkpoint(&source, 1260).unwrap();
+                let restore = |data: &[u8], at| TriangleFrameDetector::from_adaptive_checkpoint(
+                    data, &source, &versioned, at,
+                );
+                assert!(restore(&bytes, 1200).is_err());
+                assert!(restore(&minute_detector.encode_checkpoint(&source).unwrap(), 2400).is_err());
+                frame_detector = restore(&bytes, 1260).unwrap();
+            }
         }
         assert_eq!(actual, expected);
     }
