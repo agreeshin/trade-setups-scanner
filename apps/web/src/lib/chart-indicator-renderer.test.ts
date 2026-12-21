@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { IChartApi, ISeriesApi, ISeriesPrimitive, SeriesAttachedParameter } from "lightweight-charts";
 import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, geometryCatalog, imbalanceComputation, pivotComputation, rsiComputation, triangleComputation } from "../../test/chart-indicator-fixture";
 import { ChartDivergencePrimitive, ChartImbalancePrimitive, ChartIndicatorRenderer, ChartRayPrimitive, ChartRsiPrimitive, ChartTrianglePrimitive, indicatorTimeCoordinate } from "./chart-indicator-renderer";
-import { createChartIndicator, imbalanceSegmentKey, parseIndicatorCatalog, parseIndicatorResponse, type IndicatorId, type IndicatorScope, type IndicatorValue } from "./chart-indicators";
+import { createChartIndicator, imbalanceSegmentKey, parseIndicatorCatalog, parseIndicatorResponse, qualityLabel, type IndicatorId, type IndicatorScope, type IndicatorValue } from "./chart-indicators";
 
 function fixture() {
   const panes: ReturnType<typeof pane>[] = [];
@@ -52,6 +52,26 @@ const scope: IndicatorScope = { instrumentId: 7, timeframe: "5m", from: 60_000, 
 const config = (id: IndicatorId, instanceId: string) => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, instanceId);
 
 describe("bounded indicator Canvas primitives", () => {
+  it("keeps warming v2 figures visible without leaking their score to ready v1", () => {
+    const f = fixture();
+    const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
+    const legacy = config("triangles_bullish", "legacy");
+    const geometry = createChartIndicator(parseIndicatorCatalog(geometryCatalog).definitions.find(d => d.id === "triangles_bullish")!, "geometry");
+    const requested = [legacy.computation, geometry.computation];
+    expect(requested.map(item => item.version)).toEqual([1, 2]);
+    const response = chartIndicatorResponseFixture(scope, requested);
+    response.instances[1]!.quality = { status: "warmup", observed: 13, required: 48 };
+    response.instances[1]!.triangles![0]!.quality = 88;
+    const parsed = parseIndicatorResponse(response, scope, requested);
+    expect(parsed.instances.map(item => qualityLabel(item.quality))).toEqual(["готов", "прогрев 13/48"]);
+    layer.update([legacy, geometry], parsed);
+    const primitive = f.actualCandles.primitives.find(item => item instanceof ChartTrianglePrimitive)!;
+    primitive.draw(canvasTarget().target);
+    expect(primitive.describe("legacy/triangle-a")).toContain("бычий");
+    expect(primitive.describe("legacy/triangle-a")).not.toContain("88/100");
+    expect(primitive.describe("geometry/triangle-a")).toContain("качество 88/100");
+    layer.dispose();
+  });
   it("validates and renders the server score on boundaries and in the tooltip", () => {
     const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
     const bull = createChartIndicator(parseIndicatorCatalog(geometryCatalog).definitions.find(d => d.id === "triangles_bullish")!, "bull");
