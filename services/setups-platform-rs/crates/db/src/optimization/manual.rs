@@ -253,7 +253,7 @@ pub async fn reserve(pool:&PgPool,job:&Job,identity:&Value,desired_encoded:usize
 async fn reserve_for(pool:&PgPool,job:&Job,identity:&Value,desired_encoded:usize,limits:&Limits,resistance:bool)->Result<usize,DbError> {
     if !limits.validate() || serde_json::to_vec(identity).map_err(crate::json_error)?.len()>4096 {return Err(invalid("identity/storage limits"));}
     let mut tx=pool.begin().await?;let status=fence(&mut tx,job).await?;
-    let triangle=identity["codec"]==triangles::CODEC;
+    let triangle=triangles::known_codec(&identity["codec"]);
     if triangle && status=="cancel_requested" {return Err(invalid("manual_snapshot_cancelled"));}
     sqlx::query("select pg_advisory_xact_lock(72423412)").execute(&mut *tx).await?;
     if let Some(row)=sqlx::query("select identity,snapshot_manifest,reserved_bytes from manual_runtime_artifacts where study_id=$1 for update").bind(job.study.id).fetch_optional(&mut *tx).await? {
@@ -380,7 +380,7 @@ async fn checkpoint_for(pool:&PgPool,job:&Job,sequence:u64,bytes:&[u8],limits:&L
             let same:bool=sqlx::query_scalar("select checkpoint=$2 from manual_runtime_artifacts where study_id=$1").bind(job.study.id).bind(bytes).fetch_one(&mut *tx).await?;
             if !same {return Err(invalid("triangle checkpoint ACK payload conflict"));}
         }
-    } else if row.get::<Value,_>("snapshot_manifest")["codec"]==triangles::CODEC {
+    } else if triangles::known_codec(&row.get::<Value,_>("snapshot_manifest")["codec"]) {
         return Err(invalid("triangle checkpoint requires sealed identity"));
     }
     if (sequence as i64)<old || ((sequence as i64)==old && old_hash.as_ref().is_some_and(|old|*old!=hash)) {return Err(invalid("checkpoint sequence/hash conflict"));}

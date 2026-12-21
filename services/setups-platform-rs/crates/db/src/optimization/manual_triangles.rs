@@ -1,6 +1,24 @@
 use super::*;
 
 pub const CODEC: &str = "triangles@1/precise-1m-cbor-2";
+pub const FRAME_CODEC: &str = "triangles@1/precise-1m-saved-frames-3";
+
+pub(super) fn known_codec(codec: &Value) -> bool {
+    matches!(codec.as_str(), Some(CODEC | FRAME_CODEC))
+}
+
+fn validate_bound(id: &Value, manifest: &SnapshotManifest, limit: usize) -> Result<(), DbError> {
+    if id["codec"] != manifest.codec { return Err(invalid("triangle codec binding mismatch")); }
+    validate_codec(manifest, limit)
+}
+
+fn validate_codec(manifest: &SnapshotManifest, limit: usize) -> Result<(), DbError> {
+    match manifest.codec.as_str() {
+        CODEC => manifest.validate_format(limit, 2, CODEC),
+        FRAME_CODEC => manifest.validate_format(limit, 3, FRAME_CODEC),
+        _ => Err(invalid("unsupported triangle codec")),
+    }
+}
 
 fn validate_spec(job: &Job) -> Result<(),DbError> {
     let spec = &job.study.spec;
@@ -43,7 +61,7 @@ pub struct Pin {
 
 impl Pin {
     pub(super) async fn verify(&self,tx:&mut Transaction<'_,Postgres>,job:&Job,row:&sqlx::postgres::PgRow)->Result<(),DbError>{
-        self.manifest.validate_format(usize::MAX,2,CODEC)?;
+        validate_bound(&self.identity,&self.manifest,usize::MAX)?;
         if row.get::<Value,_>("identity")!=self.identity
             || row.get::<Option<Value>,_>("snapshot_manifest")!=Some(serde_json::to_value(&self.manifest).map_err(crate::json_error)?)
             || row.get::<Option<i64>,_>("observation_cutoff")!=Some(self.observed) {
@@ -86,7 +104,7 @@ pub(super) fn recovery_manifest(job: &Job, id: &Value, value: Value, observed: O
     let limits: Limits = serde_json::from_value(id["limits"].clone()).map_err(crate::json_error)?;
     let decoded = id["maxDecoded"].as_u64().unwrap_or(0);
     validate_spec(job)?;
-    if id["codec"] != CODEC || id["studyId"] != job.study.id || id["ownerId"] != job.study.owner_id
+    if !known_codec(&id["codec"]) || id["studyId"] != job.study.id || id["ownerId"] != job.study.owner_id
         || id.get("pins") != Some(job.limits.as_ref().unwrap_or(&Value::Null))
         || serde_json::from_value::<[u8; 32]>(id["request"].clone()).is_err()
         || !matches!((id["cutoff"].as_i64(), observed), (Some(end), Some(at)) if end % 60 == 0 && at <= end)
@@ -94,13 +112,13 @@ pub(super) fn recovery_manifest(job: &Job, id: &Value, value: Value, observed: O
         return Err(invalid("triangle recovery identity mismatch"));
     }
     let manifest: Exact = serde_json::from_value(value).map_err(crate::json_error)?;
-    manifest.validate(decoded.saturating_mul(3).min(limits.max_runtime_bytes as u64) as usize)?;
+    validate_bound(id,&manifest.0,decoded.saturating_mul(3).min(limits.max_runtime_bytes as u64) as usize)?;
     Ok((manifest.chunks(), manifest.encoded_bytes()))
 }
 
 impl StoredManifest for Exact {
     fn validate(&self, limit: usize) -> Result<(), DbError> {
-        self.0.validate_format(limit, 2, CODEC)
+        validate_codec(&self.0, limit)
     }
     fn chunks(&self) -> u32 { self.0.chunks }
     fn encoded_bytes(&self) -> u64 { self.0.encoded_bytes }
@@ -130,6 +148,7 @@ pub async fn write(pool:&PgPool,job:&Job,identity:&Value,index:u32,payload:&[u8]
 }
 
 pub async fn seal(pool:&PgPool,job:&Job,identity:&Value,manifest:SnapshotManifest,cutoff:i64,limits:&Limits)->Result<(),DbError> {
+    validate_bound(identity,&manifest,usize::MAX)?;
     seal_manifest(pool,job,Some(identity),&Exact(manifest),cutoff,limits).await
 }
 
@@ -139,13 +158,28 @@ pub async fn manifest(pool:&PgPool,job:&Job,identity:&Value,cap:usize,limits:&Li
     let manifest:Exact=serde_json::from_value(row.try_get("snapshot_manifest")?).map_err(crate::json_error)?;
     let reserved:i64=row.try_get("reserved_bytes")?;
     let available=usize::try_from(reserved.saturating_sub(limits.headroom())).map_err(|_|invalid("invalid triangle reservation"))?;
-    manifest.validate(cap.min(available).min(limits.max_runtime_bytes as usize))?;
+    validate_bound(identity,&manifest.0,cap.min(available).min(limits.max_runtime_bytes as usize))?;
     if row.get::<i64,_>("snapshot_bytes")!=manifest.encoded_bytes() as i64 || row.get::<i64,_>("chunks")!=i64::from(manifest.chunks()) {return Err(invalid("triangle manifest size mismatch"));}
     Ok((manifest.0,row.try_get("observation_cutoff")?))
 }
 
 pub async fn read(pool:&PgPool,job:&Job,identity:&Value,manifest:&SnapshotManifest,index:u32)->Result<Vec<u8>,DbError> {
     let exact=Exact(manifest.clone());
-    exact.validate(usize::MAX)?;
+    validate_bound(identity,manifest,usize::MAX)?;
     read_chunk_for(pool,job,Some(identity),&exact,index,job.study.status=="cancel_requested").await
+}
+
+#[test]
+fn manual_triangle_codec_binding() {
+    for (codec, version) in [(CODEC, 2), (FRAME_CODEC, 3)] {
+        let id = serde_json::json!({"codec":codec});
+        let mut manifest = SnapshotManifest { codec:codec.into(), version, chunks:1, encoded_bytes:10,
+            sha256:"a".repeat(64), snapshot_hash:"input".into(), captured_at:"fixture".into() };
+        validate_bound(&id,&manifest,10).unwrap();
+        assert!(validate_bound(&id,&manifest,9).is_err());
+        manifest.version = 5-version;
+        assert!(validate_bound(&id,&manifest,10).is_err());
+        manifest.codec = if version == 2 { FRAME_CODEC } else { CODEC }.into();
+        assert!(validate_bound(&id,&manifest,10).is_err());
+    }
 }
