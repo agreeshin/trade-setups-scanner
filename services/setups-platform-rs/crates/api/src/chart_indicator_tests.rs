@@ -459,6 +459,18 @@ async fn check_saved_closes<const BULL: bool>(warm: i64) {
                 ).unwrap();
                 let snapshot = load_versioned_frames(&f.state.market, 7, &params, offset, offset+at, true).await.unwrap();
                 let signals = replay_versioned_frames(&snapshot, &params, offset, offset+at, 10, || false).unwrap();
+                if warm == 60 && !missing && at == 1560 {
+                    use crate::optimization::snapshot::exact::{ExactSnapshot, evaluation_tests::flat_minutes};
+                    use setups_analytics::TradeDirection::{Long, Short};
+                    let identity = (id, if index == 0 { "1" } else { "2" }, if BULL { Long } else { Short });
+                    use setups_domain::triangles::VersionedTrianglesParams::{V1, V2};
+                    let fields = match &params { V1(p) => json!(p), V2(p) => json!(p) };
+                    let replay = ExactSnapshot::directional_params(identity, &fields).unwrap();
+                    let minutes = flat_minutes(offset + at);
+                    let legacy = minutes.replay_setups(replay, offset..offset+at, 50_000, 8<<20,
+                        || false, |_, _| {}).unwrap().unwrap();
+                    assert_eq!((legacy.len(), signals.len()), (0, 1));
+                }
                 let quality = &items[index]["quality"];
                 let required = snapshot.warmup[0].bars;
                 let observed = if missing && index == 1 { at/120-11 } else { warm+at/120 };

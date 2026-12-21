@@ -1098,7 +1098,7 @@ async fn acquire_reserved(
 mod isolated_pg;
 
 #[cfg(test)]
-mod evaluation_tests {
+pub(crate) mod evaluation_tests {
     use super::*;
     use serde_json::json;
     use setups_detector::triangles::TriangleDetector;
@@ -1126,6 +1126,15 @@ mod evaluation_tests {
             limits,
             token,
         )
+    }
+
+    pub(crate) fn flat_minutes(cutoff: i64) -> ExactSnapshot {
+        let (mut snapshot, _) = fixture();
+        let bar = snapshot.rows[1].1;
+        snapshot.instrument_id = 7;
+        snapshot.cutoff = cutoff;
+        snapshot.rows = (0..cutoff).step_by(60).map(|at| (at, bar)).collect();
+        snapshot
     }
 
     fn fixture() -> (ExactSnapshot, StudyRequest) {
