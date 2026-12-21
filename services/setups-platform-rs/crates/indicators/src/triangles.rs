@@ -286,6 +286,29 @@ pub struct TriangleWarmupFrame {
 }
 
 impl TriangleWarmupFrame {
+    /// Count closed buckets before memory admission, without building the close list.
+    pub fn boundary_count_until(&self, to_unix: i64) -> Result<usize, Error> {
+        let frame = timeframe(&self.timeframe)?;
+        if to_unix < 0 || to_unix % 60 != 0 {
+            return Err(Error::InvalidTimestamp);
+        }
+        if self.start_unix >= to_unix {
+            return Ok(0);
+        }
+        frame.boundary_after(self.start_unix, 0)?;
+        if let Timeframe::Fixed { seconds, .. } = frame {
+            return usize::try_from(to_unix.abs_diff(self.start_unix) / u64::from(seconds))
+                .map_err(|_| Error::TimestampOverflow);
+        }
+        let mut count = 0;
+        let mut open = self.start_unix;
+        while open < to_unix {
+            open = frame.boundary_after(open, 1)?;
+            count += usize::from(open <= to_unix);
+        }
+        Ok(count)
+    }
+
     /// Exact close times of buckets wholly closed before `to_unix`. This loops
     /// only over configured higher-timeframe buckets, never over minutes.
     pub fn boundaries_until(&self, to_unix: i64) -> Result<Vec<i64>, Error> {

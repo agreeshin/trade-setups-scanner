@@ -797,15 +797,17 @@ fn study_frame_plan(spec: &setups_optimizer::StudyRequest) -> Result<setups_indi
     Ok(plan)
 }
 
+fn study_frame_bytes(plan:&setups_indicators::TriangleParams,anchor:i64,target:i64)->Result<usize,JobError> {
+    let mut count=0usize;
+    for frame in plan.warmup_frames(anchor).map_err(|_|invalid())? {
+        count=count.saturating_add(frame.boundary_count_until(target).map_err(|_|invalid())?);
+    }
+    Ok(count.saturating_mul(4*size_of::<triangle_frames::TriangleFrameEvent>()))
+}
+
 pub(crate) fn study_group_budget(spec:&setups_optimizer::StudyRequest,cutoff:i64)->Result<usize,JobError> {
     let plan=study_frame_plan(spec)?;
-    let mut bytes=0usize;
-    for frame in plan.warmup_frames(spec.from_unix.div_euclid(60)*60).map_err(|_|invalid())? {
-        // A minute is the shortest possible interval. Do not allocate before admission.
-        let count=usize::try_from((cutoff-frame.start_unix)/60).map_err(|_|invalid())?;
-        bytes=bytes.saturating_add(count.saturating_mul(4*size_of::<triangle_frames::TriangleFrameEvent>()));
-    }
-    Ok(bytes.saturating_mul(spec.instruments.len()))
+    Ok(study_frame_bytes(&plan,spec.from_unix.div_euclid(60)*60,cutoff)?.saturating_mul(spec.instruments.len()))
 }
 
 pub(crate) async fn acquire_study_frames(
@@ -820,12 +822,7 @@ pub(crate) async fn acquire_study_frames(
     if target > cutoff || minutes.len()!=spec.instruments.len() { return Err(invalid()); }
     let budget = || JobError::new("resource_limit", "Triangle study frames exceed snapshot budget");
     let mut remaining = minutes.iter().fold(limit, |n,s| n.saturating_sub(s.retained_bytes()));
-    let mut count = 0usize;
-    for frame in plan.warmup_frames(anchor).map_err(|_| invalid())? {
-        if (target-frame.start_unix)/60 > (remaining/8) as i64 { return Err(budget()); }
-        count = count.saturating_add(frame.boundaries_until(target).map_err(|_| invalid())?.len());
-    }
-    let peak = count.saturating_mul(4 * size_of::<triangle_frames::TriangleFrameEvent>()).saturating_add(CONTROL_BYTES);
+    let peak = study_frame_bytes(&plan,anchor,target)?.saturating_add(CONTROL_BYTES);
     let market = MarketDataClient::new(url,key);
     let reader=Reader {client:reqwest::Client::new(),url:url.trim_end_matches('/'),key,
         budget:SnapshotBudget {limit,setting:"triangle_snapshot_bytes"},cancel};
@@ -3145,6 +3142,12 @@ mod evaluation_tests {
         assert!(plan.warmup_frames(1_800_000_000).unwrap().iter().all(|f| f.bars>=1536));
         let error=acquire_study_frames(&spec,&data,960,"invalid","fixture",1,&CancellationToken::new()).await.unwrap_err();
         assert_eq!(error.code,"resource_limit");
+        spec.from_unix=1_800_000_000;
+        let cutoff=spec.from_unix+60*100_003;
+        let count:usize=plan.warmup_frames(spec.from_unix).unwrap().iter()
+            .map(|f| f.boundaries_until(cutoff).unwrap().len()).sum();
+        assert_eq!(study_group_budget(&spec,cutoff).unwrap(),
+            count*4*size_of::<triangle_frames::TriangleFrameEvent>()*spec.instruments.len());
     }
 
     #[tokio::test]
