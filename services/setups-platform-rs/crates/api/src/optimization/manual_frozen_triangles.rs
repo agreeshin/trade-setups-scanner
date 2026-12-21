@@ -101,6 +101,17 @@ fn bundle_error(e:impl std::fmt::Display)->core::StudyError { core::StudyError::
 
 const CONTINUOUS_V3: &[u8; 8] = b"CTFRM003";
 
+// The minute codec emits records in request order, not market catalog order.
+fn ordered_attachments<'a>(input: &'a Input, frames: &'a [TriangleFrameSnapshot], spec: &'a core::StudyRequest)
+    -> impl Iterator<Item=Result<(&'a ExactSnapshot, &'a TriangleFrameSnapshot),core::StudyError>> {
+    spec.instruments.iter().map(move |instrument| {
+        let id=crate::optimization::snapshot::exact::catalog_id(&input.1,instrument)
+            .map_err(|_|bundle_error("invalid triangle instrument"))?;
+        input.0.iter().zip(frames).find(|(s,_)|s.instrument_id==id)
+            .ok_or_else(||bundle_error("missing triangle attachment"))
+    })
+}
+
 impl ExactSnapshot {
     pub(crate) fn write_continuous_bundle(
         input: &Input, frames: &[TriangleFrameSnapshot], spec: &core::StudyRequest, binding: [u8;32],
@@ -114,7 +125,8 @@ impl ExactSnapshot {
         out.write_all(&minutes.sha256).map_err(bundle_error)?;
         Self::write_bound(&input.0,&input.1,spec,binding,&mut out,limits)?;
         let mut remaining=input.0.iter().fold(limits.max_decoded_bytes,|n,s|n.saturating_sub(s.retained_bytes()));
-        for (s,f) in input.0.iter().zip(frames) {
+        for pair in ordered_attachments(input,frames,spec) {
+            let (s,f)=pair?;
             if f.instrument_id!=s.instrument_id || f.target_unix!=s.cutoff {return Err(bundle_error("continuous frame mismatch"));}
             out.write_all(&f.study_digest(&minutes.sha256).map_err(bundle_error)?).map_err(bundle_error)?;
             write_frame_record(&mut out,f,&minutes.sha256,remaining).map_err(bundle_error)?;
@@ -172,11 +184,12 @@ pub(crate) async fn persist_bundle(pool:&PgPool,job:&Job,input:Input,frames:Vec<
         out.write_all(&minutes.sha256).map_err(bundle_error)?;
         ExactSnapshot::write_frozen(&input.0,&input.1,&spec,&mut out,codec)?;
         let mut remaining=input.0.iter().fold(max,|n,s|n.saturating_sub(s.retained_bytes()));
-        for (s,f) in input.0.iter().zip(frames) {
+        for pair in ordered_attachments(&input,&frames,&spec) {
+            let (s,f)=pair?;
             if cancel.is_cancelled() || f.instrument_id!=s.instrument_id || f.target_unix>cutoff {return Err(bundle_error("invalid triangle attachment"));}
             let digest=f.study_digest(&minutes.sha256).map_err(bundle_error)?;
             out.write_all(&digest).map_err(bundle_error)?;
-            write_frame_record(&mut out,&f,&minutes.sha256,remaining).map_err(bundle_error)?;
+            write_frame_record(&mut out,f,&minutes.sha256,remaining).map_err(bundle_error)?;
             remaining=remaining.saturating_sub(f.retained_bytes);
         }
         Ok((out.bytes,format!("{:x}",out.hash.finalize()),captured_at,observed))

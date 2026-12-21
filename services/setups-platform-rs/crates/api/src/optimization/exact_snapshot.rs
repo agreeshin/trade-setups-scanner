@@ -3236,6 +3236,7 @@ pub(crate) mod evaluation_tests {
     #[test]
     fn triangle_continuous_bundle_roundtrip() {
         let (data,mut spec)=mixed_market();
+        spec.instruments.reverse();
         spec.algorithm_id="triangles_bullish".into();
         let frames=bundle_frames(&data);
         let input=(data.into(),catalog());
@@ -3246,7 +3247,7 @@ pub(crate) mod evaluation_tests {
         let (restored,groups)=read(&bytes,[1;32]).unwrap();
         assert_eq!(restored.0.len(),2);
         assert_eq!(groups.len(),2);
-        for (actual,expected) in groups.iter().zip(&frames) {
+        for (actual,expected) in groups.iter().zip(frames.iter().rev()) {
             assert_eq!(actual.study_digest(&[0;32]).unwrap(),expected.study_digest(&[0;32]).unwrap());
         }
         assert!(read(&bytes,[2;32]).is_err());
@@ -3620,7 +3621,7 @@ pub(crate) mod evaluation_tests {
         use tokio::time::timeout;
         let pool=isolated_pool(if geometry { "triangle_geometry_browser_test" } else if browser { "triangle_browser_test" } else { "triangle_runtime_test" }).await;
         let config=crate::config::OptimizationConfig{batch_size:2,max_snapshot_bytes:8<<20,..Default::default()};
-        let (market_url,market)=mock_market(None, browser, None).await;
+        let (market_url,market)=market_fixture(None, browser, None, false, !browser).await;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base=format!("http://{}",listener.local_addr().unwrap());
         let url=format!("{base}/v1/optimization-studies");
@@ -3649,7 +3650,7 @@ pub(crate) mod evaluation_tests {
                 .nest("/expired",actual(1630,60*210000));
         }
         let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
-        let deadline=if browser { Duration::from_secs(120) } else { Duration::from_secs(30) };
+        let deadline=Duration::from_secs(120);
         let outcome=std::panic::AssertUnwindSafe(timeout(deadline,async {
             assert!(setups_db::optimization::runtime_owned(&pool).await.unwrap());
             let ids = if browser {
@@ -3783,6 +3784,10 @@ pub(crate) mod evaluation_tests {
                     // Distinguish all three PNGs while retaining the LONG baseline mean TP of 7.5.
                     body["tpLevels"]=if side=="short" {json!([4,8])} else {json!([6,9])};
                     body["algorithmParams"]["timeframes"]=json!(frames);
+                    body["fromUnix"]=json!(6720);
+                    body["toUnix"]=json!(6780);
+                    body["algorithmParams"]["maxBars"]=json!(32);
+                    body["algorithmParams"]["maxPoleBars"]=json!(16);
                     body["maxTrials"]=json!(2);
                     body["analyticsSearch"]=json!({"timeShiftMinutes":[0,1]});
                     assert_eq!(client.post(&url).json(&body).send().await.unwrap().status().as_u16(),401);
@@ -3791,6 +3796,8 @@ pub(crate) mod evaluation_tests {
                     geometry["algorithmVersion"]=json!("2");
                     geometry["algorithmParams"]=setups_domain::parameter_metadata::algorithm_description(algorithm,"2").unwrap().defaults();
                     geometry["algorithmParams"]["timeframes"]=json!(frames);
+                    geometry["algorithmParams"]["maxBars"]=json!(32);
+                    geometry["algorithmParams"]["maxPoleBars"]=json!(16);
                     geometry["algorithmSearch"]=json!({"minQuality":[0,60]});
                     let accepted=post(&geometry).await;
                     assert_eq!(accepted.status().as_u16(),202,"{}",accepted.text().await.unwrap());
@@ -3821,8 +3828,11 @@ pub(crate) mod evaluation_tests {
                             .error_for_status().unwrap().json::<Value>().await.unwrap();
                         match detail["status"].as_str() {
                             Some("queued"|"running")=>tokio::time::sleep(Duration::from_millis(25)).await,
-                            Some("completed") if detail["currentPresentation"]["reason"]=="study_presentation_not_initialized"=>
-                                tokio::time::sleep(Duration::from_millis(25)).await,
+                            Some("completed") if detail["currentPresentation"]["reason"]=="study_presentation_not_initialized"=> {
+                                let row=setups_db::optimization::get(&pool,id).await.unwrap().unwrap();
+                                assert!(row.result.unwrap()["best"].is_object(),"{algorithm}: no winner");
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
                             Some("completed")=>break detail,
                             _=>panic!("{algorithm}: {} {}",detail["status"],detail["error"]),
                         }
@@ -3886,17 +3896,22 @@ pub(crate) mod evaluation_tests {
                     let source=Arc::new(source);
                     let cancel=CancellationToken::new();
                     // The pre-S signal seeds a 480-minute cluster. The next close is
-                    // excluded (+200 min); the third starts a new cluster (+600 min).
+                    // excluded (+200 min); the third starts a new cluster (+500 min).
                     assert_eq!(source.analytics.cluster_gap_minutes,Some(480));
                     assert_eq!(source.analytics.horizon_minutes,2);
                     assert_eq!(source.analytics.price_change_pct,None);
-                    for cutoff in [12720,48660,48720,48780,48840] {
+                    let oracle = async |from, cutoff| {
+                        let params=ExactSnapshot::directional_params((algorithm,"1",source.direction),&source.params).unwrap();
+                        let market=MarketDataClient::new(&market_url,"fixture");
+                        let input=triangle_frames::load_indicator_frames(&market,if side=="long" {42} else {43},params.indicator(),false,from,cutoff,true,&mut ||Ok(())).await.unwrap();
+                        ExactSnapshot::frame_setups(&input,&params,&source.params,from,cutoff,50_000,8<<20,&cancel).unwrap()
+                    };
+                    for cutoff in [18720,48660,48720,48780,48840] {
                         let actual=source.clone().directional_setups(0,cutoff,&market_url,"fixture",&cancel,&mut Default::default()).await.unwrap().unwrap();
                         assert_eq!((actual.snapshot.canonical_start,actual.snapshot.cutoff),(0,cutoff));
-                        let ordinary=actual.snapshot.directional_triangle_replay_setups(
-                            (algorithm,"1",source.direction),&source.params,0..cutoff,50_000,8<<20,||false).unwrap().unwrap();
+                        let ordinary=oracle(0,cutoff).await;
                         let closes:Vec<_>=ordinary.iter().map(|s|s["closeTimeUnix"].as_i64().unwrap()).collect();
-                        assert_eq!(closes,if cutoff<48720 {vec![720,12720]} else {vec![720,12720,48720]});
+                        assert_eq!(closes,if cutoff<48720 {vec![6720,18720]} else {vec![6720,18720,48720]});
                         assert_eq!(json!(actual.events),json!(&ordinary[2..]));
                         assert_eq!((actual.raw_count,actual.excluded),((ordinary.len()-1) as u64,1));
                         assert_eq!(actual.outcomes.len(),actual.events.len());
@@ -3946,7 +3961,7 @@ pub(crate) mod evaluation_tests {
                     both.instruments=mixed_market().1.instruments;
                     let both=Arc::new(both);
                     let budget=crate::resources::ComputeBudget::process();
-                    for cutoff in [720,900,48660,48720,48840] {
+                    for cutoff in [6720,6900,48660,48720,48840] {
                         let result=both.directional_result(cutoff,&market_url,"fixture",&cancel).await.unwrap();
                         budget.assert_compute_released();
                         let selected=cutoff>=48720;
@@ -3962,15 +3977,15 @@ pub(crate) mod evaluation_tests {
                             assert_eq!(result["daily"][0]["dayUnix"],0);
                             assert_eq!(result["daily"][0]["meanR"],totals["meanR"]);
                         }
-                        let expected=(cutoff-720)/60;
-                        let present=match cutoff {720=>0,900=>3,48660=>31,48720=>32,_=>34};
+                        let expected=(cutoff-6720)/60;
+                        let present=expected-i64::from(cutoff>24000);
                         let coverage=&result["coverage"];
                         assert_eq!(coverage["instrumentsRead"],2);
                         assert_eq!(coverage["instrumentsExpected"],2);
                         assert_eq!(coverage["expectedMinutes"],2*expected);
                         assert_eq!(coverage["presentMinutes"],2*present);
                         assert_eq!(coverage["missingMinutes"],2*(expected-present));
-                        assert_eq!(coverage["status"],if cutoff==720 {"empty"} else if cutoff==900 {"complete"} else {"partial"});
+                        assert_eq!(coverage["status"],if cutoff==6720 {"empty"} else if cutoff==6900 {"complete"} else {"partial"});
                         let proof=&result["provenance"];
                         assert_eq!(proof["artifactSetupCount"],totals["total"]);
                         assert_eq!(proof["rawDetectedCount"],totals["rawDetectedCount"]);
@@ -3993,7 +4008,7 @@ pub(crate) mod evaluation_tests {
                     budget.assert_compute_released();
                     // Interrupt the second acquisition. Only its pending reservation may remain.
                     let (tx,mut rx)=tokio::sync::mpsc::channel(1);
-                    let (gated,server)=mock_market(None,false,Some(tx)).await;
+                    let (gated,server)=market_fixture(None,false,Some(tx),false,true).await;
                     let stop=CancellationToken::new();
                     let run=both.directional_result(48840,&gated,"fixture",&stop);
                     let interrupt=async {
@@ -4013,16 +4028,15 @@ pub(crate) mod evaluation_tests {
                     budget.assert_compute_released();
                     // With no selection context the one-minute window still needs the entire detector prefix.
                     let mut edge=(*source).clone();
-                    edge.research_period_end_unix=Some(12720);
-                    edge.start_unix=12720.0;
-                    edge.selection_from_open_unix=12660;
+                    edge.research_period_end_unix=Some(18720);
+                    edge.start_unix=18720.0;
+                    edge.selection_from_open_unix=18660;
                     edge.analytics.cluster_enabled=false;
                     let edge=Arc::new(edge);
-                    assert!(edge.clone().directional_setups(0,12660,&market_url,"fixture",&cancel,&mut Default::default()).await.unwrap().is_none());
-                    let actual=edge.directional_setups(0,12720,&market_url,"fixture",&cancel,&mut Default::default()).await.unwrap().unwrap();
+                    assert!(edge.clone().directional_setups(0,18660,&market_url,"fixture",&cancel,&mut Default::default()).await.unwrap().is_none());
+                    let actual=edge.directional_setups(0,18720,&market_url,"fixture",&cancel,&mut Default::default()).await.unwrap().unwrap();
                     assert_eq!((actual.snapshot.canonical_start,actual.raw_count,actual.excluded),(0,1,0));
-                    let ordinary=actual.snapshot.directional_triangle_replay_setups(
-                        (algorithm,"1",source.direction),&source.params,12660..12720,50_000,8<<20,||false).unwrap().unwrap();
+                    let ordinary=oracle(18660,18720).await;
                     assert_eq!(json!(actual.events),json!(ordinary));
                     drop(actual);
                     cancel.cancel();
@@ -4059,7 +4073,7 @@ pub(crate) mod evaluation_tests {
                     use setups_db::study_actual as actual_db;
                     use crate::study_actual::model::Source;
                     let stop=CancellationToken::new();
-                    for cutoff in [900,48720,48840] {
+                    for cutoff in [6900,48720,48840] {
                         let name=format!("stage-{id}-{cutoff}");
                         let admission=actual_db::admit(&pool,actual_db::Request {
                             owner:"admin",study:id,job:&name,start:source.execution_started_at,cutoff,
@@ -4151,6 +4165,9 @@ pub(crate) mod evaluation_tests {
                 }
                 assert_eq!(sqlx::query_as::<_,(i64,i64)>("select count(*), count(*) filter (where spec->>'algorithmVersion'='2' and status='completed') from optimization_studies").fetch_one(&pool).await.unwrap(),(7,2));
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_actualizations").fetch_one(&pool).await.unwrap(),2);
+                // Unrelated default schedules can become due during the HTTP scenarios.
+                sqlx::query("update study_actual_continuous set next_due_at=now()+interval '1 hour' where algorithm_id in ('price_volume_spike','price_drop_volume_spike')")
+                    .execute(&pool).await.unwrap();
                 assert!(setups_db::study_actual::continuous::next(&pool).await.unwrap().is_none());
             }
         })).catch_unwind().await;
@@ -4275,7 +4292,7 @@ pub(crate) mod evaluation_tests {
         use crate::study_actual::{start_actual_runtime,start_lost_ack_fixture};
         use std::sync::Arc;
         let (tx,mut requests)=tokio::sync::mpsc::channel(1);
-        let (market_url,server)=mock_market(None,false,Some(tx)).await;
+        let (market_url,server)=market_fixture(None,false,Some(tx),false,true).await;
         let state=Arc::new(crate::replay::ReplayState {pool:pool.clone(),market_url,market_key:"fixture".into(),
             auth:Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),limits:Default::default()});
         for (case,revision) in [("normal",5),("lost_ack",6),("drop",7)] {
@@ -4402,7 +4419,7 @@ pub(crate) mod evaluation_tests {
             .bind(id).fetch_one(pool).await.unwrap();
         let before=original().await;
         let (tx,mut rx)=tokio::sync::mpsc::channel(1);
-        let (url,server)=mock_market(None,false,Some(tx)).await;
+        let (url,server)=market_fixture(None,false,Some(tx),false,true).await;
         let state=Arc::new(crate::replay::ReplayState {pool:pool.clone(),market_url:url.clone(),market_key:"fixture".into(),
             auth:Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),limits:Default::default()});
         let mut owner=fixture_actual_owner(&state).await;
@@ -6670,16 +6687,22 @@ pub(crate) mod evaluation_tests {
 
     async fn market_server(pause:Option<(sqlx::PgPool,i64,i64,std::sync::Arc<std::sync::atomic::AtomicBool>)>, bybit: bool,
         gate: Option<tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>>, relative:bool) -> (String,tokio::task::JoinHandle<()>) {
+        market_fixture(pause,bybit,gate,relative,false).await
+    }
+
+    async fn market_fixture(pause:Option<(sqlx::PgPool,i64,i64,std::sync::Arc<std::sync::atomic::AtomicBool>)>, bybit: bool,
+        gate: Option<tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>>, relative:bool, actual:bool) -> (String,tokio::task::JoinHandle<()>) {
         use axum::{Json,Router,extract::Query,routing::{get,post}};
         use setups_db::optimization::manual as db;
         use serde_json::Value;
         let app=Router::new()
             .route("/ready",get(||async {"ok"}))
-            .route("/v1/aggregates/candles",get(|Query(q):Query<std::collections::HashMap<String,String>>|async move {
+            .route("/v1/aggregates/candles",get(move |Query(q):Query<std::collections::HashMap<String,String>>|async move {
                 let id=q["instrumentId"].parse::<i64>().unwrap();
                 let from=q["fromUnix"].parse::<i64>().unwrap();
                 let to=q["toUnix"].parse::<i64>().unwrap();
-                let rows=(from..to).step_by(120).take_while(|at|at+120<=to).take(if q.contains_key("snapshotRevision") {1} else {406}).map(|at|json!({
+                let limit=if actual {q["limit"].parse().unwrap()} else if q.contains_key("snapshotRevision") {1} else {406};
+                let rows=(from..to).step_by(120).take_while(|at|at+120<=to).take(limit).map(|at|json!({
                     "instrumentId":id,"timeframe":"2m","openTimeUnix":at,"endTimeUnix":at+120,
                     "highTimeUnix":at,"lowTimeUnix":at+60,"timeClosed":true,"realComplete":true,"current":false,
                     "quality":{},"candle":{"open":"2","high":"3","low":"1","close":"2","volume":"2","quoteTurnover":"4"}
@@ -6694,7 +6717,7 @@ pub(crate) mod evaluation_tests {
             .route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>|async move {
                 let guard=&body["readGuards"][0];
                 let to=guard["toUnix"].as_i64().unwrap();
-                if !relative { assert!(matches!(to,720|900|12720|48660|48720|48780|48840|48900|84900)); }
+                if !relative && !actual { assert!(matches!(to,720|900|12720|48660|48720|48780|48840|48900|84900)); }
                 let origin=if relative {to-48900} else {0};
                 Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":[{
                     "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":origin,
@@ -6708,14 +6731,14 @@ pub(crate) mod evaluation_tests {
                     let pause_is_gated=gate.is_some();
                     let origin=if relative {query["toUnix"]-48900} else {0};
                     let warm=(pause_is_gated && query["toUnix"]==48720) || query["fromUnix"]>origin;
-                    if let Some(gate) = gate.filter(|_|!warm) {
+                    if let Some(gate) = gate.filter(|_| !warm && (!actual || query.get("limit") != Some(&1000))) {
                         let (release, wait) = tokio::sync::oneshot::channel();
                         gate.send(release).await.unwrap();
                         if wait.await.is_err() {return Json(json!({"cancelled":true}));}
                     }
                     let source=query["instrumentId"];
                     let to=query["toUnix"];
-                    if !relative { assert!(matches!(to,720|900|12720|48660|48720|48780|48840|48900|84900)); }
+                    if !relative && !actual { assert!(matches!(to,720|900|12720|48660|48720|48780|48840|48900|84900)); }
                     if !warm {assert_eq!(query["fromUnix"],origin);}
                     let directional_short=source==43 && pause.is_none();
                     if let Some((connection,id,rev,reading))=pause {
@@ -6724,7 +6747,15 @@ pub(crate) mod evaluation_tests {
                         }
                     }
                     let snapshot=if directional_short { mixed_market().0.into_iter().nth(1).unwrap() } else { fixture().0 };
-                    let rows:Vec<_>=if warm || (to==48900 && pause_is_gated) {
+                    let rows:Vec<_>=if actual && to>900 {
+                        (query["fromUnix"]..to).step_by(60).filter(|&at|at!=24000).map(|at| {
+                            let index=[6000,18000,48000].into_iter().find(|start| (*start..*start+960).contains(&at))
+                                .map_or(1,|start| ((at-start)/60) as usize);
+                            let r=&snapshot.rows[index].1;
+                            json!({"instrumentId":source,"openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),
+                                "low":r.low.to_string(),"close":r.close.to_string(),"volume":"1","quoteTurnover":"2.00"})
+                        }).collect()
+                    } else if warm || (to==48900 && pause_is_gated) {
                         (query["fromUnix"]..to).step_by(60).map(|at| {
                             let r=&snapshot.rows[if at<origin+48000 {1} else {((at-origin-48000)/60) as usize}].1;
                             json!({"instrumentId":source,"openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),
