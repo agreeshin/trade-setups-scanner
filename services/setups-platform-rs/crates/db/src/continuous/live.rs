@@ -1115,6 +1115,10 @@ fn valid_triangle_body(spec: &Value, winner: &Value, source: &setups_indicators:
         if spec["algorithmId"] != id || spec["direction"] != (if B { "long" } else { "short" }) { return Ok(false); }
         let Some(version) = spec["algorithmVersion"].as_str() else { return Ok(false) };
         let Ok(params) = VersionedTrianglesParams::<B>::decode(id,version,winner.clone()) else { return Ok(false) };
+        if setups_detector::triangles::TriangleFrameDetector::from_adaptive_checkpoint(bytes,source,&params,at).is_ok() {
+            return Ok(true);
+        }
+        // Existing minute-based generations retain their original checkpoint codec.
         Ok(match params {
             VersionedTrianglesParams::V1(p) => setups_detector::triangles::TriangleDetector::from_directional_checkpoint(bytes,source,&p,at).is_ok(),
             VersionedTrianglesParams::V2(p) => setups_detector::triangles::GeometryDetector::from_checkpoint(bytes,source,&p,at).is_ok(),
@@ -3696,7 +3700,23 @@ mod tests {
             detector.step(0,None).unwrap();
             let bytes = detector.encode_checkpoint(&source).unwrap();
             assert!(valid_triangle_body(&p.spec,&p.params,&source,60,&bytes,id).unwrap());
+            let check_frames = |versioned: setups_domain::triangles::VersionedTrianglesParams<B>, spec:&Value, winner:&Value| {
+                let frames = setups_detector::triangles::TriangleFrameDetector::new_versioned(&versioned).unwrap();
+                let saved = frames.encode_adaptive_checkpoint(&source,60).unwrap();
+                assert!(valid_triangle_body(spec,winner,&source,60,&saved,id).unwrap());
+                assert!(!valid_triangle_body(spec,winner,&source,120,&saved,id).unwrap());
+                let mut revised = source.clone();
+                revised.snapshot = "ft:42:fixture:2".into();
+                assert!(!valid_triangle_body(spec,winner,&revised,60,&saved,id).unwrap());
+                let unbound = frames.encode_checkpoint(&source).unwrap();
+                assert!(!valid_triangle_body(spec,winner,&source,60,&unbound,id).unwrap());
+            };
+            use setups_domain::triangles::VersionedTrianglesParams;
+            check_frames(VersionedTrianglesParams::V2(params),&p.spec,&p.params);
             p.spec["algorithmVersion"] = json!("1");
+            let legacy = setups_domain::triangles::DirectionalTrianglesParams::<B>::default();
+            let winner = json!(&legacy);
+            check_frames(VersionedTrianglesParams::V1(legacy),&p.spec,&winner);
             assert!(directional_initialization_at(&p,60).is_err());
             assert!(!valid_triangle_body(&p.spec,&json!(setups_domain::triangles::DirectionalTrianglesParams::<B>::default()),&source,60,&bytes,id).unwrap());
         }
