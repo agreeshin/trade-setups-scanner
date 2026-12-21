@@ -29,16 +29,31 @@ impl Footprint {
             return false;
         }
         let span = |f: &Self| (f.upper[0].units() - f.lower[0].units()) as f64;
-        let tolerance = 0.1 * span(self).min(span(new)) + 0.5;
-        [start, end].into_iter().all(|at| {
+        let width = span(self).min(span(new));
+        let mut upper_error = 0.0_f64;
+        let mut lower_error = 0.0_f64;
+        let mut shared = 0.0;
+        let mut envelope = 0.0;
+        for at in [start, end] {
             let value = |f: &Self, edge: [Fixed; 2]| {
                 edge[0].units() as f64
                     + (edge[1].units() - edge[0].units()) as f64 * (at - f.start) as f64
                         / (f.end - f.start) as f64
             };
-            (value(self, self.upper) - value(new, new.upper)).abs() <= tolerance
-                && (value(self, self.lower) - value(new, new.lower)).abs() <= tolerance
-        })
+            let (u, l) = (value(self, self.upper), value(self, self.lower));
+            let (v, m) = (value(new, new.upper), value(new, new.lower));
+            upper_error = upper_error.max((u - v).abs());
+            lower_error = lower_error.max((l - m).abs());
+            shared += (u.min(v) - l.max(m)).max(0.0);
+            envelope += u.max(v) - l.min(m);
+        }
+        // A shared edge can pivot around a later support. Require overlap of
+        // both the time window and price corridor, not just a common apex.
+        upper_error.max(lower_error) <= 0.10 * width + 0.5
+            || (duration.min(other) * 2 >= longer && padded * 10 >= longer * 7
+                && (shared >= 0.70 * envelope
+                    || (upper_error.min(lower_error) <= 0.16 * width + 0.5
+                        && shared >= 0.50 * envelope)))
     }
 }
 
@@ -247,6 +262,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 3]);
+    }
+
+    #[test]
+    fn shared_edge_fan_keeps_first_fit_but_not_disjoint_corridor() {
+        let mut s = GeometrySelection::new(&GeometryTriangles::<true>::default()).unwrap();
+        s.select(3600, vec![(0, fit(0, 0, 80))]).unwrap();
+        let mut fan = fit(0, 0, 90);
+        fan.lower_start = Fixed::from_units(65 * Fixed::SCALE).unwrap();
+        assert!(s.select(3660, vec![(0, fan)]).unwrap().is_empty());
+        assert_eq!(s.select(3720, vec![(0, fit(0, 50, 80))]).unwrap().len(), 1);
     }
 
     #[test]
