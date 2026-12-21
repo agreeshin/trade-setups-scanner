@@ -397,8 +397,15 @@ async fn triangle_mixed_chart_matches_live() {
 
 #[tokio::test]
 async fn triangle_saved_closes_and_missing_extrema() {
-    let rows: Vec<_> = (0..13).map(|i| {
-        let at = i*120;
+    for warm in [0, 60] {
+        check_saved_closes(warm).await;
+    }
+}
+
+async fn check_saved_closes(warm: i64) {
+    let offset = warm*120;
+    let rows: Vec<_> = (-warm..13).map(|i| {
+        let at = offset+i*120;
         let high = match i {2|6|10 => "120",12 => "145",_ => "102"};
         let low = match i {4 => "80",8 => "88",12 => "55",_ => "98"};
         let mut row = aggregate(at,at+120,"2m",if i==12 {"140"} else {"100"});
@@ -410,7 +417,7 @@ async fn triangle_saved_closes_and_missing_extrema() {
     }).collect();
     for missing in [false,true] {
         let mut data = rows.clone();
-        if missing { data[10]["lowTimeUnix"] = Value::Null; }
+        if missing { data[warm as usize+10]["lowTimeUnix"] = Value::Null; }
         let f = fixture(vec![],data,0).await;
         let mut v1 = json!({"definitionId":"triangles_bullish","instanceId":"old","version":1,
             "params":{"timeframes":["2m"],"leftBars":1,"rightBars":1,"atrPeriod":2,
@@ -418,15 +425,38 @@ async fn triangle_saved_closes_and_missing_extrema() {
         let old = v1.clone();
         v1["version"] = json!(2);
         v1["instanceId"] = json!("geometry");
+        let mut old = old;
+        if warm > 0 {
+            for item in [&mut old,&mut v1] {
+                item["params"]["maxBars"] = json!(32);
+                item["params"]["maxPoleBars"] = json!(16);
+            }
+        }
         v1["params"].as_object_mut().unwrap().extend(json!({"multiScale":true,"minAmplitudePct":60,
             "minWaveTransitions":2,"useWicks":true,"minQuality":0}).as_object().unwrap().clone());
         for at in [1440,1560] {
-            let (code,r) = request(&f,body("1h",0,3600,at,vec![old.clone(),v1.clone()])).await;
+            let (code,r) = request(&f,body("1h",offset,offset+3600,offset+at,vec![old.clone(),v1.clone()])).await;
             assert_eq!(code,StatusCode::OK,"{r}");
             let items = &r["instances"];
             assert_ne!(items[0]["sourceManifestId"],items[1]["sourceManifestId"]);
             assert_eq!(items[0]["triangles"].as_array().unwrap().len(),usize::from(at==1560),"{r}");
             assert_eq!(items[1]["triangles"].as_array().unwrap().len(),usize::from(at==1560 && !missing),"{r}");
+            for (index, instance) in [&old, &v1].into_iter().enumerate() {
+                use setups_worker::triangle_frames::{load_versioned_frames, replay_versioned_frames};
+                let mut config = instance["params"].clone();
+                config["signalMode"] = json!("breakout");
+                let params = setups_domain::triangles::VersionedTrianglesParams::<true>::decode(
+                    "triangles_bullish", if index == 0 { "1" } else { "2" }, config,
+                ).unwrap();
+                let snapshot = load_versioned_frames(&f.state.market, 7, &params, offset, offset+at, true).await.unwrap();
+                let signals = replay_versioned_frames(&snapshot, &params, offset, offset+at, 10, || false).unwrap();
+                if warm == 0 {
+                    assert!(signals.is_empty());
+                } else {
+                    assert_eq!(signals.len(), items[index]["triangles"].as_array().unwrap().len(), "{index} {at} {missing}");
+                    assert!(signals.iter().all(|s| s.close_time_unix == offset+1560));
+                }
+            }
         }
         assert!(!f.source.requests.lock().unwrap().iter().any(|(kind,_)| kind=="raw"));
     }
