@@ -478,6 +478,14 @@ async fn check_saved_closes<const BULL: bool>(warm: i64) {
                 }
                 let split = fixture(vec![], shifted, 0).await;
                 let end = offset + shift + at;
+                for absent in [true, false] {
+                    let mut interrupted = rows.clone();
+                    if absent { interrupted.remove(20); } else { interrupted[20]["highTimeUnix"] = Value::Null; }
+                    let after_gap = fixture(vec![], interrupted, 0).await;
+                    let (status, result) = request(&after_gap, body("1d", 0, 86400, offset + at, vec![v1.clone()])).await;
+                    assert_eq!(status, StatusCode::OK, "{result}");
+                    assert_eq!(result["instances"][0]["triangles"], items[1]["triangles"]);
+                }
                 let run = |start| request(&split, body("1d", start, 46*86400, end, vec![old.clone(),v1.clone()]));
                 let (code, whole) = run(44*86400).await;
                 assert_eq!(code, StatusCode::OK,"{whole}");

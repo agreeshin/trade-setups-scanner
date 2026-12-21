@@ -32,7 +32,7 @@ function fixture() {
   return { chart: chart as unknown as IChartApi, candles: candles as unknown as ISeriesApi<"Candlestick">, volumes: volumes as unknown as ISeriesApi<"Histogram">, actualChart: chart, actualCandles: candles, panes, added, scale };
 }
 function canvasTarget(mediaSize = { width: 400, height: 200 }) {
-  const context = { save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), setLineDash: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), arc: vi.fn(), fill: vi.fn(), fillRect: vi.fn(), fillText: vi.fn(), strokeStyle: "", fillStyle: "", lineWidth: 0, textAlign: "start", textBaseline: "alphabetic", font: "" };
+  const context = { measureText: (text: string) => ({ width: text.length * 6 }), save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), setLineDash: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), arc: vi.fn(), fill: vi.fn(), fillRect: vi.fn(), fillText: vi.fn(), strokeStyle: "", fillStyle: "", lineWidth: 0, textAlign: "start", textBaseline: "alphabetic", font: "" };
   const target = { useMediaCoordinateSpace: (draw: (scope: unknown) => void) => draw({ context, mediaSize }) } as unknown as Parameters<ChartRayPrimitive["draw"]>[0];
   return { context, target };
 }
@@ -84,6 +84,12 @@ describe("bounded indicator Canvas primitives", () => {
     const { target, context } = canvasTarget(); primitive.draw(target);
     expect(context.fillText).toHaveBeenCalledWith("5m · 88/100", 10, 55);
     expect(primitive.describe("bull/triangle-a")).toContain("качество 88/100");
+    response.instances[0]!.triangles!.push(...[1,2,3].map(i => ({ ...figure, id: `other-${i}` })));
+    layer.update([bull], response);
+    context.fillText.mockClear(); primitive.draw(target);
+    expect(new Set(context.fillText.mock.calls.map(call => call[2])).size).toBe(3);
+    expect(context.fillText).toHaveBeenCalledTimes(3);
+    expect(primitive.describe("bull/other-3")).toContain("качество 88/100");
     layer.dispose();
   });
   it("isolates equal figure ids, styles and visibility by directional instance", () => {

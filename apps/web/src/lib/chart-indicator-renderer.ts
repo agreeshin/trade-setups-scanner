@@ -74,6 +74,22 @@ export class ChartTrianglePrimitive implements ISeriesPrimitive, IPrimitivePaneR
   draw(target: Parameters<IPrimitivePaneRenderer["draw"]>[0]): void {
     target.useMediaCoordinateSpace(({ context, mediaSize }) => {
       context.save(); context.beginPath(); context.rect(0, 0, mediaSize.width, mediaSize.height); context.clip();
+      const labels: { left: number; right: number; top: number; bottom: number }[] = [];
+      const place = (text: string, x: number, y: number, size: number, centered: boolean, sign: number) => {
+        const width = context.measureText(text).width;
+        const left = centered ? x - width / 2 : x;
+        const right = left + width;
+        if (right < 0 || left > mediaSize.width) return;
+        for (let lane = 0; lane < 3; lane++) {
+          const baseline = y + sign * lane * (size + 4);
+          const top = baseline - (centered ? size / 2 : size);
+          const bottom = top + size;
+          if (top < 0 || bottom > mediaSize.height || labels.some(r => left < r.right + 3 && right + 3 > r.left && top < r.bottom + 2 && bottom + 2 > r.top)) continue;
+          labels.push({ left, right, top, bottom });
+          context.fillText(text, x, baseline);
+          break;
+        }
+      };
       for (const item of this.coordinates()) {
         const { triangle, style } = item;
         const directionStyle = triangle.direction === "bearish"
@@ -88,12 +104,13 @@ export class ChartTrianglePrimitive implements ISeriesPrimitive, IPrimitivePaneR
           context.fillText(triangle.direction === "bullish" ? "▼" : triangle.direction === "bearish" ? "▲" : "◆", item.marker.x, item.marker.y);
           const offset = (style.arrowSize + style.textSize) / 2 + 3;
           context.fillStyle = directionStyle.textColor; context.font = `${style.textSize}px sans-serif`;
-          context.fillText(`▷ ${label}`, item.marker.x, item.marker.y + (triangle.direction === "bearish" ? offset : -offset)); continue;
+          const sign = triangle.direction === "bearish" ? 1 : -1;
+          place(`▷ ${label}`, item.marker.x, item.marker.y + sign * offset, style.textSize, true, sign); continue;
         }
         if (triangle.quality !== undefined) {
           context.fillStyle = directionStyle.textColor; context.font = `${style.textSize}px sans-serif`;
           context.textAlign = "left"; context.textBaseline = "bottom";
-          context.fillText(label, item.startX, item.upperStartY - 5);
+          place(label, item.startX, item.upperStartY - 5, style.textSize, false, -1);
         }
         context.strokeStyle = directionStyle.color; context.lineWidth = directionStyle.width; context.setLineDash(indicatorLineDash({ width: directionStyle.width, lineStyle: directionStyle.lineStyle }));
         context.beginPath(); context.moveTo(item.startX, item.upperStartY); context.lineTo(item.endX, item.upperEndY); context.stroke();
