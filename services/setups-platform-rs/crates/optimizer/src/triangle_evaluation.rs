@@ -1059,9 +1059,14 @@ mod tests {
 
     #[test]
     fn saved_pairs_not_flat_outcome_minutes_drive_recognition() {
+        check_saved_pairs::<true>();
+        check_saved_pairs::<false>();
+    }
+
+    fn check_saved_pairs<const B: bool>() {
         use setups_domain::triangles::VersionedTrianglesParams;
-        let (_, rows) = fixture(false);
-        let mut p: DirectionalTrianglesParams<true> = serde_json::from_value(json!({
+        let (_, rows) = fixture(!B);
+        let mut p: DirectionalTrianglesParams<B> = serde_json::from_value(json!({
             "timeframes":["2m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
             "minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20
         })).unwrap();
@@ -1107,9 +1112,9 @@ mod tests {
                     "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0}).as_object().unwrap().clone());
             }
             let spec: StudyRequest = serde_json::from_value(json!({
-                "algorithmId":DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id,"algorithmVersion":version,
+                "algorithmId":DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id,"algorithmVersion":version,
                 "algorithmParams":fields,"analyticsParams":AnalyticsParams::default(),"fromUnix":close,"toUnix":close+60,
-                "instruments":[{"exchange":"test","category":"linear","symbol":"ABC"}],"direction":"long",
+                "instruments":[{"exchange":"test","category":"linear","symbol":"ABC"}],"direction":if B { "long" } else { "short" },
                 "horizonMinutes":2,"tpLevels":[5],"slLevels":[5],"minClosedPerCell":1,"minSetupsPerDay":0,"seed":1
             })).unwrap();
             let token = CancelToken::new();
