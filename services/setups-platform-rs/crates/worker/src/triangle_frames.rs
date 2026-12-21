@@ -53,8 +53,13 @@ impl TriangleFrameSnapshot {
     /// Separate attachment; only publish the returned prefix after a successful write.
     pub fn write_study_frames(&self, mut out: &mut [u8]) -> Result<usize, WorkerError> {
         let capacity = out.len();
-        serde_json::to_writer(&mut out, &(1u8, self)).map_err(|e| source(e.to_string()))?;
+        self.stream_study_frames(&mut out).map_err(|e| source(e.to_string()))?;
         Ok(capacity - out.len())
+    }
+
+    pub fn stream_study_frames(&self, out: impl std::io::Write) -> std::io::Result<()> {
+        serde_json::to_writer(out, &(1u8, self))?;
+        Ok(())
     }
 
     pub fn read_study_frames(

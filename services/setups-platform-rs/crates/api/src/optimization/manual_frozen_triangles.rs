@@ -3,6 +3,80 @@ use crate::optimization::snapshot::exact::ExactSnapshot;
 use db::triangles as store;
 use setups_mdclient::InstrumentsResponse;
 use tokio_util::sync::CancellationToken;
+use setups_worker::triangle_frames::TriangleFrameSnapshot;
+
+// V3 records follow the manifest's instrument order. The caller owns the
+// remaining budget after minutes, chunk buffers and previously restored frames.
+fn frame_budget(len: usize, remaining: usize) -> io::Result<()> {
+    // Conservative peak estimate for JSON bytes, growing event vectors and strings.
+    if len == 0 || len > remaining.saturating_sub(8192) / 8 {
+        return Err(io::Error::other("triangle frame decode budget exceeded"));
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(super) fn write_frame_record(
+    writer: &mut impl Write, input: &TriangleFrameSnapshot, minutes: &[u8;32], remaining: usize,
+) -> io::Result<[u8;32]> {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.checked_add(data.len()).ok_or_else(|| io::Error::other("frame length overflow"))?;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut count = Count(0);
+    input.stream_study_frames(&mut count)?;
+    frame_budget(count.0, remaining)?;
+    let digest = input.study_digest(minutes).map_err(|e| io::Error::other(e.to_string()))?;
+    writer.write_all(&(count.0 as u64).to_le_bytes())?;
+    input.stream_study_frames(writer)?;
+    Ok(digest)
+}
+
+#[allow(dead_code)]
+pub(super) fn read_frame_record(
+    reader: &mut impl Read, minutes: &[u8;32], expected: &[u8;32], remaining: usize,
+) -> io::Result<TriangleFrameSnapshot> {
+    let mut header = [0;8];
+    reader.read_exact(&mut header)?;
+    let len = usize::try_from(u64::from_le_bytes(header)).map_err(io::Error::other)?;
+    frame_budget(len, remaining)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    bytes.resize(len, 0);
+    reader.read_exact(&mut bytes)?;
+    TriangleFrameSnapshot::read_study_frames(&bytes, minutes, expected, len, remaining-len)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+#[test]
+fn manual_frame_records_offline() {
+    use setups_worker::triangle_frames::TriangleFrameEvent;
+    let mut input = TriangleFrameSnapshot {
+        instrument_id: 42, target_unix: 120, warmup_target_unix: 0,
+        warmup: vec![setups_indicators::TriangleWarmupFrame {timeframe:"2m".into(),bars:2,start_unix:0}],
+        readiness: vec![], retained_bytes: 0, ranges: vec![(0,0,120)],
+        snapshot_tokens: vec![setups_mdclient::TailReadToken {epoch:"fixture".into(),revision:"1".into()}],
+        events: vec![TriangleFrameEvent {frame_index:0,timeframe:"2m".into(),open_at:0,close_at:120,bar:None,extrema:None}],
+    };
+    let mut bytes = Vec::new();
+    let cap = 65536;
+    let first = write_frame_record(&mut bytes,&input,&[1;32],cap).unwrap();
+    input.instrument_id += 1;
+    let second = write_frame_record(&mut bytes,&input,&[1;32],cap).unwrap();
+    let mut reader = bytes.as_slice();
+    let a = read_frame_record(&mut reader,&[1;32],&first,cap).unwrap();
+    let b = read_frame_record(&mut reader,&[1;32],&second,cap-a.retained_bytes).unwrap();
+    assert_eq!((a.instrument_id,b.instrument_id,reader.len()),(42,43,0));
+    assert!(read_frame_record(&mut bytes.as_slice(),&[1;32],&second,cap).is_err());
+    assert!(read_frame_record(&mut &bytes[..12],&[1;32],&first,cap).is_err());
+    let mut limited = bytes.as_slice();
+    assert!(read_frame_record(&mut limited,&[1;32],&first,8192).is_err());
+    assert_eq!(limited.len(),bytes.len()-8);
+}
 
 pub(crate) type Input = (Vec<ExactSnapshot>, InstrumentsResponse);
 
