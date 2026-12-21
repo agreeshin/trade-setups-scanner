@@ -345,7 +345,7 @@ fn evaluate<const B: bool>(
     ttl: i64,
     previous: Option<&FrameState>,
     replay: Option<&PendingReplay>,
-    initializing: bool,
+    suppress_initial_signals: bool,
 ) -> Result<Evaluated, WorkerError> {
     let current_source = source_identity(instrument, snapshot, floor)?;
     let mut recent = previous
@@ -396,7 +396,7 @@ fn evaluate<const B: bool>(
             .step_group(close_at, &input)
             .map_err(detector_error)?
         {
-            if initializing
+            if suppress_initial_signals
                 || setup.open_time_unix < floor
                 || setup.close_time_unix > target
                 || target.saturating_sub(setup.close_time_unix) > ttl
@@ -510,6 +510,24 @@ async fn publish<const B: bool>(
     Ok(true)
 }
 
+fn bootstrap_retry_from(
+    claim: &Claim,
+    hash: &str,
+    target: i64,
+    ttl: i64,
+) -> Result<Option<i64>, WorkerError> {
+    // Only the unchanged admission marker proves that no setup has committed.
+    if claim.next_open != claim.emit_from
+        || target <= claim.emit_from
+        || claim.bytes != bootstrap_marker(hash, claim.emit_from, claim.emit_from)?
+    {
+        return Ok(None);
+    }
+    // Include the candle closing exactly at expiry, not just later closes.
+    let earliest = target.saturating_sub(ttl).saturating_sub(60).div_euclid(60) * 60;
+    Ok(Some(claim.emit_from.max(earliest)))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_item<const B: bool>(
     pool: &PgPool,
@@ -531,10 +549,17 @@ async fn process_item<const B: bool>(
         .as_ref()
         .and_then(|state| state.pending.as_ref())
         .filter(|pending| pending.expires_at >= target);
+    let retry_bootstrap = if state.is_none() {
+        bootstrap_retry_from(&claim, hash, target, ttl)?
+    } else {
+        None
+    };
     let (from, warmup) = if let Some(pending) = replay {
         (pending.from_close, false)
     } else if let Some(state) = state.as_ref() {
         (state.next_close, false)
+    } else if let Some(from) = retry_bootstrap {
+        (from, true)
     } else {
         (target, true)
     };
@@ -596,7 +621,7 @@ async fn process_item<const B: bool>(
         ttl,
         state.as_ref(),
         replay,
-        warmup,
+        warmup && retry_bootstrap.is_none(),
     )?;
     let published = publish(pool, instrument, params, &claim, &evaluated, stopped).await?;
     Ok(ProcessOutcome {
@@ -1040,6 +1065,24 @@ mod tests {
         assert_eq!(retry.state.emit_from_open, floor);
         assert_eq!(retry.state.detector_hex, complete.state.detector_hex);
         assert_eq!(first.setups, complete.setups);
+    }
+
+    #[test]
+    fn interrupted_bootstrap_retries_only_unpublished_admitted_closes() {
+        let mut claim = Claim {
+            generation: 2,
+            next_open: 600,
+            emit_from: 600,
+            bytes: bootstrap_marker("same", 600, 600).unwrap(),
+            stored: Value::Null,
+        };
+        let from = |c: &Claim, hash, target| bootstrap_retry_from(c, hash, target, 120).unwrap();
+        assert_eq!(from(&claim, "same", 600), None);
+        assert_eq!(from(&claim, "same", 660), Some(600));
+        assert_eq!(from(&claim, "same", 1200), Some(1020));
+        assert_eq!(from(&claim, "changed", 660), None);
+        claim.next_open = 660;
+        assert_eq!(from(&claim, "same", 720), None);
     }
 
     #[test]
