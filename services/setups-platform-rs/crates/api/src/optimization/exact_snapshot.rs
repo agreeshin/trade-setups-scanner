@@ -6054,6 +6054,22 @@ mod evaluation_tests {
                 and s.result->>'detectorPasses'='4' and s.result->'progress'->>'evaluatedCandidates'='2'")
                 .bind(owner).bind(id).bind(side).fetch_all(pool).await.unwrap();
             assert_eq!(rows,vec![(1,1,1,json!(trial))]);
+            let accept = || setups_db::continuous::profiles::accept_handoffs(pool,owner);
+            assert_eq!(accept().await.unwrap(),1);
+            assert_eq!(accept().await.unwrap(),0);
+            assert!(db::live::pending_adaptive_slots(pool,owner).await.unwrap().is_empty());
+            db::profiles::set_permission(pool,owner,id,true).await.unwrap();
+            let pending=setups_db::continuous::live::pending_adaptive_slots(pool,owner).await.unwrap();
+            assert_eq!(pending.len(),1);
+            let profile=&pending[0].profile;
+            assert_eq!(profile.algorithm_id,id);
+            assert_eq!(profile.spec["direction"],side);
+            assert_eq!(profile.params["timeframes"],json!(["2m","1m"]));
+            assert!(sqlx::query_scalar::<_,bool>("select exists(select 1 from adaptive_profile_handoffs h
+                join continuous_generations g on g.id=h.generation_id where h.owner_id=$1 and h.status='accepted'
+                and g.id=$2 and g.spec=$3 and g.result#>'{best,params}'=$4 and g.result#>'{best,analytics}'=$5)")
+                .bind(owner).bind(profile.generation_id).bind(&profile.spec).bind(&profile.params).bind(&profile.analytics)
+                .fetch_one(pool).await.unwrap());
         }
     }
 
