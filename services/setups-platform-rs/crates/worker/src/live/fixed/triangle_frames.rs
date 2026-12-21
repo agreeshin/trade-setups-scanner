@@ -918,13 +918,15 @@ mod tests {
         (params, instrument, snapshot)
     }
 
-    #[test]
-    fn late_pair_recognition_respects_original_close_and_ttl() {
+    fn pair_fixture() -> (
+        VersionedTrianglesParams<true>,
+        CatalogInstrument,
+        TriangleFrameSnapshot,
+    ) {
         let (mut params, instrument, mut snapshot) = late_fixture();
         let mut config = serde_json::to_value(&params).unwrap();
         config["timeframes"] = json!(["2m"]);
         params = VersionedTrianglesParams::V2(serde_json::from_value(config).unwrap());
-        let hash = config_hash(&params).unwrap();
         // Stretch the minute recognition pattern to one pair per source bar.
         snapshot.events.retain(|e| e.timeframe == "1m");
         for event in &mut snapshot.events {
@@ -939,6 +941,89 @@ mod tests {
         let floor = close - 60;
         snapshot.target_unix = close;
         snapshot.warmup_target_unix = floor;
+        (params, instrument, snapshot)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TEST_DATABASE_URL"]
+    async fn fixed_pair_pg_http_retry() {
+        use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
+        use std::{
+            collections::HashMap,
+            sync::{Arc, atomic::AtomicUsize},
+        };
+        let (params, item, snapshot) = pair_fixture();
+        let close = snapshot.target_unix;
+        let floor = close - 60;
+        let phase = Arc::new(AtomicUsize::new(0));
+        let mode = phase.clone();
+        let app = Router::new().route("/v1/aggregates/candles", get(move |Query(q): Query<HashMap<String,String>>| {
+            let step = mode.load(Ordering::SeqCst);
+            let from = q["fromUnix"].parse::<i64>().unwrap();
+            let to = q["toUnix"].parse::<i64>().unwrap();
+            let limit = q["limit"].parse::<usize>().unwrap();
+            let rows = snapshot.events.iter().filter(|e| e.open_at >= from && e.close_at <= to && (step == 2 || e.close_at < close))
+                .take(limit).map(|e| {
+                    let b = e.bar.unwrap();
+                    json!({"instrumentId":1,"timeframe":"2m","openTimeUnix":e.open_at,"endTimeUnix":e.close_at,
+                        "highTimeUnix":e.open_at,"lowTimeUnix":e.open_at,"timeClosed":true,"realComplete":true,
+                        "current":false,"quality":{},"candle":{"open":b.open.to_string(),"high":b.high.to_string(),
+                        "low":b.low.to_string(),"close":b.close.to_string(),"volume":"2","quoteTurnover":"200"}})
+                }).collect::<Vec<_>>();
+            async move {
+                if step == 0 {return Err(StatusCode::SERVICE_UNAVAILABLE);}
+                Ok(Json(json!({"candles":rows,"heads":[],"snapshot":{"epoch":"fixture","revision":step.to_string()},"checkedAt":"fixture"})))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let market = MarketDataClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "fixture",
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let options: sqlx::postgres::PgConnectOptions =
+            std::env::var("TEST_DATABASE_URL").unwrap().parse().unwrap();
+        assert!(
+            matches!(options.get_host(), "localhost" | "127.0.0.1" | "::1")
+                || options.get_host().starts_with("/tmp/opencode/")
+        );
+        let db = super::super::tests::Database::create(options).await;
+        let pool = &db.pool;
+        sqlx::query("insert into settings(key,value) values ('live','{\"enabled\":true}'),($1,$2) on conflict(key) do update set value=excluded.value")
+            .bind(format!("algorithm:{}",params.identity().algorithm_id)).bind(json!({"enabled":true,"algorithmVersion":"2","params":params}))
+            .execute(pool).await.unwrap();
+        let hash = config_hash(&params).unwrap();
+        let reserve = setups_api::resources::ComputeBudget::new(1, 0, 1 << 30).fixed_reserve();
+        let stopped = AtomicBool::new(false);
+        let run = |at| {
+            process_item(
+                pool, &market, &item, &params, &hash, at, 120, &reserve, &stopped,
+            )
+        };
+        let check = async |at: i64, count: i64| {
+            let row:(i64,i64,i64) = sqlx::query_as("select emit_from_open,next_open,(select count(*) from live_setups) from triangle_fixed_checkpoints").fetch_one(pool).await.unwrap();
+            assert_eq!(row, (floor, at, count));
+        };
+        assert!(matches!(run(floor).await, Err(WorkerError::Source(_))));
+        check(floor, 0).await;
+        phase.store(1, Ordering::SeqCst);
+        assert_eq!(run(close).await.unwrap().waiting_frames, ["2m"]);
+        check(close, 0).await;
+        phase.store(2, Ordering::SeqCst);
+        for _ in 0..2 {
+            assert!(run(close + 60).await.unwrap().ready);
+            check(close + 60, 1).await;
+        }
+        server.abort();
+        db.close().await;
+    }
+
+    #[test]
+    fn late_pair_recognition_respects_original_close_and_ttl() {
+        let (params, instrument, mut snapshot) = pair_fixture();
+        let hash = config_hash(&params).unwrap();
+        let close = snapshot.target_unix;
+        let floor = close - 60;
         let run = |s: &TriangleFrameSnapshot| {
             evaluate(
                 TriangleFrameDetector::new_versioned(&params).unwrap(),
