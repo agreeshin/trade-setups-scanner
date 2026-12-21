@@ -4537,14 +4537,22 @@ mod evaluation_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires fresh triangle_frozen_continuous_test on native-http-admission socket"]
     async fn directional_continuous_frozen_pg_offline() {
-        // Keep the combined lifecycle fixture off the test thread's stack.
-        Box::pin(directional_frozen_scenarios(false)).await;
+        run_frozen_fixture(false);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires fresh triangle_actual_chain_test"]
     async fn directional_continuous_actual_pg() {
-        Box::pin(directional_frozen_scenarios(true)).await;
+        run_frozen_fixture(true);
+    }
+
+    fn run_frozen_fixture(automatic_actual: bool) {
+        // The combined debug fixture's poll frame alone uses ~1.8 MiB even when pinned.
+        // Enlarge only its driver stack; runtime workers keep their normal stacks.
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::Builder::new().stack_size(4 << 20).spawn(move || {
+            runtime.block_on(Box::pin(directional_frozen_scenarios(automatic_actual)))
+        }).unwrap().join().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
