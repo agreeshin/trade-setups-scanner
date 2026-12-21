@@ -1294,7 +1294,14 @@ async fn directional_geometry_shared_search_pg() {
 }
 
 #[cfg(feature = "replay-test-support")]
-enum DirectionalScope { Legacy, MixedGeometry, Geometry, Upgrade, Tick, Latency, SharedSearch }
+enum DirectionalScope { Legacy, MixedGeometry, Geometry, Saved, Upgrade, Tick, Latency, SharedSearch }
+
+#[cfg(feature = "replay-test-support")]
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn directional_saved_frames_pg() {
+    directional_scope(DirectionalScope::Saved).await;
+}
 
 #[cfg(feature = "replay-test-support")]
 async fn directional_scope(scope: DirectionalScope) {
@@ -1307,10 +1314,12 @@ async fn directional_scope(scope: DirectionalScope) {
     use sqlx::Connection;
     let (mut admin,name,pool)=claim_database().await;
     let mut runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
-    let history_seconds=if mixed {100*60} else if geometry {34*60} else {1200};
-    let base=(chrono::Utc::now().timestamp()-history_seconds).div_euclid(60)*60;
+    let saved_frames=matches!(scope,DirectionalScope::Saved);
+    let period=if saved_frames {120} else {60};
+    let history_seconds=if mixed {100*60} else if geometry {34*period} else {1200};
+    let base=(chrono::Utc::now().timestamp()-history_seconds).div_euclid(period)*period;
     let start=base-1004*60;
-    let latest=base+if geometry {32*60} else {600};
+    let latest=base+if geometry {32*period} else {600};
     let through=if geometry {latest+60} else {latest};
     let late_start=through+32*60;
     let end=if mixed {late_start+32*60} else {through};
@@ -1337,7 +1346,8 @@ async fn directional_scope(scope: DirectionalScope) {
                 let token=json!({"epoch":format!("partial{id}"),"revision":"1"});
                 if !guard["previous"].is_null() {
                     assert_eq!(guard["previous"],token);
-                    assert_eq!(guard["fromUnix"],start);
+                    if saved_frames { assert!(guard["fromUnix"].as_i64().unwrap()>=start); }
+                    else { assert_eq!(guard["fromUnix"],start); }
                 }
                 json!({"instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":start,
                     "latestStoredOpenTimeUnix":end,"candles":[],
@@ -1346,6 +1356,24 @@ async fn directional_scope(scope: DirectionalScope) {
             }).collect();
             Json(json!({"checkedAt":"partial-scope","instruments":instruments}))
         }
+    })).route("/v1/aggregates/candles",get(move |Query(q):Query<std::collections::HashMap<String,String>>| async move {
+        assert!(saved_frames && q["timeframe"]=="2m");
+        let from=q["fromUnix"].parse::<i64>().unwrap();
+        let to=q["toUnix"].parse::<i64>().unwrap();
+        let candles=(from..to).step_by(120).take_while(|at|at+120<=to).take(q["limit"].parse().unwrap()).map(|at| {
+            let mut candle=json!({"open":"100","high":"100","low":"100","close":"100","volume":"2","quoteTurnover":"200"});
+            if (base..latest).contains(&at) {
+                let n=((at-base)/120) as usize;
+                let c=if n<16 {directional_rows::<true>()[n]} else {directional_rows::<false>()[n-16]};
+                candle["open"]=json!(c.open.unwrap().to_string());
+                candle["high"]=json!(c.high.to_string());
+                candle["low"]=json!(c.low.to_string());
+                candle["close"]=json!(c.close.to_string());
+            }
+            json!({"instrumentId":42,"timeframe":"2m","openTimeUnix":at,"endTimeUnix":at+120,
+                "highTimeUnix":at,"lowTimeUnix":at,"timeClosed":true,"realComplete":true,"current":false,"quality":{},"candle":candle})
+        }).collect::<Vec<_>>();
+        Json(json!({"candles":candles,"heads":[],"snapshot":{"epoch":"partial42","revision":"1"},"checkedAt":"fixture"}))
     })).route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| {
         let connected=*candle_state.borrow();
         let port=*market_port.borrow();
@@ -1353,7 +1381,7 @@ async fn directional_scope(scope: DirectionalScope) {
             use axum::response::{IntoResponse,Redirect};
             let id=q["instrumentId"];
             let from=q["fromUnix"];
-            let count=q["limit"];
+            let count=if saved_frames {(q["toUnix"]-from)/60} else {q["limit"]};
             assert!(id==42 || id==43 && connected);
             assert!(from>=start && (1..=1000).contains(&count) && from+count*60<=end);
             assert_eq!(q["toUnix"],from+count*60);
@@ -1368,7 +1396,7 @@ async fn directional_scope(scope: DirectionalScope) {
                     "openTimeUnix":at,"open":"100","high":"100","low":"100","close":"100",
                     "volume":"1","quoteTurnover":"0"});
                 let fresh=mixed && id==43 && (late_start..end).contains(&at);
-                if fresh || (geometry && at>=base && at<latest) {
+                if fresh || (!saved_frames && geometry && at>=base && at<latest) {
                     let n=((at-if fresh {late_start} else {base})/60) as usize;
                     let c=if n<16 {directional_rows::<true>()[n]} else {directional_rows::<false>()[n-16]};
                     row["open"]=json!(c.open.unwrap().to_string());
@@ -1407,7 +1435,7 @@ async fn directional_scope(scope: DirectionalScope) {
             }
             let mut winner=directional_winner();
             if geometry {
-                winner["timeframes"]=json!(["1m"]);
+                winner["timeframes"]=if saved_frames {json!(["2m","1m"])} else {json!(["1m"])};
                 winner.as_object_mut().unwrap().extend(json!({"multiScale":true,"useWicks":true,
                     "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0}).as_object().unwrap().clone());
                 spec["algorithmParams"]=winner.clone();
