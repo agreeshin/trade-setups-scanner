@@ -631,8 +631,20 @@ pub fn search_directional_continuous<'a, I: Iterator<Item = (i64, Option<ExactOh
     catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
     prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
     limits: &StudyLimits, control: ContinuousSearchControl<'_>, deadline: Instant,
+    checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
+    packet: &crate::search::PacketAdmission<'_>,
+) -> Result<Option<ContinuousSearchExit>, StudyError> {
+    search_bound_continuous(spec,context,catalog,prefixes,limits,control,deadline,checkpoint,packet,None)
+}
+
+pub fn search_bound_continuous<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
+    spec: &StudyRequest, context: ContinuousContext,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits, control: ContinuousSearchControl<'_>, deadline: Instant,
     mut checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
     packet: &crate::search::PacketAdmission<'_>,
+    bound: Option<(&SavedTriangleGroups<'_>, &str)>,
 ) -> Result<Option<ContinuousSearchExit>, StudyError> {
     let start = Instant::now();
     let mut normalized = spec.clone();
@@ -651,11 +663,12 @@ pub fn search_directional_continuous<'a, I: Iterator<Item = (i64, Option<ExactOh
             }
             let mut available = limits.clone();
             available.max_working_bytes -= working;
+            if let Some((_,digest)) = bound { input.snapshot_hash = digest.to_owned(); }
             crate::search::run_directional_continuous(spec, input, &available, control, context, start, deadline,
                 &mut checkpoint, packet,
                 &|group, limits, control, _| {
                     let params = DetectorParams::decode(spec, &group[0].params)?;
-                    evaluate_continuous_group(spec, context, input, bindings, group, limits, control, &params, None)
+                    evaluate_continuous_group(spec, context, input, bindings, group, limits, control, &params, None, bound.map(|b|b.0))
                 }).map(Some)
         })
 }
@@ -754,12 +767,23 @@ pub fn replay_directional_winner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>
     prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
     limits: &StudyLimits, cancel: &CancelToken,
 ) -> Result<Option<(DirectionalWinnerReplay, CandidateEvaluation)>, StudyError> {
+    replay_bound_winner(spec,context,best,catalog,prefixes,limits,cancel,None)
+}
+
+pub fn replay_bound_winner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    spec: &StudyRequest, context: ContinuousContext, best: &StudyBest,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits, cancel: &CancelToken,
+    bound: Option<(&SavedTriangleGroups<'_>, &str)>,
+) -> Result<Option<(DirectionalWinnerReplay, CandidateEvaluation)>, StudyError> {
     let candidate = directional_candidate(spec, context, best)?;
     let params = DetectorParams::decode(spec, &best.params)?;
     let passes = std::sync::atomic::AtomicUsize::new(0);
     let control = Control { cancel, detector_passes: &passes,
         deadline: Instant::now() + std::time::Duration::from_secs(spec.max_seconds) };
     with_input(spec, catalog, prefixes, limits, false, || control.stopped(), |input, working, bindings| {
+        if let Some((_,digest)) = bound { input.snapshot_hash = digest.to_owned(); }
         if input.snapshot_hash != best.provenance.snapshot_hash || input.captured_at != best.provenance.captured_at
             || bindings.values().any(|v| v.is_none_or(|p| p.cutoff != context.observation_cutoff)) {
             return Err(StudyError::InvalidInput("directional winner snapshot mismatch".into()));
@@ -769,7 +793,7 @@ pub fn replay_directional_winner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>
         let mut capture = ContinuousReplay { from_unix: spec.from_unix, to_unix: spec.to_unix, context,
             params: best.params.clone(), provenance: best.provenance.clone(), instruments: Vec::with_capacity(spec.instruments.len()) };
         let mut values = evaluate_continuous_group(spec, context, input, bindings, &[&candidate],
-            &available, &control, &params, Some(&mut capture))?;
+            &available, &control, &params, Some(&mut capture), bound.map(|b|b.0))?;
         let Some(value) = values.pop().flatten() else { return Ok(None) };
         if value.summary != best.support || value.summary.score != Some(best.score) || value.matrix != best.matrix {
             return Err(StudyError::InvalidInput("directional winner replay differs from search".into()));
@@ -778,10 +802,37 @@ pub fn replay_directional_winner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>
     })
 }
 
+fn replay_bound_groups<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    spec: &StudyRequest, prefix: &TrianglePrefix<I>, params: &DetectorParams,
+    saved: &SavedTriangleGroups<'_>, control: &Control<'_>,
+    forward: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
+) -> Result<(TriangleReplayStats, Option<i64>), StudyError> {
+    use setups_domain::triangles::VersionedTrianglesParams::{V1, V2};
+    let rows = saved.get(&prefix.instrument_id).filter(|g| !g.is_empty())
+        .ok_or_else(|| StudyError::InvalidInput("missing saved triangle groups".into()))?.iter().copied();
+    let closes = spec.from_unix..spec.to_unix;
+    let stopped = || control.stopped();
+    let previous = match params {
+        DetectorParams::Long(p) => replay_saved_triangle_groups(&V1(p.clone()), rows, closes, stopped, forward),
+        DetectorParams::Short(p) => replay_saved_triangle_groups(&V1(p.clone()), rows, closes, stopped, forward),
+        DetectorParams::Bull(p) => replay_saved_triangle_groups(&V2(p.clone()), rows, closes, stopped, forward),
+        DetectorParams::Bear(p) => replay_saved_triangle_groups(&V2(p.clone()), rows, closes, stopped, forward),
+        DetectorParams::Legacy(_) => return Err(StudyError::InvalidInput("legacy triangles require minutes".into())),
+    }?;
+    let mut stats = TriangleReplayStats { warmup_minutes: 0, evaluated_minutes: 0 };
+    for (at, row) in prefix.minutes.clone().take_while(|(at,_)| *at < spec.to_unix - 60) {
+        if stopped() { return Err(StudyError::Execution("triangle replay cancelled".into())); }
+        if at < spec.from_unix - 60 { stats.warmup_minutes += 1; }
+        else { stats.evaluated_minutes += u64::from(row.is_some()); }
+    }
+    Ok((stats, previous))
+}
+
 fn evaluate_continuous_group<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     spec: &StudyRequest, context: ContinuousContext, input: &StudyInput, bindings: &Bindings<'_, I>,
     group: &[&StudyCandidate], limits: &StudyLimits, control: &Control<'_>, params: &DetectorParams,
     mut capture: Option<&mut DirectionalWinnerReplay>,
+    saved: Option<&SavedTriangleGroups<'_>>,
 ) -> Result<Vec<Option<CandidateEvaluation>>, StudyError> {
     let mut raw = ContinuousReplay {
         from_unix: spec.from_unix, to_unix: spec.to_unix, context, params: group[0].params.clone(),
@@ -804,7 +855,7 @@ fn evaluate_continuous_group<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clo
         let mut setups = Vec::new();
         let mut previous = None;
         control.detector_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let stats = replay(prefix, spec.from_unix..spec.to_unix, || control.stopped(), |signal| {
+        let forward = |signal: TriangleSetup| {
             count += 1;
             limit("setups_per_candidate", count, limits.max_setups_per_candidate)?;
             if setups.len() == setups.capacity() {
@@ -826,7 +877,17 @@ fn evaluate_continuous_group<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clo
                 signals.push(signal);
             }
             Ok(())
-        }, |start| params.start(start), |_, _| {}, Some(&mut previous))?;
+        };
+        let stats = if let Some(saved) = saved {
+            let result = replay_bound_groups(spec, prefix, params, saved, control, forward);
+            if control.stopped() { return Ok(vec![None; group.len()]); }
+            let (stats, prior) = result?;
+            previous = prior;
+            Some(stats)
+        } else {
+            replay(prefix, spec.from_unix..spec.to_unix, || control.stopped(), forward,
+                |start| params.start(start), |_, _| {}, Some(&mut previous))?
+        };
         let Some(stats) = stats else { return Ok(vec![None; group.len()]); };
         if let Some(output) = capture.as_deref_mut() {
             output.instruments.push(ContinuousInstrumentReplay {
@@ -877,24 +938,11 @@ fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
                 close_price: signal.close_price.to_string(),
             });
             if let Some(saved) = saved {
-                use setups_domain::triangles::VersionedTrianglesParams::{V1, V2};
-                let groups = saved.get(&prefix.instrument_id).filter(|g| !g.is_empty())
-                    .ok_or_else(|| StudyError::InvalidInput("missing saved triangle groups".into()))?;
-                let rows = groups.iter().copied();
-                let result = match params {
-                    DetectorParams::Long(p) => replay_saved_triangle_groups(&V1(p.clone()), rows, closes, stopped, forward),
-                    DetectorParams::Short(p) => replay_saved_triangle_groups(&V1(p.clone()), rows, closes, stopped, forward),
-                    DetectorParams::Bull(p) => replay_saved_triangle_groups(&V2(p.clone()), rows, closes, stopped, forward),
-                    DetectorParams::Bear(p) => replay_saved_triangle_groups(&V2(p.clone()), rows, closes, stopped, forward),
-                    DetectorParams::Legacy(_) => return Err(StudyError::InvalidInput("legacy triangles require minutes".into())),
-                };
+                let result = replay_bound_groups(spec, prefix, params, saved, control, forward);
                 if stopped() { return Ok(false); }
-                result?;
-                for (at, row) in prefix.minutes.clone().take_while(|(at,_)| *at < spec.to_unix - 60) {
-                    if stopped() { return Ok(false); }
-                    if at < spec.from_unix - 60 { summary.warmup_minutes += 1; }
-                    else { summary.evaluated_minutes += u64::from(row.is_some()); }
-                }
+                let (stats, _) = result?;
+                summary.warmup_minutes += stats.warmup_minutes;
+                summary.evaluated_minutes += stats.evaluated_minutes;
                 return Ok(true);
             }
             let result = match params {
@@ -1084,6 +1132,31 @@ mod tests {
                 std::iter::once(input),&StudyLimits::default(),&token,|_|{},Some(&BTreeMap::from([(42,union.as_slice())]))).unwrap().unwrap();
             assert_eq!(result.progress.evaluated_candidates,2);
             assert_eq!(result.best.unwrap().matrix,win.matrix);
+            let context = ContinuousContext { observation_cutoff: close+120 };
+            search.to_unix = close+120;
+            search.setup_maturity = 0.0;
+            normalize_continuous_triangles(&mut search, context).unwrap();
+            let catalog = || std::iter::once((42,"test","linear","ABC"));
+            let prefixes = || {
+                let mut p = prefix(flat.minutes.clone().chain([(close,rows[2].1),(close+60,rows[2].1)]));
+                p.cutoff = close+120;
+                std::iter::once(p)
+            };
+            let limits = StudyLimits::default();
+            let budget = std::time::Duration::from_secs(30);
+            let digest = "a".repeat(64);
+            let exit = search_bound_continuous(&search,context,catalog(),prefixes(),&limits,ContinuousSearchControl {
+                cancel:&token,pause:&token,remaining_budget:budget,resume_checkpoint:None,max_checkpoint_bytes:4<<20,
+            },Instant::now()+budget,|_,_|Ok(CheckpointAction::Continue),&|_,_,_|Some((1,Box::new(()))),
+                Some((&saved,&digest))).unwrap();
+            let Some(ContinuousSearchExit::Completed(out)) = exit else { panic!("expected winner") };
+            let best = out.best.unwrap();
+            assert_eq!(best.provenance.snapshot_hash,digest);
+            let replay = |hash: &str| replay_bound_winner(&search,context,&best,catalog(),prefixes(),&limits,&token,Some((&saved,hash)));
+            let (raw, value) = replay(&digest).unwrap().unwrap();
+            assert_eq!(raw.instruments[0].setups[0].close_time_unix,close);
+            assert_eq!(value.matrix,best.matrix);
+            assert!(replay(&"b".repeat(64)).is_err());
             token.cancel();
             assert!(run(None).is_none());
         }
