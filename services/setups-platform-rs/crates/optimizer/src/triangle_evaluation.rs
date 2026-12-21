@@ -317,7 +317,7 @@ pub fn search_saved_triangles<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> 
 ) -> Result<Option<StudyOutcome>, StudyError> {
     let pause = CancelToken::new();
     let control = ManualSearchControl { cancel, pause: &pause, remaining_budget: std::time::Duration::from_secs(spec.max_seconds), resume_checkpoint: None, max_checkpoint_bytes: 0 };
-    match search_inner(spec,catalog,prefixes,limits,control,progress,None,None,saved)? {
+    match search_inner(spec,catalog,prefixes,limits,control,progress,None,None,saved,None)? {
         Some(ManualSearchExit::Completed { outcome, .. }) => Ok(Some(outcome)),
         Some(ManualSearchExit::Suspended(_)) => Err(StudyError::Execution("unexpected triangle suspension".into())),
         None => Ok(None),
@@ -331,7 +331,7 @@ pub fn search_triangles_resumable<'a, I: Iterator<Item = (i64, Option<ExactOhlcv
     limits: &StudyLimits, control: ManualSearchControl<'_>, progress: impl FnMut(StudyUpdate),
     mut checkpoint: impl FnMut(&ManualCheckpointInfo,&[u8])->Result<CheckpointAction,StudyError>,
 ) -> Result<Option<ManualSearchExit>, StudyError> {
-    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint),None,None)
+    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint),None,None,None)
 }
 
 pub fn search_triangles_budgeted<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
@@ -342,7 +342,18 @@ pub fn search_triangles_budgeted<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>
     mut checkpoint: impl FnMut(&ManualCheckpointInfo,&[u8])->Result<CheckpointAction,StudyError>,
     packet: &crate::search::PacketAdmission<'_>,
 ) -> Result<Option<ManualSearchExit>, StudyError> {
-    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint),Some(packet),None)
+    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint),Some(packet),None,None)
+}
+
+pub fn search_bound_triangles<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
+    spec: &StudyRequest, catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>, limits: &StudyLimits,
+    control: ManualSearchControl<'_>, progress: impl FnMut(StudyUpdate),
+    mut checkpoint: impl FnMut(&ManualCheckpointInfo,&[u8])->Result<CheckpointAction,StudyError>,
+    packet: &crate::search::PacketAdmission<'_>, bound: Option<(&SavedTriangleGroups<'_>, &str)>,
+) -> Result<Option<ManualSearchExit>, StudyError> {
+    let (saved, digest) = bound.unzip();
+    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint),Some(packet),saved,digest)
 }
 
 fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
@@ -353,6 +364,7 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
     checkpoint: Option<&mut crate::search::CheckpointCallback<'_>>,
     packet: Option<&crate::search::PacketAdmission<'_>>,
     saved: Option<&SavedTriangleGroups<'_>>,
+    digest: Option<&str>,
 ) -> Result<Option<ManualSearchExit>, StudyError> {
     let start = Instant::now();
     if spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
@@ -386,6 +398,7 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
         |input, working, bindings| {
             let mut available = limits.clone();
             available.max_working_bytes -= working;
+            if let Some(hash) = digest { input.snapshot_hash = hash.to_owned(); }
             crate::search::run_triangles(
                 spec,
                 input,
@@ -413,6 +426,14 @@ pub fn export_triangle_partial<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)>
     prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
     limits: &StudyLimits, checkpoint: &[u8], max_bytes: usize, shutdown: impl Fn() -> bool,
 ) -> Result<Option<ManualSearchExit>, StudyError> {
+    export_bound_partial(spec,catalog,prefixes,limits,checkpoint,max_bytes,shutdown,None)
+}
+
+pub fn export_bound_partial<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    spec: &StudyRequest, catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits, checkpoint: &[u8], max_bytes: usize, shutdown: impl Fn() -> bool, digest: Option<&str>,
+) -> Result<Option<ManualSearchExit>, StudyError> {
     if spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
         if spec.algorithm_version != TRIANGLES_IDENTITY.version { return Err(invalid("expected triangles@1")); }
         validation::validate_study_coordinates(spec, false)?;
@@ -422,6 +443,7 @@ pub fn export_triangle_partial<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)>
     with_input(spec, catalog, prefixes, limits, true, shutdown, |input, working, _| {
         let mut available = limits.clone();
         available.max_working_bytes -= working;
+        if let Some(hash) = digest { input.snapshot_hash = hash.to_owned(); }
         crate::search::triangle_partial(spec, input, &available, checkpoint, max_bytes).map(Some)
     })
 }
@@ -439,7 +461,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
     limits: &StudyLimits,
     manual: bool,
     stopped: impl Fn() -> bool,
-    run: impl FnOnce(&StudyInput, usize, &Bindings<'_, I>) -> Result<Option<R>, StudyError>,
+    run: impl FnOnce(&mut StudyInput, usize, &Bindings<'_, I>) -> Result<Option<R>, StudyError>,
 ) -> Result<Option<R>, StudyError> {
     let bounds = validation::input_bounds_with_warmup(spec, 0)?;
     let mismatch =
@@ -553,7 +575,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
             candles,
         });
     }
-    let input = StudyInput {
+    let mut input = StudyInput {
         instruments,
         snapshot_hash: hash.finish().0,
         captured_at,
@@ -563,7 +585,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
     }
     let working = if shared { working } else { working.saturating_add(projection) };
     limit("candidate_working_bytes", working, limits.max_working_bytes)?;
-    run(&input, working, &bindings)
+    run(&mut input, working, &bindings)
 }
 
 use sha2::{Digest,Sha256};

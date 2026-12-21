@@ -244,7 +244,14 @@ pub(crate) async fn search_claimed(pool:&PgPool,job:&Job,cutoff:i64,compute:&cor
     limits:&Limits,stop:&CancellationToken,mut progress:impl FnMut(core::StudyUpdate)+Send+'static,
 )->Result<Option<core::ManualSearchExit>,JobError>{
     let spec:core::StudyRequest=serde_json::from_value(job.study.spec.clone()).map_err(error)?;
-    let (input,pin)=load_pinned(pool,job,&spec,cutoff,compute.max_snapshot_bytes,limits,stop).await?;
+    let v3=db::artifact(pool,job,limits).await.map_err(database)?
+        .is_some_and(|a| a.identity["codec"]==store::FRAME_CODEC);
+    let (input,frames,pin)=if v3 {
+        load_bundle(pool,job,&spec,cutoff,compute.max_snapshot_bytes,limits,stop).await?
+    } else {
+        let (input,pin)=load_pinned(pool,job,&spec,cutoff,compute.max_snapshot_bytes,limits,stop).await?;
+        (input,Vec::new(),pin)
+    };
     let restored=pin.restore(pool,job,limits).await.map_err(database)?;
     let cancel=Arc::new(core::CancelToken::new());
     let pause=Arc::new(core::CancelToken::new());
@@ -261,9 +268,9 @@ pub(crate) async fn search_claimed(pool:&PgPool,job:&Job,cutoff:i64,compute:&cor
         let status=runtime.block_on(db::status(&pool,&job)).map_err(database)?;
         if status=="cancel_requested" {
             let Some((_,bytes))=restored else {return Ok(None)};
-            return core::export_triangle_partial(&spec,ExactSnapshot::catalog_rows(&input.1),
+            return core::export_bound_partial(&spec,ExactSnapshot::catalog_rows(&input.1),
                 ExactSnapshot::prefixes(&input.0),&compute,&bytes,limits.max_checkpoint_bytes as usize,
-                ||stop.is_cancelled()).map_err(error);
+                ||stop.is_cancelled(),v3.then_some(pin.manifest.snapshot_hash.as_str())).map_err(error);
         }
         if status=="pausing" || stop.is_cancelled() { pause.cancel(); }
         let control=core::ManualSearchControl{cancel:&cancel,pause:&pause,
@@ -282,7 +289,26 @@ pub(crate) async fn search_claimed(pool:&PgPool,job:&Job,cutoff:i64,compute:&cor
             cpu_waiting.store(false,std::sync::atomic::Ordering::Release);
             grant
         };
-        core::search_triangles_budgeted(&spec,ExactSnapshot::catalog_rows(&input.1),
+        let mut compute=compute;
+        let mut bars=Vec::new();
+        for frame in &frames {
+            let extra=frame.events.len().saturating_mul(std::mem::size_of::<(&str,Option<setups_indicators::TriangleBar>,Option<(i64,i64)>)>()+3*std::mem::size_of::<usize>());
+            compute.max_snapshot_bytes=compute.max_snapshot_bytes.checked_sub(frame.retained_bytes.saturating_add(extra))
+                .ok_or_else(||error("triangle group budget exceeded"))?;
+            bars.push(frame.events.iter().map(|e|(e.timeframe.as_str(),e.bar,e.extrema)).collect::<Vec<_>>());
+        }
+        let mut groups=Vec::new();
+        for (frame,rows) in frames.iter().zip(&bars) {
+            let mut offset=0;
+            let mut list=Vec::with_capacity(rows.len());
+            for group in frame.events.chunk_by(|a,b|a.close_at==b.close_at) {
+                list.push((group[0].close_at,&rows[offset..offset+group.len()]));
+                offset+=group.len();
+            }
+            groups.push((frame.instrument_id,list));
+        }
+        let saved=groups.iter().map(|(id,g)|(*id,g.as_slice())).collect();
+        core::search_bound_triangles(&spec,ExactSnapshot::catalog_rows(&input.1),
             ExactSnapshot::prefixes(&input.0),&compute,control,progress,|info,bytes| {
             let status=loop {
                 match runtime.block_on(pin.save(&pool,&job,info.sequence,bytes,&limits)) {
@@ -294,7 +320,7 @@ pub(crate) async fn search_claimed(pool:&PgPool,job:&Job,cutoff:i64,compute:&cor
             if status=="cancel_requested" {cancel.cancel();}
             if status=="pausing" || stop.is_cancelled(){pause.cancel();}
             Ok(if pause.is_cancelled(){core::CheckpointAction::Suspend}else{core::CheckpointAction::Continue})
-        },&admit).map_err(error)
+        },&admit,v3.then_some((&saved,pin.manifest.snapshot_hash.as_str()))).map_err(error)
     });
     // While queued there is no checkpoint ACK to deliver Pause/Stop.
     let mut failure=None;

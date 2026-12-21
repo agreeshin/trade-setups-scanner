@@ -2998,18 +2998,22 @@ mod evaluation_tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires fresh triangle_bundle_test on private native-http-admission Unix socket"]
+    #[ignore = "requires fresh triangle_bundle_resume on private native-http-admission Unix socket"]
     async fn manual_triangle_bundle_pg_offline() {
         use crate::optimization::manual_frozen::triangles as storage;
         use setups_db::optimization::manual as db;
-        let pool=crate::optimization::native_http_admission_tests::isolated_pool("triangle_bundle_test").await;
+        let pool=crate::optimization::native_http_admission_tests::isolated_pool("triangle_bundle_resume").await;
         let (data,mut spec)=mixed_market();
         spec.algorithm_id="triangles_bullish".into();
         spec.direction=setups_analytics::TradeDirection::Long;
-        spec.max_trials=1;
+        spec.max_trials=3;
+        spec.algorithm_params.insert("timeframes".into(),json!(["2m"]));
+        spec.algorithm_search=serde_json::from_value(json!({"signalMode":["recognition","breakout","retest"]})).unwrap();
+        let config=crate::config::OptimizationConfig{batch_size:1,max_snapshot_bytes:8<<20,..Default::default()};
+        let compute=config.study_limits();
         let limits=db::Limits::default();
         db::create(&pool,"admin",&spec.algorithm_id,&json!(spec),&json!({}),None,&limits).await.unwrap();
-        let job=db::claim(&pool,None).await.unwrap().unwrap();
+        let job=db::claim(&pool,Some(&json!(config))).await.unwrap().unwrap();
         let stop=CancellationToken::new();
         let frames=data.iter().map(|s| setups_worker::triangle_frames::TriangleFrameSnapshot {
             instrument_id:s.instrument_id,target_unix:960,warmup_target_unix:0,
@@ -3017,7 +3021,9 @@ mod evaluation_tests {
             readiness:vec![],retained_bytes:0,ranges:vec![(0,0,960)],
             snapshot_tokens:vec![setups_mdclient::TailReadToken{epoch:"fixture".into(),revision:"1".into()}],
             events:(0..960).step_by(120).map(|at|setups_worker::triangle_frames::TriangleFrameEvent{
-                frame_index:0,timeframe:"2m".into(),open_at:at,close_at:at+120,bar:None,extrema:None}).collect(),
+                frame_index:0,timeframe:"2m".into(),open_at:at,close_at:at+120,
+                bar:Some(setups_indicators::TriangleBar{open_at:at,open:"2".parse().unwrap(),high:"3".parse().unwrap(),
+                    low:"1".parse().unwrap(),close:"2".parse().unwrap(),volume:"2".parse().unwrap()}),extrema:Some((at,at+60))}).collect(),
         }).collect();
         let manifest=storage::persist_bundle(&pool,&job,(data.into(),catalog()),frames,&spec,8<<20,&limits,&stop).await.unwrap();
         let (input,frames,pin)=storage::load_bundle(&pool,&job,&spec,960,8<<20,&limits,&stop).await.unwrap();
@@ -3025,6 +3031,15 @@ mod evaluation_tests {
         assert_eq!(frames.len(),2);
         for (s,f) in input.0.iter().zip(frames) {assert_eq!((s.instrument_id,8),(f.instrument_id,f.events.len()));}
         assert!(storage::load(&pool,&job,&spec,960,8<<20,&limits,&stop).await.is_err());
+        let interrupt=stop.clone();
+        let first=storage::search_claimed(&pool,&job,960,&compute,&limits,&stop,move |u| {
+            if u.progress.evaluated_candidates==1 {interrupt.cancel();}
+        }).await.unwrap().unwrap();
+        let setups_optimizer::ManualSearchExit::Suspended(info)=first else {panic!("missing checkpoint")};
+        assert_eq!(info.progress.evaluated_candidates,1);
+        let resumed=storage::search_claimed(&pool,&job,960,&compute,&limits,&CancellationToken::new(),|_|{}).await.unwrap().unwrap();
+        let setups_optimizer::ManualSearchExit::Completed{outcome,..}=resumed else {panic!("not resumed")};
+        assert_eq!(outcome.progress.evaluated_candidates,3);
     }
 
     #[test]
