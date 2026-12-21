@@ -399,19 +399,23 @@ async fn triangle_mixed_chart_matches_live() {
 #[tokio::test]
 async fn triangle_saved_closes_and_missing_extrema() {
     for warm in [0, 60, 600] {
-        check_saved_closes(warm).await;
+        check_saved_closes::<true>(warm).await;
+        check_saved_closes::<false>(warm).await;
     }
 }
 
-async fn check_saved_closes(warm: i64) {
+async fn check_saved_closes<const BULL: bool>(warm: i64) {
+    let id = if BULL { "triangles_bullish" } else { "triangles_bearish" };
     let offset = warm*120;
     let rows: Vec<_> = (-warm..13).map(|i| {
         let at = offset+i*120;
-        let high = match i {2|6|10 => "120",12 => "145",_ => "102"};
-        let low = match i {4 => "80",8 => "88",12 => "55",_ => "98"};
-        let mut row = aggregate(at,at+120,"2m",if i==12 {"140"} else {"100"});
-        row["candle"]["high"] = json!(high);
-        row["candle"]["low"] = json!(low);
+        let high = match i {2|6|10 => 120,12 => 145,_ => 102};
+        let low = match i {4 => 80,8 => 88,12 => 55,_ => 98};
+        let close = if i == 12 { 140 } else { 100 };
+        let (high, low, close) = if BULL { (high, low, close) } else { (200-low, 200-high, 200-close) };
+        let mut row = aggregate(at,at+120,"2m",&close.to_string());
+        row["candle"]["high"] = json!(high.to_string());
+        row["candle"]["low"] = json!(low.to_string());
         row["highTimeUnix"] = json!(at);
         row["lowTimeUnix"] = json!(at);
         row
@@ -420,7 +424,7 @@ async fn check_saved_closes(warm: i64) {
         let mut data = rows.clone();
         if missing { data[warm as usize+10]["lowTimeUnix"] = Value::Null; }
         let f = fixture(vec![],data,0).await;
-        let mut v1 = json!({"definitionId":"triangles_bullish","instanceId":"old","version":1,
+        let mut v1 = json!({"definitionId":id,"instanceId":"old","version":1,
             "params":{"timeframes":["2m"],"leftBars":1,"rightBars":1,"atrPeriod":2,
             "minWaveAtr":0.2,"breakoutAtr":0.0,"minHeightAtr":1.0,"minCompressionPct":20.0}});
         let mut old = v1.clone();
@@ -450,8 +454,8 @@ async fn check_saved_closes(warm: i64) {
                 use setups_worker::triangle_frames::{load_versioned_frames, replay_versioned_frames};
                 let mut config = instance["params"].clone();
                 config["signalMode"] = json!("breakout");
-                let params = setups_domain::triangles::VersionedTrianglesParams::<true>::decode(
-                    "triangles_bullish", if index == 0 { "1" } else { "2" }, config,
+                let params = setups_domain::triangles::VersionedTrianglesParams::<BULL>::decode(
+                    id, if index == 0 { "1" } else { "2" }, config,
                 ).unwrap();
                 let snapshot = load_versioned_frames(&f.state.market, 7, &params, offset, offset+at, true).await.unwrap();
                 let signals = replay_versioned_frames(&snapshot, &params, offset, offset+at, 10, || false).unwrap();
