@@ -455,6 +455,16 @@ async fn check_saved_closes(warm: i64) {
                 ).unwrap();
                 let snapshot = load_versioned_frames(&f.state.market, 7, &params, offset, offset+at, true).await.unwrap();
                 let signals = replay_versioned_frames(&snapshot, &params, offset, offset+at, 10, || false).unwrap();
+                let quality = &items[index]["quality"];
+                let required = snapshot.warmup[0].bars;
+                let observed = if missing && index == 1 { at/120-11 } else { warm+at/120 };
+                if observed < i64::from(required) {
+                    assert_eq!(quality["status"], "warmup");
+                    assert_eq!(quality["observed"], observed);
+                    assert_eq!(quality["required"], required);
+                } else {
+                    assert_eq!(quality["status"], "ready");
+                }
                 if warm == 0 {
                     assert!(signals.is_empty());
                 } else {

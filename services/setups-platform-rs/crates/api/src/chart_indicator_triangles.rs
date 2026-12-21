@@ -204,8 +204,11 @@ pub(super) async fn calculate_saved(instance: &Instance, scope: &Scope, input: &
     let mut ordered: Vec<_> = figures.into_values().collect();
     ordered.sort_unstable_by_key(|(i,_)| *i);
     result.triangles = Some(ordered.into_iter().filter_map(|(_,item)| item).collect());
-    let observed = counts.into_iter().min().unwrap_or(0);
-    let required = params.atr_period as u32;
+    // Report readiness at asOf, not at the earlier warmup anchor. Figures remain visible.
+    let (observed, required) = counts.into_iter().zip(&input.warmup)
+        .map(|(n, frame)| (n, frame.bars))
+        .max_by_key(|&(n, required)| required.saturating_sub(n))
+        .ok_or_else(unavailable)?;
     result.quality = if observed == 0 && manifest.missing_buckets > 0 { Readiness::Unavailable {reason:"missing_bucket"} }
         else if observed < required { Readiness::Warmup {observed,required} } else { Readiness::Ready };
     Ok(result)
