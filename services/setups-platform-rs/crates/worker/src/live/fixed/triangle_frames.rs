@@ -1102,6 +1102,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires isolated TEST_DATABASE_URL"]
     async fn fixed_pair_pg_http_retry() {
+        let (app, params, item, close, phase) = pair_server();
+        run_http_fixture(app, params, item, close, Some(phase)).await;
+    }
+
+    fn pair_server() -> (axum::Router, VersionedTrianglesParams<true>, CatalogInstrument, i64,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
         use std::{
             collections::HashMap,
@@ -1129,7 +1135,46 @@ mod tests {
                 Ok(Json(json!({"candles":rows,"heads":[],"snapshot":{"epoch":"fixture","revision":step.to_string()},"checkedAt":"fixture"})))
             }
         }));
-        run_http_fixture(app, params, item, close, Some(phase)).await;
+        (app, params, item, close, phase)
+    }
+
+    #[tokio::test]
+    async fn adaptive_triangle_pair_resume_without_minute_candles() {
+        use crate::live::VerifiedHistory;
+        use axum::{Json, routing::post};
+        let (app, params, item, close, phase) = pair_server();
+        let app = app.route("/v1/candles/tail-batch", post(move |Json(body): Json<Value>| async move {
+            Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":1,"status":"known",
+                "earliestStoredOpenTimeUnix":0,"latestStoredOpenTimeUnix":close-60,"candles":[],
+                "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let market = MarketDataClient::new(format!("http://{}",listener.local_addr().unwrap()),"fixture");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        phase.store(1, Ordering::SeqCst);
+        let mut head = setups_db::continuous::live::ActiveTriangleCheckpoint {
+            source: setups_indicators::Identity { venue:"test".into(), instrument:"linear:ABC".into(),
+                source:"closed".into(), snapshot:"ft:1:fixture:1".into(), canonical_start:0,
+                timeframe:setups_indicators::Timeframe::MINUTE },
+            algorithm_id:"triangles_bullish".into(), instrument_id:1, generation_id:1, control_revision:1,
+            winner:json!(params), cursor:0, body:vec![], watermark:close-60, emit_from:close,
+            catch_up_through:Some(close-60), gap_minutes:None,
+        };
+        while head.cursor < head.watermark {
+            let (at,body,source,_) = VerifiedHistory::warm_triangle::<true>(&market,&item,&head,head.watermark,"2").await.unwrap();
+            assert!(at > head.cursor && at <= head.watermark);
+            head.cursor=at; head.body=body; head.source=source;
+        }
+        head.catch_up_through=None;
+        let publish = || VerifiedHistory::publication_page::<true>(&market,&item,&head,close,"2");
+        assert!(publish().await.is_err());
+        phase.store(2, Ordering::SeqCst);
+        let (at,_,_,signals) = publish().await.unwrap();
+        assert_eq!(at,close);
+        assert_eq!(signals.len(),1);
+        assert_eq!(signals[0].close_time_unix,close);
+        server.abort();
     }
 
     #[tokio::test]

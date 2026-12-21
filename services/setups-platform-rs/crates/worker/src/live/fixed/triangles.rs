@@ -324,13 +324,18 @@ pub(crate) struct VerifiedHistory<'a> {
     instrument: &'a CatalogInstrument,
 }
 
+enum AdaptiveDetector<const B: bool> {
+    Minutes(FixedDetector<B>),
+    Frames(setups_detector::triangles::TriangleFrameDetector, VersionedTrianglesParams<B>),
+}
+
 impl VerifiedHistory<'_> {
     /// Detached first-activation payload: no SQL transaction is needed for market I/O.
     pub(crate) async fn restore_active_triangle<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, active: &setups_db::continuous::live::ActiveTriangleCheckpoint)
         -> Result<TriangleDetector, WorkerError> {
         match Self::restore_with_token::<B>(market,instrument,active,false,"1").await?.0 {
-            FixedDetector::V1(d) => Ok(d),
+            AdaptiveDetector::Minutes(FixedDetector::V1(d)) => Ok(d),
             _ => Err(super::detector(Error::IncompatibleCheckpoint)),
         }
     }
@@ -343,7 +348,7 @@ impl VerifiedHistory<'_> {
 
     async fn restore_with_token<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, active: &setups_db::continuous::live::ActiveTriangleCheckpoint, muted: bool, version: &str)
-        -> Result<(FixedDetector<B>,TailReadToken), WorkerError> {
+        -> Result<(AdaptiveDetector<B>,TailReadToken), WorkerError> {
         let source = &active.source;
         let floor = active.emit_from.checked_sub(MINUTE_SECONDS).ok_or_else(|| super::invalid("invalid triangle floor"))?;
         if active.algorithm_id != DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id
@@ -361,8 +366,11 @@ impl VerifiedHistory<'_> {
         let params = VersionedTrianglesParams::<B>::decode(&active.algorithm_id,version,active.winner.clone())
             .map_err(|_| super::invalid("invalid active triangle winner"))?;
         let (body,_) = setups_db::continuous::live::triangle_parts(&active.body,active.gap_minutes,active.generation_id,source.canonical_start,active.cursor)?;
+        if let Ok(frames) = setups_detector::triangles::TriangleFrameDetector::from_adaptive_checkpoint(body,source,&params,active.cursor) {
+            return Ok((AdaptiveDetector::Frames(frames,params),token));
+        }
         let detector = FixedDetector::restore(body,source,&params,active.cursor).map_err(super::detector)?;
-        Ok((detector,token))
+        Ok((AdaptiveDetector::Minutes(detector),token))
     }
 
     /// Only complete, signal-free pages can advance without an atomic publication writer.
@@ -463,18 +471,49 @@ impl VerifiedHistory<'_> {
             return Err(super::invalid("invalid active triangle page"));
         }
         let history = VerifiedHistory { source:&old.source,instrument };
-        let (mut detector,captured,mut last) = if muted && old.body.is_empty() {
+        let (detector,captured,mut last) = if muted && old.body.is_empty() {
             if old.catch_up_through.is_none() || from!=old.source.canonical_start || old.instrument_id!=instrument.id
                 || old.algorithm_id!=DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id || old.source.venue!=instrument.exchange
                 || old.source.instrument!=format!("{}:{}",instrument.category,instrument.symbol) {
                 return Err(super::invalid("invalid triangle cold source"));
             }
             let params = VersionedTrianglesParams::<B>::decode(&old.algorithm_id,version,old.winner.clone())?;
-            (FixedDetector::new(params,from).map_err(super::detector)?,history.token(&old.source)?,None)
+            let detector = if params.indicator_params().timeframes.iter().any(|tf| tf != "1m") {
+                AdaptiveDetector::Frames(setups_detector::triangles::TriangleFrameDetector::new_versioned(&params)
+                    .map_err(super::detector)?,params)
+            } else {
+                AdaptiveDetector::Minutes(FixedDetector::new(params,from).map_err(super::detector)?)
+            };
+            (detector,history.token(&old.source)?,None)
         } else {
             let (detector,token) = Self::restore_with_token::<B>(market,instrument,old,muted,version).await?;
             let (_,last) = setups_db::continuous::live::triangle_parts(&old.body,old.gap_minutes,old.generation_id,old.source.canonical_start,from)?;
             (detector,token,last)
+        };
+        let mut detector = match detector {
+            AdaptiveDetector::Minutes(d) => d,
+            AdaptiveDetector::Frames(mut frames,params) => {
+                let page = crate::triangle_frames::load_versioned_frames(market,instrument.id,&params,from,end,false).await?;
+                crate::triangle_frames::validate_versioned_frames(market,instrument.id,&params,&page).await?;
+                let confirmed = history.verify(market,captured,end,end).await?;
+                let mut source = old.source.clone();
+                source.snapshot = Self::snapshot(instrument.id,&confirmed)?;
+                for group in page.events.chunk_by(|a,b| a.close_at == b.close_at) {
+                    let at = group[0].close_at;
+                    if at<=from || at>end || group.iter().any(|e| e.bar.is_none()) {
+                        return Err(super::invalid("incomplete adaptive triangle frame group"));
+                    }
+                    let bars:Vec<_> = group.iter().map(|e| (e.timeframe.as_str(),e.bar,e.extrema)).collect();
+                    let updates = frames.step_group(at,&bars).map_err(super::detector)?;
+                    if !updates.is_empty() { setups_db::continuous::live::validate_versioned_triangle_order(&old.winner,&updates,version)?; }
+                    for setup in updates {
+                        last=Some(setup.close_time_unix);
+                        on_setup(setup)?;
+                    }
+                }
+                let bytes=frames.encode_adaptive_checkpoint(&source,end).map_err(super::detector)?;
+                return Ok((end,setups_db::continuous::live::triangle_body(bytes,old.gap_minutes,old.generation_id,last),source));
+            }
         };
         let limit = ((end-from)/MINUTE_SECONDS) as u32;
         let query = CandlesQuery { instrument_id:instrument.id, from_unix:from, to_unix:end,
