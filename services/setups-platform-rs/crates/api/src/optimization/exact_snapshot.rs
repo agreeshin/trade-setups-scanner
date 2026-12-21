@@ -768,6 +768,75 @@ impl ExactSnapshot {
     }
 }
 
+fn study_frame_plan(spec: &setups_optimizer::StudyRequest) -> Result<setups_indicators::TriangleParams, JobError> {
+    let fields = serde_json::json!(spec.algorithm_params);
+    let mut plan = match spec.direction {
+        setups_analytics::TradeDirection::Long => VersionedTrianglesParams::<true>::decode(&spec.algorithm_id,&spec.algorithm_version,fields)
+            .map(|p|p.indicator_params().clone()),
+        setups_analytics::TradeDirection::Short => VersionedTrianglesParams::<false>::decode(&spec.algorithm_id,&spec.algorithm_version,fields)
+            .map(|p|p.indicator_params().clone()),
+    }.map_err(|e|JobError::new("invalid_params",e.to_string()))?;
+    for (name, values) in &spec.algorithm_search {
+        for value in values {
+            let number = || value.as_u64().ok_or_else(invalid);
+            match name.as_str() {
+                "timeframes" => for tf in value.as_array().ok_or_else(invalid)? {
+                    let tf = tf.as_str().ok_or_else(invalid)?;
+                    if !plan.timeframes.iter().any(|t| t == tf) { plan.timeframes.push(tf.to_owned()); }
+                },
+                "maxBars" => plan.max_bars = plan.max_bars.max(number()?.try_into().map_err(|_| invalid())?),
+                "maxPoleBars" => plan.max_pole_bars = plan.max_pole_bars.max(number()?.try_into().map_err(|_| invalid())?),
+                "atrPeriod" => plan.atr_period = plan.atr_period.max(number()?.try_into().map_err(|_| invalid())?),
+                "gapLeftMinutes" => plan.gap_left_minutes = plan.gap_left_minutes.max(number()?.try_into().map_err(|_| invalid())?),
+                "gapRightMinutes" => plan.gap_right_minutes = plan.gap_right_minutes.max(number()?.try_into().map_err(|_| invalid())?),
+                _ => {}
+            }
+        }
+    }
+    plan.validate().map_err(|_| invalid())?;
+    Ok(plan)
+}
+
+#[allow(dead_code)]
+pub(crate) async fn acquire_study_frames(
+    spec: &setups_optimizer::StudyRequest, minutes: &[ExactSnapshot], cutoff: i64,
+    url: &str, key: &str, limit: usize, cancel: &CancellationToken,
+) -> Result<Vec<triangle_frames::TriangleFrameSnapshot>, JobError> {
+    let plan = study_frame_plan(spec)?;
+    let anchor = spec.from_unix.div_euclid(60)*60;
+    let target = (spec.to_unix-1).div_euclid(60)*60;
+    if target > cutoff || minutes.len()!=spec.instruments.len() { return Err(invalid()); }
+    let budget = || JobError::new("resource_limit", "Triangle study frames exceed snapshot budget");
+    let mut remaining = minutes.iter().fold(limit, |n,s| n.saturating_sub(s.retained_bytes()));
+    let mut count = 0usize;
+    for frame in plan.warmup_frames(anchor).map_err(|_| invalid())? {
+        if (target-frame.start_unix)/60 > (remaining/8) as i64 { return Err(budget()); }
+        count = count.saturating_add(frame.boundaries_until(target).map_err(|_| invalid())?.len());
+    }
+    let peak = count.saturating_mul(4 * size_of::<triangle_frames::TriangleFrameEvent>()).saturating_add(CONTROL_BYTES);
+    let market = MarketDataClient::new(url,key);
+    let reader=Reader {client:reqwest::Client::new(),url:url.trim_end_matches('/'),key,
+        budget:SnapshotBudget {limit,setting:"triangle_snapshot_bytes"},cancel};
+    let mut result = Vec::new();
+    for s in minutes {
+        reader.check()?;
+        if s.cutoff != cutoff { return Err(invalid()); }
+        if remaining < peak { return Err(budget()); }
+        let frame = triangle_frames::load_indicator_frames(&market,s.instrument_id,&plan,spec.algorithm_version=="2",
+            anchor,target,true,&mut || Ok(())).await.map_err(|e|JobError::new("market_data_unavailable",e.to_string()))?;
+        remaining=remaining.checked_sub(frame.retained_bytes).ok_or_else(budget)?;
+        result.push(frame);
+    }
+    for (s,frame) in minutes.iter().zip(&result) {
+        reader.check()?;
+        triangle_frames::validate_indicator_frames(&market,s.instrument_id,&plan,frame).await
+            .map_err(|e|JobError::new("source_changed_or_unproven",e.to_string()))?;
+        let (origin,_)=reader.guard(s.instrument_id,cutoff,Some(s.token.clone()),limit-remaining).await?;
+        if origin.min(cutoff)!=s.canonical_start {return Err(JobError::new("source_changed_or_unproven","Triangle minute origin changed"));}
+    }
+    Ok(result)
+}
+
 pub(crate) async fn acquire_scope(
     spec: &setups_optimizer::StudyRequest, cutoff: i64, url: &str, key: &str,
     limit: usize, cancel: &CancellationToken,
@@ -2995,6 +3064,21 @@ mod evaluation_tests {
                 assert_eq!(before,after);
             }));
         }
+    }
+
+    #[tokio::test]
+    async fn manual_triangle_frame_union_budget() {
+        let (data,mut spec)=mixed_market();
+        spec.algorithm_id="triangles_bullish".into();
+        spec.direction=setups_analytics::TradeDirection::Long;
+        spec.algorithm_params.insert("timeframes".into(),json!(["2m"]));
+        spec.algorithm_search=serde_json::from_value(json!({"timeframes":[["1m","2m"],["5m"]],
+            "maxBars":[1024,512],"maxPoleBars":[512,256],"atrPeriod":[20,30]})).unwrap();
+        let plan=study_frame_plan(&spec).unwrap();
+        assert_eq!(plan.timeframes,["2m","1m","5m"]);
+        assert!(plan.warmup_frames(1_800_000_000).unwrap().iter().all(|f| f.bars>=1536));
+        let error=acquire_study_frames(&spec,&data,960,"invalid","fixture",1,&CancellationToken::new()).await.unwrap_err();
+        assert_eq!(error.code,"resource_limit");
     }
 
     #[tokio::test]
