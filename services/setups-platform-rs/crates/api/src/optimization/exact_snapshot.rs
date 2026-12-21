@@ -4782,17 +4782,29 @@ mod evaluation_tests {
             let expected = digest(&input);
             if unified && !integrated {
                 let mut frames=bundle_frames(&input.snapshots);
+                let samples=mixed_market().0;
                 for frame in &mut frames {
                     frame.target_unix=job.observation_cutoff;
                     frame.warmup_target_unix=job.observation_cutoff-720;
-                    let shift=job.observation_cutoff-960;
+                    let end=job.observation_cutoff.div_euclid(120)*120;
+                    let shift=end-960;
                     frame.warmup[0].start_unix=shift;
-                    frame.ranges[0]=(0,shift,job.observation_cutoff);
+                    frame.ranges[0]=(0,shift,end);
                     for e in &mut frame.events {
                         e.open_at+=shift; e.close_at+=shift;
                         e.bar.as_mut().unwrap().open_at+=shift;
                         e.extrema=Some((e.open_at,e.open_at+60));
                     }
+                    let sample=samples.iter().find(|s|s.instrument_id==frame.instrument_id).unwrap();
+                    frame.warmup.push(setups_indicators::TriangleWarmupFrame{timeframe:"1m".into(),bars:400,start_unix:24000});
+                    frame.ranges.push((1,24000,job.observation_cutoff));
+                    frame.snapshot_tokens.push(frame.snapshot_tokens[0].clone());
+                    for at in (24000..job.observation_cutoff).step_by(60) {
+                        let r=&sample.rows[if at<48000 {1} else {((at-48000)/60) as usize}].1;
+                        frame.events.push(triangle_frames::TriangleFrameEvent{frame_index:1,timeframe:"1m".into(),open_at:at,close_at:at+60,
+                            bar:Some(setups_indicators::TriangleBar{open_at:at,open:r.open,high:r.high,low:r.low,close:r.close,volume:r.volume}),extrema:Some((at,at))});
+                    }
+                    frame.events.sort_by_key(|e|(e.close_at,e.frame_index));
                 }
                 directional::persist_versioned(&pool,&job,input,&runtime,&budget,&cancel,std::time::Duration::from_secs(5),Some(frames)).await.unwrap();
                 scheduler::release(&pool,&lease).await.unwrap();
@@ -4803,9 +4815,18 @@ mod evaluation_tests {
                 let (restored,groups,hash)=directional::load_versioned(&pool,&resumed,&runtime,&budget,&cancel,true).await.unwrap();
                 assert_eq!(digest(&restored),expected);
                 assert_eq!(groups.len(),restored.snapshots.len());
-                assert!(groups.iter().all(|f|f.events.len()==8));
+                assert!(groups.iter().all(|f|f.events.len()==423));
                 assert_eq!(hash.len(),64);
                 drop((groups,restored));
+                budget.assert_compute_released();
+                let shutdown=CancellationToken::new();
+                let exit=Box::pin(crate::continuous::runtime::directional_search_result(&pool,&resumed,&runtime,&budget,&cancel,&shutdown,start,None)).await.unwrap();
+                let setups_optimizer::ContinuousSearchExit::Completed(out)=exit else {panic!("expected completed search")};
+                let best=out.best.unwrap();
+                assert_eq!(best.provenance.snapshot_hash,hash);
+                let replay=Box::pin(crate::continuous::runtime::replay_directional_winner(&pool,&resumed,&runtime,&budget,&cancel,&shutdown)).await.unwrap();
+                assert_eq!(replay.raw.provenance.snapshot_hash,hash);
+                drop(replay);
                 budget.assert_compute_released();
                 assert!(db::stop(&pool,owner,id).await.unwrap());
                 scheduler::drain_stops(&pool,&next).await.unwrap();

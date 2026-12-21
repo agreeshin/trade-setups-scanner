@@ -19,7 +19,35 @@ pub(crate) struct DirectionalSnapshot {
     pub context: ContinuousContext,
     pub snapshots: Vec<snapshot::exact::ExactSnapshot>,
     pub catalog: setups_mdclient::InstrumentsResponse,
+    pub(super) saved: Option<(Vec<setups_worker::triangle_frames::TriangleFrameSnapshot>,String)>,
     pub(super) _memory: crate::resources::ComputeLease,
+}
+
+impl DirectionalSnapshot {
+    fn with_groups<T>(&self,mut limits:core::StudyLimits,
+        run:impl FnOnce(&core::StudyLimits,Option<(&core::SavedTriangleGroups<'_>,&str)>)->Result<T,core::StudyError>,
+    )->Result<T,core::StudyError> {
+        let Some((frames,digest))=&self.saved else {return run(&limits,None)};
+        let mut rows=Vec::with_capacity(frames.len());
+        for f in frames {
+            let bytes=f.events.len().saturating_mul(std::mem::size_of::<(&str,Option<setups_indicators::TriangleBar>,Option<(i64,i64)>)>()+3*std::mem::size_of::<usize>());
+            limits.max_working_bytes=limits.max_working_bytes.checked_sub(bytes.saturating_add(256))
+                .ok_or_else(||core::StudyError::InvalidInput("continuous group memory limit".into()))?;
+            rows.push(f.events.iter().map(|e|(e.timeframe.as_str(),e.bar,e.extrema)).collect::<Vec<_>>());
+        }
+        let mut groups=Vec::with_capacity(frames.len());
+        for (frame,data) in frames.iter().zip(&rows) {
+            let mut list=Vec::with_capacity(data.len());
+            let mut offset=0;
+            for group in frame.events.chunk_by(|a,b|a.close_at==b.close_at) {
+                list.push((group[0].close_at,&data[offset..offset+group.len()]));
+                offset+=group.len();
+            }
+            groups.push((frame.instrument_id,list));
+        }
+        let saved=groups.iter().map(|(id,g)|(*id,g.as_slice())).collect();
+        run(&limits,Some((&saved,digest)))
+    }
 }
 
 pub(crate) async fn acquire_directional_snapshot(
@@ -41,7 +69,7 @@ pub(crate) async fn acquire_directional_snapshot(
             ).await?;
             memory.trim_replay(retained as u64, 0);
             let binding = super::frozen::directional::binding(job);
-            Ok(DirectionalSnapshot { binding, spec, context, snapshots, catalog, _memory: memory })
+            Ok(DirectionalSnapshot { binding, spec, context, snapshots, catalog, saved:None, _memory: memory })
         } => result,
     }
 }
@@ -475,12 +503,12 @@ pub(crate) async fn replay_directional_winner(
         let evaluation = core::CandidateEvaluation { summary: best.support, matrix: best.matrix };
         return Ok(DirectionalReplay { raw, evaluation, _memory: grant });
     }
-    let input = super::frozen::directional::load(pool, job, config, budget, cancel).await?;
+    let input = super::frozen::directional::load_search(pool, job, config, budget, cancel).await?;
     let grant = directional_lease(budget,1,limits.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
     let ((output,best), _) = blocking(cancel, None, move |token| {
-        Ok((core::replay_directional_winner(&input.spec, input.context, &best,
+        Ok((input.with_groups(limits,|limits,bound|core::replay_bound_winner(&input.spec, input.context, &best,
             ExactSnapshot::catalog_rows(&input.catalog), ExactSnapshot::prefixes(&input.snapshots),
-            &limits, &token)?.map(|(raw, evaluation)| DirectionalReplay { raw, evaluation, _memory: grant }), best))
+            limits, &token,bound))?.map(|(raw, evaluation)| DirectionalReplay { raw, evaluation, _memory: grant }), best))
     }).await?;
     if cancel.is_cancelled() { return Err(interrupted()); }
     let replay = output.ok_or_else(|| JobError::new("replay_timeout", "Directional replay interrupted"))?;
@@ -522,7 +550,7 @@ pub(crate) async fn directional_search_result(
     let persistence = Persistence::default();
     let read = async || read_directional_result(pool, job, &spec, config, budget, cancel, shutdown).await;
     if let Some(result) = read().await? { return Ok(Completed(result)); }
-    let input = directional::load(pool, job, config, budget, cancel).await?;
+    let input = directional::load_search(pool, job, config, budget, cancel).await?;
     let exit = search_directional_snapshot(pool, job, Arc::new(input), config, budget, cancel, shutdown,
         #[cfg(test)] now, #[cfg(test)] None, #[cfg(test)] after_success).await?;
     let Completed(outcome) = &exit else { return Ok(exit) };
@@ -540,7 +568,7 @@ async fn read_directional_result(
     pool: &PgPool, job: &ChainJob, spec: &StudyRequest, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
 ) -> Result<Option<core::StudyOutcome>, JobError> {
-        let id = super::frozen::identity(job);
+        let id = super::frozen::directional::format_identity(job,super::frozen::directional::saved_format(pool,job).await?);
         let persistence = Persistence::default();
         // Release this grant before loading the exact input or scheduling CPU work.
         let _grant = directional_lease(budget,1,config.optimizer.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
@@ -597,7 +625,7 @@ pub(crate) async fn search_directional_snapshot(
     let limits = config.optimizer.study_limits();
     let grant = directional_lease(budget,limits.cpu_threads.min(limits.batch_size),limits.max_working_bytes,
         cancel,shutdown,deadline.saturating_duration_since(Instant::now())).await?;
-    let identity = super::frozen::identity(job);
+    let identity = super::frozen::directional::format_identity(job,input.saved.is_some());
     let state = recovery::load(pool, job, &identity).await.map_err(persistence_error)?;
     if !state.snapshot_committed || state.search_result.is_some() || state.replay_committed || state.gate.is_some() {
         return Err(JobError::new("invalid_search_stage", "Expected committed input before search completion"));
@@ -624,8 +652,8 @@ pub(crate) async fn search_directional_snapshot(
         let mut failure = None;
         let pause = CancelToken::new();
         if shutdown.is_cancelled() { pause.cancel(); }
-        let result = core::search_directional_continuous(&input.spec, context, ExactSnapshot::catalog_rows(&input.catalog),
-            ExactSnapshot::prefixes(&input.snapshots), &limits, core::ContinuousSearchControl {
+        let result = input.with_groups(limits,|limits,bound|core::search_bound_continuous(&input.spec, context, ExactSnapshot::catalog_rows(&input.catalog),
+            ExactSnapshot::prefixes(&input.snapshots), limits, core::ContinuousSearchControl {
                 cancel: &token, pause: &pause, remaining_budget: deadline.saturating_duration_since(Instant::now()),
                 resume_checkpoint: checkpoint.as_deref(), max_checkpoint_bytes: recovery::MAX_CHECKPOINT_BYTES,
             }, deadline, |info, bytes| {
@@ -652,7 +680,7 @@ pub(crate) async fn search_directional_snapshot(
                 #[cfg(test)]
                 if suspend_after == Some(info.progress.evaluated_candidates) { return Ok(core::CheckpointAction::Suspend); }
                 Ok(if shutdown.is_cancelled() { core::CheckpointAction::Suspend } else { core::CheckpointAction::Continue })
-            }, &|wanted, _, _| Some((wanted.min(grant.threads()), Box::new(()))));
+            }, &|wanted, _, _| Some((wanted.min(grant.threads()), Box::new(()))),bound));
         Ok(match failure { Some(error) => Err(error), None => result.map_err(compute_error) })
     }).await?;
     if cancel.is_cancelled() { return Err(interrupted()); }

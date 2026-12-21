@@ -4,10 +4,28 @@ use crate::optimization::snapshot::exact::ExactSnapshot;
 use crate::resources::ComputeBudget;
 use setups_worker::triangle_frames::TriangleFrameSnapshot;
 
-fn format_identity(job:&ChainJob, saved:bool) -> Value {
+pub(in crate::continuous) fn format_identity(job:&ChainJob, saved:bool) -> Value {
     let mut id=identity(job);
     if saved { id["inputFormat"]=json!("directional-saved-frames-v3"); }
     id
+}
+
+pub(in crate::continuous) async fn saved_format(pool:&PgPool,job:&ChainJob)->Result<bool,JobError> {
+    let id:Option<Value>=sqlx::query_scalar("select identity from continuous_runtime_artifacts where generation_id=$1")
+        .bind(job.generation_id).fetch_optional(pool).await.map_err(|e|database(e.into()))?;
+    match id {
+        Some(id) if id==format_identity(job,true)=>Ok(true),
+        Some(id) if id==identity(job)=>Ok(false),
+        _=>Err(error("frozen_input_storage","missing or incompatible directional identity")),
+    }
+}
+
+pub(in crate::continuous) async fn load_search(pool:&PgPool,job:&ChainJob,config:&ContinuousRuntimeConfig,
+    budget:&Arc<ComputeBudget>,cancel:&CancellationToken)->Result<DirectionalSnapshot,JobError> {
+    let saved=saved_format(pool,job).await?;
+    let (mut input,frames,digest)=load_versioned(pool,job,config,budget,cancel,saved).await?;
+    if saved { input.saved=Some((frames,digest)); }
+    Ok(input)
 }
 
 const PIPE_BYTES: usize = 4 * storage::CHUNK_BYTES;
@@ -125,5 +143,5 @@ pub(crate) async fn load_versioned(
         + catalog.instruments.iter().map(|i| i.exchange.capacity()+i.category.capacity()+i.symbol.capacity()+i.status.capacity()).sum::<usize>();
     if retained>decoded {return Err(error("resource_limit","directional restore exceeds reservation"));}
     memory.trim_replay(retained as u64, 0);
-    Ok((DirectionalSnapshot { spec, context, snapshots, catalog, binding, _memory: memory },frames,manifest.sha256))
+    Ok((DirectionalSnapshot { spec, context, snapshots, catalog, binding, saved:None, _memory: memory },frames,manifest.sha256))
 }
