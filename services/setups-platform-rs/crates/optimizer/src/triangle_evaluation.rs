@@ -30,14 +30,15 @@ pub fn replay_saved_triangle_groups<'a, const B: bool, G>(
 where
     G: AsRef<[(&'a str, Option<TriangleBar>, Option<(i64, i64)>)]>,
 {
-    if closes.start < 0 || closes.start >= closes.end || closes.start % 60 != 0 || closes.end % 60 != 0 {
+    if closes.start < 0 || closes.is_empty() {
         return Err(StudyError::InvalidInput("invalid triangle close window".into()));
     }
     let mut detector = setups_detector::triangles::TriangleFrameDetector::new_versioned(params)
         .map_err(|e| StudyError::Detector(e.to_string()))?;
     let mut last = 0;
     let mut previous = None;
-    let frames = params.indicator_params().warmup_frames(closes.start)
+    // Continuous windows retain seconds; only the warmup anchor is minute-aligned.
+    let frames = params.indicator_params().warmup_frames(closes.start / 60 * 60)
         .map_err(|e| StudyError::Detector(e.to_string()))?;
     let mut selected = Vec::with_capacity(frames.len());
     let mut seen = vec![false; frames.len()];
@@ -1090,6 +1091,18 @@ mod tests {
         assert!(matches!(replay_saved_triangle_groups(&params, groups.clone(), 0..close+60,
             || { steps += 1; steps == 3 }, |_| panic!("cancelled")), Err(StudyError::Execution(_))));
         assert_eq!(steps,3);
+        for (window, expected, prior) in [
+            (close-7..close, vec![], None),
+            (close-7..close+1, vec![close], None),
+            (close+1..close+59, vec![], Some(close)),
+        ] {
+            let mut emitted = Vec::new();
+            let previous = replay_saved_triangle_groups(&params, groups.clone(), window, || false, |s| {
+                emitted.push(s.close_time_unix);
+                Ok(())
+            }).unwrap();
+            assert_eq!((emitted, previous), (expected, prior));
+        }
         assert_eq!(replay_saved_triangle_groups(&params, groups, close+60..close+120, || false, |_| panic!("warmup leaked")).unwrap(), Some(close));
     }
 
