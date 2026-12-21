@@ -805,6 +805,152 @@ mod tests {
     use super::*;
 
     #[test]
+    fn late_pair_after_restart_preserves_minute_signal_and_floor() {
+        use crate::triangle_frames::TriangleFrameEvent;
+        use setups_indicators::{Fixed, TriangleBar};
+        let params = VersionedTrianglesParams::<true>::V2(
+            serde_json::from_value(json!({
+                "signalMode":"recognition","timeframes":["2m","1m"],"atrPeriod":2,
+                "leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
+                "breakoutAtr":0.0,"minCompressionPct":20.0,"multiScale":true,"useWicks":true,
+                "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0
+            }))
+            .unwrap(),
+        );
+        let instrument = CatalogInstrument {
+            id: 1,
+            exchange: "test".into(),
+            category: "linear".into(),
+            symbol: "ABC".into(),
+            status: "active".into(),
+        };
+        let hash = config_hash(&params).unwrap();
+        let warm = i64::from(params.indicator_params().warmup_frames(0).unwrap()[0].bars) * 2;
+        let target = (warm + 12) * 60;
+        let floor = target - 60;
+        let mut snapshot = TriangleFrameSnapshot {
+            instrument_id: 1,
+            target_unix: target,
+            warmup_target_unix: floor,
+            warmup: vec![],
+            readiness: vec![],
+            events: vec![],
+            snapshot_tokens: vec![],
+            ranges: vec![],
+            retained_bytes: 0,
+        };
+        let f = |n: i128| Fixed::from_units(n * Fixed::SCALE).unwrap();
+        for i in 0..warm + 12 {
+            let (h, l, c) = match i - warm {
+                ..=0 => (72, 68, 70),
+                2 | 6 | 10 => (120, 98, 100),
+                4 => (102, 80, 100),
+                8 => (102, 88, 100),
+                _ => (102, 98, 100),
+            };
+            let at = i * 60;
+            let bar = TriangleBar {
+                open_at: at,
+                open: f(c),
+                high: f(h),
+                low: f(l),
+                close: f(c),
+                volume: f(1),
+            };
+            if i % 2 == 1 {
+                let prev = snapshot.events.last().unwrap().bar.unwrap();
+                let pair = TriangleBar {
+                    open_at: at - 60,
+                    open: prev.open,
+                    high: prev.high.max(bar.high),
+                    low: prev.low.min(bar.low),
+                    close: bar.close,
+                    volume: f(2),
+                };
+                snapshot.events.push(TriangleFrameEvent {
+                    frame_index: 0,
+                    timeframe: "2m".into(),
+                    open_at: at - 60,
+                    close_at: at + 60,
+                    bar: Some(pair),
+                    extrema: Some((
+                        if prev.high >= bar.high { at - 60 } else { at },
+                        if prev.low <= bar.low { at - 60 } else { at },
+                    )),
+                });
+            }
+            snapshot.events.push(TriangleFrameEvent {
+                frame_index: 1,
+                timeframe: "1m".into(),
+                open_at: at,
+                close_at: at + 60,
+                bar: Some(bar),
+                extrema: Some((at, at)),
+            });
+        }
+        let run = |s: &TriangleFrameSnapshot| {
+            evaluate(
+                TriangleFrameDetector::new_versioned(&params).unwrap(),
+                s,
+                &instrument,
+                &params,
+                &hash,
+                floor,
+                target,
+                120,
+                None,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let complete = run(&snapshot);
+        let mut tail = snapshot.events.split_off(snapshot.events.len() - 2);
+        snapshot.events.push(TriangleFrameEvent {
+            bar: None,
+            extrema: None,
+            ..tail[0].clone()
+        });
+        snapshot.events.push(tail[1].clone());
+        let first = run(&snapshot);
+        assert_eq!(first.waiting_frames, ["2m"]);
+        assert_eq!(first.setups.len(), 1);
+        assert_eq!(first.setups[0].figure.timeframe, "1m");
+        assert_eq!(first.setups[0].open_time_unix, floor);
+        let bytes = serde_json::to_vec(&first.state).unwrap();
+        let state = decode_state(&bytes, floor, &hash).unwrap().unwrap();
+        let pending = state.pending.as_ref().unwrap();
+        assert_eq!(pending.from_close, floor);
+        assert_eq!(pending.expires_at, target + 120);
+        let detector = TriangleFrameDetector::from_checkpoint(
+            &unhex(&pending.detector_hex).unwrap(),
+            &pending.source,
+            &params,
+        )
+        .unwrap();
+        snapshot.events = std::mem::take(&mut tail);
+        let retry = evaluate(
+            detector,
+            &snapshot,
+            &instrument,
+            &params,
+            &hash,
+            floor,
+            target,
+            120,
+            Some(&state),
+            Some(pending),
+            false,
+        )
+        .unwrap();
+        assert!(retry.setups.is_empty());
+        assert!(retry.state.pending.is_none() && retry.state.ready);
+        assert_eq!(retry.state.emit_from_open, floor);
+        assert_eq!(retry.state.detector_hex, complete.state.detector_hex);
+        assert_eq!(first.setups, complete.setups);
+    }
+
+    #[test]
     fn legacy_json_and_opaque_ftv1_reinitialize_without_moving_floor() {
         let marker = bootstrap_marker("old", 120, 600).unwrap();
         assert!(decode_state(&marker, 120, "new").unwrap().is_none());
