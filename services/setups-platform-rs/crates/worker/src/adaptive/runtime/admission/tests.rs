@@ -2566,9 +2566,18 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
 }
 
 #[cfg(feature = "replay-test-support")]
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
-async fn directional_claim_shared_lane_pg() {
+fn directional_claim_shared_lane_pg() {
+    // The debug scenario driver alone reserves 768 KiB before polling nested fixtures.
+    std::thread::Builder::new().stack_size(4 << 20).spawn(|| {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            .block_on(directional_claim_scenarios());
+    }).unwrap().join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+#[cfg(feature = "replay-test-support")]
+async fn directional_claim_scenarios() {
     use setups_optimizer::TrendMode::*;
     // None keeps the original rollback-only lane; the races differ only in who commits.
     for rollback_first in [None,Some(false),Some(true)] {
