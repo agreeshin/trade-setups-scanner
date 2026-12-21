@@ -784,25 +784,44 @@ async fn run_side<const B: bool>(
                         }
                     }
                 }
-                let waiting = retry.len();
-                let ready = selected.len().saturating_sub(waiting);
-                let state = if errors > 0 {
-                    "error"
-                } else if deferred > 0 {
-                    "lagging"
-                } else if waiting > 0 {
-                    "warming"
-                } else {
-                    "ready"
-                };
-                let _=settings_set(&pool,&status_key,&json!({"state":state,"running":true,
-                    "algorithmVersion":identity.version,"total":selected.len(),"ready":ready,"waiting":waiting,
-                    "waitingFrames":waiting_frames,"deferred":deferred,"errors":errors,"targetUnix":target,
-                    "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)})).await;
+                let status = scan_status(
+                    identity.version,
+                    target,
+                    selected.len(),
+                    retry.len(),
+                    waiting_frames,
+                    deferred,
+                    errors,
+                );
+                let _ = settings_set(&pool, &status_key, &status).await;
             }
         }
         tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
     }
+}
+
+fn scan_status(
+    version: &str,
+    target: i64,
+    total: usize,
+    waiting: usize,
+    waiting_frames: BTreeMap<String, usize>,
+    deferred: usize,
+    errors: usize,
+) -> Value {
+    let state = if errors > 0 {
+        "error"
+    } else if deferred > 0 {
+        "lagging"
+    } else if waiting > 0 {
+        "warming"
+    } else {
+        "ready"
+    };
+    json!({"state":state,"running":true,"algorithmVersion":version,"total":total,
+        "ready":total.saturating_sub(waiting),"waiting":waiting,"waitingFrames":waiting_frames,
+        "deferred":deferred,"errors":errors,"targetUnix":target,
+        "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)})
 }
 
 pub(crate) async fn run(
@@ -1242,6 +1261,29 @@ mod tests {
         snapshot.events.push(tail[1].clone());
         let first = run(&snapshot);
         assert_eq!(first.waiting_frames, ["2m"]);
+        let status = |result: &Evaluated| {
+            let waiting = usize::from(!result.state.ready);
+            let frames = result
+                .waiting_frames
+                .iter()
+                .cloned()
+                .map(|tf| (tf, 1))
+                .collect();
+            scan_status(
+                params.identity().version,
+                target,
+                1,
+                waiting,
+                frames,
+                waiting,
+                0,
+            )
+        };
+        let partial = status(&first);
+        assert_eq!(partial["state"], "lagging");
+        assert_eq!(partial["waitingFrames"], json!({"2m":1}));
+        assert_eq!(partial["ready"], 0);
+        assert_eq!(partial["waiting"], 1);
         assert_eq!(first.setups.len(), 1);
         assert_eq!(first.setups[0].figure.timeframe, "1m");
         assert_eq!(first.setups[0].open_time_unix, floor);
@@ -1273,6 +1315,11 @@ mod tests {
         .unwrap();
         assert!(retry.setups.is_empty());
         assert!(retry.state.pending.is_none() && retry.state.ready);
+        let restored = status(&retry);
+        assert_eq!(restored["state"], "ready");
+        assert_eq!(restored["waitingFrames"], json!({}));
+        assert_eq!(restored["ready"], 1);
+        assert_eq!(restored["waiting"], 0);
         assert_eq!(retry.state.emit_from_open, floor);
         assert_eq!(retry.state.detector_hex, complete.state.detector_hex);
         assert_eq!(first.setups, complete.setups);
