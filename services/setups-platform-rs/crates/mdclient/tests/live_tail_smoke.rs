@@ -7,6 +7,24 @@ use setups_mdclient::{MarketDataClient, TailBatchQuery, TailReadGuardQuery, Tail
 use std::{path::Path, time::Duration};
 
 #[tokio::test]
+#[ignore = "run aggregation-api.test.ts with TRIANGLE_RUST_SMOKE=1 and a private TEST_DATABASE_URL"]
+async fn saved_triangle_extrema_http() {
+    let url = std::env::var("TAIL_SMOKE_URL").unwrap();
+    assert_eq!(reqwest::Url::parse(&url).unwrap().host_str(), Some("127.0.0.1"));
+    let client = MarketDataClient::new(&url, &std::env::var("TAIL_SMOKE_KEY").unwrap());
+    let id = std::env::var("TAIL_SMOKE_INSTRUMENT").unwrap().parse().unwrap();
+    let from: i64 = std::env::var("TAIL_SMOKE_FROM").unwrap().parse().unwrap();
+    let page = client.chart_aggregates(id, "2m", from, from + 360, 10).await.unwrap();
+    assert_eq!(page.candles.len(), 2);
+    let first = &page.candles[0];
+    assert_eq!((first.open_time_unix, first.high_time_unix, first.low_time_unix),
+        (from, Some(from + 60), Some(from)));
+    let legacy = &page.candles[1];
+    assert_eq!((legacy.open_time_unix, legacy.high_time_unix, legacy.low_time_unix),
+        (from + 240, None, None));
+}
+
+#[tokio::test]
 #[ignore = "requires an explicitly prepared local market-data API fixture"]
 async fn tail_contract_matches_running_market_service() {
     let url = std::env::var("TAIL_SMOKE_URL").expect("TAIL_SMOKE_URL");

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import Fastify, { type FastifyInstance } from "fastify";
 import type { Kysely } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -79,6 +81,16 @@ describe.skipIf(!url)("aggregate HTTP/storage contract", () => {
     const cursor = `&afterUnix=${page.nextCursorUnix}&snapshotEpoch=${page.snapshot.epoch}&snapshotRevision=${page.snapshot.revision}`;
     const second = await app.inject({ url: base + cursor, headers }); expect(second.statusCode).toBe(200);
     expect(second.json<PageDto>().candles[0]).toMatchObject({ openTimeUnix: fromUnix + 240, highTimeUnix: null, lowTimeUnix: null });
+    if (process.env.TRIANGLE_RUST_SMOKE === "1") {
+      const origin = await app.listen({ host: "127.0.0.1", port: 0 });
+      const { stdout } = await promisify(execFile)("cargo", ["test", "--offline", "-p", "setups-mdclient", "--test", "live_tail_smoke",
+        "--", "--ignored", "--exact", "saved_triangle_extrema_http"], {
+        cwd: "../setups-platform-rs", timeout: 110_000,
+        env: { ...process.env, TAIL_SMOKE_URL: origin, TAIL_SMOKE_KEY: headers["x-api-key"],
+          TAIL_SMOKE_INSTRUMENT: String(instrumentId), TAIL_SMOKE_FROM: String(fromUnix) },
+      });
+      expect(stdout).toContain("1 passed; 0 failed");
+    }
     const partial = await app.inject({ url: base.replace("limit=1", "limit=10") + "&includePartial=true", headers }); expect(partial.json<PageDto>().candles).toHaveLength(3);
     await db.updateTable("aggregated_candles").set({ revision: "999999" }).where("instrument_id", "=", instrumentId).where("open_time_unix", "=", String(fromUnix)).execute();
     const stale = await app.inject({ url: base + cursor, headers }); expect(stale.statusCode).toBe(409); expect(stale.json<{ error: string }>().error).toBe("aggregate_snapshot_changed");
