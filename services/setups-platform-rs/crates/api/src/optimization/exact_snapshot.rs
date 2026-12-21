@@ -1219,6 +1219,51 @@ mod evaluation_tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires fresh triangle_htf_test on private native-http-admission Unix socket"]
+    async fn triangle_directional_pg_htf_preflight() {
+        use axum::{Json, Router, extract::Query, routing::get};
+        use std::{collections::HashMap, sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}}};
+        let pool = crate::optimization::native_http_admission_tests::isolated_pool("triangle_htf_test").await;
+        let mode = Arc::new(AtomicUsize::new(0));
+        let source = mode.clone();
+        let market = Router::new()
+            .route("/v1/instruments", get(|| async { Json(catalog()) }))
+            .route("/v1/aggregates/candles", get(move |Query(q): Query<HashMap<String,String>>| async move {
+                let scenario = source.load(SeqCst);
+                let id = q["instrumentId"].parse::<i64>().unwrap();
+                assert_eq!(q["timeframe"], "2m");
+                let proof = q.contains_key("snapshotRevision");
+                let rows = (0..600).step_by(120).take(if proof { 1 } else { 5 }).map(|at| json!({
+                    "instrumentId":id,"timeframe":"2m","openTimeUnix":at,"endTimeUnix":at+120,
+                    "highTimeUnix":at,"lowTimeUnix":(scenario != 1).then_some(at+60),"timeClosed":true,
+                    "realComplete":true,"current":false,"quality":{},"candle":{"open":"2","high":"3",
+                    "low":"1","close":"2","volume":"2","quoteTurnover":"4"}
+                })).collect::<Vec<_>>();
+                Json(json!({"candles":rows,"heads":[],"snapshot":{"epoch":"fixture",
+                    "revision":if proof && scenario == 2 {"43"} else {"42"}},"checkedAt":"fixture"}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, market).await.unwrap() });
+        let instrument = &fixture().1.instruments[0];
+        for (version, mut params) in [("1", json!(DirectionalTrianglesParams::<true>::default())),
+                                      ("2", json!(GeometryTrianglesParams::<true>::default()))] {
+            params["timeframes"] = json!(["2m"]);
+            let identity = (DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id, version, setups_analytics::TradeDirection::Long);
+            let check = async |scenario| {
+                mode.store(scenario, SeqCst);
+                ExactSnapshot::directional_preflight(&pool,identity,&params,instrument,240..600,&url,"fixture",&CancellationToken::new()).await
+            };
+            assert!(matches!(check(0).await.unwrap(), DirectionalPreflight::Ready { .. }));
+            assert!(matches!((version, check(1).await.unwrap()), ("1", DirectionalPreflight::Ready { .. }) | ("2", DirectionalPreflight::NoUsableData)));
+            let error = check(2).await.err().unwrap();
+            assert_eq!(error.code,"market_data_unavailable");
+            assert!(error.message.contains("triangle aggregate snapshot changed"));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     #[ignore = "requires fresh triangle_revision_test on private native-http-admission Unix socket"]
     async fn triangle_directional_pg_revision() {
         use axum::{Json, Router, routing::{get, post}};
