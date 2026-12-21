@@ -99,7 +99,7 @@ export class AggregationWorker {
   constructor(private readonly db: Kysely<MarketDataDB>, private readonly limits: AggregationLimits=DEFAULT_AGGREGATION_LIMITS,
     private readonly now: ()=>number=()=>Math.floor(Date.now()/1000),
     private readonly onError:(error:unknown)=>void=(error)=>console.error("aggregation worker failed",error),
-    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits } = {},
+    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits; liveOnly?: boolean } = {},
     private readonly historyMemory = new HistoryPageMemory(),
     private readonly historyOwner?: Pick<HistoryOwner, "runPage">) {}
 
@@ -121,6 +121,16 @@ export class AggregationWorker {
     this.active=this.poll(maxPages).finally(()=>{this.active=undefined;});return this.active;
   }
   private async poll(maxPages:number):Promise<number> {
+    if(this.hooks.liveOnly) {
+      let n=0;
+      for(;n<maxPages&&!this.stopped;n++) {
+        const fresh=await this.claim(false,true);
+        if(!fresh)break;
+        await this.runPage(fresh);
+        await new Promise<void>((resolve)=>setImmediate(resolve));
+      }
+      return n;
+    }
     // A settings lock or a broken legacy projection must not prevent an
     // already-fresh raw-authoritative owner from committing its next page.
     let n=0;
@@ -348,11 +358,13 @@ export class AggregationWorker {
     });
   }
   private async prepareRepair():Promise<boolean> {
-    const dirty=await sql<{instrument_id:number;generation:string;lo:string;hi:string}>`SELECT d.instrument_id,d.generation::text,
+    const nextDirty=()=>sql<{instrument_id:number;generation:string;lo:string;hi:string}>`SELECT d.instrument_id,d.generation::text,
       lower(r)::text lo,upper(r)::text hi FROM aggregation_dirty d CROSS JOIN LATERAL unnest(d.spans) r
       WHERE NOT EXISTS(SELECT 1 FROM aggregation_jobs j WHERE j.instrument_id=d.instrument_id AND j.kind='repair' AND j.status IN ('queued','running'))
       ORDER BY d.updated_at,d.instrument_id,lower(r) LIMIT 1`.execute(this.db);
-    const d=dirty.rows[0];if(!d)return false;
+    let d=(await nextDirty()).rows[0];
+    if(!d&&await this.enqueueExtremaRepair())d=(await nextDirty()).rows[0];
+    if(!d)return false;
     // Ownership is not a request to rebuild. It only identifies buckets to
     // inspect, including empty interiors with no OHLCV row. The actual repair
     // selector below is per timeframe AND bucket, not an unconditional fallback.
@@ -436,6 +448,28 @@ export class AggregationWorker {
       if(from>Number(d.lo))await sql`UPDATE aggregation_dirty SET spans=spans-int8multirange(int8range(${d.lo}::bigint,${from}::bigint,'[)'))
         WHERE instrument_id=${d.instrument_id}`.execute(tx);
     });
+    return true;
+  }
+  /** Queue one legacy bucket only while ordinary source repair is idle. Enabled
+   * recent targets win; the fallback advances persisted history one bucket per
+   * background turn. No request path scans or rebuilds raw history. */
+  private async enqueueExtremaRepair():Promise<boolean> {
+    const candidate=await sql<{instrument_id:number;lo:string;hi:string}>`WITH candidates AS (
+      SELECT c.instrument_id,c.open_time_unix lo,c.end_time_unix hi,t.enabled
+      FROM aggregated_candles c LEFT JOIN aggregation_targets t
+        ON t.instrument_id=c.instrument_id AND t.timeframe=c.timeframe
+      WHERE (c.provenance->>'highTimeUnix' IS NULL OR c.provenance->>'lowTimeUnix' IS NULL)
+        AND NOT EXISTS(SELECT 1 FROM aggregation_dirty d WHERE d.instrument_id=c.instrument_id
+          AND d.spans && int8multirange(int8range(c.open_time_unix,c.end_time_unix,'[)')))
+        AND NOT EXISTS(SELECT 1 FROM aggregation_jobs j WHERE j.instrument_id=c.instrument_id
+          AND j.kind='repair' AND j.status IN ('queued','running'))
+      ORDER BY coalesce(t.enabled,false) DESC,c.end_time_unix DESC,c.instrument_id,c.timeframe LIMIT 1
+    ) SELECT instrument_id,lo::text,hi::text FROM candidates`.execute(this.db);
+    const row=candidate.rows[0];if(!row)return false;
+    await sql`INSERT INTO aggregation_dirty(instrument_id,spans)
+      VALUES(${row.instrument_id},int8multirange(int8range(${row.lo}::bigint,${row.hi}::bigint,'[)')))
+      ON CONFLICT(instrument_id) DO UPDATE SET spans=aggregation_dirty.spans+excluded.spans,
+        generation=nextval('aggregation_generation_seq'),updated_at=now()`.execute(this.db);
     return true;
   }
   private async initializeHistoryReuse(input:Job):Promise<Job|undefined> {
@@ -618,11 +652,6 @@ export class AggregationWorker {
       // Include all consumed trailing/entirely empty buckets, even when this
       // page has no real candle. Checkpoint the one remaining partial bucket.
       while(acc.endTimeUnix<=Math.min(through,ceiling))advance();
-      if(job.kind==="live"&&finished&&availableEnd<=through&&acc.endTimeUnix<=now) {
-        if(relevant(tf,acc.openTimeUnix,acc.endTimeUnix))publish(acc);
-        acc=createAccumulator(tf,now);
-        states.markedReal![tf]=0;
-      }
       if(acc.openTimeUnix<ceiling)states.accumulators[tf]=acc;
       else {delete states.accumulators[tf];states.markedReal![tf]=0;}
     }
@@ -733,7 +762,7 @@ export class AggregationWorker {
           noTradeMinutes:noTrade,missingMinutes:Math.max(0,p.missingMinutes-noTrade),lifecyclePartial,instrumentStatus:q.status,
           evaluatedThroughUnix:Math.max(p.openTimeUnix,Math.min(p.endTimeUnix,through))},
         provenance:{version:1,normalizationVersion:1,source:"canonical_closed_1m",sourceEpoch:job.source_epoch,sourceGeneration:generation,
-          sourceThroughUnix:through,jobId:job.id}};
+          sourceThroughUnix:through,highTimeUnix:p.highTimeUnix,lowTimeUnix:p.lowTimeUnix,jobId:job.id}};
       return row;
     });
   }

@@ -139,7 +139,15 @@ pub fn module_replay_cache_key(
     effective_params.sort_all_objects();
     let payload = serde_json::to_vec(&(identity, instrument, range, effective_params))
         .expect("JSON replay key payload serializes");
-    format!("replay-json-v1:{:x}", Sha256::digest(payload))
+    // Directional triangles changed from the full canonical-prefix input to a
+    // bounded saved-aggregate contract. Old cache entries remain immutable but
+    // are not reusable evidence for the new input semantics.
+    let prefix = if matches!(identity.0, "triangles_bullish" | "triangles_bearish") {
+        "replay-json-v2:triangle-frame-v2"
+    } else {
+        "replay-json-v1"
+    };
+    format!("{prefix}:{:x}", Sha256::digest(payload))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

@@ -111,6 +111,39 @@ impl GeometryPivots {
         if self.next != b.end {
             return Ok(false);
         }
+        self.finish_bar()
+    }
+
+    fn saved_bar(
+        &mut self,
+        end: i64,
+        bar: Option<TriangleBar>,
+        extrema: Option<(i64, i64)>,
+    ) -> Result<bool, Error> {
+        let (open, close) = bucket(self.partial.frame, end - 1)?;
+        if close != end
+            || bar.is_some_and(|b| b.open_at != open)
+            || (self.next != 0 && self.next != open)
+        {
+            return Err(Error::InvalidTimestamp);
+        }
+        if bar.is_some() {
+            let (h, l) = extrema.ok_or(Error::InvalidParams)?;
+            if [h, l]
+                .into_iter()
+                .any(|at| at % 60 != 0 || !(open..end).contains(&at))
+            {
+                return Err(Error::InvalidTimestamp);
+            }
+            (self.high_at, self.low_at) = (h, l);
+        }
+        self.next = end;
+        self.partial.bar = bar;
+        self.finish_bar()
+    }
+
+    fn finish_bar(&mut self) -> Result<bool, Error> {
+        let b = &mut self.partial;
         (b.open, b.end) = bucket(b.frame, self.next)?;
         let bar = b.bar.take();
         let atr = self.atr.update(bar.map(|v| (v.high, v.low, v.close)))?;

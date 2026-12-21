@@ -141,6 +141,12 @@ it("renders nested resistance preflight parameters without flattening native fal
   expect(screen.getByText("false")).toBeVisible();
   expect(request.params.divergenceTimeframes).toEqual(["1h"]);
 });
+it("labels readiness with the checked request version and exposes a server version mismatch", () => {
+  render(<ReplayPreflight preview={{ ...preview, algorithmVersion: "2", request: { ...preview.request, algorithmVersion: "1" }, requiredHistory: "bounded_saved_frames" }} />);
+  expect(screen.getByText(/Проверенная версия алгоритма: 1/)).toHaveTextContent("bounded-прогрев");
+  expect(screen.getByRole("alert")).toHaveTextContent("готовность версии 2");
+  expect(screen.getByRole("alert")).toHaveTextContent("запрос содержит версию 1");
+});
 it("checks cache offline using persisted identities and launches only the exact confirmed snapshot", async () => {
   const { writes } = mockApi({ offline: true });
   await openForm();

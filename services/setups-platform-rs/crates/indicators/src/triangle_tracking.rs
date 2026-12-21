@@ -87,13 +87,98 @@ impl<const B: bool> GeometryStream<B> {
         row: Option<TriangleMinute>,
     ) -> Result<Vec<(Triangle, u8)>, Error> {
         let end = at.checked_add(60).ok_or(Error::TimestampOverflow)?;
+        self.advance_frames(end, |_, frame| {
+            let changed = frame.step(at, row)?;
+            Ok((frame.partial.open == end).then_some(changed))
+        })
+    }
+
+    pub fn step_saved(
+        &mut self,
+        end: i64,
+        bars: &[(&str, Option<TriangleBar>, Option<(i64, i64)>)],
+    ) -> Result<Vec<(Triangle, u8)>, Error> {
+        if end <= 0 || end % 60 != 0 {
+            return Err(Error::InvalidTimestamp);
+        }
+        self.advance_frames(end, |i, frame| {
+            let Some((_, bar, extrema)) = bars
+                .iter()
+                .find(|(tf, _, _)| *tf == frame.params.timeframes[i])
+            else {
+                return Ok(None);
+            };
+            frame.saved_bar(end, *bar, *extrema).map(Some)
+        })
+    }
+
+    pub fn encode_frames(
+        &self,
+        source: &Identity,
+        context: &str,
+        counts: &[u32],
+    ) -> Result<Vec<u8>, Error> {
+        source.validate()?;
+        checkpoint::encode(
+            context,
+            (
+                source,
+                &self.params,
+                &self.frames,
+                &self.selection,
+                &self.tracked,
+                counts,
+            ),
+        )
+    }
+
+    pub fn restore_frames(
+        bytes: &[u8],
+        source: &Identity,
+        context: &str,
+        params: &GeometryTriangles<B>,
+    ) -> Result<(Self, Vec<u32>), Error> {
+        let (id, p, frames, selection, tracked, counts): (
+            Identity,
+            GeometryTriangles<B>,
+            Vec<GeometryPivots>,
+            GeometrySelection<B>,
+            Vec<Vec<(Tracking, u8)>>,
+            Vec<u32>,
+        ) = checkpoint::decode(bytes, context)?;
+        let n = params.params().timeframes.len();
+        if &id != source
+            || &p != params
+            || frames.len() != n
+            || tracked.len() != n
+            || counts.len() != n
+            || tracked.iter().any(|v| v.len() > Self::LIMIT)
+        {
+            return Err(Error::IncompatibleCheckpoint);
+        }
+        Ok((
+            Self {
+                start: 0,
+                params: p,
+                frames,
+                selection,
+                tracked,
+            },
+            counts,
+        ))
+    }
+
+    fn advance_frames(
+        &mut self,
+        end: i64,
+        mut advance: impl FnMut(usize, &mut GeometryPivots) -> Result<Option<bool>, Error>,
+    ) -> Result<Vec<(Triangle, u8)>, Error> {
         let mut batch = Vec::new();
         let mut output = Vec::new();
         for (i, (frame, tracks)) in self.frames.iter_mut().zip(&mut self.tracked).enumerate() {
-            let changed = frame.step(at, row)?;
-            if frame.partial.open != end {
+            let Some(changed) = advance(i, frame)? else {
                 continue;
-            }
+            };
             let p = &frame.params;
             let tf = &p.timeframes[i];
             tracks.retain_mut(|(t, q)| {

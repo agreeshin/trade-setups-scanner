@@ -1,0 +1,858 @@
+//! Incremental fixed live for directional triangle v1/v2 over saved closed frames.
+//! The durable row owns generation, original emission floor and detector state.
+use crate::WorkerError;
+use crate::live::{FixedMemory as Memory, FixedReserve as Reserve};
+use crate::triangle_frames::{
+    TriangleFrameSnapshot, load_versioned_frames, validate_versioned_frames,
+};
+use futures::future::join_all;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use setups_db::{settings_get, settings_set};
+use setups_detector::triangles::{TriangleFrameDetector, TriangleSetup};
+use setups_domain::triangles::VersionedTrianglesParams;
+use setups_indicators::{Identity, Timeframe};
+use setups_mdclient::{CatalogInstrument, MarketDataClient};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+const FORMAT: &str = "triangle-saved-frames-v2";
+const LEGACY_JSON_FORMAT: &str = "triangle-frame-v1";
+const STATUS_POLL: Duration = Duration::from_secs(2);
+const CATALOG_TTL: Duration = Duration::from_secs(30);
+const WINDOW: usize = 8;
+const SCRATCH_BYTES: u64 = 1 << 20;
+const MAX_RECENT: usize = 4096;
+
+fn invalid(message: impl Into<String>) -> WorkerError {
+    WorkerError::Source(message.into())
+}
+fn detector_error(error: impl std::fmt::Display) -> WorkerError {
+    invalid(error.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyJsonMarker {
+    format: String,
+    config_hash: String,
+    emit_from_open: i64,
+    last_target: i64,
+    ready: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PendingReplay {
+    from_close: i64,
+    expires_at: i64,
+    source: Identity,
+    detector_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecentSetup {
+    fingerprint: String,
+    expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FrameState {
+    format: String,
+    config_hash: String,
+    source: Identity,
+    detector_hex: String,
+    emit_from_open: i64,
+    next_close: i64,
+    ready: bool,
+    pending: Option<PendingReplay>,
+    recent: Vec<RecentSetup>,
+}
+
+#[derive(Debug)]
+struct Claim {
+    generation: i64,
+    next_open: i64,
+    bytes: Vec<u8>,
+    emit_from: i64,
+    stored: Value,
+}
+
+#[derive(Debug, Clone)]
+struct ProcessOutcome {
+    ready: bool,
+    waiting_frames: Vec<String>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(DIGITS[(byte >> 4) as usize] as char);
+        output.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    output
+}
+
+fn unhex(value: &str) -> Result<Vec<u8>, WorkerError> {
+    if value.len() % 2 != 0 {
+        return Err(invalid("invalid triangle detector checkpoint hex"));
+    }
+    fn nibble(value: u8) -> Option<u8> {
+        match value {
+            b'0'..=b'9' => Some(value - b'0'),
+            b'a'..=b'f' => Some(value - b'a' + 10),
+            _ => None,
+        }
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            Ok((nibble(pair[0])
+                .ok_or_else(|| invalid("invalid triangle detector checkpoint hex"))?
+                << 4)
+                | nibble(pair[1])
+                    .ok_or_else(|| invalid("invalid triangle detector checkpoint hex"))?)
+        })
+        .collect()
+}
+
+fn config_hash<const B: bool>(params: &VersionedTrianglesParams<B>) -> Result<String, WorkerError> {
+    let value = serde_json::to_vec(&json!([
+        params.identity().algorithm_id,
+        params.identity().version,
+        params
+    ]))
+    .map_err(|error| WorkerError::Json(error.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(value)))
+}
+
+fn fixed_version(stored: &Value) -> Result<&str, WorkerError> {
+    match stored.get("algorithmVersion") {
+        None => Ok("1"),
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| invalid("invalid fixed triangle version")),
+    }
+}
+
+fn decode_params<const B: bool>(
+    stored: &Value,
+) -> Result<Option<VersionedTrianglesParams<B>>, WorkerError> {
+    if stored.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return Ok(None);
+    }
+    let id = setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+    let version = fixed_version(stored)?;
+    let Some(value) = stored.get("params").filter(|value| value.is_object()) else {
+        return Err(invalid("invalid fixed triangle settings"));
+    };
+    VersionedTrianglesParams::decode(id, version, value.clone())
+        .map(Some)
+        .map_err(|error| WorkerError::Json(error.to_string()))
+}
+
+async fn lock_settings<const B: bool>(
+    tx: &mut Transaction<'_, Postgres>,
+    instrument: &CatalogInstrument,
+    expected: &VersionedTrianglesParams<B>,
+    expected_stored: Option<&Value>,
+) -> Result<Value, WorkerError> {
+    if let Some(reason) = super::live_rejection(tx, instrument).await? {
+        return Err(invalid(reason));
+    }
+    let id = expected.identity();
+    let current: Option<Value> =
+        sqlx::query_scalar("select value from settings where key=$1 for share")
+            .bind(format!("algorithm:{}", id.algorithm_id))
+            .fetch_optional(&mut **tx)
+            .await?;
+    let current = current.ok_or_else(|| invalid("fixed triangle settings disappeared"))?;
+    if expected_stored.is_some_and(|stored| stored != &current)
+        || decode_params::<B>(&current)?.as_ref() != Some(expected)
+        || fixed_version(&current)? != id.version
+    {
+        return Err(invalid("fixed triangle enabled/version/settings changed"));
+    }
+    Ok(current)
+}
+
+fn bootstrap_marker(hash: &str, floor: i64, target: i64) -> Result<Vec<u8>, WorkerError> {
+    serde_json::to_vec(&LegacyJsonMarker {
+        format: LEGACY_JSON_FORMAT.into(),
+        config_hash: hash.into(),
+        emit_from_open: floor,
+        last_target: target,
+        ready: false,
+    })
+    .map_err(|error| WorkerError::Json(error.to_string()))
+}
+
+async fn claim<const B: bool>(
+    pool: &PgPool,
+    instrument: &CatalogInstrument,
+    params: &VersionedTrianglesParams<B>,
+    hash: &str,
+    target: i64,
+) -> Result<Claim, WorkerError> {
+    let id = params.identity();
+    let key = format!("{}:{}", instrument.category, instrument.symbol);
+    let mut tx = pool.begin().await?;
+    let stored = lock_settings(&mut tx, instrument, params, None).await?;
+    let row = sqlx::query(
+        "select generation,next_open,checkpoint,emit_from_open from triangle_fixed_checkpoints \
+        where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4 for update",
+    )
+    .bind(id.algorithm_id)
+    .bind(id.version)
+    .bind(&instrument.exchange)
+    .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (generation, next_open, bytes, emit_from) = if let Some(row) = row {
+        let floor: Option<i64> = row.try_get("emit_from_open")?;
+        let floor =
+            floor.ok_or_else(|| invalid("legacy triangle checkpoint has no proven emit floor"))?;
+        if floor < 0 || floor % 60 != 0 {
+            return Err(invalid("invalid fixed triangle emit floor"));
+        }
+        let generation: i64 = row.try_get("generation")?;
+        let next: i64 = row.try_get("next_open")?;
+        let bytes: Vec<u8> = row.try_get("checkpoint")?;
+        let claimed: i64 = sqlx::query_scalar("update triangle_fixed_checkpoints set generation=generation+1 \
+            where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4 \
+            and generation=$5 and next_open=$6 and checkpoint=$7 and emit_from_open=$8 returning generation")
+            .bind(id.algorithm_id).bind(id.version).bind(&instrument.exchange).bind(&key)
+            .bind(generation).bind(next).bind(&bytes).bind(floor).fetch_one(&mut *tx).await?;
+        (claimed, next, bytes, floor)
+    } else {
+        let floor = target;
+        let bytes = bootstrap_marker(hash, floor, target)?;
+        let generation: i64 = sqlx::query_scalar("insert into triangle_fixed_checkpoints \
+            (algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open) \
+            values($1,$2,$3,$4,1,$5,$6,$5) returning generation")
+            .bind(id.algorithm_id).bind(id.version).bind(&instrument.exchange).bind(&key)
+            .bind(target).bind(&bytes).fetch_one(&mut *tx).await?;
+        (generation, target, bytes, floor)
+    };
+    tx.commit().await?;
+    Ok(Claim {
+        generation,
+        next_open,
+        bytes,
+        emit_from,
+        stored,
+    })
+}
+
+fn source_identity(
+    instrument: &CatalogInstrument,
+    snapshot: &TriangleFrameSnapshot,
+    floor: i64,
+) -> Result<Identity, WorkerError> {
+    let mut epochs = snapshot
+        .snapshot_tokens
+        .iter()
+        .map(|token| token.epoch.as_str())
+        .collect::<Vec<_>>();
+    epochs.sort_unstable();
+    epochs.dedup();
+    let snapshot_id = format!("{:x}", Sha256::digest(epochs.join("\n")));
+    Ok(Identity {
+        venue: instrument.exchange.clone(),
+        instrument: format!("{}:{}", instrument.category, instrument.symbol),
+        source: "saved-triangle-frames".into(),
+        snapshot: snapshot_id,
+        timeframe: Timeframe::MINUTE,
+        canonical_start: floor,
+    })
+}
+
+fn setup_fingerprint<const B: bool>(
+    params: &VersionedTrianglesParams<B>,
+    setup: &TriangleSetup,
+) -> Result<String, WorkerError> {
+    let bytes = serde_json::to_vec(&json!([
+        params.identity().algorithm_id,
+        params.identity().version,
+        setup.open_time_unix,
+        setup.figure.id
+    ]))
+    .map_err(|error| WorkerError::Json(error.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn notification_ttl(value: Option<&Value>) -> i64 {
+    value
+        .and_then(|value| value.get("maxAgeSeconds"))
+        .and_then(Value::as_i64)
+        .filter(|value| (1..=86400).contains(value))
+        .unwrap_or(60)
+}
+
+fn pending_expiry(close_at: i64, ttl: i64, replay_expiry: Option<i64>) -> i64 {
+    replay_expiry.unwrap_or_else(|| close_at.saturating_add(ttl))
+}
+
+fn decode_state(bytes: &[u8], floor: i64, hash: &str) -> Result<Option<FrameState>, WorkerError> {
+    if let Ok(state) = serde_json::from_slice::<FrameState>(bytes) {
+        if state.format != FORMAT || state.emit_from_open != floor || state.next_close % 60 != 0 {
+            return Err(invalid("invalid fixed triangle saved-frame checkpoint"));
+        }
+        return Ok((state.config_hash == hash).then_some(state));
+    }
+    // Both old JSON markers and opaque FTv1 are incompatible detector states.
+    // Their row and original floor survive; bounded state replaces bytes only on
+    // the successful atomic publication below, never in a migration DELETE.
+    if let Ok(marker) = serde_json::from_slice::<LegacyJsonMarker>(bytes)
+        && (marker.format != LEGACY_JSON_FORMAT || marker.emit_from_open != floor)
+    {
+        return Err(invalid("invalid legacy fixed triangle marker"));
+    }
+    Ok(None)
+}
+
+fn groups(snapshot: &TriangleFrameSnapshot) -> Vec<(i64, Vec<usize>)> {
+    let mut grouped = BTreeMap::<i64, Vec<usize>>::new();
+    for (index, event) in snapshot.events.iter().enumerate() {
+        grouped.entry(event.close_at).or_default().push(index);
+    }
+    grouped.into_iter().collect()
+}
+
+struct Evaluated {
+    state: FrameState,
+    setups: Vec<TriangleSetup>,
+    waiting_frames: Vec<String>,
+}
+
+fn evaluate<const B: bool>(
+    mut detector: TriangleFrameDetector,
+    snapshot: &TriangleFrameSnapshot,
+    instrument: &CatalogInstrument,
+    params: &VersionedTrianglesParams<B>,
+    hash: &str,
+    floor: i64,
+    target: i64,
+    ttl: i64,
+    previous: Option<&FrameState>,
+    replay: Option<&PendingReplay>,
+    initializing: bool,
+) -> Result<Evaluated, WorkerError> {
+    let current_source = source_identity(instrument, snapshot, floor)?;
+    let mut recent = previous
+        .map(|state| state.recent.clone())
+        .unwrap_or_default();
+    recent.retain(|entry| entry.expires_at >= target);
+    let mut known: HashSet<String> = recent
+        .iter()
+        .map(|entry| entry.fingerprint.clone())
+        .collect();
+    // A replay starts at the saved pre-gap detector. Rebuild the pending anchor
+    // from this attempt: a filled late frame clears it, while a still-missing
+    // frame retains the same causal boundary without extending its expiry.
+    let replay_expiry = replay.map(|pending| pending.expires_at);
+    let mut pending = None;
+    let mut setups = Vec::new();
+    for (close_at, indices) in groups(snapshot) {
+        let missing = indices
+            .iter()
+            .any(|index| snapshot.events[*index].bar.is_none());
+        if missing
+            && pending.is_none()
+            && close_at >= floor
+            && close_at.saturating_add(ttl) >= target
+        {
+            let bytes = detector
+                .encode_checkpoint(&current_source)
+                .map_err(detector_error)?;
+            pending = Some(PendingReplay {
+                from_close: close_at.saturating_sub(60),
+                expires_at: pending_expiry(
+                    close_at,
+                    ttl,
+                    replay_expiry.filter(|_| replay.is_some_and(|p| p.from_close == close_at - 60)),
+                ),
+                source: current_source.clone(),
+                detector_hex: hex(&bytes),
+            });
+        }
+        let input = indices
+            .iter()
+            .map(|index| {
+                let event = &snapshot.events[*index];
+                (event.timeframe.as_str(), event.bar, event.extrema)
+            })
+            .collect::<Vec<_>>();
+        for setup in detector
+            .step_group(close_at, &input)
+            .map_err(detector_error)?
+        {
+            if initializing
+                || setup.open_time_unix < floor
+                || setup.close_time_unix > target
+                || target.saturating_sub(setup.close_time_unix) > ttl
+            {
+                continue;
+            }
+            let fingerprint = setup_fingerprint(params, &setup)?;
+            if known.insert(fingerprint.clone()) {
+                recent.push(RecentSetup {
+                    fingerprint,
+                    expires_at: setup.close_time_unix.saturating_add(ttl),
+                });
+                setups.push(setup);
+            }
+        }
+    }
+    if pending
+        .as_ref()
+        .is_some_and(|value| value.expires_at < target)
+    {
+        pending = None;
+    }
+    if recent.len() > MAX_RECENT {
+        recent.drain(..recent.len() - MAX_RECENT);
+    }
+    let waiting_frames = detector.waiting_frames();
+    let ready = waiting_frames.is_empty();
+    let detector_hex = hex(&detector
+        .encode_checkpoint(&current_source)
+        .map_err(detector_error)?);
+    Ok(Evaluated {
+        state: FrameState {
+            format: FORMAT.into(),
+            config_hash: hash.into(),
+            source: current_source,
+            detector_hex,
+            emit_from_open: floor,
+            next_close: target,
+            ready,
+            pending,
+            recent,
+        },
+        setups,
+        waiting_frames,
+    })
+}
+
+async fn publish<const B: bool>(
+    pool: &PgPool,
+    instrument: &CatalogInstrument,
+    params: &VersionedTrianglesParams<B>,
+    claim: &Claim,
+    evaluated: &Evaluated,
+    stopped: &AtomicBool,
+) -> Result<bool, WorkerError> {
+    if stopped.load(Ordering::SeqCst) {
+        return Err(invalid("fixed triangle frame live stopped"));
+    }
+    let id = params.identity();
+    let key = format!("{}:{}", instrument.category, instrument.symbol);
+    let bytes = serde_json::to_vec(&evaluated.state)
+        .map_err(|error| WorkerError::Json(error.to_string()))?;
+    let params_value =
+        serde_json::to_value(params).map_err(|error| WorkerError::Json(error.to_string()))?;
+    let mut tx = pool.begin().await?;
+    lock_settings(&mut tx, instrument, params, Some(&claim.stored)).await?;
+    let updated = sqlx::query(
+        "update triangle_fixed_checkpoints set generation=generation+1,next_open=$7,checkpoint=$8 \
+        where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4 \
+        and generation=$5 and checkpoint=$6 and emit_from_open=$9 and next_open=$10",
+    )
+    .bind(id.algorithm_id)
+    .bind(id.version)
+    .bind(&instrument.exchange)
+    .bind(&key)
+    .bind(claim.generation)
+    .bind(&claim.bytes)
+    .bind(evaluated.state.next_close)
+    .bind(&bytes)
+    .bind(claim.emit_from)
+    .bind(claim.next_open)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    for setup in &evaluated.setups {
+        if stopped.load(Ordering::SeqCst) {
+            tx.rollback().await?;
+            return Err(invalid("fixed triangle frame live stopped"));
+        }
+        let setup_id: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version, \
+            params,open_time,close_time,close_price,details) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id")
+            .bind(&instrument.exchange).bind(&instrument.category).bind(&instrument.symbol)
+            .bind(id.algorithm_id).bind(id.version).bind(&params_value)
+            .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix,0).ok_or_else(|| invalid("invalid triangle open time"))?)
+            .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix,0).ok_or_else(|| invalid("invalid triangle close time"))?)
+            .bind(setup.close_price.to_string()).bind(sqlx::types::Json(setup)).fetch_one(&mut *tx).await?;
+        setups_db::telegram::fixed_triangle(
+            &mut tx,
+            setup_id,
+            id.algorithm_id,
+            &params_value,
+            setup.close_time_unix,
+            serde_json::json!(setup),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_item<const B: bool>(
+    pool: &PgPool,
+    market: &MarketDataClient,
+    instrument: &CatalogInstrument,
+    params: &VersionedTrianglesParams<B>,
+    hash: &str,
+    target: i64,
+    ttl: i64,
+    reserve: &Reserve,
+    stopped: &AtomicBool,
+) -> Result<ProcessOutcome, WorkerError> {
+    if stopped.load(Ordering::SeqCst) {
+        return Err(invalid("fixed triangle frame live stopped"));
+    }
+    let claim = claim(pool, instrument, params, hash, target).await?;
+    let state = decode_state(&claim.bytes, claim.emit_from, hash)?;
+    let replay = state
+        .as_ref()
+        .and_then(|state| state.pending.as_ref())
+        .filter(|pending| pending.expires_at >= target);
+    let (from, warmup) = if let Some(pending) = replay {
+        (pending.from_close, false)
+    } else if let Some(state) = state.as_ref() {
+        (state.next_close, false)
+    } else {
+        (target, true)
+    };
+    if from > target || claim.next_open > target {
+        return Err(invalid("future triangle checkpoint"));
+    }
+    if from == target && !warmup && replay.is_none() {
+        let state = state
+            .as_ref()
+            .ok_or_else(|| invalid("missing triangle state"))?;
+        let detector = TriangleFrameDetector::from_checkpoint::<B>(
+            &unhex(&state.detector_hex)?,
+            &state.source,
+            params,
+        )
+        .map_err(detector_error)?;
+        return Ok(ProcessOutcome {
+            ready: state.ready,
+            waiting_frames: detector.waiting_frames(),
+        });
+    }
+    let snapshot =
+        load_versioned_frames(market, instrument.id, params, from, target, warmup).await?;
+    validate_versioned_frames(market, instrument.id, params, &snapshot).await?;
+    let bytes_source = replay
+        .map(|pending| (&pending.detector_hex, &pending.source))
+        .or_else(|| {
+            state
+                .as_ref()
+                .map(|state| (&state.detector_hex, &state.source))
+        });
+    let detector = if let Some((bytes, source)) = bytes_source {
+        TriangleFrameDetector::from_checkpoint::<B>(&unhex(bytes)?, source, params)
+            .map_err(detector_error)?
+    } else {
+        TriangleFrameDetector::new_versioned::<B>(params).map_err(detector_error)?
+    };
+    let retained = snapshot.retained_bytes as u64 + SCRATCH_BYTES;
+    let Some(memory): Option<Memory> = reserve(retained) else {
+        return Ok(ProcessOutcome {
+            ready: false,
+            waiting_frames: Vec::new(),
+        });
+    };
+    let Some(_cpu) = memory() else {
+        return Ok(ProcessOutcome {
+            ready: false,
+            waiting_frames: Vec::new(),
+        });
+    };
+    let evaluated = evaluate(
+        detector,
+        &snapshot,
+        instrument,
+        params,
+        hash,
+        claim.emit_from,
+        target,
+        ttl,
+        state.as_ref(),
+        replay,
+        warmup,
+    )?;
+    let published = publish(pool, instrument, params, &claim, &evaluated, stopped).await?;
+    Ok(ProcessOutcome {
+        ready: evaluated.state.ready && published,
+        waiting_frames: evaluated.waiting_frames,
+    })
+}
+
+async fn run_side<const B: bool>(
+    pool: PgPool,
+    market: Arc<MarketDataClient>,
+    reserve: Reserve,
+    stopped: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+) {
+    let algorithm_id =
+        setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+    let status_key = format!("live-directional-status:{algorithm_id}");
+    let mut catalog: Option<(Instant, Vec<CatalogInstrument>)> = None;
+    let mut plan = String::new();
+    let mut retry = HashSet::<i64>::new();
+    loop {
+        if stopped.load(Ordering::SeqCst) {
+            break;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let target = now.div_euclid(60) * 60;
+        let enabled = settings_get(&pool, "live")
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|value| value["enabled"] == json!(true));
+        let stored = settings_get(&pool, &format!("algorithm:{algorithm_id}"))
+            .await
+            .ok()
+            .flatten();
+        let params = stored
+            .as_ref()
+            .map(decode_params::<B>)
+            .transpose()
+            .ok()
+            .flatten()
+            .flatten();
+        let next_plan = json!([enabled, stored]).to_string();
+        let changed = next_plan != plan;
+        if changed {
+            retry.clear();
+            plan = next_plan;
+        }
+        if !enabled || params.is_none() {
+            let _ = settings_set(&pool,&status_key,&json!({"state":if enabled{"disabled"}else{"live_disabled"},
+                "algorithmVersion":stored.as_ref().and_then(|value|value.get("algorithmVersion")).and_then(Value::as_str),
+                "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)})).await;
+        } else if let Some(params) = params {
+            let identity = params.identity();
+            let boundary = params
+                .indicator_params()
+                .warmup_frames(target)
+                .ok()
+                .is_some_and(|frames| {
+                    frames.iter().any(|frame| {
+                        frame
+                            .boundaries_until(target)
+                            .is_ok_and(|values| values.last() == Some(&target))
+                    })
+                });
+            if changed || boundary || !retry.is_empty() {
+                if catalog
+                    .as_ref()
+                    .is_none_or(|(at, _)| at.elapsed() >= CATALOG_TTL)
+                {
+                    catalog = market
+                        .chart_instruments()
+                        .await
+                        .ok()
+                        .map(|items| (Instant::now(), items));
+                }
+                let items = catalog
+                    .as_ref()
+                    .map(|(_, items)| items.as_slice())
+                    .unwrap_or_default();
+                let configured = settings_get(&pool, "instrument-list:live")
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|value| value["configured"] == json!(true));
+                let names: HashSet<_> = if configured {
+                    setups_db::controls::instrument_list_by_kind(&pool, "live")
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|row| (row.exchange_code, row.category, row.symbol))
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+                let selected = items
+                    .iter()
+                    .filter(|item| {
+                        item.status == "active"
+                            && (!configured
+                                || names.contains(&(
+                                    item.exchange.clone(),
+                                    item.category.clone(),
+                                    item.symbol.clone(),
+                                )))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let ids: HashSet<_> = selected.iter().map(|item| item.id).collect();
+                retry.retain(|id| ids.contains(id));
+                let work = if changed || boundary {
+                    selected.clone()
+                } else {
+                    selected
+                        .iter()
+                        .filter(|item| retry.contains(&item.id))
+                        .cloned()
+                        .collect()
+                };
+                let hash = config_hash(&params).unwrap_or_default();
+                let ttl = notification_ttl(
+                    settings_get(&pool, "notifications")
+                        .await
+                        .ok()
+                        .flatten()
+                        .as_ref(),
+                );
+                let mut errors = 0usize;
+                let mut deferred = 0usize;
+                let mut waiting_frames = BTreeMap::<String, usize>::new();
+                for batch in work.chunks(WINDOW) {
+                    let futures = batch.iter().map(|instrument| {
+                        process_item(
+                            &pool, &market, instrument, &params, &hash, target, ttl, &reserve,
+                            &stopped,
+                        )
+                    });
+                    for (id, result) in batch
+                        .iter()
+                        .map(|item| item.id)
+                        .zip(join_all(futures).await)
+                    {
+                        match result {
+                            Ok(outcome) => {
+                                for frame in outcome.waiting_frames {
+                                    *waiting_frames.entry(frame).or_default() += 1;
+                                }
+                                if outcome.ready {
+                                    retry.remove(&id);
+                                } else {
+                                    retry.insert(id);
+                                    deferred += 1;
+                                }
+                            }
+                            Err(_) => {
+                                retry.insert(id);
+                                errors += 1;
+                            }
+                        }
+                    }
+                }
+                let waiting = retry.len();
+                let ready = selected.len().saturating_sub(waiting);
+                let state = if errors > 0 {
+                    "error"
+                } else if deferred > 0 {
+                    "lagging"
+                } else if waiting > 0 {
+                    "warming"
+                } else {
+                    "ready"
+                };
+                let _=settings_set(&pool,&status_key,&json!({"state":state,"running":true,
+                    "algorithmVersion":identity.version,"total":selected.len(),"ready":ready,"waiting":waiting,
+                    "waitingFrames":waiting_frames,"deferred":deferred,"errors":errors,"targetUnix":target,
+                    "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)})).await;
+            }
+        }
+        tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+    }
+}
+
+pub(crate) async fn run(
+    pool: PgPool,
+    market: MarketDataClient,
+    reserve: Reserve,
+    stopped: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+) {
+    let market = Arc::new(market);
+    tokio::join!(
+        run_side::<true>(
+            pool.clone(),
+            market.clone(),
+            reserve.clone(),
+            stopped.clone(),
+            notify.clone()
+        ),
+        run_side::<false>(pool, market, reserve, stopped, notify)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_json_and_opaque_ftv1_reinitialize_without_moving_floor() {
+        let marker = bootstrap_marker("old", 120, 600).unwrap();
+        assert!(decode_state(&marker, 120, "new").unwrap().is_none());
+        assert!(
+            decode_state(b"opaque-ftv1-checkpoint", 120, "new")
+                .unwrap()
+                .is_none()
+        );
+        assert!(decode_state(&marker, 180, "new").is_err());
+    }
+
+    #[test]
+    fn detector_hex_round_trip_and_rejects_noncanonical_input() {
+        let bytes = (0..=255).collect::<Vec<_>>();
+        assert_eq!(unhex(&hex(&bytes)).unwrap(), bytes);
+        assert!(unhex("0").is_err());
+        assert!(unhex("xz").is_err());
+    }
+
+    #[test]
+    fn notification_ttl_is_bounded_and_defaults() {
+        assert_eq!(notification_ttl(None), 60);
+        assert_eq!(notification_ttl(Some(&json!({"maxAgeSeconds":3600}))), 3600);
+        assert_eq!(notification_ttl(Some(&json!({"maxAgeSeconds":0}))), 60);
+        assert_eq!(notification_ttl(Some(&json!({"maxAgeSeconds":86401}))), 60);
+    }
+
+    #[test]
+    fn late_retry_keeps_original_expiry_instead_of_extending_notification_ttl() {
+        assert_eq!(pending_expiry(1_000, 60, None), 1_060);
+        assert_eq!(pending_expiry(1_040, 60, Some(1_060)), 1_060);
+    }
+
+    #[test]
+    fn recent_dedup_is_bounded_by_ttl_and_count() {
+        let mut recent = (0..MAX_RECENT + 10)
+            .map(|i| RecentSetup {
+                fingerprint: i.to_string(),
+                expires_at: 100,
+            })
+            .collect::<Vec<_>>();
+        recent.retain(|entry| entry.expires_at >= 100);
+        if recent.len() > MAX_RECENT {
+            recent.drain(..recent.len() - MAX_RECENT);
+        }
+        assert_eq!(recent.len(), MAX_RECENT);
+        assert_eq!(recent.first().unwrap().fingerprint, "10");
+        recent.retain(|entry| entry.expires_at >= 101);
+        assert!(recent.is_empty());
+    }
+}

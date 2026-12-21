@@ -26,6 +26,10 @@ pub struct AggregateChartCandle {
     pub open_time_unix: i64,
     pub end_time_unix: i64,
     pub candle: Option<AggregateOhlcv>,
+    #[serde(default)]
+    pub high_time_unix: Option<i64>,
+    #[serde(default)]
+    pub low_time_unix: Option<i64>,
     pub time_closed: bool,
     pub real_complete: bool,
     pub current: bool,
@@ -77,6 +81,7 @@ pub struct AggregateChartQuery<'a> {
     pub after_unix: Option<i64>,
     pub snapshot: Option<&'a TailReadToken>,
     pub cutoff_unix: Option<i64>,
+    pub include_partial: bool,
 }
 
 impl MarketDataClient {
@@ -97,6 +102,7 @@ impl MarketDataClient {
             after_unix: None,
             snapshot: None,
             cutoff_unix: None,
+            include_partial: false,
         })
         .await
     }
@@ -166,7 +172,7 @@ impl MarketDataClient {
                 ("fromUnix", query.from_unix.to_string()),
                 ("toUnix", query.to_unix.to_string()),
                 ("limit", query.limit.to_string()),
-                ("includePartial", "false".to_owned()),
+                ("includePartial", query.include_partial.to_string()),
                 ("includeCurrent", "false".to_owned()),
             ]);
         if let Some(after) = query.after_unix {

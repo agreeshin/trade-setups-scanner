@@ -155,6 +155,40 @@ impl TriangleParams {
         }
         Ok(())
     }
+
+    /// The finite state horizon per configured timeframe. Each frame needs only
+    /// its own candle count; no consumer may substitute a full canonical prefix.
+    pub fn warmup_frames(&self, target_unix: i64) -> Result<Vec<TriangleWarmupFrame>, Error> {
+        self.validate()?;
+        if target_unix < 0 || target_unix % 60 != 0 {
+            return Err(Error::InvalidTimestamp);
+        }
+        let gap_seconds = (i64::from(self.gap_left_minutes) + i64::from(self.gap_right_minutes)) * 60;
+        let mut frames = Vec::with_capacity(self.timeframes.len());
+        for name in &self.timeframes {
+            let frame = timeframe(name.as_str())?;
+            let bars = self
+                .max_bars
+                .checked_add(self.max_pole_bars)
+                .map(|value| value.max(self.atr_period as usize))
+                .ok_or(Error::ArithmeticOverflow)?;
+            if bars > u32::MAX as usize {
+                return Err(Error::ArithmeticOverflow);
+            }
+            let anchor = target_unix
+                .checked_sub(gap_seconds)
+                .ok_or(Error::TimestampOverflow)?;
+            let start = frame
+                .boundary_before(anchor, u64::from(bars as u32))?
+                .max(0);
+            frames.push(TriangleWarmupFrame {
+                timeframe: name.clone(),
+                bars: bars as u32,
+                start_unix: start,
+            });
+        }
+        Ok(frames)
+    }
     fn allowed(&self, k: TriangleKind, d: TriangleDirection) -> bool {
         let up = self.bullish
             && match k {
@@ -241,6 +275,38 @@ impl<const B: bool> GeometryTriangles<B> {
     }
 }
 
+/// One timeframe's bounded warmup requirement. The start is an exact UTC
+/// boundary; consumers must still wait for closed, real-complete input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TriangleWarmupFrame {
+    pub timeframe: String,
+    pub bars: u32,
+    pub start_unix: i64,
+}
+
+impl TriangleWarmupFrame {
+    /// Exact close times of buckets wholly closed before `to_unix`. This loops
+    /// only over configured higher-timeframe buckets, never over minutes.
+    pub fn boundaries_until(&self, to_unix: i64) -> Result<Vec<i64>, Error> {
+        let frame = timeframe(&self.timeframe)?;
+        if to_unix < 0 || to_unix % 60 != 0 {
+            return Err(Error::InvalidTimestamp);
+        }
+        let mut closes = Vec::new();
+        let mut open = self.start_unix;
+        while open < to_unix {
+            let close = frame.boundary_after(open, 1)?;
+            if close > to_unix {
+                break;
+            }
+            closes.push(close);
+            open = close;
+        }
+        Ok(closes)
+    }
+}
+
 impl<const B: bool> DirectionalTriangles<B> {
     pub const ID: &'static str = if B { "triangles_bullish" } else { "triangles_bearish" };
     pub const NAME: &'static str = if B { "Бычьи треугольники" } else { "Медвежьи треугольники" };
@@ -253,6 +319,10 @@ impl<const B: bool> DirectionalTriangles<B> {
 
     pub fn stream(&self, start: i64) -> Result<TriangleStream, Error> {
         TriangleStream::directional(self.0.clone(), start)
+    }
+
+    pub fn warmup_frames(&self, target_unix: i64) -> Result<Vec<TriangleWarmupFrame>, Error> {
+        self.0.warmup_frames(target_unix)
     }
 }
 
@@ -821,6 +891,16 @@ impl Tracking {
 }
 
 impl TriangleEngine {
+    pub fn encode_frames(&self, source: &Identity, context: &str, counts: &[u32]) -> Result<Vec<u8>, Error> {
+        source.validate()?;
+        checkpoint::encode(context, (source, &self.0, &self.1, counts))
+    }
+
+    pub fn restore_frames(bytes: &[u8], source: &Identity, context: &str, params: &TriangleParams) -> Result<(Self,Vec<u32>), Error> {
+        let (id,run,pending,counts): (Identity, Run, Option<Vec<Option<Tracking>>>, Vec<u32>) = checkpoint::decode(bytes, context)?;
+        if &id != source || pending.is_none() || counts.len()!=params.timeframes.len() { return Err(Error::IncompatibleCheckpoint); }
+        Ok((Self::restore_run(run,params,pending)?,counts))
+    }
     pub fn new(params: TriangleParams) -> Result<Self, Error> {
         params.validate()?;
         let mut streams = Vec::new();
@@ -840,6 +920,14 @@ impl TriangleEngine {
             streams,
             last: None,
         }, None))
+    }
+
+    /// Directional engines retain a neutral candidate across frames. This is
+    /// the direct per-timeframe entry point; callers supply saved closed bars.
+    pub fn directional(params: TriangleParams) -> Result<Self, Error> {
+        let mut engine = Self::new(params)?;
+        engine.1 = Some(vec![None; engine.0.streams.len()]);
+        Ok(engine)
     }
     pub fn encode_checkpoint(&self, source: &Identity) -> Result<Vec<u8>, Error> {
         if self.1.is_some() { return Err(Error::IncompatibleCheckpoint); }

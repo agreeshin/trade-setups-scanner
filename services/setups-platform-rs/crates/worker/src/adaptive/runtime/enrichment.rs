@@ -2260,6 +2260,11 @@ pub(super) mod tests {
             sqlx::raw_sql("drop trigger fixture_reject_setup on live_setups; drop function fixture_reject_setup();")
                 .execute(&pool).await.unwrap();
             setups_db::telegram::set_config(&pool,0,true,"https://relay.example").await.unwrap();
+            setups_db::telegram::routes::sync_channels(&pool, "admin", &json!([{
+                "id":"fixture", "name":"Test", "telegramTitle":"Test", "maskedChatId":"***",
+                "status":"ready", "isDefault":false
+            }])).await.unwrap();
+            setups_db::telegram::routes::set_route(&pool, "admin", "price_volume_spike", &["fixture".into()], "immediate").await.unwrap();
             let identity:String=sqlx::query_scalar("select md5(spec::text||coalesce(result::text,'null')) from optimization_studies where id=$1")
                 .bind(slot.study_id).fetch_one(&pool).await.unwrap();
             let recommendation: setups_domain::AdaptiveRecommendationSnapshot=serde_json::from_value(first[0].recommendation.clone()).unwrap();

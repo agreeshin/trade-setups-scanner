@@ -134,6 +134,18 @@ impl ReplayQualityTracker {
         }
     }
 
+    /// Record one already-clamped interval. Direct higher-timeframe consumers
+    /// use this instead of looping over synthetic minutes.
+    pub fn observe_interval(&mut self, from_unix: i64, to_unix: i64, reason: QualityReason) {
+        let start = self.quality.assessed_through_unix;
+        let from = from_unix.max(start);
+        let to = to_unix.min(self.end);
+        if from < start || to <= from {
+            return;
+        }
+        self.append(to, reason);
+    }
+
     /// A confirmed gap in an exact minute stream, not exhaustion of the source.
     pub fn observe_missing(&mut self, open_time_unix: i64) {
         if open_time_unix < self.end {

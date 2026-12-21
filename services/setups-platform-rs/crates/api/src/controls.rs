@@ -846,6 +846,20 @@ async fn live_status(State(state): State<Arc<ControlsState>>, headers: HeaderMap
             target.insert(key.clone(), value.clone());
         }
     }
+    let mut directional = serde_json::Map::new();
+    for identity in DIRECTIONAL_ALGORITHMS {
+        if let Ok(Some(value)) = settings_get(
+            &state.pool,
+            &format!("live-directional-status:{}", identity.algorithm_id),
+        )
+        .await
+        {
+            directional.insert(identity.algorithm_id.to_owned(), value);
+        }
+    }
+    if let Some(target) = body.as_object_mut() {
+        target.insert("directional".into(), serde_json::Value::Object(directional));
+    }
     Json(body).into_response()
 }
 

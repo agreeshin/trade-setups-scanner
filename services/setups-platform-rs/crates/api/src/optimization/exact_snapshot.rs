@@ -1,7 +1,9 @@
 use super::{CONTROL_BYTES, JobError, Reader, SnapshotBudget, TailReadToken, invalid};
 use setups_domain::triangles::{DirectionalTrianglesParams, GeometryTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams, VersionedTrianglesParams};
-use setups_mdclient::InstrumentsResponse;
+use setups_mdclient::{InstrumentsResponse, MarketDataClient};
 use setups_optimizer::{ExactOhlcv, TrianglePrefix, exact_minutes};
+use setups_worker::triangle_frames;
+use serde_json::{Value, json};
 use std::mem::size_of;
 use tokio_util::sync::CancellationToken;
 
@@ -62,8 +64,62 @@ pub(crate) enum DirectionalPreflight {
         canonical_start: i64,
         warmup_minutes: i64,
         work_minutes: i64,
-        coverage: setups_mdclient::CoverageRangeDto,
+        coverage: Value,
     },
+}
+
+fn merge_intervals(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    intervals.sort_unstable();
+    let mut merged = Vec::<(i64, i64)>::new();
+    for (from, to) in intervals {
+        if to <= from {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && from <= last.1
+        {
+            last.1 = last.1.max(to);
+        } else {
+            merged.push((from, to));
+        }
+    }
+    merged
+}
+
+fn frame_coverage(snapshot: &triangle_frames::TriangleFrameSnapshot, from: i64, to: i64) -> Value {
+    let start = snapshot
+        .warmup
+        .iter()
+        .map(|frame| frame.start_unix)
+        .min()
+        .unwrap_or(from);
+    let warmup_gaps = triangle_frames::missing_signal_intervals(snapshot, start, from);
+    let signal_gaps = triangle_frames::missing_signal_intervals(snapshot, from, to);
+    let all_gaps = merge_intervals(warmup_gaps.iter().chain(&signal_gaps).copied().collect());
+    let missing: i64 = all_gaps.iter().map(|(from, to)| (to - from) / 60).sum();
+    let warmup_expected = (from - start).max(0) / 60;
+    let signal_expected = (to - from) / 60;
+    let warmup_missing: i64 = warmup_gaps.iter().map(|(from, to)| (to - from) / 60).sum();
+    let signal_missing: i64 = signal_gaps.iter().map(|(from, to)| (to - from) / 60).sum();
+    json!({
+        "instrumentId": snapshot.instrument_id,
+        "fromUnix": start, "toUnix": to, "splitUnix": from, "canonicalStart": start,
+        "expectedMinutes": warmup_expected + signal_expected,
+        "presentMinutes": warmup_expected + signal_expected - missing,
+        "missingMinutes": missing, "verifiedMinutes": warmup_expected + signal_expected - missing,
+        "warmupExpectedMinutes": warmup_expected, "warmupPresentMinutes": warmup_expected - warmup_missing,
+        "signalExpectedMinutes": signal_expected, "signalPresentMinutes": signal_expected - signal_missing,
+        "gaps": all_gaps.iter().take(50).map(|(from, to)| json!({"fromUnix": from, "toUnix": to})).collect::<Vec<_>>(),
+        "gapCount": all_gaps.len(), "offset": 0, "limit": 50,
+        "checkedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "frames": snapshot.readiness.iter().map(|frame| json!({
+            "timeframe": frame.timeframe, "requiredBars": frame.required_bars,
+            "completeBars": frame.complete_bars,
+            "latestComplete": frame.latest_complete,
+            "startUnix": snapshot.warmup.iter().find(|item| item.timeframe == frame.timeframe)
+                .map(|item| item.start_unix),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 impl ExactSnapshot {
@@ -79,9 +135,9 @@ impl ExactSnapshot {
     }
 
     pub(crate) async fn directional_preflights(
-        pool: &sqlx::PgPool, identity: (&str, &str, setups_analytics::TradeDirection),
-        params: &serde_json::Value, instruments: &[setups_optimizer::StudyInstrument],
-        opens: std::ops::Range<i64>, url: &str, key: &str, cancel: &CancellationToken,
+        pool: &sqlx::PgPool, identity: (&str, &str, setups_analytics::TradeDirection), params: &serde_json::Value,
+        instruments: &[setups_optimizer::StudyInstrument], opens: std::ops::Range<i64>, url: &str, key: &str,
+        cancel: &CancellationToken,
     ) -> Result<Vec<Result<DirectionalPreflight, JobError>>, JobError> {
         use futures::{stream, StreamExt};
         let (from, to) = (opens.start, opens.end);
@@ -89,8 +145,9 @@ impl ExactSnapshot {
             || to > chrono::Utc::now().timestamp() || (to-from)/60 > i32::MAX as i64
             || instruments.is_empty() || instruments.iter().any(|i| [&i.exchange, &i.category, &i.symbol].iter().any(|v| v.trim().is_empty()))
         { return Err(JobError::new("invalid_request", "Invalid replay range or instrument")); }
-        Self::directional_params(identity, params)
+        let replay = Self::directional_params(identity, params)
             .map_err(|_| JobError::new("invalid_request", "Invalid directional replay parameters"))?;
+        if cancel.is_cancelled() { return Err(JobError::new("cancelled", "Replay preflight cancelled")); }
         let keys: Vec<_> = instruments.iter().map(|i| setups_db::module_replay_cache_key((identity.0, identity.1),
             (&i.exchange, &i.category, &i.symbol), (from, to), params.clone())).collect();
         let mut hits: std::collections::HashMap<_,_> = setups_db::runs::preflight_cache_metadata(pool, &keys).await
@@ -100,54 +157,46 @@ impl ExactSnapshot {
         if cached.iter().all(Option::is_some) {
             return Ok(cached.into_iter().flatten().map(|hit| Ok(DirectionalPreflight::Cached(hit))).collect());
         }
-
-        let reader = Reader {
-            client: reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build()
-                .map_err(|_| JobError::new("market_data_unavailable", "Cannot initialize market client"))?,
-            url: url.trim_end_matches('/'), key, cancel,
-            budget: SnapshotBudget { limit: 32 << 20, setting: "preflight_metadata_bytes" },
-        };
-        let catalog = reader.fetch::<InstrumentsResponse>(
-            reader.client.get(format!("{}/v1/instruments", reader.url)).header("x-api-key", key), CONTROL_BYTES,
-        ).await;
-        let client = setups_mdclient::MarketDataClient::new(reader.url, key);
-        let check = async |index: usize, hit: Option<setups_db::runs::PreflightCacheEntry>| {
+        let client = MarketDataClient::new(url, key);
+        let catalog = client.instruments().await
+            .map_err(|_| JobError::new("market_data_unavailable", "Cannot resolve market catalog"))?;
+        let check = async move |index: usize, hit: Option<setups_db::runs::PreflightCacheEntry>| {
             if let Some(hit) = hit { return Ok(DirectionalPreflight::Cached(hit)); }
-            let rows = catalog.as_ref().map_err(|e| JobError::new(e.code, "Cannot resolve market catalog"))?;
-            let id = catalog_id(rows, &instruments[index])?;
-            Self::directional_coverage(&reader, &client, id, from, to).await
-        };
-        Ok(stream::iter(cached.into_iter().enumerate().map(|(i, hit)| check(i, hit)))
-            .buffered(4).collect().await)
-    }
-
-    async fn directional_coverage(reader: &Reader<'_>, client: &setups_mdclient::MarketDataClient,
-        id: i64, from: i64, to: i64) -> Result<DirectionalPreflight, JobError> {
-        if !(1..=i64::from(i32::MAX)).contains(&id) { return Err(invalid()); }
-        let (origin, capture) = reader.guard(id, to, None, CONTROL_BYTES).await?;
-        if origin >= to {
-            let (confirmed, _) = reader.guard(id, to, Some(capture), CONTROL_BYTES).await?;
-            if confirmed != origin { return Err(JobError::new("source_changed_or_unproven", "Canonical origin changed")); }
-            return Ok(DirectionalPreflight::NoUsableData);
-        }
-        let start = origin.min(from);
-        let work_minutes = setups_db::runs::resistance::work_minutes(origin, to);
-        if work_minutes > i32::MAX as i64 { return Err(invalid()); }
-        let coverage = tokio::select! {
-            _ = reader.cancel.cancelled() => return Err(super::cancelled()),
-            result = client.coverage_range(id, start, to, from, 0, 50) =>
-                result.map_err(|_| JobError::new("market_data_unavailable", "Cannot read replay coverage"))?,
-        };
-        let (confirmed, _) = reader.guard(id, to, Some(capture), CONTROL_BYTES).await?;
-        if confirmed != origin { return Err(JobError::new("source_changed_or_unproven", "Canonical origin changed")); }
-        if !crate::replay::validate_coverage(&coverage, id, start, to, from)
-            || coverage.gaps.iter().any(|gap| gap.from_unix <= origin && origin < gap.to_unix)
-            || (origin > from && !coverage.gaps.first().is_some_and(|gap| gap.from_unix == from && gap.to_unix == origin))
-        { return Err(JobError::new("invalid_coverage_response", "Inconsistent replay coverage")); }
-        if coverage.signal_present_minutes == 0 { return Ok(DirectionalPreflight::NoUsableData); }
-        Ok(DirectionalPreflight::Ready { canonical_start: origin, warmup_minutes: (from-origin).max(0)/60,
-            work_minutes, coverage })
-    }
+            let instrument = catalog.iter().find(|item|
+                item.exchange == instruments[index].exchange
+               && item.category == instruments[index].category
+               && item.symbol == instruments[index].symbol)
+               .ok_or_else(|| JobError::new("instrument_not_found", "Missing triangle instrument"))?;
+           let id = instrument.id;
+           if cancel.is_cancelled() { return Err(JobError::new("cancelled", "Replay preflight cancelled")); }
+           let snapshot = match &replay {
+               TriangleReplay::Long(value) => triangle_frames::load_versioned_frames(&client, id,
+                   &VersionedTrianglesParams::V1(value.clone()), from, to, true).await,
+               TriangleReplay::Short(value) => triangle_frames::load_versioned_frames(&client, id,
+                   &VersionedTrianglesParams::V1(value.clone()), from, to, true).await,
+               TriangleReplay::Bull(value) => triangle_frames::load_versioned_frames(&client, id,
+                   &VersionedTrianglesParams::V2(value.clone()), from, to, true).await,
+               TriangleReplay::Bear(value) => triangle_frames::load_versioned_frames(&client, id,
+                   &VersionedTrianglesParams::V2(value.clone()), from, to, true).await,
+               TriangleReplay::Legacy(_) => Err(setups_worker::WorkerError::Source("legacy triangles use minute preflight".into())),
+           }.map_err(|error| JobError::new("market_data_unavailable", error.to_string()))?;
+           if cancel.is_cancelled() { return Err(JobError::new("cancelled", "Replay preflight cancelled")); }
+           let usable = snapshot.events.iter().any(|event|
+               event.bar.is_some() && event.close_at > from && event.close_at <= to);
+           if !usable { return Ok(DirectionalPreflight::NoUsableData); }
+           let start = snapshot.warmup.iter().map(|frame| frame.start_unix).min().unwrap_or(from);
+           let warmup = (from - start).max(0) / 60;
+           let work = ((to - start).max(0) / 60).min(i32::MAX as i64);
+           Ok(DirectionalPreflight::Ready {
+               canonical_start: start,
+               warmup_minutes: warmup,
+               work_minutes: work,
+               coverage: frame_coverage(&snapshot, from, to),
+           })
+       };
+       let checks: Vec<_> = cached.into_iter().enumerate().map(|(i, hit)| check(i, hit)).collect();
+       Ok(stream::iter(checks).buffered(4).collect().await)
+   }
 
     /// One claimed manual miss. Capture the cache generation before any source I/O.
     pub(crate) async fn acquire_and_execute_triangle_replay(
@@ -218,6 +267,13 @@ impl ExactSnapshot {
             || (to - from) / 60 > i32::MAX as i64)) else {
             return claim.finish(pool, Err(WorkerError::Source("invalid triangle replay binding".into())), stopped).await;
         };
+        if let ReplaySource::Market(url, key, _) = &source
+            && !matches!(params, TriangleReplay::Legacy(_))
+        {
+            return Self::run_directional_triangle_frame_miss(
+                pool, claim, &params, from, to, url, key, budget, max_setups, max_bytes, cancel,
+            ).await;
+        }
         let scope = [setups_optimizer::StudyInstrument {
             exchange: run.exchange_code.clone(), category: run.category.clone(), symbol: run.symbol.clone(),
         }];
@@ -237,7 +293,7 @@ impl ExactSnapshot {
             io_limit = io_limit.min(resident.saturating_mul(2).saturating_add(8 << 20));
         }
         // Nested v2 figures can share touches; the exclusion bound only applies to v1.
-        if matches!(source, ReplaySource::Market(..)) && matches!(params, TriangleReplay::Long(_) | TriangleReplay::Short(_)) {
+        if matches!(source, ReplaySource::Market(..)) && !matches!(params, TriangleReplay::Legacy(_)) {
             let rows = ((to - reserved_start) / 60) as usize;
             // step_index fences new figures across all TFs at reserved_to. Each consumes
             // min_touches distinct minutes. Allow one pre-window tracking slot per TF.
@@ -309,6 +365,127 @@ impl ExactSnapshot {
         memory.trim_replay(snapshot.retained_bytes() as u64, scratch(snapshot.rows.len()));
         snapshot.execute_triangle_replay(pool, claim, params, from, memory, max_setups, max_bytes, cancel,
             #[cfg(test)] None).await
+    }
+
+    async fn run_directional_triangle_frame_miss(
+        pool: &sqlx::PgPool, claim: setups_worker::TriangleRun<'_>, params: &TriangleReplay,
+        from: i64, to: i64, url: &str, key: &str,
+        budget: &std::sync::Arc<crate::resources::ComputeBudget>, max_setups: usize, max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<setups_worker::RunOutcome, setups_worker::WorkerError> {
+        use setups_worker::WorkerError;
+        let stopped = || cancel.is_cancelled();
+        if claim.cancellation_requested(pool).await? || stopped() {
+            return claim.finish(pool, Ok(None), stopped).await;
+        }
+        let result = async {
+        let run = claim.binding();
+        let market = MarketDataClient::new(url, key);
+        let catalog = market.instruments().await.map_err(|error| WorkerError::Source(error.to_string()))?;
+        let mut matches = catalog.iter().filter(|item|
+            item.exchange == run.exchange_code && item.category == run.category && item.symbol == run.symbol);
+        let instrument_id = matches.next().map(|item| item.id).filter(|_| matches.next().is_none())
+            .ok_or_else(|| WorkerError::Source("triangle frame instrument not found".into()))?;
+        let snapshot = match params {
+            TriangleReplay::Long(value) => triangle_frames::load_versioned_frames(&market, instrument_id,
+                &VersionedTrianglesParams::V1(value.clone()), from, to, true).await?,
+            TriangleReplay::Short(value) => triangle_frames::load_versioned_frames(&market, instrument_id,
+                &VersionedTrianglesParams::V1(value.clone()), from, to, true).await?,
+            TriangleReplay::Bull(value) => triangle_frames::load_versioned_frames(&market, instrument_id,
+                &VersionedTrianglesParams::V2(value.clone()), from, to, true).await?,
+            TriangleReplay::Bear(value) => triangle_frames::load_versioned_frames(&market, instrument_id,
+                &VersionedTrianglesParams::V2(value.clone()), from, to, true).await?,
+            TriangleReplay::Legacy(_) => return Err(WorkerError::Source("legacy triangles use minute exact replay".into())),
+        };
+        match params {
+            TriangleReplay::Long(value) => triangle_frames::validate_versioned_frames(&market, instrument_id,
+                &VersionedTrianglesParams::V1(value.clone()), &snapshot).await?,
+            TriangleReplay::Short(value) => triangle_frames::validate_versioned_frames(&market, instrument_id,
+                &VersionedTrianglesParams::V1(value.clone()), &snapshot).await?,
+            TriangleReplay::Bull(value) => triangle_frames::validate_versioned_frames(&market, instrument_id,
+                &VersionedTrianglesParams::V2(value.clone()), &snapshot).await?,
+            TriangleReplay::Bear(value) => triangle_frames::validate_versioned_frames(&market, instrument_id,
+                &VersionedTrianglesParams::V2(value.clone()), &snapshot).await?,
+            TriangleReplay::Legacy(_) => return Err(WorkerError::Source("legacy triangles use minute exact replay".into())),
+        }
+        let peak = (snapshot.retained_bytes as u64).checked_add(max_bytes as u64)
+            .and_then(|bytes| bytes.checked_add(1 << 20));
+        let Some(peak) = peak else {
+            return Err(WorkerError::Source("triangle frame replay reservation overflow".into()));
+        };
+        let memory = match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            result = budget.reserve_replay(peak) => Some(result),
+        } {
+            None => return Ok(None),
+            Some(Err(limit)) => return Err(WorkerError::Source(format!(
+                "triangle frame replay requires {peak} bytes, limit {limit}"))),
+            Some(Ok(memory)) => memory,
+        };
+        let cpu = tokio::select! {
+            biased;
+            lease = memory.acquire_reserved_cpu() => Some(lease),
+            _ = cancel.cancelled() => None,
+        };
+        let Some(cpu) = cpu else {
+            return Ok(None);
+        };
+        let mut tracker = setups_detector::quality::ReplayQualityTracker::new(
+            from,
+            to,
+            triangle_frames::bounded_required_minutes(&snapshot) as u64,
+        );
+        let missing = triangle_frames::missing_signal_intervals(&snapshot, from, to);
+        triangle_frames::observe_frame_quality(&mut tracker, &missing);
+        let replayed = match params {
+            TriangleReplay::Long(value) => triangle_frames::replay_versioned_frames(&snapshot,
+                &VersionedTrianglesParams::V1(value.clone()), from, to, max_setups, || cancel.is_cancelled()),
+            TriangleReplay::Short(value) => triangle_frames::replay_versioned_frames(&snapshot,
+                &VersionedTrianglesParams::V1(value.clone()), from, to, max_setups, || cancel.is_cancelled()),
+            TriangleReplay::Bull(value) => triangle_frames::replay_versioned_frames(&snapshot,
+                &VersionedTrianglesParams::V2(value.clone()), from, to, max_setups, || cancel.is_cancelled()),
+            TriangleReplay::Bear(value) => triangle_frames::replay_versioned_frames(&snapshot,
+                &VersionedTrianglesParams::V2(value.clone()), from, to, max_setups, || cancel.is_cancelled()),
+            TriangleReplay::Legacy(_) => return Err(WorkerError::Source("legacy triangles use minute exact replay".into())),
+        };
+        if cancel.is_cancelled() { return Ok(None); }
+        let raw_setups = replayed?;
+        let identity = match params {
+            TriangleReplay::Legacy(_) => TRIANGLES_IDENTITY,
+            TriangleReplay::Long(_) => DirectionalTrianglesParams::<true>::IDENTITY,
+            TriangleReplay::Short(_) => DirectionalTrianglesParams::<false>::IDENTITY,
+            TriangleReplay::Bull(_) => GeometryTrianglesParams::<true>::IDENTITY,
+            TriangleReplay::Bear(_) => GeometryTrianglesParams::<false>::IDENTITY,
+        };
+        let mut setups = Vec::with_capacity(raw_setups.len());
+        let mut bytes = 2usize;
+        for signal in raw_setups {
+            let mut setup = serde_json::json!({
+                "algorithmId": identity.algorithm_id,
+                "algorithmVersion": identity.version,
+                "params": run.params,
+                "openTimeUnix": signal.open_time_unix,
+                "closeTimeUnix": signal.close_time_unix,
+                "closePrice": signal.close_price.to_string(),
+                "details": {
+                    "direction": signal.direction,
+                    "signalMode": signal.signal_mode,
+                    "figure": signal.figure,
+                },
+            });
+            if let Some(quality) = signal.quality { setup["details"]["quality"] = json!(quality); }
+            let len = serde_json::to_vec(&setup).map_err(|error| WorkerError::Source(error.to_string()))?.len();
+            bytes = bytes.saturating_add(usize::from(!setups.is_empty())).saturating_add(len);
+            if bytes > max_bytes { return Err(WorkerError::Source(
+                "triangle frame replay byte limit exceeded".into())); }
+            setups.push(setup);
+        }
+        drop(cpu);
+        drop(memory);
+        Ok(Some((setups, tracker)))
+        }.await;
+        claim.finish(pool, result, stopped).await
     }
 
     async fn execute_triangle_replay(
@@ -1243,11 +1420,11 @@ mod evaluation_tests {
             let DirectionalPreflight::Ready {canonical_start,warmup_minutes,work_minutes,coverage} =
                 check(300..600,&reversed).await.unwrap() else { panic!() };
             assert_eq!((canonical_start,warmup_minutes,work_minutes),(120,3,8));
-            assert_eq!((coverage.signal_present_minutes,coverage.gap_count),(4,1));
+            assert_eq!((coverage["signalPresentMinutes"].as_i64(),coverage["gapCount"].as_i64()),(Some(4),Some(1)));
             assert_eq!(calls(),[before[0]+1,before[1]+2,before[2]+1,0]);
             let DirectionalPreflight::Ready {warmup_minutes,work_minutes,coverage,..} =
                 check(60..600,params).await.unwrap() else { panic!() };
-            assert_eq!((warmup_minutes,work_minutes,coverage.signal_expected_minutes),(0,8,9));
+            assert_eq!((warmup_minutes,work_minutes,coverage["signalExpectedMinutes"].as_i64()),(0,8,Some(9)));
             assert!(matches!(check(60..120,params).await.unwrap(),DirectionalPreflight::NoUsableData));
             assert!(matches!(check(300..900,params).await.unwrap(),DirectionalPreflight::NoUsableData));
             assert_eq!(check(300..720,params).await.err().unwrap().code,"invalid_coverage_response");

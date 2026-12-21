@@ -37,6 +37,18 @@ function minute(openTimeUnix: number, values: Partial<CandleValues> = {}): Minut
   return { openTimeUnix, open: "100", high: "102", low: "99", close: "101", volume: "1.5", quoteTurnover: "150.75", ...values };
 }
 
+it("keeps first extrema on ties and never invents missing legacy times", () => {
+  const first = addMinute(createAccumulator("5m", BASE), minute(BASE));
+  const next = minute(BASE + MINUTE, { low: "98" });
+  const close = (state: Accumulator) => project([next, ...[2, 3, 4].map(i => minute(BASE + i * MINUTE, { low: "98" }))]
+    .reduce(addMinute, state), BASE + 5 * MINUTE);
+  expect(close(first)).toMatchObject({ highTimeUnix: BASE, lowTimeUnix: BASE + MINUTE });
+  const legacy = { ...first };
+  delete legacy.highTimeUnix;
+  delete legacy.lowTimeUnix;
+  expect(close(legacy)).toMatchObject({ highTimeUnix: null, lowTimeUnix: BASE + MINUTE });
+});
+
 function consume(timeframe: Timeframe, times: number[], values: Partial<CandleValues> = {}): Accumulator {
   let state = createAccumulator(timeframe, times[0] ?? BASE);
   for (const at of times) state = addMinute(state, minute(at, values));

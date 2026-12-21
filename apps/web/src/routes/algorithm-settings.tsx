@@ -11,6 +11,7 @@ import { InfoNote } from "../components/ui/info-note";
 import { Separator } from "../components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { fetchPlatform, type PlatformState } from "../lib/platform-api";
+import { formatIsoDateTime } from "../lib/datetime-format";
 import type { OptimizationStudyAction } from "../lib/optimization-api";
 import { isContinuousWorkActive } from "../lib/continuous-api";
 import { algorithmDisplayName, errorText, writePlatform, type Algorithm } from "./platform-controls";
@@ -37,6 +38,7 @@ function AlgorithmHeading({ algorithm }: { algorithm: Algorithm }) {
 }
 
 type SavedAlgorithm = Partial<Pick<Algorithm, "enabled" | "externalName">> & { adaptiveEnabled?: boolean };
+interface DirectionalLiveStatus { algorithmVersion: "1" | "2"; state: string; running?: boolean; total?: number; ready?: number; waiting?: number; errors?: number; deferred?: number; targetUnix?: number; lastScanAt?: string; warmupFrames?: { timeframe: string; requiredBars: number; startUnix: number }[]; waitingFrames?: Record<string, number> }
 function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuousRevision, cleanupRevision, selected, onCleanup, refreshStates }: { algorithm: Algorithm; optimization: OptimizationController; onSaved: (id: string, patch: SavedAlgorithm) => void; onActivity: (id: string, active: boolean) => void; continuousRevision: number; cleanupRevision: number; selected: boolean; onCleanup: () => void; refreshStates: () => void }) {
   const adaptive = supportsAdaptive(algorithm);
   const fixedOnly = !supportsContinuous(algorithm);
@@ -51,6 +53,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const [nameBusy, setNameBusy] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const [nameSaved, setNameSaved] = useState(false);
+  const [frameStatus, setFrameStatus] = useState<PlatformState<{ directional?: Record<string, DirectionalLiveStatus> }>>({ kind: "loading" });
   const nameRequest = useRef(false);
   const { refresh: refreshOptimization } = optimization;
   const adaptiveSaved = adaptive && profiles.available ? profiles.permission ?? undefined : undefined;
@@ -65,6 +68,15 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const initial = version === algorithm.fixedVersion && algorithm.fixedParams ? algorithm.fixedParams : schema.params;
   const [drafts, setDrafts] = useState<Partial<Record<"1" | "2", Record<string, string>>>>({});
   const params = drafts[version] ?? Object.fromEntries(fields.map(field => [field.key, parameterText(getParameter(initial, field))]));
+  useEffect(() => {
+    if (algorithm.id !== "triangles_bullish" && algorithm.id !== "triangles_bearish") return;
+    if (!selected || liveMode !== "constant") return;
+    let cancelled = false;
+    const load = () => { void fetchPlatform<{ directional?: Record<string, DirectionalLiveStatus> }>("/v1/live/status").then((result) => { if (!cancelled) setFrameStatus(result); }); };
+    load();
+    const timer = window.setInterval(load, 5000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [algorithm.id, liveMode, selected]);
   const [baseline, setBaseline] = useState(algorithm.params);
   const optimizerAlgorithm = useMemo(() => ({ ...algorithm, params: baseline }), [algorithm, baseline]);
   const { history, dialogs, optimizerTriggerId } = useResearchPanel(algorithm, optimization, selected && liveMode === "flexible", cleanupRevision, optimizerAlgorithm);
@@ -75,6 +87,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const side = triangleSide(algorithm.id);
   const triangles = side !== undefined || algorithm.id === "triangles" || algorithm.fields.some((field) => field.key === "signalMode" && field.options?.includes("retest"));
   const indicatorParameters = triangles ? groupTriangleParameters(fields, side) : groupIndicatorParameters(fields);
+  const directionalStatus = frameStatus.kind === "ready" ? frameStatus.data.directional?.[algorithm.id] : undefined;
   const indicatorKeys = new Set(indicatorParameters.groups.flatMap((group) => group.fields.map((field) => field.key)));
   const general = triangles ? [] : groups;
   const ungrouped = indicatorParameters.ungrouped.filter((field) => !general.some((group) => group.keys.includes(field.key)));
@@ -149,6 +162,14 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     </Field>}
     {triangles ? <TriangleCheckbox label="Включён для live-сканирования" hint="После сохранения искать фигуры на новых закрытых свечах." checked={enabled} onChange={(next) => { setEnabled(next); setSaved(false); }} />
       : <label className="flex items-center gap-2 text-sm"><Checkbox checked={enabled} onCheckedChange={(checked) => { setEnabled(checked === true); setSaved(false); }} />Включён для live-сканирования</label>}
+    {directionalStatus && <div className="grid gap-1 rounded-lg border border-input p-3 text-sm">
+      <p className="font-medium">Статус bounded-прогрева · активная версия v{directionalStatus.algorithmVersion}</p>
+      <p>{directionalStatus.state === "warming" ? "Прогревается" : directionalStatus.state === "ready" ? "Готов" : directionalStatus.state === "lagging" ? "Отстаёт" : directionalStatus.state === "error" ? "Ошибка" : "Ожидает включения"} · готовы {directionalStatus.ready ?? 0} из {directionalStatus.total ?? 0} · ожидают {directionalStatus.waiting ?? 0} · ошибок {directionalStatus.errors ?? 0}</p>
+      {directionalStatus.algorithmVersion !== version && <p className="text-muted-foreground">Статус относится к активной v{directionalStatus.algorithmVersion}; сейчас для редактирования выбрана v{version}.</p>}
+      {directionalStatus.warmupFrames?.length ? <p className="text-muted-foreground">Требуется: {directionalStatus.warmupFrames.map((frame) => `${frame.timeframe} — ${frame.requiredBars} свечей`).join("; ")}.</p> : null}
+      {directionalStatus.waitingFrames && Object.keys(directionalStatus.waitingFrames).length ? <p className="text-muted-foreground">Ожидают по ТФ: {Object.entries(directionalStatus.waitingFrames).map(([timeframe, count]) => `${timeframe} — ${count}`).join(", ")}.</p> : null}
+      {directionalStatus.lastScanAt ? <p className="text-muted-foreground">Последний проход: {formatIsoDateTime(directionalStatus.lastScanAt)}</p> : null}
+    </div>}
     {fieldGroups.filter((group) => fields.some((field) => group.keys.includes(field.key))).map((group) => <fieldset key={group.title} className="grid gap-3 sm:grid-cols-2">
       <legend className="mb-2 font-medium">{group.title}</legend>
       {fields.filter((field) => !indicatorKeys.has(field.key) && group.keys.includes(field.key)).map(renderParameter)}

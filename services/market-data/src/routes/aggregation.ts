@@ -23,6 +23,7 @@ const Aggregate = Type.Object({
   instrumentId: Id, timeframe: Timeframe, openTimeUnix: Type.Integer(), endTimeUnix: Type.Integer(),
   candle: Type.Union([Candle, Type.Null()]), timeClosed: Type.Boolean(), realComplete: Type.Boolean(),
   realMinutes: Type.Integer(), expectedMinutes: Type.Integer(), dataThroughUnix: NullableUnix, maxMinuteUnix: NullableUnix,
+  highTimeUnix: NullableUnix, lowTimeUnix: NullableUnix,
   quality: Type.Record(Type.String(), Type.Unknown()), provenance: Type.Record(Type.String(), Type.Unknown()),
   computedAt: Type.String(), materializationAgeSeconds: Type.Number(), sourceLagSeconds: Type.Union([Type.Number(), Type.Null()]),
   revision: Type.String(), current: Type.Boolean(), liveEnabled: Type.Boolean(), stale: Type.Boolean(),

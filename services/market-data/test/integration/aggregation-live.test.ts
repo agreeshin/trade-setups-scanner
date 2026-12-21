@@ -171,6 +171,19 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(errors).toEqual([]);
   });
 
+  it("keeps a closed higher-timeframe bucket checkpoint-only until its final source minute arrives", async () => {
+    await seed([BASE]); await setCollectionTarget(db, id, true);
+    await worker(BASE + 120).pollOnce(1);
+    expect(await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id)
+      .where("timeframe", "=", "2m").where("open_time_unix", "=", String(BASE)).execute()).toEqual([]);
+    await seed([BASE + 60]);
+    await worker(BASE + 180).pollOnce(1);
+    const closed = await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id)
+      .where("timeframe", "=", "2m").where("open_time_unix", "=", String(BASE)).executeTakeFirst();
+    expect(closed).toMatchObject({ real_minutes: 2, expected_minutes: 2, volume: "0.2" });
+    expect(errors).toEqual([]);
+  });
+
   it("new periods do not inherit another legacy period's older checkpoint floor", async () => {
     await seed([-4, -3, -2, -1, 0].map((n) => BASE + n * 60));
     const epoch = await db.selectFrom("candle_source_identity").select("epoch").executeTakeFirstOrThrow();

@@ -782,6 +782,18 @@ describe("platform screens", () => {
     expect(requests.some((request) => request.method === "PUT")).toBe(false);
   });
 
+  it("labels directional readiness with the active server algorithm version", async () => {
+    const original = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => path === "/v1/live/status" ? Promise.resolve(Response.json({
+      enabled: true, running: true, lastScanAt: null, lastError: null,
+      directional: { triangles_bearish: { algorithmVersion: "2", state: "warming", ready: 2, total: 5, waiting: 3, errors: 0 } },
+    })) : original(path, init)));
+    render(<SettingsPage />);
+    await userEvent.click(await screen.findByText("Статус треугольников"));
+    expect(screen.getByText("triangles_bearish · активная версия v2")).toBeVisible();
+    expect(screen.getByText(/Состояние: Прогревается/)).toHaveTextContent("готовы 2 из 5");
+  });
+
   it.each([
     ["triangles_bullish", "long", "batches", 2, 0],
     ["triangles_bearish", "short", "batches", 0, 2],

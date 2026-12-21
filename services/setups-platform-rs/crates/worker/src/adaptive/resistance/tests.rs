@@ -958,6 +958,11 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
         setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":86400})).await.unwrap();
         let relay=setups_db::telegram::get_config(&pool).await.unwrap();setups_db::telegram::set_config(&pool,relay.revision,true,"https://relay.example").await.unwrap();
+        setups_db::telegram::routes::sync_channels(&pool, "admin", &json!([{
+            "id":"fixture", "name":"Test", "telegramTitle":"Test", "maskedChatId":"***",
+            "status":"ready", "isDefault":false
+        }])).await.unwrap();
+        setups_db::telegram::routes::set_route(&pool, "admin", ALGORITHM, &["fixture".into()], "immediate").await.unwrap();
         let id:i64=sqlx::query_scalar("select id from continuous_slots where algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap();
         // Preserve the real delivery age gates: all raw events are recent,
         // with a UTC 15m-aligned canonical origin and a nonzero warmup prefix.

@@ -7,11 +7,13 @@ export interface AggregationLimits {
   pageSize: number; maxPendingJobs: number; maxWorkMinutes: number;
   maxDatabaseBytes: number; rawReserveBytes: number; estimatedBytesPerMinute: number;
   statementTimeoutMs: number; leaseMs: number; tickMs: number; maxTargets: number;
+  liveWorkers: number;
 }
 export const DEFAULT_AGGREGATION_LIMITS: AggregationLimits = {
   pageSize: 1000, maxPendingJobs: 100, maxWorkMinutes: 5_270_400,
   maxDatabaseBytes: 100 * 1024 ** 3, rawReserveBytes: 5 * 1024 ** 3,
   estimatedBytesPerMinute: 512, statementTimeoutMs: 5000, leaseMs: 30_000, tickMs: 1000, maxTargets: 4096,
+  liveWorkers: 1,
 };
 export class AggregationError extends Error {
   constructor(public readonly code: string, message: string, public readonly statusCode = 400) { super(message); }
@@ -377,11 +379,15 @@ export async function setAggregationTargets(db: Kysely<MarketDataDB>, targets: A
   return listAggregationTargets(db,ids.length===1?ids[0]:undefined);
 }
 function aggregateDto(row: Selectable<AggregatedCandlesTable>, now: number, enabled: boolean, current: boolean) {
+  const provenance=row.provenance&&typeof row.provenance==="object"&&!Array.isArray(row.provenance)
+    ?row.provenance as Record<string,unknown>:{};
+  const extremeTime=(key:"highTimeUnix"|"lowTimeUnix")=>Number.isSafeInteger(provenance[key])?Number(provenance[key]):null;
   return { instrumentId:row.instrument_id,timeframe:row.timeframe,openTimeUnix:Number(row.open_time_unix),endTimeUnix:Number(row.end_time_unix),
     candle:row.real_minutes ? {open:row.open,high:row.high,low:row.low,close:row.close,volume:row.volume,quoteTurnover:row.quote_turnover}:null,
     timeClosed:Number(row.end_time_unix)<=now,realComplete:row.real_minutes===row.expected_minutes,
     realMinutes:row.real_minutes,expectedMinutes:row.expected_minutes,dataThroughUnix:row.data_through_unix===null?null:Number(row.data_through_unix),
-    maxMinuteUnix:row.max_minute_unix===null?null:Number(row.max_minute_unix),quality:row.quality,provenance:row.provenance,
+    maxMinuteUnix:row.max_minute_unix===null?null:Number(row.max_minute_unix),highTimeUnix:extremeTime("highTimeUnix"),lowTimeUnix:extremeTime("lowTimeUnix"),
+    quality:row.quality,provenance:row.provenance,
     computedAt:row.computed_at.toISOString(),materializationAgeSeconds:Math.max(0,now-Math.floor(row.computed_at.getTime()/1000)),
     sourceLagSeconds:row.data_through_unix===null?null:Math.max(0,Math.min(now,Number(row.end_time_unix))-Number(row.data_through_unix)),
     revision:row.revision,current,liveEnabled:enabled,stale:current&&!enabled };

@@ -292,6 +292,22 @@ it.each(["bullish", "bearish"])("isolates fixed %s versions until save", async s
   }
 });
 
+it("keeps directional readiness tied to the active server version while another draft is selected", async () => {
+  const id = "triangles_bullish";
+  listedAlgorithms = [{ ...triangles, id, version: "1", manualOnly: true, manualSupported: true, enabled: false,
+    liveSupport: { fixed: true, adaptive: false }, fixedVersion: "1", fixedParams: { atrPeriod: 7 },
+    params: { atrPeriod: 7 }, fields: [{ key: "atrPeriod", type: "integer", label: "ATR", unit: "" }],
+    geometryDraft: { version: "2", params: { minQuality: 0 }, fields: [{ key: "minQuality", type: "integer", label: "Качество", unit: "" }] } }];
+  const original = globalThis.fetch;
+  vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => path === "/v1/live/status"
+    ? Promise.resolve(Response.json({ directional: { [id]: { algorithmVersion: "2", state: "ready", ready: 3, total: 3, waiting: 0, errors: 0 } } }))
+    : original(path, init)));
+  render(<AlgorithmsPage />);
+  expect(await screen.findByText("Статус bounded-прогрева · активная версия v2")).toBeVisible();
+  expect(screen.getByText("Статус относится к активной v2; сейчас для редактирования выбрана v1.")).toBeVisible();
+  expect(screen.getByLabelText("Версия треугольников")).toHaveValue("1");
+});
+
 it.each(["bullish", "bearish"])("saves fixed %s without opening adaptive or continuous controls", async (side) => {
   const fixed = { ...triangles, id: `triangles_${side}`, manualOnly: true, manualSupported: true,
     liveSupport: { fixed: true, adaptive: false }, params: { signalMode: "recognition" },

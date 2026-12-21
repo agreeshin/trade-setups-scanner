@@ -86,6 +86,7 @@ pub async fn read(
                 after_unix: after,
                 snapshot: token.as_ref(),
                 cutoff_unix: Some(scope.as_of),
+                include_partial: false,
             })
             .await?;
         valid_page(&page, token.as_ref())?;
@@ -159,6 +160,7 @@ async fn validate_range(
             after_unix: None,
             snapshot: Some(token),
             cutoff_unix: Some(scope.as_of),
+                include_partial: false,
         })
         .await?;
     valid_page(&page, Some(token))?;

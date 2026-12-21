@@ -54,6 +54,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       leaseMs: bounded("AGGREGATION_LEASE_MS",30_000,300_000),
       tickMs: bounded("AGGREGATION_TICK_MS",1000,30_000),
       maxTargets: bounded("AGGREGATION_MAX_INSTRUMENTS",4096,10000),
+      liveWorkers: bounded("AGGREGATION_LIVE_WORKERS",1,16),
     },
     bybit: {
       requestTimeoutMs: bounded("BYBIT_REQUEST_TIMEOUT_MS", 5000, 60_000),

@@ -26,6 +26,7 @@ pub mod live;
 pub mod telegram;
 mod preparation;
 pub mod resistance_replay;
+pub mod triangle_frames;
 
 const CACHE_LOCK_KEY: i64 = 72_423_411;
 const PAUSE_POLL: Duration = Duration::from_secs(1);

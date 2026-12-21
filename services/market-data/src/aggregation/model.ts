@@ -40,6 +40,9 @@ export interface Accumulator extends BucketBounds {
   readonly lastMinuteOpenTimeUnix: number | null;
   /** Exclusive real prefix from bucket open, or null if its first minute is absent. */
   readonly dataThroughUnix: number | null;
+  /** First closed minute that reached the retained high/low; absent in legacy checkpoints. */
+  readonly highTimeUnix?: number | null;
+  readonly lowTimeUnix?: number | null;
   readonly candle: CandleValues | null;
 }
 
@@ -60,6 +63,8 @@ export interface AggregateProjection extends BucketBounds {
   readonly firstMinuteOpenTimeUnix: number | null;
   readonly lastMinuteOpenTimeUnix: number | null;
   readonly dataThroughUnix: number | null;
+  readonly highTimeUnix: number | null;
+  readonly lowTimeUnix: number | null;
   readonly incompleteReasons: readonly IncompleteReason[];
   /** Null means coverage only: never fabricate an empty/zero/flat OHLCV candle. */
   readonly candle: CandleValues | null;
@@ -137,6 +142,7 @@ export function createAccumulator(timeframe: Timeframe, openTimeUnix: number): A
     expectedMinutes: (bounds.endTimeUnix - bounds.openTimeUnix) / MINUTE,
     observedMinutes: 0,
     firstMinuteOpenTimeUnix: null, lastMinuteOpenTimeUnix: null, dataThroughUnix: null,
+    highTimeUnix: null, lowTimeUnix: null,
     candle: null,
   };
 }
@@ -201,7 +207,9 @@ function validateAccumulator(state: Accumulator): ParsedValues | null {
     && state.observedMinutes <= state.expectedMinutes, "invalid_accumulator", "invalid observed count");
   if (state.observedMinutes === 0) {
     requireInvariant(state.candle === null && state.firstMinuteOpenTimeUnix === null
-      && state.lastMinuteOpenTimeUnix === null && state.dataThroughUnix === null,
+      && state.lastMinuteOpenTimeUnix === null && state.dataThroughUnix === null
+      && (state.highTimeUnix === null || state.highTimeUnix === undefined)
+      && (state.lowTimeUnix === null || state.lowTimeUnix === undefined),
     "invalid_accumulator", "empty bucket must not contain a candle or timestamps");
     return null;
   }
@@ -228,6 +236,10 @@ function validateAccumulator(state: Accumulator): ParsedValues | null {
     "invalid_accumulator", "invalid continuous real prefix");
   }
   const parsed = parseValues(state.candle, true);
+  for (const at of [state.highTimeUnix, state.lowTimeUnix]) if (at !== null && at !== undefined) {
+    assertMinute(at);
+    requireInvariant(at >= first && at <= last, "invalid_accumulator", "extreme time must be an observed minute");
+  }
   for (const field of ["volume", "quoteTurnover"] as const) {
     // A restored scalar must obey the same budget as a sum of accepted inputs,
     // not merely fit the combined string-length bound with an impossible scale.
@@ -253,6 +265,8 @@ export function addMinute(state: Accumulator, candle: MinuteCandle): Accumulator
   requireInvariant(state.lastMinuteOpenTimeUnix === null || candle.openTimeUnix > state.lastMinuteOpenTimeUnix,
     "non_increasing_minute", "duplicate or out-of-order canonical minute");
   const incoming = parseValues(candle);
+  const replacesHigh = previous === null || compare(previous.high, incoming.high) < 0;
+  const replacesLow = previous === null || compare(previous.low, incoming.low) > 0;
   const values: CandleValues = {
     open: previous ? state.candle!.open : render(incoming.open),
     high: previous && compare(previous.high, incoming.high) >= 0 ? state.candle!.high : render(incoming.high),
@@ -268,6 +282,8 @@ export function addMinute(state: Accumulator, candle: MinuteCandle): Accumulator
     firstMinuteOpenTimeUnix: state.firstMinuteOpenTimeUnix ?? candle.openTimeUnix,
     lastMinuteOpenTimeUnix: candle.openTimeUnix,
     dataThroughUnix: extendsPrefix ? candle.openTimeUnix + MINUTE : state.dataThroughUnix,
+    highTimeUnix: replacesHigh ? candle.openTimeUnix : state.highTimeUnix ?? null,
+    lowTimeUnix: replacesLow ? candle.openTimeUnix : state.lowTimeUnix ?? null,
     candle: values,
   };
 }
@@ -299,7 +315,7 @@ export function project(state: Accumulator, nowUnix: number): AggregateProjectio
     expectedMinutes: state.expectedMinutes, observedMinutes: state.observedMinutes,
     missingMinutes: state.expectedMinutes - state.observedMinutes,
     firstMinuteOpenTimeUnix: state.firstMinuteOpenTimeUnix, lastMinuteOpenTimeUnix: state.lastMinuteOpenTimeUnix,
-    dataThroughUnix: state.dataThroughUnix, incompleteReasons,
+    dataThroughUnix: state.dataThroughUnix, highTimeUnix: state.highTimeUnix ?? null, lowTimeUnix: state.lowTimeUnix ?? null, incompleteReasons,
     candle: state.candle === null ? null : { ...state.candle },
   };
 }

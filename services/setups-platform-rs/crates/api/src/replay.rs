@@ -26,6 +26,7 @@ use setups_domain::parameter_metadata::{self, AlgorithmDescription, AlgorithmIde
 use setups_domain::{
     AlgorithmParams, SPIKE_ALGORITHM_ID, SpikeDropParams, SpikeParams,
 };
+use setups_domain::triangles::VersionedTrianglesParams;
 use setups_mdclient::{ApiCandleSource, MarketDataClient};
 use setups_worker::run_one;
 use sqlx::postgres::PgPool;
@@ -1121,6 +1122,29 @@ fn valid_directional_instrument(input: &InstrumentBody) -> bool {
     })
 }
 
+fn directional_warmup_frames(params: &Value, identity: AlgorithmIdentity, side: TradeDirection, from: i64)
+    -> Result<Vec<setups_indicators::TriangleWarmupFrame>, &'static str> {
+    let frames = match side {
+        TradeDirection::Long => VersionedTrianglesParams::<true>::decode(
+            identity.algorithm_id, identity.version, params.clone())
+            .map_err(|_| "invalid_params")?.indicator_params().warmup_frames(from),
+        TradeDirection::Short => VersionedTrianglesParams::<false>::decode(
+            identity.algorithm_id, identity.version, params.clone())
+            .map_err(|_| "invalid_params")?.indicator_params().warmup_frames(from),
+    }
+    .map_err(|_| "invalid_params")?;
+    Ok(frames)
+}
+
+fn directional_required_history(params: &Value, identity: AlgorithmIdentity, side: TradeDirection, from: i64) -> Result<i64, &'static str> {
+    let frames = directional_warmup_frames(params, identity, side, from)?;
+    frames
+        .iter()
+        .map(|frame| (from - frame.start_unix).max(0) / 60)
+        .max()
+        .ok_or("invalid_params")
+}
+
 /// Never overlay current settings or accept a client work estimate.
 pub(crate) async fn confirm_directional_replay(
     state: &ReplayState, body: ReplayRequestBody,
@@ -1135,6 +1159,15 @@ pub(crate) async fn confirm_directional_replay(
     if body.async_run != Some(true) || body.instruments.len() > 1000 { return Err(invalid()); }
     let submitted = body.params.ok_or_else(invalid)?;
     let bad_params = || QueueError::Json("invalid_request".into());
+    let bounded_start = |params: &Value, from: i64| -> Result<i64, QueueError> {
+        let frames = directional_warmup_frames(params, identity, side, from)
+            .map_err(|_| QueueError::Json("invalid_directional_warmup".into()))?;
+        frames
+            .iter()
+            .map(|frame| frame.start_unix)
+            .min()
+            .ok_or_else(|| QueueError::Json("invalid_directional_warmup".into()))
+    };
     let params = schema.decode(submitted.clone()).map_err(|_| bad_params())?;
     // JSON.stringify sends integral floats as integers. Restore the typed preview
     // before cache lookup, but never fill missing fields on confirmation.
@@ -1156,6 +1189,7 @@ pub(crate) async fn confirm_directional_replay(
             exchange: input.exchange.clone(), category: input.category.clone(), symbol: input.symbol.clone(),
         });
     }
+
     // Retry once if the hit disappeared before the locked recheck. HTTP never owns a queue lock.
     for _ in 0..2 {
         let outcomes = ExactSnapshot::directional_preflights(&state.pool,
@@ -1166,7 +1200,7 @@ pub(crate) async fn confirm_directional_replay(
         for outcome in outcomes {
             starts.push(match outcome.map_err(|e| QueueError::Json(e.code.into()))? {
                 DirectionalPreflight::Cached(_) => DirectionalInput::Cached,
-                DirectionalPreflight::Ready { canonical_start, .. } => DirectionalInput::Ready(canonical_start),
+                DirectionalPreflight::Ready { .. } => DirectionalInput::Ready(bounded_start(&params, body.from_unix)?),
                 DirectionalPreflight::NoUsableData => DirectionalInput::Empty,
             });
         }
@@ -1226,13 +1260,17 @@ async fn directional_preflight(state: &ReplayState, body: &ReplayRequestBody,
         results.push(directional_item(instrument, outcome));
     }
     let first = &instruments[0];
+    let required_history = match directional_required_history(&params, schema.identity, side, from) {
+        Ok(value) => value,
+        Err(code) => return bad(code),
+    };
     let can_run = instruments.iter().all(|i| i.exchange == first.exchange && i.category == first.category)
         && results.iter().any(|item| matches!(item["status"].as_str(), Some("cached" | "ready")))
         && results.iter().all(|item| matches!(item["status"].as_str(), Some("cached" | "ready" | "no_usable_data")));
     Json(json!({
         "checkedAt": iso8601(&Utc::now()), "algorithmId": algorithm_id, "algorithmVersion": version,
-        "params": params, "fromUnix": from, "toUnix": to, "requiredHistoryMinutes": null,
-        "requiredHistory": "canonical_saved_prefix", "canRun": can_run, "results": results,
+        "params": params, "fromUnix": from, "toUnix": to, "requiredHistoryMinutes": required_history,
+        "requiredHistory": "bounded_saved_frames", "canRun": can_run, "results": results,
         "request": {"instruments": instruments, "algorithmId": algorithm_id, "algorithmVersion": version,
             "params": params, "fromUnix": from, "toUnix": to, "async": true}
     })).into_response()
@@ -1602,6 +1640,24 @@ mod tests {
         })).unwrap()).is_err());
         super::merge_objects(&mut effective, &json!({"warmupMinutes": "7"}));
         assert_eq!((FIXTURE.warmup_minutes)(&effective), Err("invalid_fixture_warmup"));
+    }
+
+    #[test]
+    fn directional_warmup_uses_the_exact_v1_or_v2_schema_for_both_sides() {
+        let from = 1_800_000_000;
+        for (id, side) in [
+            ("triangles_bullish", TradeDirection::Long),
+            ("triangles_bearish", TradeDirection::Short),
+        ] {
+            let v1 = parameter_metadata::algorithm_description(id, "1").unwrap();
+            let v2 = parameter_metadata::algorithm_description(id, "2").unwrap();
+            let v1_params = v1.decode(v1.defaults()).unwrap();
+            let v2_params = v2.decode(v2.defaults()).unwrap();
+            assert!(!directional_warmup_frames(&v1_params, v1.identity, side, from).unwrap().is_empty());
+            assert!(!directional_warmup_frames(&v2_params, v2.identity, side, from).unwrap().is_empty());
+            assert!(directional_warmup_frames(&v2_params, v1.identity, side, from).is_err());
+            assert!(directional_warmup_frames(&v1_params, v2.identity, side, from).is_err());
+        }
     }
     use super::*;
 
