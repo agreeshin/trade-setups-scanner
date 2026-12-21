@@ -4,7 +4,7 @@ use crate::WorkerError;
 use setups_detector::quality::QualityReason;
 use setups_detector::triangles::{TriangleFrameDetector, TriangleSetup};
 use setups_domain::triangles::VersionedTrianglesParams;
-use setups_indicators::{Fixed, TriangleBar, TriangleWarmupFrame};
+use setups_indicators::{Fixed, TriangleBar, TriangleParams, TriangleWarmupFrame};
 use setups_mdclient::{
     AggregateChartQuery, CandlesQuery, MarketDataClient, TailBatchQuery, TailReadGuardQuery,
     TailReadToken,
@@ -266,6 +266,28 @@ pub async fn load_versioned_frames<const B: bool>(
     target_unix: i64,
     include_warmup: bool,
 ) -> Result<TriangleFrameSnapshot, WorkerError> {
+    load_indicator_frames(
+        market,
+        instrument_id,
+        params.indicator_params(),
+        matches!(params, VersionedTrianglesParams::V2(_)),
+        warmup_target_unix,
+        target_unix,
+        include_warmup,
+    )
+    .await
+}
+
+/// Chart and strategy share the same closed-bar input without requiring signal settings.
+pub async fn load_indicator_frames(
+    market: &MarketDataClient,
+    instrument_id: i64,
+    params: &TriangleParams,
+    require_extrema: bool,
+    warmup_target_unix: i64,
+    target_unix: i64,
+    include_warmup: bool,
+) -> Result<TriangleFrameSnapshot, WorkerError> {
     if instrument_id <= 0
         || warmup_target_unix < 0
         || warmup_target_unix % 60 != 0
@@ -276,7 +298,6 @@ pub async fn load_versioned_frames<const B: bool>(
         return Err(source("invalid triangle frame request"));
     }
     let mut warmup = params
-        .indicator_params()
         .warmup_frames(warmup_target_unix)
         .map_err(|error| source(error.to_string()))?;
     let mut events = Vec::new();
@@ -334,7 +355,7 @@ pub async fn load_versioned_frames<const B: bool>(
             let extrema = event.as_ref().and_then(|e| e.extrema);
             let bar = event
                 .and_then(|e| e.bar)
-                .filter(|_| extrema.is_some() || matches!(params, VersionedTrianglesParams::V1(_)));
+                .filter(|_| extrema.is_some() || !require_extrema);
             if close_at <= warmup_target_unix {
                 latest_complete = bar.is_some();
                 complete = if latest_complete {
@@ -400,11 +421,19 @@ pub async fn validate_versioned_frames<const B: bool>(
     params: &VersionedTrianglesParams<B>,
     snapshot: &TriangleFrameSnapshot,
 ) -> Result<(), WorkerError> {
+    validate_indicator_frames(market, instrument_id, params.indicator_params(), snapshot).await
+}
+
+pub async fn validate_indicator_frames(
+    market: &MarketDataClient,
+    instrument_id: i64,
+    params: &TriangleParams,
+    snapshot: &TriangleFrameSnapshot,
+) -> Result<(), WorkerError> {
     if snapshot.instrument_id != instrument_id {
         return Err(source("triangle frame instrument mismatch"));
     }
     let expected = params
-        .indicator_params()
         .warmup_frames(snapshot.warmup_target_unix)
         .map_err(|error| source(error.to_string()))?;
     if expected.len() != snapshot.warmup.len()

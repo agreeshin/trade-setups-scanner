@@ -981,7 +981,7 @@ mod tests {
             let stop = (first + 120 * q["limit"].parse::<i64>().unwrap()).min(end);
             let candles = (first..stop).step_by(120).map(|at| json!({
                 "instrumentId":id,"timeframe":"2m","openTimeUnix":at,"endTimeUnix":at+120,
-                "highTimeUnix":at,"lowTimeUnix":at+60,"timeClosed":true,"realComplete":true,
+                "highTimeUnix":at,"lowTimeUnix":(id != 3 || at != start).then_some(at+60),"timeClosed":true,"realComplete":true,
                 "current":false,"quality":{},"candle":{"open":"2","high":"3","low":"1",
                 "close":"2","volume":"2","quoteTurnover":"4"}
             })).collect::<Vec<_>>();
@@ -998,6 +998,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snapshot.events.len(), 2001);
+        for require_extrema in [false, true] {
+            let input = crate::triangle_frames::load_indicator_frames(
+                &market,
+                3,
+                params.indicator_params(),
+                require_extrema,
+                start,
+                end,
+                false,
+            )
+            .await
+            .unwrap();
+            crate::triangle_frames::validate_indicator_frames(
+                &market,
+                3,
+                params.indicator_params(),
+                &input,
+            )
+            .await
+            .unwrap();
+            assert_eq!(input.events[0].bar.is_none(), require_extrema);
+            assert_eq!(input.events[0].extrema, None);
+            assert_eq!(input.events.len(), snapshot.events.len());
+            for (event, live) in input.events.iter().zip(&snapshot.events).skip(1) {
+                assert_eq!(
+                    (event.close_at, event.bar, event.extrema),
+                    (live.close_at, live.bar, live.extrema)
+                );
+            }
+        }
         for (i, event) in snapshot.events.iter().enumerate() {
             let at = start + i as i64 * 120;
             assert_eq!(event.bar.unwrap().open_at, at);
