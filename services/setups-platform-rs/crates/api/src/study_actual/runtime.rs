@@ -67,7 +67,7 @@ impl ActualEvent {
 }
 
 pub(crate) struct DirectionalSetups {
-    fingerprint: String,
+    pub(crate) fingerprint: String,
     quality: setups_worker::ReplayQualityTracker,
     source: Arc<Source>,
     index: usize,
@@ -114,7 +114,14 @@ impl Source {
             return Err("study_actual_source_changed");
         }
         if (cutoff - snapshot.canonical_start) / 60 > i32::MAX as i64 { return Err("study_actual_period_budget_exceeded"); }
-        memory.trim_replay(snapshot.retained_bytes() as u64, scratch);
+        let frames = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("study_actual_cancelled"),
+            result = crate::optimization::snapshot::exact::acquire_actual_frames(&params, &snapshot, from, url, key, MAX_INPUT_BYTES, cancel) =>
+                result.map_err(|e| e.code)?,
+        };
+        let retained = snapshot.retained_bytes() + frames.as_ref().map_or(0, |f| f.retained_bytes);
+        memory.trim_replay(retained as u64, scratch);
         let cpu = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("study_actual_cancelled"),
@@ -126,7 +133,14 @@ impl Source {
             let _cpu = cpu;
             let mut tracker = setups_worker::ReplayQualityTracker::new(first, cutoff,
                 ((first - snapshot.canonical_start).max(0) / 60) as u64);
-            let events = snapshot.replay_setups(params, from..cutoff, 50_000, MAX_INSTRUMENT_OUTPUT,
+            let events = if let Some(frame) = &frames {
+                use setups_worker::triangle_frames as tf;
+                tracker = setups_worker::ReplayQualityTracker::new(first, cutoff, tf::bounded_required_minutes(frame) as u64);
+                tf::observe_frame_quality(&mut tracker, &tf::missing_signal_intervals(frame, first, cutoff));
+                ExactSnapshot::frame_setups(frame, &params, &self.params, from, cutoff, 50_000, MAX_INSTRUMENT_OUTPUT, &token)
+                    .map_err(|_| if token.is_cancelled() { "study_actual_cancelled" } else { "study_actual_replay_failed" })?
+            } else {
+                let events = snapshot.replay_setups(params, from..cutoff, 50_000, MAX_INSTRUMENT_OUTPUT,
                 || token.is_cancelled(), |at, present| {
                     if at < first { return; }
                     if present { tracker.observe_status(at, setups_domain::PushStatus::Evaluated, None, None); }
@@ -135,7 +149,9 @@ impl Source {
                     if at.rem_euclid(60 * 1024) == 0 { drop(tracker.drain()); }
                 }).map_err(|_| "study_actual_replay_failed")?
                 .ok_or("study_actual_cancelled")?;
-            tracker.finish();
+                tracker.finish();
+                events
+            };
             drop(tracker.drain());
             let mut hash = Sha256::new();
             hash.update(b"triangle-exact-ohlcv-v1");
@@ -147,7 +163,11 @@ impl Source {
                     for v in [row.open, row.high, row.low, row.close, row.volume] { hash.update(v.units().to_le_bytes()); }
                 }
             }
-            let fingerprint = format!("{:x}", hash.finalize());
+            let digest = hash.finalize();
+            let fingerprint = if let Some(frame) = frames {
+                let combined = frame.study_digest(&digest.into()).map_err(|_| "study_actual_source_invalid")?;
+                combined.iter().map(|b| format!("{b:02x}")).collect()
+            } else { format!("{digest:x}") };
             let events = events.into_iter().map(ActualEvent::Module).collect();
             let (selected, events, raw_count, excluded) = select_events(&self, index, events, cutoff)?;
             let outcomes = directional_outcomes(&self, &selected, snapshot.retained_rows(), snapshot.cutoff, &token)?;
@@ -1755,7 +1775,7 @@ async fn prepare_actual(pool: &sqlx::PgPool, job: &Job, source: &Source, days: &
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     pub(crate) fn source() -> Source {
         serde_json::from_value(json!({"algorithmId":"price_volume_spike","algorithmVersion":"1.1.1","params":setups_domain::AlgorithmParams::default(),

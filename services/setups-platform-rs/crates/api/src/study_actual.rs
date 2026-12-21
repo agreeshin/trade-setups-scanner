@@ -6,6 +6,8 @@ pub mod legacy_runtime;
 pub(crate) mod model;
 mod projection;
 mod runtime;
+#[cfg(test)]
+pub(crate) use runtime::tests::source as test_source;
 use crate::replay::{ReplayState, guard_auth};
 use axum::{
     Json, Router,

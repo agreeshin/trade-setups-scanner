@@ -33,6 +33,7 @@ struct Source {
     full_pages: AtomicBool,
 }
 struct Fixture {
+    url: String,
     app: axum::Router,
     state: Arc<ChartState>,
     source: Arc<Source>,
@@ -170,6 +171,7 @@ async fn fixture(raw: Vec<Value>, aggregates: Vec<Value>, earliest: i64) -> Fixt
     ));
     let app = super::super::chart_router(state.clone());
     Fixture {
+        url: format!("http://{address}"),
         app,
         state,
         source,
@@ -470,6 +472,29 @@ async fn check_saved_closes<const BULL: bool>(warm: i64) {
                     let legacy = minutes.replay_setups(replay, offset..offset+at, 50_000, 8<<20,
                         || false, |_, _| {}).unwrap().unwrap();
                     assert_eq!((legacy.len(), signals.len()), (0, 1));
+                    let mut source = crate::study_actual::test_source();
+                    source.algorithm_id = id.into();
+                    source.algorithm_version = identity.1.into();
+                    source.direction = identity.2;
+                    source.params = fields;
+                    source.instruments = serde_json::from_value(json!([{"exchange":"bybit","category":"linear","symbol":"BTCUSDT"}])).unwrap();
+                    source.research_period_end_unix = Some(offset + 60);
+                    source.selection_from_open_unix = offset;
+                    let source = Arc::new(source);
+                    let mut previous = None;
+                    for revision in [1, 2] {
+                        let mut saved = rows.clone();
+                        saved.last_mut().unwrap()["revision"] = json!(revision);
+                        let raw = (0..offset+at).step_by(60).map(|t| candle_low(t,"98","102","100")).collect();
+                        let market = fixture(raw, saved, 0).await;
+                        market.source.full_pages.store(true, Ordering::SeqCst);
+                        let actual = source.clone().directional_setups(0, offset+at, &market.url, "source-key",
+                            &tokio_util::sync::CancellationToken::new(), &mut Default::default()).await.unwrap().unwrap();
+                        assert_eq!(actual.events.len(), 1);
+                        assert_eq!(json!(actual.events)[0]["closeTimeUnix"], offset+at);
+                        assert_ne!(previous.as_ref(), Some(&actual.fingerprint));
+                        previous = Some(actual.fingerprint);
+                    }
                 }
                 let quality = &items[index]["quality"];
                 let required = snapshot.warmup[0].bars;

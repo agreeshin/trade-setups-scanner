@@ -441,6 +441,19 @@ impl ExactSnapshot {
         );
         let missing = triangle_frames::missing_signal_intervals(&snapshot, from, to);
         triangle_frames::observe_frame_quality(&mut tracker, &missing);
+        let setups = Self::frame_setups(&snapshot, params, &run.params, from, to, max_setups, max_bytes, cancel);
+        if cancel.is_cancelled() { return Ok(None); }
+        drop(cpu);
+        drop(memory);
+        Ok(Some((setups?, tracker)))
+        }.await;
+        claim.finish(pool, result, stopped).await
+    }
+
+    pub(crate) fn frame_setups(snapshot: &triangle_frames::TriangleFrameSnapshot, params: &TriangleReplay,
+        fields: &Value, from: i64, to: i64, max_setups: usize, max_bytes: usize, cancel: &CancellationToken,
+    ) -> Result<Vec<Value>, setups_worker::WorkerError> {
+        use setups_worker::WorkerError;
         let replayed = match params {
             TriangleReplay::Long(value) => triangle_frames::replay_versioned_frames(&snapshot,
                 &VersionedTrianglesParams::V1(value.clone()), from, to, max_setups, || cancel.is_cancelled()),
@@ -452,7 +465,6 @@ impl ExactSnapshot {
                 &VersionedTrianglesParams::V2(value.clone()), from, to, max_setups, || cancel.is_cancelled()),
             TriangleReplay::Legacy(_) => return Err(WorkerError::Source("legacy triangles use minute exact replay".into())),
         };
-        if cancel.is_cancelled() { return Ok(None); }
         let raw_setups = replayed?;
         let identity = match params {
             TriangleReplay::Legacy(_) => TRIANGLES_IDENTITY,
@@ -467,7 +479,7 @@ impl ExactSnapshot {
             let mut setup = serde_json::json!({
                 "algorithmId": identity.algorithm_id,
                 "algorithmVersion": identity.version,
-                "params": run.params,
+                "params": fields,
                 "openTimeUnix": signal.open_time_unix,
                 "closeTimeUnix": signal.close_time_unix,
                 "closePrice": signal.close_price.to_string(),
@@ -484,11 +496,7 @@ impl ExactSnapshot {
                 "triangle frame replay byte limit exceeded".into())); }
             setups.push(setup);
         }
-        drop(cpu);
-        drop(memory);
-        Ok(Some((setups, tracker)))
-        }.await;
-        claim.finish(pool, result, stopped).await
+        Ok(setups)
     }
 
     async fn execute_triangle_replay(
@@ -810,6 +818,17 @@ pub(crate) fn study_group_budget(spec:&setups_optimizer::StudyRequest,cutoff:i64
     Ok(study_frame_bytes(&plan,spec.from_unix.div_euclid(60)*60,cutoff)?.saturating_mul(spec.instruments.len()))
 }
 
+pub(crate) async fn acquire_actual_frames(params: &TriangleReplay, minute: &ExactSnapshot, from: i64,
+    url: &str, key: &str, limit: usize, cancel: &CancellationToken,
+) -> Result<Option<triangle_frames::TriangleFrameSnapshot>, JobError> {
+    let plan = params.indicator();
+    if plan.timeframes.iter().all(|tf| tf == "1m") { return Ok(None); }
+    let geometry = matches!(params, TriangleReplay::Bull(_) | TriangleReplay::Bear(_));
+    let mut frames = acquire_frame_plan(plan, geometry, std::slice::from_ref(minute), from, minute.cutoff,
+        minute.cutoff, url, key, limit, cancel).await?;
+    Ok(Some(frames.pop().expect("one instrument")))
+}
+
 pub(crate) async fn acquire_study_frames(
     spec: &setups_optimizer::StudyRequest, minutes: &[ExactSnapshot], cutoff: i64,
     url: &str, key: &str, limit: usize, cancel: &CancellationToken,
@@ -820,9 +839,15 @@ pub(crate) async fn acquire_study_frames(
     // Replay still excludes signals at to_unix. Manual outcomes extend past it.
     let target = if cutoff == spec.to_unix { cutoff } else { (spec.to_unix-1).div_euclid(60)*60 };
     if target > cutoff || minutes.len()!=spec.instruments.len() { return Err(invalid()); }
+    acquire_frame_plan(&plan, spec.algorithm_version == "2", minutes, anchor, target, cutoff, url, key, limit, cancel).await
+}
+
+async fn acquire_frame_plan(plan: &setups_indicators::TriangleParams, geometry: bool, minutes: &[ExactSnapshot],
+    anchor: i64, target: i64, cutoff: i64, url: &str, key: &str, limit: usize, cancel: &CancellationToken,
+) -> Result<Vec<triangle_frames::TriangleFrameSnapshot>, JobError> {
     let budget = || JobError::new("resource_limit", "Triangle study frames exceed snapshot budget");
     let mut remaining = minutes.iter().fold(limit, |n,s| n.saturating_sub(s.retained_bytes()));
-    let peak = study_frame_bytes(&plan,anchor,target)?.saturating_add(CONTROL_BYTES);
+    let peak = study_frame_bytes(plan,anchor,target)?.saturating_add(CONTROL_BYTES);
     let market = MarketDataClient::new(url,key);
     let reader=Reader {client:reqwest::Client::new(),url:url.trim_end_matches('/'),key,
         budget:SnapshotBudget {limit,setting:"triangle_snapshot_bytes"},cancel};
@@ -831,14 +856,14 @@ pub(crate) async fn acquire_study_frames(
         reader.check()?;
         if s.cutoff != cutoff { return Err(invalid()); }
         if remaining < peak { return Err(budget()); }
-        let frame = triangle_frames::load_indicator_frames(&market,s.instrument_id,&plan,spec.algorithm_version=="2",
+        let frame = triangle_frames::load_indicator_frames(&market,s.instrument_id,plan,geometry,
             anchor,target,true,&mut || Ok(())).await.map_err(|e|JobError::new("market_data_unavailable",e.to_string()))?;
         remaining=remaining.checked_sub(frame.retained_bytes).ok_or_else(budget)?;
         result.push(frame);
     }
     for (s,frame) in minutes.iter().zip(&result) {
         reader.check()?;
-        triangle_frames::validate_indicator_frames(&market,s.instrument_id,&plan,frame).await
+        triangle_frames::validate_indicator_frames(&market,s.instrument_id,plan,frame).await
             .map_err(|e|JobError::new("source_changed_or_unproven",e.to_string()))?;
         let (origin,_)=reader.guard(s.instrument_id,cutoff,Some(s.token.clone()),limit-remaining).await?;
         if origin.min(cutoff)!=s.canonical_start {return Err(JobError::new("source_changed_or_unproven","Triangle minute origin changed"));}
