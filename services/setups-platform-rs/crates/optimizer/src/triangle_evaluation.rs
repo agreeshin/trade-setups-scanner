@@ -37,6 +37,9 @@ where
         .map_err(|e| StudyError::Detector(e.to_string()))?;
     let mut last = 0;
     let mut previous = None;
+    let frames = &params.indicator_params().timeframes;
+    let mut selected = Vec::with_capacity(frames.len());
+    let mut seen = vec![false; frames.len()];
     for (close, group) in groups {
         if stopped() { return Err(StudyError::Execution("triangle replay cancelled".into())); }
         if close >= closes.end { break; }
@@ -44,11 +47,22 @@ where
             return Err(StudyError::InvalidInput("invalid triangle close group".into()));
         }
         last = close;
-        for signal in detector.step_group(close, group.as_ref()).map_err(|e| StudyError::Detector(e.to_string()))? {
+        selected.clear();
+        for (index, tf) in frames.iter().enumerate() {
+            let mut matching = group.as_ref().iter().filter(|bar| bar.0 == tf);
+            if let Some(bar) = matching.next() {
+                if matching.next().is_some() { return Err(StudyError::InvalidInput("duplicate saved frame".into())); }
+                selected.push(*bar);
+                seen[index] = true;
+            }
+        }
+        if selected.is_empty() { continue; }
+        for signal in detector.step_group(close, &selected).map_err(|e| StudyError::Detector(e.to_string()))? {
             if close < closes.start { previous = Some(signal.close_time_unix); }
             else { emit(signal)?; }
         }
     }
+    if seen.contains(&false) { return Err(StudyError::InvalidInput("missing candidate timeframe".into())); }
     Ok(previous)
 }
 
@@ -289,9 +303,21 @@ pub fn search_triangles<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clon
     cancel: &CancelToken,
     progress: impl FnMut(StudyUpdate),
 ) -> Result<Option<StudyOutcome>, StudyError> {
+    search_saved_triangles(spec, catalog, prefixes, limits, cancel, progress, None)
+}
+
+pub fn search_saved_triangles<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
+    spec: &StudyRequest,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits,
+    cancel: &CancelToken,
+    progress: impl FnMut(StudyUpdate),
+    saved: Option<&SavedTriangleGroups<'_>>,
+) -> Result<Option<StudyOutcome>, StudyError> {
     let pause = CancelToken::new();
     let control = ManualSearchControl { cancel, pause: &pause, remaining_budget: std::time::Duration::from_secs(spec.max_seconds), resume_checkpoint: None, max_checkpoint_bytes: 0 };
-    match search_inner(spec,catalog,prefixes,limits,control,progress,None,None)? {
+    match search_inner(spec,catalog,prefixes,limits,control,progress,None,None,saved)? {
         Some(ManualSearchExit::Completed { outcome, .. }) => Ok(Some(outcome)),
         Some(ManualSearchExit::Suspended(_)) => Err(StudyError::Execution("unexpected triangle suspension".into())),
         None => Ok(None),
@@ -305,7 +331,7 @@ pub fn search_triangles_resumable<'a, I: Iterator<Item = (i64, Option<ExactOhlcv
     limits: &StudyLimits, control: ManualSearchControl<'_>, progress: impl FnMut(StudyUpdate),
     mut checkpoint: impl FnMut(&ManualCheckpointInfo,&[u8])->Result<CheckpointAction,StudyError>,
 ) -> Result<Option<ManualSearchExit>, StudyError> {
-    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint),None)
+    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint),None,None)
 }
 
 pub fn search_triangles_budgeted<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
@@ -316,7 +342,7 @@ pub fn search_triangles_budgeted<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>
     mut checkpoint: impl FnMut(&ManualCheckpointInfo,&[u8])->Result<CheckpointAction,StudyError>,
     packet: &crate::search::PacketAdmission<'_>,
 ) -> Result<Option<ManualSearchExit>, StudyError> {
-    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint),Some(packet))
+    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint),Some(packet),None)
 }
 
 fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
@@ -326,6 +352,7 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
     limits: &StudyLimits, manual: ManualSearchControl<'_>, progress: impl FnMut(StudyUpdate),
     checkpoint: Option<&mut crate::search::CheckpointCallback<'_>>,
     packet: Option<&crate::search::PacketAdmission<'_>>,
+    saved: Option<&SavedTriangleGroups<'_>>,
 ) -> Result<Option<ManualSearchExit>, StudyError> {
     let start = Instant::now();
     if spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
@@ -370,7 +397,7 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
                 start,
                 &|group, limits, control, minutes| {
                     let params = DetectorParams::decode(spec, &group[0].params)?;
-                    evaluate(spec, input, bindings, group, limits, control, minutes, &params, None)
+                    evaluate(spec, input, bindings, group, limits, control, minutes, &params, saved)
                 },
             )
             .map(Some)
@@ -1008,9 +1035,24 @@ mod tests {
             let loss = run(rows[4].1).unwrap();
             assert_eq!((win.summary.setup_count,loss.summary.setup_count),(1,1));
             assert_ne!(win.matrix,loss.matrix);
+            let mixed: Vec<_> = bars.iter().map(|(t,b)| (*t, [("1m",None,None),b[0]])).collect();
+            let union: Vec<_> = mixed.iter().map(|(t,b)| (*t,b.as_slice())).collect();
+            let mut search = spec.clone();
+            search.algorithm_search.insert("atrPeriod".into(), vec![json!(2),json!(3)]);
+            search.max_trials = 2;
+            let mut input = prefix(flat.minutes.clone().chain([(close,rows[2].1),(close+60,rows[2].1)]));
+            input.cutoff = close+120;
+            let result = search_saved_triangles(&search,std::iter::once((42,"test","linear","ABC")),
+                std::iter::once(input),&StudyLimits::default(),&token,|_|{},Some(&BTreeMap::from([(42,union.as_slice())]))).unwrap().unwrap();
+            assert_eq!(result.progress.evaluated_candidates,2);
+            assert_eq!(result.best.unwrap().matrix,win.matrix);
             token.cancel();
             assert!(run(None).is_none());
         }
+        let mut steps = 0;
+        assert!(matches!(replay_saved_triangle_groups(&params, groups.clone(), 0..close+60,
+            || { steps += 1; steps == 3 }, |_| panic!("cancelled")), Err(StudyError::Execution(_))));
+        assert_eq!(steps,3);
         assert_eq!(replay_saved_triangle_groups(&params, groups, close+60..close+120, || false, |_| panic!("warmup leaked")).unwrap(), Some(close));
     }
 
