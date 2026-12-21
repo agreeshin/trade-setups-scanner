@@ -2,6 +2,13 @@ use super::*;
 use crate::continuous::{ContinuousRuntimeConfig, directional_study_request, runtime::DirectionalSnapshot};
 use crate::optimization::snapshot::exact::ExactSnapshot;
 use crate::resources::ComputeBudget;
+use setups_worker::triangle_frames::TriangleFrameSnapshot;
+
+fn format_identity(job:&ChainJob, saved:bool) -> Value {
+    let mut id=identity(job);
+    if saved { id["inputFormat"]=json!("directional-saved-frames-v3"); }
+    id
+}
 
 const PIPE_BYTES: usize = 4 * storage::CHUNK_BYTES;
 
@@ -38,6 +45,14 @@ pub(crate) async fn persist(
     pool: &PgPool, job: &ChainJob, input: Arc<DirectionalSnapshot>, config: &ContinuousRuntimeConfig,
     budget: &Arc<ComputeBudget>, cancel: &CancellationToken, wait: std::time::Duration,
 ) -> Result<(), JobError> {
+    persist_versioned(pool,job,input,config,budget,cancel,wait,None).await
+}
+
+pub(crate) async fn persist_versioned(
+    pool: &PgPool, job: &ChainJob, input: Arc<DirectionalSnapshot>, config: &ContinuousRuntimeConfig,
+    budget: &Arc<ComputeBudget>, cancel: &CancellationToken, wait: std::time::Duration,
+    frames: Option<Vec<TriangleFrameSnapshot>>,
+) -> Result<(), JobError> {
     let (spec, context) = validate(pool, job, config).await?;
     if input.binding != binding(job) || input.spec != spec || input.context.observation_cutoff != context.observation_cutoff
         || input.snapshots.iter().any(|s| s.cutoff != job.observation_cutoff)
@@ -49,9 +64,15 @@ pub(crate) async fn persist(
     // The acquisition owner cancels this I/O token on shutdown too.
     let _pipe = crate::continuous::runtime::directional_lease(budget,1,PIPE_BYTES,cancel,cancel,wait).await?;
     let resident = input.snapshots.iter().map(ExactSnapshot::retained_bytes).sum::<usize>();
-    let cap = resident.saturating_add(input.snapshots.len() * 4096).min(config.optimizer.max_snapshot_bytes);
-    persist_stream(pool, job, cap, config.max_runtime_bytes, config.max_database_bytes,
+    let cap = if frames.is_some() { config.optimizer.max_snapshot_bytes } else {
+        resident.saturating_add(input.snapshots.len() * 4096).min(config.optimizer.max_snapshot_bytes)
+    };
+    persist_stream(pool, job, format_identity(job,frames.is_some()), cap, config.max_runtime_bytes, config.max_database_bytes,
         &config.replay_admission, cancel, captured, None, move |writer, limits| {
+            if let Some(frames)=frames {
+                let owned=Arc::try_unwrap(input).map_err(|_|core::StudyError::InvalidInput("shared continuous bundle".into()))?;
+                return ExactSnapshot::write_continuous_bundle(&(owned.snapshots,owned.catalog),&frames,&spec,owned.binding,writer,limits);
+            }
             ExactSnapshot::write_bound(&input.snapshots, &input.catalog, &spec, input.binding, writer, limits)
         }).await
 }
@@ -60,8 +81,15 @@ pub(crate) async fn load(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<ComputeBudget>, cancel: &CancellationToken,
 ) -> Result<DirectionalSnapshot, JobError> {
+    load_versioned(pool,job,config,budget,cancel,false).await.map(|v|v.0)
+}
+
+pub(crate) async fn load_versioned(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<ComputeBudget>, cancel: &CancellationToken, saved:bool,
+) -> Result<(DirectionalSnapshot,Vec<TriangleFrameSnapshot>,String), JobError> {
     let (spec, context) = validate(pool, job, config).await?;
-    let id = identity(job);
+    let id = format_identity(job,saved);
     let binding = binding(job);
     let cap = encoded_cap(config.optimizer.max_snapshot_bytes)?;
     let manifest = storage::load_manifest(pool, job, &id, cap).await.map_err(database)?;
@@ -70,17 +98,21 @@ pub(crate) async fn load(
         *byte = u8::from_str_radix(&manifest.sha256[2*i..2*i+2], 16).map_err(|e| error("frozen_input_corrupt", e))?;
     }
     // Bounded exact frames; the decoder charges allocations before reserving row vectors.
-    let decoded = (manifest.encoded_bytes as usize).saturating_mul(4)
-        .saturating_add(spec.instruments.len() * 4096).min(config.optimizer.max_snapshot_bytes);
+    let decoded = (manifest.encoded_bytes as usize).saturating_mul(if saved { 8 } else { 4 })
+        .saturating_add(spec.instruments.len() * if saved { 16384 } else { 4096 }).min(config.optimizer.max_snapshot_bytes);
     let mut memory = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(cancelled()),
         grant = budget.reserve_replay((decoded + PIPE_BYTES) as u64) =>
             grant.map_err(|_| error("resource_limit", "directional restore exceeds budget"))?,
     };
-    let (spec, snapshots, catalog) = load_stream(pool, job, &id, &manifest, cap, cancel, move |reader| {
+    let (spec, snapshots, catalog, frames) = load_stream(pool, job, &id, &manifest, cap, cancel, move |reader| {
+        if saved {
+            let ((snapshots,catalog),frames)=ExactSnapshot::read_continuous_bundle(reader,&spec,binding,&digest,&limits(decoded,cap))?;
+            return Ok((spec,snapshots,catalog,frames));
+        }
         let (snapshots, catalog) = ExactSnapshot::read_bound(reader, &spec, binding, &digest, &limits(decoded, cap))?;
-        Ok((spec, snapshots, catalog))
+        Ok((spec, snapshots, catalog,Vec::new()))
     }).await?;
     if manifest.snapshot_hash != manifest.sha256 || snapshots.iter().any(|s| s.cutoff != job.observation_cutoff)
         || snapshots.iter().map(|s| &s.captured_at).max() != Some(&manifest.captured_at)
@@ -88,8 +120,10 @@ pub(crate) async fn load(
         return Err(error("frozen_input_corrupt", "directional snapshot provenance mismatch"));
     }
     let retained = snapshots.iter().map(ExactSnapshot::retained_bytes).sum::<usize>()
+        + frames.iter().map(|f|f.retained_bytes).sum::<usize>()
         + catalog.instruments.capacity() * size_of::<setups_mdclient::CatalogInstrument>()
         + catalog.instruments.iter().map(|i| i.exchange.capacity()+i.category.capacity()+i.symbol.capacity()+i.status.capacity()).sum::<usize>();
+    if retained>decoded {return Err(error("resource_limit","directional restore exceeds reservation"));}
     memory.trim_replay(retained as u64, 0);
-    Ok(DirectionalSnapshot { spec, context, snapshots, catalog, binding, _memory: memory })
+    Ok((DirectionalSnapshot { spec, context, snapshots, catalog, binding, _memory: memory },frames,manifest.sha256))
 }

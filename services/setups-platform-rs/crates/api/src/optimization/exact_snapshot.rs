@@ -4693,6 +4693,7 @@ mod evaluation_tests {
                 .chain([(false,false),(true,false),(true,true)].map(|(unified,owner)| ((id,side,0,1.125,1,false,true),true,unified,owner)))
                 .map(|(case,interrupt,unified,owner)| (case,interrupt,unified,owner,None))
                 .chain([false,true].map(|partial| ((id,side,0,1.125,1,false,false),false,false,false,Some(partial))))
+                .chain([((id,side,0,1.125,1,false,false),false,true,false,None)])
                 .chain([((id,side,0,1.125,1,false,false),false,false,true,None)])
                 .map(|(case,interrupt,unified,owner,acquisition)| (case,interrupt,unified,owner,acquisition,false))
                 .chain([((id,side,0,1.125,1,false,true),true,true,true,None,true)])) {
@@ -4779,6 +4780,38 @@ mod evaluation_tests {
                 &input.snapshots,&input.catalog,&input.spec,[0;32],&mut std::io::sink(),
                 &setups_optimizer::FrozenInputCodecLimits { max_encoded_bytes: 8<<20, max_decoded_bytes: 8<<20, max_record_bytes:4096, max_records:10000 }).unwrap();
             let expected = digest(&input);
+            if unified && !integrated {
+                let mut frames=bundle_frames(&input.snapshots);
+                for frame in &mut frames {
+                    frame.target_unix=job.observation_cutoff;
+                    frame.warmup_target_unix=job.observation_cutoff-720;
+                    let shift=job.observation_cutoff-960;
+                    frame.warmup[0].start_unix=shift;
+                    frame.ranges[0]=(0,shift,job.observation_cutoff);
+                    for e in &mut frame.events {
+                        e.open_at+=shift; e.close_at+=shift;
+                        e.bar.as_mut().unwrap().open_at+=shift;
+                        e.extrema=Some((e.open_at,e.open_at+60));
+                    }
+                }
+                directional::persist_versioned(&pool,&job,input,&runtime,&budget,&cancel,std::time::Duration::from_secs(5),Some(frames)).await.unwrap();
+                scheduler::release(&pool,&lease).await.unwrap();
+                let next=scheduler::claim_owner(&pool,"second").await.unwrap().unwrap();
+                scheduler::recover_owner(&pool,&next).await.unwrap();
+                let resumed=recovery::active_job(&pool,&next).await.unwrap().unwrap();
+                assert!(directional::load(&pool,&resumed,&runtime,&budget,&cancel).await.is_err());
+                let (restored,groups,hash)=directional::load_versioned(&pool,&resumed,&runtime,&budget,&cancel,true).await.unwrap();
+                assert_eq!(digest(&restored),expected);
+                assert_eq!(groups.len(),restored.snapshots.len());
+                assert!(groups.iter().all(|f|f.events.len()==8));
+                assert_eq!(hash.len(),64);
+                drop((groups,restored));
+                budget.assert_compute_released();
+                assert!(db::stop(&pool,owner,id).await.unwrap());
+                scheduler::drain_stops(&pool,&next).await.unwrap();
+                scheduler::release(&pool,&next).await.unwrap();
+                continue;
+            }
             directional::persist(&pool,&job,input,&runtime,&budget,&cancel,std::time::Duration::from_secs(5)).await.unwrap();
             if interrupt_search && via_owner {
                 sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1")

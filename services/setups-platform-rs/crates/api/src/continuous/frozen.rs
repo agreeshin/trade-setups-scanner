@@ -220,19 +220,19 @@ pub(crate) async fn persist(
     }
     let snapshot_hash = input.snapshot_hash.clone();
     let captured_at = input.captured_at.clone();
-    persist_stream(pool, job, max_snapshot_bytes, max_runtime_bytes, max_database_bytes, replay_admission,
+    persist_stream(pool, job, identity(job), max_snapshot_bytes, max_runtime_bytes, max_database_bytes, replay_admission,
         cancel, captured_at, Some(snapshot_hash), move |writer, limits| core::write_frozen_input(&input, writer, limits)).await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn persist_stream(
-    pool: &PgPool, job: &ChainJob, max_snapshot_bytes: usize, max_runtime_bytes: i64,
+    pool: &PgPool, job: &ChainJob, identity: Value,
+    max_snapshot_bytes: usize, max_runtime_bytes: i64,
     max_database_bytes: i64, replay_admission: &setups_db::admission::ReplayAdmissionLimits,
     cancel: &CancellationToken, captured_at: String, snapshot_hash: Option<String>,
     encode: impl FnOnce(&mut ChunkWriter, &FrozenInputCodecLimits) -> Result<FrozenInputDigest, core::StudyError> + Send + 'static,
 ) -> Result<(), JobError> {
     let max_encoded_bytes = persistence_cap(max_snapshot_bytes, max_runtime_bytes)?;
-    let identity = identity(job);
     let existing = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(cancelled()),
