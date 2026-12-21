@@ -945,6 +945,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saved_pair_pages_preserve_boundaries_and_account_for_storage() {
+        use axum::{Json, Router, extract::Query, routing::get};
+        use std::{collections::HashMap, mem::size_of};
+        let (params, _, _) = pair_fixture();
+        let start = 1_800_000_000;
+        let end = start + 2001 * 120;
+        let app = Router::new().route("/v1/aggregates/candles", get(move |Query(q): Query<HashMap<String,String>>| async move {
+            let id = q["instrumentId"].parse::<i64>().unwrap();
+            let after = q.get("afterUnix").map(|v| v.parse::<i64>().unwrap());
+            if after.is_some() {
+                assert_eq!(q["snapshotEpoch"], "fixture");
+                assert_eq!(q["snapshotRevision"], "42");
+            }
+            let first = after.map_or(start, |at| if id == 2 {at} else {at+120});
+            let stop = (first + 120 * q["limit"].parse::<i64>().unwrap()).min(end);
+            let candles = (first..stop).step_by(120).map(|at| json!({
+                "instrumentId":id,"timeframe":"2m","openTimeUnix":at,"endTimeUnix":at+120,
+                "highTimeUnix":at,"lowTimeUnix":at+60,"timeClosed":true,"realComplete":true,
+                "current":false,"quality":{},"candle":{"open":"2","high":"3","low":"1",
+                "close":"2","volume":"2","quoteTurnover":"4"}
+            })).collect::<Vec<_>>();
+            Json(json!({"candles":candles,"heads":[],"snapshot":{"epoch":"fixture","revision":"42"},
+                "nextCursorUnix":(stop<end).then_some(stop-120),"checkedAt":"fixture"}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let market = MarketDataClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "fixture",
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let snapshot = load_versioned_frames(&market, 1, &params, start, end, false)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.events.len(), 2001);
+        for (i, event) in snapshot.events.iter().enumerate() {
+            let at = start + i as i64 * 120;
+            assert_eq!(event.bar.unwrap().open_at, at);
+            assert_eq!(event.close_at, at + 120);
+            assert_eq!(event.extrema, Some((at, at + 60)));
+        }
+        let event_bytes = snapshot.events.capacity()
+            * size_of::<crate::triangle_frames::TriangleFrameEvent>()
+            + snapshot
+                .events
+                .iter()
+                .map(|e| e.timeframe.capacity())
+                .sum::<usize>();
+        assert!(
+            snapshot.retained_bytes
+                >= event_bytes
+                    + snapshot.ranges.capacity() * size_of::<(usize, i64, i64)>()
+                    + snapshot.snapshot_tokens.capacity()
+                        * size_of::<setups_mdclient::TailReadToken>()
+        );
+        assert!(
+            matches!(load_versioned_frames(&market,2,&params,start,end,false).await,
+            Err(WorkerError::Source(msg)) if msg.contains("non-monotonic triangle aggregate rows"))
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     #[ignore = "requires isolated TEST_DATABASE_URL"]
     async fn fixed_pair_pg_http_retry() {
         use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};

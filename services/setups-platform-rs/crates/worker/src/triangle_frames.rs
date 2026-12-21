@@ -367,7 +367,20 @@ pub async fn load_versioned_frames<const B: bool>(
         (left.close_at, left.frame_index).cmp(&(right.close_at, right.frame_index))
     });
     let retained_bytes = events.capacity() * size_of::<TriangleFrameEvent>()
-        + events.iter().map(|e| e.timeframe.capacity()).sum::<usize>();
+        + events.iter().map(|e| e.timeframe.capacity()).sum::<usize>()
+        + warmup.capacity() * size_of::<TriangleWarmupFrame>()
+        + warmup.iter().map(|f| f.timeframe.capacity()).sum::<usize>()
+        + readiness.capacity() * size_of::<TriangleFrameReadiness>()
+        + readiness
+            .iter()
+            .map(|f| f.timeframe.capacity())
+            .sum::<usize>()
+        + ranges.capacity() * size_of::<(usize, i64, i64)>()
+        + snapshot_tokens.capacity() * size_of::<TailReadToken>()
+        + snapshot_tokens
+            .iter()
+            .map(|t| t.epoch.capacity() + t.revision.capacity())
+            .sum::<usize>();
     Ok(TriangleFrameSnapshot {
         instrument_id,
         target_unix,
