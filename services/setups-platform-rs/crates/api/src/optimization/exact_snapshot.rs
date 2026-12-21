@@ -181,6 +181,9 @@ impl ExactSnapshot {
                TriangleReplay::Legacy(_) => Err(setups_worker::WorkerError::Source("legacy triangles use minute preflight".into())),
            }.map_err(|error| JobError::new("market_data_unavailable", error.to_string()))?;
            if cancel.is_cancelled() { return Err(JobError::new("cancelled", "Replay preflight cancelled")); }
+           triangle_frames::validate_indicator_frames(&client, id, replay.indicator(), &snapshot)
+               .await.map_err(|error| JobError::new("market_data_unavailable", error.to_string()))?;
+           if cancel.is_cancelled() { return Err(JobError::new("cancelled", "Replay preflight cancelled")); }
            let usable = snapshot.events.iter().any(|event|
                event.bar.is_some() && event.close_at > from && event.close_at <= to);
            if !usable { return Ok(DirectionalPreflight::NoUsableData); }
