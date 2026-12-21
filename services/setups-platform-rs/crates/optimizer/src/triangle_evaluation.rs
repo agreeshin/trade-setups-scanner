@@ -18,6 +18,40 @@ impl ExactOhlcv {
     }
 }
 
+/// Signal input only. Supply complete groups in parameter order, including warmup
+/// and explicit gaps. Outcome prices remain on the separate minute timeline.
+pub fn replay_saved_triangle_groups<'a, const B: bool, G>(
+    params: &setups_domain::triangles::VersionedTrianglesParams<B>,
+    groups: impl IntoIterator<Item = (i64, G)>,
+    closes: std::ops::Range<i64>,
+    mut stopped: impl FnMut() -> bool,
+    mut emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
+) -> Result<Option<i64>, StudyError>
+where
+    G: AsRef<[(&'a str, Option<TriangleBar>, Option<(i64, i64)>)]>,
+{
+    if closes.start < 0 || closes.start >= closes.end || closes.start % 60 != 0 || closes.end % 60 != 0 {
+        return Err(StudyError::InvalidInput("invalid triangle close window".into()));
+    }
+    let mut detector = setups_detector::triangles::TriangleFrameDetector::new_versioned(params)
+        .map_err(|e| StudyError::Detector(e.to_string()))?;
+    let mut last = 0;
+    let mut previous = None;
+    for (close, group) in groups {
+        if stopped() { return Err(StudyError::Execution("triangle replay cancelled".into())); }
+        if close >= closes.end { break; }
+        if close <= last || close % 60 != 0 || group.as_ref().is_empty() {
+            return Err(StudyError::InvalidInput("invalid triangle close group".into()));
+        }
+        last = close;
+        for signal in detector.step_group(close, group.as_ref()).map_err(|e| StudyError::Detector(e.to_string()))? {
+            if close < closes.start { previous = Some(signal.close_time_unix); }
+            else { emit(signal)?; }
+        }
+    }
+    Ok(previous)
+}
+
 /// A borrowed guarded prefix. Only the outcome window gets an analytics projection.
 pub struct TrianglePrefix<I> {
     pub captured_at: String,
@@ -882,6 +916,36 @@ mod tests {
         assert!(run(true,base-1,65536).is_err());
         // Even if the final allocation fits, the old vector coexists during growth.
         assert!(run(true,base,4096+old.1).is_err());
+    }
+
+    #[test]
+    fn saved_pairs_not_flat_outcome_minutes_drive_recognition() {
+        use setups_domain::triangles::VersionedTrianglesParams;
+        let (_, rows) = fixture(false);
+        let mut p: DirectionalTrianglesParams<true> = serde_json::from_value(json!({
+            "timeframes":["2m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
+            "minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20
+        })).unwrap();
+        p.signal_mode = Recognition;
+        let warmup = i64::from(p.indicator.params().warmup_frames(0).unwrap()[0].bars);
+        let close = warmup*120 + 1440;
+        let mut flat = prefix((0..close/60).map(|i| (i*60, rows[1].1)));
+        flat.cutoff = close;
+        replay_directional_triangle_prefix(&flat, &p, 0..close+60, || false, |_| panic!("flat signal")).unwrap().unwrap();
+        let groups = (0..warmup).map(|_| rows[1].1).chain(rows.iter().map(|r| r.1)).enumerate().map(|(i, row)| {
+            let at = i as i64 * 60;
+            let r = row.unwrap();
+            let bar = TriangleBar { open_at: at*2, open:r.open, high:r.high, low:r.low, close:r.close, volume:r.volume };
+            (at*2+120, [("2m", Some(bar), Some((at*2, at*2+60)))])
+        });
+        let params = VersionedTrianglesParams::V1(p);
+        let mut signals = Vec::new();
+        replay_saved_triangle_groups(&params, groups.clone(), close..close+60, || false, |s| {
+            signals.push(s.close_time_unix);
+            Ok(())
+        }).unwrap();
+        assert_eq!(signals, [close]);
+        assert_eq!(replay_saved_triangle_groups(&params, groups, close+60..close+120, || false, |_| panic!("warmup leaked")).unwrap(), Some(close));
     }
 
     #[test]
