@@ -54,6 +54,12 @@ pub(crate) async fn acquire_directional_snapshot(
     job: &ChainJob, config: &ContinuousRuntimeConfig, url: &str, key: &str,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
 ) -> Result<DirectionalSnapshot, JobError> {
+    acquire_versioned_snapshot(job,config,url,key,budget,cancel,false).await.map(|p|p.0)
+}
+
+async fn acquire_versioned_snapshot(job:&ChainJob,config:&ContinuousRuntimeConfig,url:&str,key:&str,
+    budget:&Arc<crate::resources::ComputeBudget>,cancel:&CancellationToken,saved:bool,
+) -> Result<(DirectionalSnapshot,Option<Vec<setups_worker::triangle_frames::TriangleFrameSnapshot>>),JobError> {
     let (spec, context) = super::directional_study_request(job, &config.optimizer)
         .map_err(|message| JobError::new("invalid_persisted_spec", message))?;
     tokio::select! {
@@ -62,14 +68,27 @@ pub(crate) async fn acquire_directional_snapshot(
         result = async {
             let limit = snapshot::exact::continuous_prefix_budget(&spec.instruments, context.observation_cutoff,
                 url, key, config.optimizer.max_snapshot_bytes, budget, cancel).await?;
+            let limit=if saved {
+                limit.saturating_add(snapshot::exact::study_group_budget(&spec,context.observation_cutoff)?)
+                    .min(config.optimizer.max_snapshot_bytes)
+            } else {limit};
             let mut memory = budget.reserve_replay(limit as u64).await
                 .map_err(|_| JobError::new("resource_limit", "Continuous snapshot exceeds shared memory budget"))?;
             let (snapshots, catalog, retained) = snapshot::exact::acquire_accounted(
                 &spec.instruments, context.observation_cutoff, url, key, limit, cancel, 0,
             ).await?;
-            memory.trim_replay(retained as u64, 0);
+            let mut used=retained;
+            let frames=if saved {
+                let minutes=snapshots.iter().map(snapshot::exact::ExactSnapshot::retained_bytes).sum::<usize>();
+                let frames=snapshot::exact::acquire_study_frames(&spec,&snapshots,context.observation_cutoff,url,key,
+                    limit.saturating_sub(retained.saturating_sub(minutes)),cancel).await?;
+                for f in &frames {used=used.saturating_add(f.retained_bytes);}
+                if used>limit {return Err(JobError::new("resource_limit","Continuous frame budget exceeded"));}
+                Some(frames)
+            } else {None};
+            memory.trim_replay(used as u64, 0);
             let binding = super::frozen::directional::binding(job);
-            Ok(DirectionalSnapshot { binding, spec, context, snapshots, catalog, saved:None, _memory: memory })
+            Ok((DirectionalSnapshot { binding, spec, context, snapshots, catalog, saved:None, _memory: memory },frames))
         } => result,
     }
 }
@@ -1204,26 +1223,27 @@ pub(crate) async fn run_chain_fixture(pool:&PgPool,job:&ChainJob,url:&str,config
     }).await.unwrap()
 }
 
-async fn ensure_directional_input(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&ContinuousRuntimeConfig,
+pub(crate) async fn ensure_directional_input(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&ContinuousRuntimeConfig,
     cancel:&CancellationToken,shutdown:&CancellationToken,#[cfg(test)] now:chrono::DateTime<chrono::Utc>)->Result<(),JobError> {
     if cancel.is_cancelled() { return Err(interrupted()); }
     check_shutdown(shutdown)?;
     // Match frozen::reserve_manifest: only an unfinished initial acquisition can restart.
     // A committed manifest (even malformed) must go through the durable reader.
-    let fresh: bool = sqlx::query_scalar(r#"select exists(select 1 from continuous_generations g
+    let fresh: Option<bool> = sqlx::query_scalar(r#"select a.generation_id is null or a.identity=$4 from continuous_generations g
         join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id and s.owner_id=g.owner_id
         left join continuous_runtime_artifacts a on a.generation_id=g.id
         where g.id=$1 and s.id=$2 and g.status='running' and g.phase='acquiring' and g.result is null and g.accepted is null
         and s.status='running' and s.origin='continuous' and s.spec=g.spec and s.result is null
         and s.progress->>'phase'='acquiring' and s.progress->>'evaluatedCandidates'='0'
         and g.replay_batch_id is null and g.replay_manifest is null and g.expectancy_artifact_id is null
-        and (a.generation_id is null or (a.identity=$3 and a.snapshot_manifest is null and a.checkpoint is null
+        and (a.generation_id is null or (a.identity in ($3,$4) and a.snapshot_manifest is null and a.checkpoint is null
             and a.checkpoint_hash is null and a.checkpoint_sequence=0 and a.gate_result is null and a.gate_accepted is null
             and a.gate_mean is null and a.gate_selected is null and not coalesce(a.gate_expectancy_required,false)))
         and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
-        and not exists(select 1 from replay_runs where continuous_generation_id=g.id))"#)
-        .bind(job.generation_id).bind(job.study_id).bind(super::frozen::identity(job)).fetch_one(pool).await.map_err(database)?;
-    if !fresh { return Ok(()); }
+        and not exists(select 1 from replay_runs where continuous_generation_id=g.id)"#)
+        .bind(job.generation_id).bind(job.study_id).bind(super::frozen::identity(job))
+        .bind(super::frozen::directional::format_identity(job,true)).fetch_optional(pool).await.map_err(database)?;
+    let Some(saved)=fresh else {return Ok(())};
     super::frozen::directional::validate(pool,job,config).await?;
     #[cfg(not(test))]
     let now = chrono::Utc::now();
@@ -1238,9 +1258,9 @@ async fn ensure_directional_input(pool:&PgPool,job:&ChainJob,url:&str,key:&str,c
         _ = cancel.cancelled() => return Err(interrupted()),
         _ = shutdown.cancelled() => return Err(suspended()),
         _ = tokio::time::sleep(remaining) => return Err(timeout()),
-        result = acquire_directional_snapshot(job,config,url,key,budget,&io) => result?,
+        result = acquire_versioned_snapshot(job,config,url,key,budget,&io,saved) => result?,
     };
-    let save = super::frozen::directional::persist(pool,job,Arc::new(input),config,budget,&io,deadline.saturating_duration_since(Instant::now()));
+    let save = super::frozen::directional::persist_versioned(pool,job,Arc::new(input.0),config,budget,&io,deadline.saturating_duration_since(Instant::now()),input.1);
     tokio::pin!(save);
     let result = tokio::select! {
         result = &mut save => result,

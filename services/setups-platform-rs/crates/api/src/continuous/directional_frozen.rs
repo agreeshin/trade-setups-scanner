@@ -86,9 +86,17 @@ pub(crate) async fn persist_versioned(
     // The acquisition owner cancels this I/O token on shutdown too.
     let _pipe = crate::continuous::runtime::directional_lease(budget,1,PIPE_BYTES,cancel,cancel,wait).await?;
     let resident = input.snapshots.iter().map(ExactSnapshot::retained_bytes).sum::<usize>();
-    let cap = if frames.is_some() { config.optimizer.max_snapshot_bytes } else {
-        resident.saturating_add(input.snapshots.len() * 4096).min(config.optimizer.max_snapshot_bytes)
-    };
+    // Reserve for this bundle, not the entire process quota. Include the frame
+    // decoder's temporary JSON allowance as well as already retained groups.
+    let mut cap = resident.saturating_add(input.snapshots.len() * 4096);
+    if let Some(groups) = &frames {
+        for frame in groups {
+            let mut count = CountBytes(0);
+            frame.stream_study_frames(&mut count).map_err(|e|error("frozen_input_encode",e))?;
+            cap=cap.saturating_add(frame.retained_bytes.max(count.0.saturating_mul(8).saturating_add(8192)));
+        }
+    }
+    let cap=cap.min(config.optimizer.max_snapshot_bytes);
     persist_stream(pool, job, format_identity(job,frames.is_some()), cap, config.max_runtime_bytes, config.max_database_bytes,
         &config.replay_admission, cancel, captured, None, move |writer, limits| {
             if let Some(frames)=frames {
@@ -97,6 +105,15 @@ pub(crate) async fn persist_versioned(
             }
             ExactSnapshot::write_bound(&input.snapshots, &input.catalog, &spec, input.binding, writer, limits)
         }).await
+}
+
+struct CountBytes(usize);
+impl std::io::Write for CountBytes {
+    fn write(&mut self, data:&[u8])->std::io::Result<usize> {
+        self.0=self.0.saturating_add(data.len());
+        Ok(data.len())
+    }
+    fn flush(&mut self)->std::io::Result<()> {Ok(())}
 }
 
 pub(crate) async fn load(

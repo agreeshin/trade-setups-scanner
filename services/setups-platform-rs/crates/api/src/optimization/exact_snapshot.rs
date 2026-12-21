@@ -797,13 +797,26 @@ fn study_frame_plan(spec: &setups_optimizer::StudyRequest) -> Result<setups_indi
     Ok(plan)
 }
 
+pub(crate) fn study_group_budget(spec:&setups_optimizer::StudyRequest,cutoff:i64)->Result<usize,JobError> {
+    let plan=study_frame_plan(spec)?;
+    let mut bytes=0usize;
+    for frame in plan.warmup_frames(spec.from_unix.div_euclid(60)*60).map_err(|_|invalid())? {
+        // A minute is the shortest possible interval. Do not allocate before admission.
+        let count=usize::try_from((cutoff-frame.start_unix)/60).map_err(|_|invalid())?;
+        bytes=bytes.saturating_add(count.saturating_mul(4*size_of::<triangle_frames::TriangleFrameEvent>()));
+    }
+    Ok(bytes.saturating_mul(spec.instruments.len()))
+}
+
 pub(crate) async fn acquire_study_frames(
     spec: &setups_optimizer::StudyRequest, minutes: &[ExactSnapshot], cutoff: i64,
     url: &str, key: &str, limit: usize, cancel: &CancellationToken,
 ) -> Result<Vec<triangle_frames::TriangleFrameSnapshot>, JobError> {
     let plan = study_frame_plan(spec)?;
     let anchor = spec.from_unix.div_euclid(60)*60;
-    let target = (spec.to_unix-1).div_euclid(60)*60;
+    // Continuous freezes through its observation cutoff, even at an exact minute.
+    // Replay still excludes signals at to_unix. Manual outcomes extend past it.
+    let target = if cutoff == spec.to_unix { cutoff } else { (spec.to_unix-1).div_euclid(60)*60 };
     if target > cutoff || minutes.len()!=spec.instruments.len() { return Err(invalid()); }
     let budget = || JobError::new("resource_limit", "Triangle study frames exceed snapshot budget");
     let mut remaining = minutes.iter().fold(limit, |n,s| n.saturating_sub(s.retained_bytes()));
@@ -4760,8 +4773,12 @@ mod evaluation_tests {
                 let mut stale = job.clone();
                 stale.lease.token += 1;
                 assert_eq!(offline(&stale,start,&cancel,&shutdown).await.unwrap_err().code,"frozen_input_storage");
-                crate::continuous::runtime::run_chain_fixture(&pool,&job,&url,&runtime,&cancel,&shutdown,start).await.unwrap();
+                Box::pin(crate::continuous::runtime::ensure_directional_input(&pool,&job,&url,"fixture",&runtime,&cancel,&shutdown,start)).await.unwrap();
                 server.abort(); let _ = server.await;
+                let format:String=sqlx::query_scalar("select identity->>'inputFormat' from continuous_runtime_artifacts where generation_id=$1 and snapshot_manifest is not null")
+                    .bind(job.generation_id).fetch_one(&pool).await.unwrap();
+                assert_eq!(format,if partial {"directional-exact-1m-v2"} else {"directional-saved-frames-v3"});
+                offline(&job,start,&cancel,&shutdown).await.unwrap();
                 ComputeBudget::process().assert_compute_released();
                 let read = async || sqlx::query_as::<_,(String,String,String,i64)>("select g.xmin::text,s.xmin::text,h.xmin::text,g.expectancy_artifact_id
                     from continuous_generations g join optimization_studies s on s.id=g.study_id
@@ -6609,7 +6626,7 @@ mod evaluation_tests {
                 let id=q["instrumentId"].parse::<i64>().unwrap();
                 let from=q["fromUnix"].parse::<i64>().unwrap();
                 let to=q["toUnix"].parse::<i64>().unwrap();
-                let rows=(from..to).step_by(120).take(if q.contains_key("snapshotRevision") {1} else {406}).map(|at|json!({
+                let rows=(from..to).step_by(120).take_while(|at|at+120<=to).take(if q.contains_key("snapshotRevision") {1} else {406}).map(|at|json!({
                     "instrumentId":id,"timeframe":"2m","openTimeUnix":at,"endTimeUnix":at+120,
                     "highTimeUnix":at,"lowTimeUnix":at+60,"timeClosed":true,"realComplete":true,"current":false,
                     "quality":{},"candle":{"open":"2","high":"3","low":"1","close":"2","volume":"2","quoteTurnover":"4"}
@@ -6636,7 +6653,8 @@ mod evaluation_tests {
                 let gate=gate.clone();
                 async move {
                     let pause_is_gated=gate.is_some();
-                    let warm=pause_is_gated && query["toUnix"]==48720;
+                    let origin=if relative {query["toUnix"]-48900} else {0};
+                    let warm=(pause_is_gated && query["toUnix"]==48720) || query["fromUnix"]>origin;
                     if let Some(gate) = gate.filter(|_|!warm) {
                         let (release, wait) = tokio::sync::oneshot::channel();
                         gate.send(release).await.unwrap();
@@ -6645,7 +6663,6 @@ mod evaluation_tests {
                     let source=query["instrumentId"];
                     let to=query["toUnix"];
                     if !relative { assert!(matches!(to,720|900|12720|48660|48720|48780|48840|48900|84900)); }
-                    let origin=if relative {to-48900} else {0};
                     if !warm {assert_eq!(query["fromUnix"],origin);}
                     let directional_short=source==43 && pause.is_none();
                     if let Some((connection,id,rev,reading))=pause {
@@ -6654,9 +6671,9 @@ mod evaluation_tests {
                         }
                     }
                     let snapshot=if directional_short { mixed_market().0.into_iter().nth(1).unwrap() } else { fixture().0 };
-                    let rows:Vec<_>=if warm || (to==48900 && !relative && pause_is_gated) {
+                    let rows:Vec<_>=if warm || (to==48900 && pause_is_gated) {
                         (query["fromUnix"]..to).step_by(60).map(|at| {
-                            let r=&snapshot.rows[if at<48000 {1} else {((at-48000)/60) as usize}].1;
+                            let r=&snapshot.rows[if at<origin+48000 {1} else {((at-origin-48000)/60) as usize}].1;
                             json!({"instrumentId":source,"openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),
                                 "low":r.low.to_string(),"close":r.close.to_string(),"volume":r.volume.to_string(),"quoteTurnover":"2.00"})
                         }).collect()
