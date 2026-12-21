@@ -54,6 +54,27 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
   };
   const seed = (times: number[]) => insertCandles(db, id, times.map((time) => ({ openTime: new Date(time * 1000), open: "10", high: "12", low: "9", close: "11", volume: "0.1", quoteTurnover: "1.1" })));
 
+  it("repairs missing and null legacy extrema only in background", async () => {
+    await seed([BASE, BASE + 60]);
+    await createAggregationJob(db, { instrumentId: id, timeframes: ["2m"], fromUnix: BASE,
+      toUnix: BASE + 120, idempotencyKey: randomUUID() }, limits);
+    const runner = worker();
+    await runner.pollOnce();
+    const row = () => db.selectFrom("aggregated_candles").select(["provenance", "revision"])
+      .where("instrument_id", "=", id).where("timeframe", "=", "2m").executeTakeFirstOrThrow();
+    const before = await row();
+    await sql`UPDATE aggregated_candles SET provenance=(provenance-'highTimeUnix') || '{"lowTimeUnix":null}'::jsonb
+      WHERE instrument_id=${id} AND timeframe='2m'`.execute(db);
+    await worker(BASE + 120, () => false).pollOnce();
+    expect((await row()).revision).toBe(before.revision);
+    await runner.pollOnce();
+    const fixed = await row();
+    expect(fixed.provenance).toMatchObject({ highTimeUnix: BASE, lowTimeUnix: BASE });
+    await runner.pollOnce();
+    expect((await row()).revision).toBe(fixed.revision);
+    expect(errors).toEqual([]);
+  });
+
   it("mirrors actual raw writes to all eleven periods without re-enabling old-off onlyMissing choices", async () => {
     const other = await instrument();
     await setCollectionTarget(db, id, false);
@@ -173,7 +194,13 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
 
   it("keeps a closed higher-timeframe bucket checkpoint-only until its final source minute arrives", async () => {
     await seed([BASE]); await setCollectionTarget(db, id, true);
+    // Admit the bucket while open. First admission at BASE + 120 starts the next bucket.
+    await worker(BASE + 60).pollOnce(1);
     await worker(BASE + 120).pollOnce(1);
+    const job = await db.selectFrom("aggregation_jobs").select(["checkpoint", "cursor_unix"])
+      .where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    expect(job.cursor_unix).toBe(String(BASE + 60));
+    expect(job.checkpoint).toMatchObject({ accumulators: { "2m": { openTimeUnix: BASE, observedMinutes: 1 } } });
     expect(await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id)
       .where("timeframe", "=", "2m").where("open_time_unix", "=", String(BASE)).execute()).toEqual([]);
     await seed([BASE + 60]);
