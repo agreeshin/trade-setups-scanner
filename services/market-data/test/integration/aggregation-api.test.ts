@@ -67,15 +67,18 @@ describe.skipIf(!url)("aggregate HTTP/storage contract", () => {
       await db.insertInto("aggregated_candles").values({ instrument_id: instrumentId, timeframe: "2m", open_time_unix: String(open), end_time_unix: String(open + 120),
         open: "0.123456789123456789", high: "2", low: "0.1", close: "1", volume: "3.000000000000000001", quote_turnover: "4.5",
         real_minutes: real, expected_minutes: 2, data_through_unix: String(open + real * 60), max_minute_unix: String(open + (real - 1) * 60),
-        quality: { missingMinutes: 2 - real, noTradeMinutes: 0, incompleteReasons: real === 2 ? [] : ["missing_last_minute"] }, provenance: { version: 1, source: "canonical_closed_1m" },
+        quality: { missingMinutes: 2 - real, noTradeMinutes: 0, incompleteReasons: real === 2 ? [] : ["missing_last_minute"] },
+        provenance: { version: 1, source: "canonical_closed_1m", ...(index === 0 ? { highTimeUnix: open + 60, lowTimeUnix: open } : {}) },
       }).execute();
     }
     const base = `/v1/aggregates/candles?instrumentId=${instrumentId}&timeframe=2m&fromUnix=${fromUnix}&toUnix=${fromUnix + 360}&limit=1`;
     const first = await app.inject({ url: base, headers }); expect(first.statusCode, first.body).toBe(200);
     const page = first.json<PageDto>(); expect(page.candles).toHaveLength(1); expect(page.heads).toEqual([]);
+    expect(page.candles[0]).toMatchObject({ highTimeUnix: fromUnix + 60, lowTimeUnix: fromUnix });
     expect(page.candles[0]).toMatchObject({ timeClosed: true, realComplete: true, realMinutes: 2, expectedMinutes: 2, candle: { open: "0.123456789123456789", volume: "3.000000000000000001" } });
     const cursor = `&afterUnix=${page.nextCursorUnix}&snapshotEpoch=${page.snapshot.epoch}&snapshotRevision=${page.snapshot.revision}`;
-    const second = await app.inject({ url: base + cursor, headers }); expect(second.statusCode).toBe(200); expect(second.json<PageDto>().candles[0]!.openTimeUnix).toBe(fromUnix + 240);
+    const second = await app.inject({ url: base + cursor, headers }); expect(second.statusCode).toBe(200);
+    expect(second.json<PageDto>().candles[0]).toMatchObject({ openTimeUnix: fromUnix + 240, highTimeUnix: null, lowTimeUnix: null });
     const partial = await app.inject({ url: base.replace("limit=1", "limit=10") + "&includePartial=true", headers }); expect(partial.json<PageDto>().candles).toHaveLength(3);
     await db.updateTable("aggregated_candles").set({ revision: "999999" }).where("instrument_id", "=", instrumentId).where("open_time_unix", "=", String(fromUnix)).execute();
     const stale = await app.inject({ url: base + cursor, headers }); expect(stale.statusCode).toBe(409); expect(stale.json<{ error: string }>().error).toBe("aggregate_snapshot_changed");
