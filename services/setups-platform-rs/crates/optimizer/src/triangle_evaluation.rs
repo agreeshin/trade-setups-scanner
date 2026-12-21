@@ -221,6 +221,20 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
     limits: &StudyLimits,
     cancel: &CancelToken,
 ) -> Result<Option<CandidateEvaluation>, StudyError> {
+    evaluate_saved_triangle_candidate(spec, catalog, prefixes, limits, cancel, None)
+}
+
+/// Validated, caller-owned groups indexed by instrument; include explicit gaps.
+pub type SavedTriangleGroups<'a> = BTreeMap<i64, &'a [(i64, &'a [(&'a str, Option<TriangleBar>, Option<(i64, i64)>)])]>;
+
+pub fn evaluate_saved_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    spec: &StudyRequest,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits,
+    cancel: &CancelToken,
+    saved: Option<&SavedTriangleGroups<'_>>,
+) -> Result<Option<CandidateEvaluation>, StudyError> {
     if cancel.is_cancelled() {
         return Ok(None);
     }
@@ -250,7 +264,7 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
             let mut available = limits.clone();
             available.max_working_bytes -= working;
             Ok(
-                evaluate(spec, input, bindings, &[&candidate], &available, &control, None, &params)?
+                evaluate(spec, input, bindings, &[&candidate], &available, &control, None, &params, saved)?
                     .pop()
                     .flatten(),
             )
@@ -356,7 +370,7 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
                 start,
                 &|group, limits, control, minutes| {
                     let params = DetectorParams::decode(spec, &group[0].params)?;
-                    evaluate(spec, input, bindings, group, limits, control, minutes, &params)
+                    evaluate(spec, input, bindings, group, limits, control, minutes, &params, None)
                 },
             )
             .map(Some)
@@ -794,6 +808,7 @@ fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     control: &Control<'_>,
     minutes: Option<&mut crate::continuous::SelectedMinuteCapture>,
     params: &DetectorParams,
+    saved: Option<&SavedTriangleGroups<'_>>,
 ) -> Result<Vec<Option<CandidateEvaluation>>, StudyError> {
     let detector_bytes = detector_bytes(params);
     evaluate_event_group(
@@ -808,6 +823,27 @@ fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
                 close_time_unix: signal.close_time_unix,
                 close_price: signal.close_price.to_string(),
             });
+            if let Some(saved) = saved {
+                use setups_domain::triangles::VersionedTrianglesParams::{V1, V2};
+                let groups = saved.get(&prefix.instrument_id).filter(|g| !g.is_empty())
+                    .ok_or_else(|| StudyError::InvalidInput("missing saved triangle groups".into()))?;
+                let rows = groups.iter().copied();
+                let result = match params {
+                    DetectorParams::Long(p) => replay_saved_triangle_groups(&V1(p.clone()), rows, closes, stopped, forward),
+                    DetectorParams::Short(p) => replay_saved_triangle_groups(&V1(p.clone()), rows, closes, stopped, forward),
+                    DetectorParams::Bull(p) => replay_saved_triangle_groups(&V2(p.clone()), rows, closes, stopped, forward),
+                    DetectorParams::Bear(p) => replay_saved_triangle_groups(&V2(p.clone()), rows, closes, stopped, forward),
+                    DetectorParams::Legacy(_) => return Err(StudyError::InvalidInput("legacy triangles require minutes".into())),
+                };
+                if stopped() { return Ok(false); }
+                result?;
+                for (at, row) in prefix.minutes.clone().take_while(|(at,_)| *at < spec.to_unix - 60) {
+                    if stopped() { return Ok(false); }
+                    if at < spec.from_unix - 60 { summary.warmup_minutes += 1; }
+                    else { summary.evaluated_minutes += u64::from(row.is_some()); }
+                }
+                return Ok(true);
+            }
             let result = match params {
                 DetectorParams::Long(_) | DetectorParams::Short(_) | DetectorParams::Bull(_) | DetectorParams::Bear(_) =>
                     replay(prefix, closes, stopped, forward, |start| params.start(start), |_, _| {}, None),
@@ -945,6 +981,36 @@ mod tests {
             Ok(())
         }).unwrap();
         assert_eq!(signals, [close]);
+        let bars: Vec<_> = groups.clone().take((close/120) as usize).collect();
+        let frames: Vec<_> = bars.iter().map(|(t,b)| (*t,b.as_slice())).collect();
+        let saved = BTreeMap::from([(42, frames.as_slice())]);
+        for version in ["1", "2"] {
+            let mut fields = json!({"signalMode":Recognition,"timeframes":["2m"],"atrPeriod":2,
+                "leftBars":1,"rightBars":1,"minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20});
+            if version == "2" {
+                fields.as_object_mut().unwrap().extend(json!({"multiScale":true,"useWicks":true,
+                    "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0}).as_object().unwrap().clone());
+            }
+            let spec: StudyRequest = serde_json::from_value(json!({
+                "algorithmId":DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id,"algorithmVersion":version,
+                "algorithmParams":fields,"analyticsParams":AnalyticsParams::default(),"fromUnix":close,"toUnix":close+60,
+                "instruments":[{"exchange":"test","category":"linear","symbol":"ABC"}],"direction":"long",
+                "horizonMinutes":2,"tpLevels":[5],"slLevels":[5],"minClosedPerCell":1,"minSetupsPerDay":0,"seed":1
+            })).unwrap();
+            let token = CancelToken::new();
+            let run = |outcome| {
+                let mut input = prefix(flat.minutes.clone().chain([(close,outcome),(close+60,outcome)]));
+                input.cutoff = close+120;
+                evaluate_saved_triangle_candidate(&spec,std::iter::once((42,"test","linear","ABC")),
+                    std::iter::once(input),&StudyLimits::default(),&token,Some(&saved)).unwrap()
+            };
+            let win = run(rows[2].1).unwrap();
+            let loss = run(rows[4].1).unwrap();
+            assert_eq!((win.summary.setup_count,loss.summary.setup_count),(1,1));
+            assert_ne!(win.matrix,loss.matrix);
+            token.cancel();
+            assert!(run(None).is_none());
+        }
         assert_eq!(replay_saved_triangle_groups(&params, groups, close+60..close+120, || false, |_| panic!("warmup leaked")).unwrap(), Some(close));
     }
 

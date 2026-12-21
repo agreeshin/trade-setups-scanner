@@ -2,7 +2,7 @@
 mod checkpoint;
 mod continuous;
 mod evaluation;
-pub use evaluation::triangles::replay_saved_triangle_groups;
+pub use evaluation::triangles::{replay_saved_triangle_groups, evaluate_saved_triangle_candidate, SavedTriangleGroups};
 pub use evaluation::triangles::{GEOMETRY_TRACKING_BYTES_PER_FRAME, GeometryReplay, TriangleInputHash, TriangleReplayStats, export_triangle_partial, replay_directional_observed, replay_directional_triangle_prefix, replay_geometry_observed, replay_triangle_prefix};
 mod exact_minutes;
 pub use exact_minutes::{ExactOhlcv, SnapshotCandle, exact_minutes};
