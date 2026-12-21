@@ -954,7 +954,6 @@ mod tests {
         };
         let (params, item, snapshot) = pair_fixture();
         let close = snapshot.target_unix;
-        let floor = close - 60;
         let phase = Arc::new(AtomicUsize::new(0));
         let mode = phase.clone();
         let app = Router::new().route("/v1/aggregates/candles", get(move |Query(q): Query<HashMap<String,String>>| {
@@ -975,6 +974,51 @@ mod tests {
                 Ok(Json(json!({"candles":rows,"heads":[],"snapshot":{"epoch":"fixture","revision":step.to_string()},"checkedAt":"fixture"})))
             }
         }));
+        run_http_fixture(app, params, item, close, Some(phase)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TEST_DATABASE_URL"]
+    async fn fixed_minute_pg_http_guard() {
+        use axum::{
+            Json, Router,
+            extract::Query,
+            routing::{get, post},
+        };
+        use std::{collections::HashMap, sync::Arc};
+        let (params, item, snapshot) = late_fixture();
+        let mut config = serde_json::to_value(params).unwrap();
+        config["timeframes"] = json!(["1m"]);
+        let params = VersionedTrianglesParams::V2(serde_json::from_value(config).unwrap());
+        let close = snapshot.target_unix;
+        let changed = Arc::new(AtomicBool::new(false));
+        let revision = changed.clone();
+        let app = Router::new().route("/v1/candles",get(move |Query(q):Query<HashMap<String,i64>>| {
+            let rows = snapshot.events.iter().filter(|e| e.timeframe=="1m" && e.open_at>=q["fromUnix"] && e.open_at<q["toUnix"]).map(|e| {
+                let b=e.bar.unwrap();
+                json!({"openTimeUnix":e.open_at,"open":b.open.to_string(),"high":b.high.to_string(),"low":b.low.to_string(),"close":b.close.to_string(),"volume":"1","quoteTurnover":"100"})
+            }).collect::<Vec<_>>();
+            if q["toUnix"] == close { changed.store(true,Ordering::SeqCst); }
+            async move { Json(json!({"candles":rows})) }
+        })).route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>| {
+            let rev = if revision.load(Ordering::SeqCst) {"2"} else {"1"};
+            let previous=&body["readGuards"][0]["previous"];
+            let status=if previous.is_null() || previous["revision"]==rev {"valid"} else {"invalid"};
+            async move { Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":1,"status":"known","candles":[],
+                "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                "readGuard":{"status":status,"token":{"epoch":"fixture","revision":rev}}}]})) }
+        }));
+        run_http_fixture(app, params, item, close, None).await;
+    }
+
+    async fn run_http_fixture(
+        app: axum::Router,
+        params: VersionedTrianglesParams<true>,
+        item: CatalogInstrument,
+        close: i64,
+        phase: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    ) {
+        let floor = close - 60;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let market = MarketDataClient::new(
             format!("http://{}", listener.local_addr().unwrap()),
@@ -1004,15 +1048,35 @@ mod tests {
             let row:(i64,i64,i64) = sqlx::query_as("select emit_from_open,next_open,(select count(*) from live_setups) from triangle_fixed_checkpoints").fetch_one(pool).await.unwrap();
             assert_eq!(row, (floor, at, count));
         };
-        assert!(matches!(run(floor).await, Err(WorkerError::Source(_))));
-        check(floor, 0).await;
-        phase.store(1, Ordering::SeqCst);
-        assert_eq!(run(close).await.unwrap().waiting_frames, ["2m"]);
-        check(close, 0).await;
-        phase.store(2, Ordering::SeqCst);
-        for _ in 0..2 {
-            assert!(run(close + 60).await.unwrap().ready);
-            check(close + 60, 1).await;
+        if let Some(phase) = phase {
+            assert!(matches!(run(floor).await, Err(WorkerError::Source(_))));
+            check(floor, 0).await;
+            phase.store(1, Ordering::SeqCst);
+            assert_eq!(run(close).await.unwrap().waiting_frames, ["2m"]);
+            check(close, 0).await;
+            phase.store(2, Ordering::SeqCst);
+            for _ in 0..2 {
+                assert!(run(close + 60).await.unwrap().ready);
+                check(close + 60, 1).await;
+            }
+        } else {
+            assert!(run(floor).await.unwrap().ready);
+            let checkpoint = async || {
+                sqlx::query_scalar::<_, Vec<u8>>(
+                    "select checkpoint from triangle_fixed_checkpoints",
+                )
+                .fetch_one(pool)
+                .await
+                .unwrap()
+            };
+            let before = checkpoint().await;
+            assert!(
+                matches!(run(close).await, Err(WorkerError::Source(msg)) if msg.contains("triangle minute source changed"))
+            );
+            check(floor, 0).await;
+            assert_eq!(checkpoint().await, before);
+            assert!(run(close).await.unwrap().ready);
+            check(close, 1).await;
         }
         server.abort();
         db.close().await;
