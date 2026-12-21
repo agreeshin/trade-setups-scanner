@@ -1019,6 +1019,7 @@ mod tests {
                 start,
                 end,
                 false,
+                &mut || Ok(()),
             )
             .await
             .unwrap();

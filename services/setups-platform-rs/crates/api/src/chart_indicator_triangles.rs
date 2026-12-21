@@ -134,7 +134,11 @@ pub(super) async fn prepare_saved(
     }
     let input = setups_worker::triangle_frames::load_indicator_frames(
         &state.market, instrument.id, params, geometry, anchor, scope.as_of, true,
-    ).await.map_err(|_| ChartError::source())?;
+        &mut || budget.page().map_err(|_| setups_worker::WorkerError::PageLimitExceeded(MAX_PAGES + 1)),
+    ).await.map_err(|error| match error {
+        setups_worker::WorkerError::PageLimitExceeded(_) => limit(),
+        _ => ChartError::source(),
+    })?;
     let mut digest = Sha256::new();
     budget.digest(&mut digest, &(geometry, &input.ranges, &input.snapshot_tokens))?;
     for e in &input.events {

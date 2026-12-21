@@ -319,6 +319,22 @@ async fn triangle_joint_cache_reuses_both_streams_and_only_steps_the_tail() {
 }
 
 #[tokio::test]
+async fn triangle_mixed_rejects_before_page_129() {
+    // Two rows per response: 43 aggregate pages plus 86 minute pages.
+    let raw = (0..172).map(|i| candle_low(i*60,"1","3","2")).collect();
+    let pairs = (0..86).map(|i| aggregate(i*120,i*120+120,"2m","2")).collect();
+    let f = fixture(raw,pairs,0).await;
+    let node = json!({"definitionId":"triangles_bullish","instanceId":"mixed","version":1,
+        "params":{"timeframes":["2m","1m"]}});
+    let (code,r) = request(&f,body("1h",0,10800,172*60,vec![node])).await;
+    assert_eq!(code,limit().0,"{r}");
+    let requests = f.source.requests.lock().unwrap();
+    let count = |kind: &str| requests.iter().filter(|(k,_)| k==kind).count();
+    assert_eq!(count("aggregate"),43);
+    assert_eq!(count("raw"),85);
+}
+
+#[tokio::test]
 async fn triangle_mixed_chart_matches_live() {
     use setups_detector::triangles::TriangleFrameDetector;
     use setups_domain::triangles::VersionedTrianglesParams;

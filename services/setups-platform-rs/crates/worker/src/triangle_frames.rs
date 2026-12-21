@@ -78,14 +78,16 @@ async fn read_complete_frame(
     timeframe: &str,
     from_unix: i64,
     target_unix: i64,
+    page_permit: &mut (dyn FnMut() -> Result<(), WorkerError> + Send),
 ) -> Result<(Vec<TriangleFrameEvent>, TailReadToken, usize), WorkerError> {
     if timeframe == "1m" {
-        return read_complete_minute_frame(market, instrument_id, from_unix, target_unix).await;
+        return read_complete_minute_frame(market, instrument_id, from_unix, target_unix, page_permit).await;
     }
     let mut rows = BTreeMap::new();
     let mut after = None;
     let mut snapshot = None;
     loop {
+        page_permit()?;
         let page = market
             .chart_aggregate_page(&AggregateChartQuery {
                 instrument_id,
@@ -172,6 +174,7 @@ async fn read_complete_minute_frame(
     instrument_id: i64,
     from_unix: i64,
     target_unix: i64,
+    page_permit: &mut (dyn FnMut() -> Result<(), WorkerError> + Send),
 ) -> Result<(Vec<TriangleFrameEvent>, TailReadToken, usize), WorkerError> {
     let guard_query = TailBatchQuery {
         instrument_ids: vec![instrument_id],
@@ -206,6 +209,7 @@ async fn read_complete_minute_frame(
     let mut rows = BTreeMap::new();
     let mut after = None;
     loop {
+        page_permit()?;
         let page = market
             .candles(
                 &CandlesQuery {
@@ -283,6 +287,7 @@ pub async fn load_versioned_frames<const B: bool>(
         warmup_target_unix,
         target_unix,
         include_warmup,
+        &mut || Ok(()),
     )
     .await
 }
@@ -296,6 +301,7 @@ pub async fn load_indicator_frames(
     warmup_target_unix: i64,
     target_unix: i64,
     include_warmup: bool,
+    page_permit: &mut (dyn FnMut() -> Result<(), WorkerError> + Send),
 ) -> Result<TriangleFrameSnapshot, WorkerError> {
     if instrument_id <= 0
         || warmup_target_unix < 0
@@ -340,7 +346,7 @@ pub async fn load_indicator_frames(
                     .ok_or_else(|| source("unbounded frame interval"))?
             };
             let (page, token, _) =
-                read_complete_frame(market, instrument_id, &frame.timeframe, start, end).await?;
+                read_complete_frame(market, instrument_id, &frame.timeframe, start, end, page_permit).await?;
             for event in page {
                 if by_close.insert(event.close_at, event).is_some() {
                     return Err(source("duplicate triangle aggregate boundary"));
