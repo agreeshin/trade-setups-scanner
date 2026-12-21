@@ -237,6 +237,21 @@ fn divergence() -> Value {
     json!({"definitionId":"rsi-divergence","version":1,"instanceId":"div","params":{"length":2,"leftBars":1,"rightBars":1,"maxLag":0,"maxDistance":10,"minMultiplicity":1}})
 }
 
+#[tokio::test]
+async fn triangle_daily_history_crosses_input_budget() {
+    let f = fixture(vec![], vec![], 0).await;
+    let end = 1_767_312_000;
+    let start = end - 567 * 86400;
+    let mut node = triangles(json!(["1h", "30m", "15m", "4h"]));
+    node["definitionId"] = json!("triangles_bullish");
+    node["params"]["maxBars"] = json!(180);
+    node["params"]["maxPoleBars"] = json!(10);
+    let (code, r) = request(&f, body("1d", start, end, end, vec![node])).await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    assert_eq!(r["manifests"][0]["inputCount"], 99433);
+    assert_eq!(r["manifests"][0]["missingBuckets"], 99433);
+}
+
 fn triangles(tfs: Value) -> Value {
     json!({"definitionId":"triangles","version":1,"instanceId":"tri","params":{"timeframes":tfs}})
 }
@@ -452,6 +467,28 @@ async fn check_saved_closes<const BULL: bool>(warm: i64) {
             assert_ne!(items[0]["sourceManifestId"],items[1]["sourceManifestId"]);
             assert_eq!(items[0]["triangles"].as_array().unwrap().len(),usize::from(at==1560),"{r}");
             assert_eq!(items[1]["triangles"].as_array().unwrap().len(),usize::from(at==1560 && !missing),"{r}");
+            if warm == 60 && !missing && at == 1560 {
+                // Place the 45-day 2m window boundary between pivots 6 and 10.
+                let shift = 45 * 86400 - offset - 8 * 120;
+                let mut shifted = rows.clone();
+                for row in &mut shifted {
+                    for field in ["openTimeUnix", "endTimeUnix", "highTimeUnix", "lowTimeUnix", "dataThroughUnix", "maxMinuteUnix"] {
+                        if let Some(t) = row[field].as_i64() { row[field] = json!(t + shift); }
+                    }
+                }
+                let split = fixture(vec![], shifted, 0).await;
+                let end = offset + shift + at;
+                let run = |start| request(&split, body("1d", start, 46*86400, end, vec![old.clone(),v1.clone()]));
+                let (code, whole) = run(44*86400).await;
+                assert_eq!(code, StatusCode::OK,"{whole}");
+                let (code, paged) = run(0).await;
+                assert_eq!(code, StatusCode::OK,"{paged}");
+                for n in 0..2 {
+                    let expected = &whole["instances"][n]["triangles"];
+                    assert_eq!(expected.as_array().unwrap().len(), 1);
+                    assert_eq!(paged["instances"][n]["triangles"], *expected);
+                }
+            }
             for (index, instance) in [&old, &v1].into_iter().enumerate() {
                 use setups_worker::triangle_frames::{load_versioned_frames, replay_versioned_frames};
                 let mut config = instance["params"].clone();

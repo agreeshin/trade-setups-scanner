@@ -105,9 +105,9 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
     let mut prepared = Vec::new();
     let mut saved = Vec::new();
     for (index, instance) in request.instances.iter().enumerate() {
-        if let Some((params, geometry)) = triangles::saved_params(instance) {
+        if triangles::saved_params(instance).is_some() {
             if request.instances[..index].iter().any(|i| i.compatible(instance)) { continue; }
-            let input = triangles::prepare_saved(state, &request.scope, &instrument, earliest, params, geometry, &mut budget).await?;
+            let input = triangles::calculate_saved(state, &request.scope, &instrument, earliest, instance).await?;
             saved.push((index, input));
             continue;
         }
@@ -136,7 +136,7 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
             source::validate_aggregate(state, &request.scope, input).await?;
         }
     }
-    for (index, (snapshot, _)) in &saved {
+    for (index, (snapshot, _, _)) in &saved {
         let (params, _) = triangles::saved_params(&request.instances[*index]).unwrap();
         setups_worker::triangle_frames::validate_indicator_frames(&state.market, instrument.id, params, snapshot)
             .await.map_err(|_| ChartError::changed())?;
@@ -152,8 +152,8 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
         let mut result =
             if let Some(previous) = results.iter().find(|r| r.instance.compatible(instance)) {
                 previous.clone()
-            } else if let Some((_, (snapshot, manifest))) = saved.iter().find(|(i, _)| *i == index) {
-                triangles::calculate_saved(instance, &request.scope, snapshot, manifest).await?
+            } else if let Some((_, (_, _, result))) = saved.iter().find(|(i, _)| *i == index) {
+                result.clone()
             } else {
                 let input = prepared
                     .iter()
@@ -222,7 +222,7 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
         scope: request.scope,
         computed_at: crate::now_ms() / 1000,
         raw_guard: after,
-        manifests: prepared.into_iter().map(|p| p.manifest).chain(saved.into_iter().map(|(_, (_, m))| m)).collect(),
+        manifests: prepared.into_iter().map(|p| p.manifest).chain(saved.into_iter().map(|(_, (_, m, _))| m)).collect(),
         instances: results,
         next_cursor: None,
     })
