@@ -1316,7 +1316,7 @@ test("same saved history renders the Rust oracle RSI and independent pivot rays"
   expect(fixture.errors).toEqual([]);
 });
 
-for (const [name, score] of [["Бычьи", 88], ["Медвежьи", 0], ["Бычьи", undefined]] as const) test(`triangle quality ${name} ${score ?? "v1"} on canvas and hover`, async ({ page }) => {
+for (const [name, score, warming] of [["Бычьи", 88], ["Медвежьи", 0], ["Бычьи", undefined], ["Бычьи", 88, true]] as const) test(`triangle quality ${name} ${score ?? "v1"} on canvas and hover${warming ? " during warmup" : ""}`, async ({ page }) => {
   await page.addInitScript(() => {
     const draw = CanvasRenderingContext2D.prototype.fillText;
     CanvasRenderingContext2D.prototype.fillText = function (text, x, y, maxWidth) {
@@ -1327,6 +1327,7 @@ for (const [name, score] of [["Бычьи", 88], ["Медвежьи", 0], ["Бы
   });
   const fixture = await chartFixture(page, undefined, response => {
     const t = response.instances[0]!.triangles![0]!;
+    if (warming) response.instances[0]!.quality = { status: "warmup", observed: 13, required: 48 };
     const end = Math.min(response.scope.to, response.scope.asOf) - 600;
     const shift = end - 3600 - t.startAt;
     t.startAt += shift; t.availableAt = t.endAt = end; t.pole = null;
@@ -1338,8 +1339,9 @@ for (const [name, score] of [["Бычьи", 88], ["Медвежьи", 0], ["Бы
   await page.getByRole("button", { name: "Индикаторы", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Индикаторы" });
   await dialog.getByRole("button", { name: `Добавить ${name} треугольники` }).click();
-  await expect(page.getByLabel("Состояние индикаторов")).toContainText(`${name} треугольники: готов`);
+  await expect(page.getByLabel("Состояние индикаторов")).toContainText(`${name} треугольники: ${warming ? "прогрев 13/48" : "готов"}`);
   await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+  if (warming) await expect(page.getByLabel("Состояние индикаторов")).toBeVisible();
   const pane = await pricePane(page);
   const label = plot(page).locator("canvas[data-score]");
   if (score !== undefined) await expect(label).toHaveAttribute("data-score", `5m · ${score}/100`);
