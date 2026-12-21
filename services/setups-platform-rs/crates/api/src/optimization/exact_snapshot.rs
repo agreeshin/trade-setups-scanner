@@ -4827,6 +4827,10 @@ mod evaluation_tests {
                 let replay=Box::pin(crate::continuous::runtime::replay_directional_winner(&pool,&resumed,&runtime,&budget,&cancel,&shutdown)).await.unwrap();
                 assert_eq!(replay.raw.provenance.snapshot_hash,hash);
                 drop(replay);
+                Box::pin(crate::continuous::runtime::run_and_finalize_directional_chain(&pool,&resumed,&runtime,&budget,&cancel,&shutdown,start)).await.unwrap();
+                let completed:bool=sqlx::query_scalar("select status='completed' and accepted is not null from continuous_generations where id=$1")
+                    .bind(resumed.generation_id).fetch_one(&pool).await.unwrap();
+                assert!(completed);
                 budget.assert_compute_released();
                 assert!(db::stop(&pool,owner,id).await.unwrap());
                 scheduler::drain_stops(&pool,&next).await.unwrap();

@@ -713,6 +713,7 @@ pub fn recommend_directional(
 pub fn analyze_directional_replay<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     spec: &StudyRequest, context: ContinuousContext, best: &StudyBest, raw: &DirectionalWinnerReplay,
     minimum_mean_r: f64,
+    bundle_digest: Option<&str>,
     catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
     prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
     limits: &StudyLimits, cancel: &CancelToken,
@@ -727,6 +728,7 @@ pub fn analyze_directional_replay<'a, I: Iterator<Item = (i64, Option<ExactOhlcv
     let control = Control { cancel, detector_passes: &passes,
         deadline: Instant::now() + std::time::Duration::from_secs(spec.max_seconds) };
     with_input(spec, catalog, prefixes, limits, false, || control.stopped(), |input, working, bindings| {
+        if let Some(digest) = bundle_digest { input.snapshot_hash = digest.to_owned(); }
         if input.snapshot_hash != raw.provenance.snapshot_hash || input.captured_at != raw.provenance.captured_at
             || bindings.values().any(|v| v.is_none_or(|p| p.cutoff != context.observation_cutoff)) {
             return Err(StudyError::InvalidInput("directional analytics snapshot mismatch".into()));

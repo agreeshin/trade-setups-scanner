@@ -20,6 +20,10 @@ pub(in crate::continuous) async fn saved_format(pool:&PgPool,job:&ChainJob)->Res
     }
 }
 
+pub(in crate::continuous) async fn stored_identity(pool:&PgPool,job:&ChainJob)->Result<Value,JobError> {
+    Ok(format_identity(job,saved_format(pool,job).await?))
+}
+
 pub(in crate::continuous) async fn load_search(pool:&PgPool,job:&ChainJob,config:&ContinuousRuntimeConfig,
     budget:&Arc<ComputeBudget>,cancel:&CancellationToken)->Result<DirectionalSnapshot,JobError> {
     let saved=saved_format(pool,job).await?;

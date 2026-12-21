@@ -189,7 +189,7 @@ pub(crate) async fn run_directional_chain(
     if winner {
         let (has_replay, has_gate) = {
             let _grant = directional_lease(budget,1,config.optimizer.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
-            let id = super::frozen::identity(job);
+            let id = super::frozen::directional::stored_identity(pool,job).await?;
             let state = Persistence::default().call("load", || recovery::load(pool, job, &id)).await?;
             (state.replay_committed, state.gate.is_some())
         };
@@ -350,7 +350,7 @@ async fn read_directional_decision(
 ) -> Result<Option<DirectionalDecision>, JobError> {
     if cancel.is_cancelled() { return Err(interrupted()); }
     let (spec, context) = super::frozen::directional::validate(pool, job, config).await?;
-    let id = super::frozen::identity(job);
+    let id = super::frozen::directional::stored_identity(pool,job).await?;
     let _grant = directional_lease(budget,1,config.optimizer.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
     let state = Persistence::default().call("load", || recovery::load(pool, job, &id)).await?;
     if cancel.is_cancelled() { return Err(interrupted()); }
@@ -387,7 +387,7 @@ pub(crate) async fn directional_gate(
 ) -> Result<recovery::Gate, JobError> {
     if cancel.is_cancelled() { return Err(interrupted()); }
     let (spec, _) = super::frozen::directional::validate(pool, job, config).await?;
-    let id = super::frozen::identity(job);
+    let id = super::frozen::directional::stored_identity(pool,job).await?;
     let persistence = Persistence {
         #[cfg(test)]
         after_success,
@@ -438,12 +438,13 @@ async fn analyze_directional_replay(
         return Err(JobError::new("replay_missing", "Directional analytics requires committed replay"));
     }
     // Load the snapshot before taking the working grant; never wait for memory holding both.
-    let input = super::frozen::directional::load(pool, job, config, budget, cancel).await?;
+    let input = super::frozen::directional::load_search(pool, job, config, budget, cancel).await?;
     let limits = config.optimizer.study_limits();
     let grant = directional_lease(budget,1,limits.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
     let raw = load_directional_replay(pool, job, spec, input.context, &best, &limits, &persistence).await?;
     let (output, _) = blocking(cancel, None, move |token| {
         Ok(core::analyze_directional_replay(&input.spec, input.context, &best, &raw, minimum_mean_r,
+            input.saved.as_ref().map(|(_,digest)|digest.as_str()),
             ExactSnapshot::catalog_rows(&input.catalog), ExactSnapshot::prefixes(&input.snapshots), &limits, &token)
             ?.map(|(captured, selected, accepted)| (captured, selected, accepted, grant)))
     }).await?;
@@ -568,7 +569,7 @@ async fn read_directional_result(
     pool: &PgPool, job: &ChainJob, spec: &StudyRequest, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
 ) -> Result<Option<core::StudyOutcome>, JobError> {
-        let id = super::frozen::directional::format_identity(job,super::frozen::directional::saved_format(pool,job).await?);
+        let id = super::frozen::directional::stored_identity(pool,job).await?;
         let persistence = Persistence::default();
         // Release this grant before loading the exact input or scheduling CPU work.
         let _grant = directional_lease(budget,1,config.optimizer.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
