@@ -999,6 +999,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snapshot.events.len(), 2001);
+        let digest = snapshot.study_digest(&[0; 32]).unwrap();
+        assert_ne!(digest, snapshot.study_digest(&[1; 32]).unwrap());
+        let mut copy = snapshot.clone();
+        copy.retained_bytes += 1;
+        assert_eq!(digest, copy.study_digest(&[0; 32]).unwrap());
+        let differs = |change: fn(&mut TriangleFrameSnapshot)| {
+            let mut other = snapshot.clone();
+            change(&mut other);
+            assert_ne!(digest, other.study_digest(&[0; 32]).unwrap());
+        };
+        differs(|s| s.instrument_id += 1);
+        differs(|s| s.warmup[0].timeframe = "3m".into());
+        differs(|s| s.warmup[0].start_unix += 120);
+        differs(|s| s.snapshot_tokens[0].revision = "43".into());
+        differs(|s| s.events[1000].extrema = None);
+        differs(|s| s.events[1000].bar = None);
+        copy.snapshot_tokens.clear();
+        assert!(copy.study_digest(&[0; 32]).is_err());
         assert!(
             matches!(load_versioned_frames(&market,4,&params,start,end,false).await,
             Err(WorkerError::Source(msg)) if msg == "triangle aggregate snapshot changed")

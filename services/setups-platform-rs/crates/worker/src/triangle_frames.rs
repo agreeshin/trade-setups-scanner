@@ -45,6 +45,34 @@ pub struct TriangleFrameSnapshot {
     pub retained_bytes: usize,
 }
 
+impl TriangleFrameSnapshot {
+    /// Bind validated groups to the existing study input without changing its codec.
+    pub fn study_digest(&self, minute_digest: &[u8; 32]) -> Result<[u8; 32], WorkerError> {
+        use sha2::{Digest, Sha256};
+        if self.ranges.len() != self.snapshot_tokens.len() {
+            return Err(source("missing triangle study revision"));
+        }
+        let mut hash = Sha256::new();
+        let encode = |error: serde_json::Error| source(error.to_string());
+        serde_json::to_writer(&mut hash, &(
+            "triangle-study-frames-v1", minute_digest, self.instrument_id,
+            self.warmup_target_unix, self.target_unix, self.warmup.len(),
+            &self.ranges, &self.snapshot_tokens, self.events.len(),
+        )).map_err(encode)?;
+        for frame in &self.warmup {
+            serde_json::to_writer(&mut hash, &(&frame.timeframe, frame.start_unix, frame.bars))
+                .map_err(encode)?;
+        }
+        for event in &self.events {
+            serde_json::to_writer(&mut hash, &(
+                event.frame_index, &event.timeframe, event.open_at, event.close_at,
+                event.bar, event.extrema,
+            )).map_err(encode)?;
+        }
+        Ok(hash.finalize().into())
+    }
+}
+
 fn source(message: impl Into<String>) -> WorkerError {
     WorkerError::Source(message.into())
 }
