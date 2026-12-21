@@ -1219,6 +1219,58 @@ mod evaluation_tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires fresh triangle_revision_test on private native-http-admission Unix socket"]
+    async fn triangle_directional_pg_revision() {
+        use axum::{Json, Router, routing::{get, post}};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering::SeqCst}};
+        let pool = crate::optimization::native_http_admission_tests::isolated_pool("triangle_revision_test").await;
+        let (id, mut params, setups) = directional_expected::<true>();
+        params["timeframes"] = json!(["1m"]);
+        let instrument = &fixture().1.instruments[0];
+        let changed = Arc::new(AtomicBool::new(false));
+        let flag = changed.clone();
+        let market = Router::new()
+            .route("/v1/instruments", get(|| async { Json(catalog()) }))
+            .route("/v1/candles", get(|| async {
+                let rows: Vec<_> = (0..600).step_by(60).map(|at| json!({"openTimeUnix":at,
+                    "open":"1","high":"1","low":"1","close":"1","volume":"1","quoteTurnover":"1"})).collect();
+                Json(json!({"candles":rows,"nextCursorUnix":null}))
+            }))
+            .route("/v1/candles/tail-batch", post(move |Json(body): Json<serde_json::Value>| async move {
+                let guard = &body["readGuards"][0];
+                let revision = if guard["previous"].is_null() { "1" } else { "2" };
+                let status = if flag.load(SeqCst) && revision == "2" { "invalid" } else { "valid" };
+                Json(json!({"checkedAt":"2026-12-15T00:00:00Z","instruments":[{
+                    "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":0,
+                    "candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                    "readGuard":{"status":status,"token":{"epoch":"fixture","revision":revision}}}]}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, market).await.unwrap() });
+        let cancel = CancellationToken::new();
+        let check = async || ExactSnapshot::directional_preflight(&pool,
+            (id,"1",setups_analytics::TradeDirection::Long),&params,instrument,300..600,&url,"fixture",&cancel).await;
+        assert!(matches!(check().await.unwrap(), DirectionalPreflight::Ready { .. }));
+        changed.store(true,SeqCst);
+        let error = check().await.err().unwrap();
+        assert_eq!(error.code,"market_data_unavailable");
+        assert!(error.message.contains("triangle minute source changed or unknown"));
+        server.abort();
+        let _ = server.await;
+        let key = setups_db::module_replay_cache_key((id,"1"),("test","linear","ABC"),(300,600),params.clone());
+        sqlx::query("insert into replay_cache(cache_key,exchange_code,category,symbol,algorithm_id,algorithm_version,
+            params,from_ts,to_ts,setups,warmup_minutes,processed_minutes,quality,computed_at)
+            values ($1,'test','linear','ABC',$2,'1',$3,to_timestamp(300),to_timestamp(600),$4,5,5,$5,to_timestamp(600))")
+            .bind(&key).bind(id).bind(&params).bind(&setups).bind(json!({"evaluatedMinutes":5})).execute(&pool).await.unwrap();
+        let DirectionalPreflight::Cached(hit) = check().await.unwrap() else { panic!() };
+        assert_eq!(hit.computed_at.timestamp(),600);
+        assert_eq!(hit.setup_count,1);
+        assert_eq!(sqlx::query_scalar::<_,serde_json::Value>("select setups from replay_cache where cache_key=$1")
+            .bind(key).fetch_one(&pool).await.unwrap(),setups);
+    }
+
+    #[tokio::test]
     #[ignore = "requires fresh triangle_preflight_test on private native-http-admission Unix socket"]
     async fn triangle_directional_pg_preflight() {
         use crate::optimization::native_http_admission_tests::isolated_pool;
