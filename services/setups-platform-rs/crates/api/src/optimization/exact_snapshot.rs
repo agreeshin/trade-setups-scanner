@@ -3067,6 +3067,60 @@ mod evaluation_tests {
     }
 
     #[tokio::test]
+    async fn manual_triangle_frame_union_http() {
+        use axum::{Json, Router, extract::Query, routing::{get, post}};
+        use std::{collections::HashMap, sync::{Arc, atomic::{AtomicBool, Ordering::SeqCst}}};
+        let (mut minute, mut spec) = fixture();
+        let base = 1_800_000_000;
+        spec.algorithm_id = "triangles_bullish".into();
+        spec.algorithm_params.insert("timeframes".into(), json!(["1m"]));
+        spec.from_unix += base;
+        spec.to_unix += base;
+        minute.canonical_start = base;
+        minute.cutoff += base;
+        for (t, _) in &mut minute.rows { *t += base; }
+        let single = study_frame_plan(&spec).unwrap().warmup_frames(spec.from_unix).unwrap();
+        spec.algorithm_search = serde_json::from_value(json!({"timeframes":[["2m"]]})).unwrap();
+        let rows = minute.rows.iter().take(12).map(|(at,r)| json!({
+            "openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),"low":r.low.to_string(),
+            "close":r.close.to_string(),"volume":"1","quoteTurnover":"100"})).collect::<Vec<_>>();
+        let changed = Arc::new(AtomicBool::new(false));
+        let flag = changed.clone();
+        let app = Router::new()
+            .route("/v1/candles",get(move || async move { Json(json!({"candles":rows})) }))
+            .route("/v1/aggregates/candles",get(|Query(q):Query<HashMap<String,String>>| async move {
+                assert_eq!(q["timeframe"],"2m");
+                Json(json!({"candles":[],"heads":[],"snapshot":{"epoch":"fixture","revision":"2"},"checkedAt":"now"}))
+            }))
+            .route("/v1/candles/tail-batch",post(move |Json(body):Json<serde_json::Value>| async move {
+                let guard = &body["readGuards"][0];
+                let original = guard["previous"]["revision"] == "1";
+                if original { assert_eq!(guard["toUnix"],base+960); }
+                let status = if original && flag.load(SeqCst) {"invalid"} else {"valid"};
+                Json(json!({"checkedAt":"now","instruments":[{"instrumentId":42,"status":"known",
+                    "earliestStoredOpenTimeUnix":base,"candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                    "readGuard":{"status":status,"token":{"epoch":"fixture","revision":"2"}}}]}))
+            }));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}",socket.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(socket,app).await.unwrap() });
+        let load = async || acquire_study_frames(&spec,std::slice::from_ref(&minute),minute.cutoff,&url,"fixture",32<<20,&CancellationToken::new()).await;
+        let frames = load().await.unwrap();
+        let input = &frames[0];
+        assert_eq!(input.warmup[0],single[0]);
+        assert!(single[0].start_unix > 0);
+        assert_eq!(input.target_unix,spec.from_unix);
+        let actual: Vec<_> = input.events.iter().filter(|e|e.timeframe=="1m").filter_map(|e|e.bar).collect();
+        assert_eq!(actual.len(),12);
+        for (b,(at,r)) in actual.iter().zip(&minute.rows) {
+            assert_eq!((b.open_at,b.open,b.high,b.low,b.close,b.volume),(*at,r.open,r.high,r.low,r.close,r.volume));
+        }
+        changed.store(true,SeqCst);
+        assert_eq!(load().await.unwrap_err().code,"source_changed_or_unproven");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn manual_triangle_frame_union_budget() {
         let (data,mut spec)=mixed_market();
         spec.algorithm_id="triangles_bullish".into();
