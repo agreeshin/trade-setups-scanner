@@ -74,8 +74,6 @@ struct FrameState {
     emit_from_open: i64,
     next_close: i64,
     ready: bool,
-    #[serde(default)]
-    waiting_frames: Option<Vec<String>>,
     pending: Option<PendingReplay>,
     recent: Vec<RecentSetup>,
 }
@@ -459,7 +457,6 @@ fn evaluate<const B: bool>(
             emit_from_open: floor,
             next_close: target,
             ready,
-            waiting_frames: Some(waiting_frames.clone()),
             pending,
             recent,
         },
@@ -613,10 +610,7 @@ async fn process_item<const B: bool>(
             params,
         )
         .map_err(detector_error)?;
-        let waiting_frames = state
-            .waiting_frames
-            .clone()
-            .unwrap_or_else(|| detector.waiting_frames());
+        let waiting_frames = detector.waiting_frames();
         let ready_frames = ready_frames::<B>(params, &waiting_frames);
         return Ok(ProcessOutcome {
             ready: state.ready,
