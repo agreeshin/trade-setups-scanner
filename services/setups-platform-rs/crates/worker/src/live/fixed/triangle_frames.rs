@@ -921,9 +921,10 @@ async fn run_side<const B: bool>(
                                     }
                                     outcomes.insert(id, outcome);
                                 }
-                                Err(_) => {
+                                Err(error) => {
                                     retry.insert(id);
                                     errors += 1;
+                                    eprintln!("triangle live instrument {id} failed: {error}");
                                     if *force {
                                         let failures = last_rebuild
                                             .get(&id)
@@ -996,7 +997,11 @@ fn scan_status(
         }
     }
     let state = if errors > 0 {
-        "error"
+        if ready == 0 && waiting == 0 {
+            "error"
+        } else {
+            "warming"
+        }
     } else if waiting > 0 {
         "warming"
     } else {
