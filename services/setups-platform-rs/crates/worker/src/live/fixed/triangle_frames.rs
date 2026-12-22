@@ -612,8 +612,9 @@ async fn process_item<const B: bool>(
         .map_err(detector_error)?;
         let waiting_frames = detector.waiting_frames();
         let ready_frames = ready_frames::<B>(params, &waiting_frames);
+        let ready = state.ready && waiting_frames.is_empty();
         return Ok(ProcessOutcome {
-            ready: state.ready,
+            ready,
             waiting_frames,
             ready_frames,
         });
