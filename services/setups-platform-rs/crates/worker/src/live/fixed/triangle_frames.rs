@@ -612,7 +612,9 @@ async fn process_item<const B: bool>(
         .map_err(detector_error)?;
         let waiting_frames = detector.waiting_frames();
         let ready_frames = ready_frames::<B>(params, &waiting_frames);
-        let ready = state.ready && waiting_frames.is_empty();
+        // The stored flag can be stale after a reserve miss or an earlier gap.
+        // The detector's current readiness is authoritative on this path.
+        let ready = waiting_frames.is_empty();
         return Ok(ProcessOutcome {
             ready,
             waiting_frames,
