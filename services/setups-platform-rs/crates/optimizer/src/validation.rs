@@ -1,5 +1,6 @@
 use crate::*;
 use serde_json::Value;
+use setups_analytics::MAX_HORIZON_MINUTES;
 use setups_domain::decimal::{Decimal, compare_scaled};
 use setups_domain::{AlgorithmParams, parameter_metadata::{NumericParameters, ParameterDecoder, numeric_parameters}};
 use std::collections::{BTreeMap, BTreeSet};
@@ -447,7 +448,7 @@ pub(crate) fn validate_study_coordinates(spec: &StudyRequest, continuous: bool) 
     }
     if !(1..=4096).contains(&spec.max_trials)
         || !(1..=86_400).contains(&spec.max_seconds)
-        || !(1..=43_200).contains(&spec.horizon_minutes)
+        || !(1..=MAX_HORIZON_MINUTES).contains(&spec.horizon_minutes)
         || spec.min_closed_per_cell == 0
         || !spec.setup_maturity.is_finite()
         || !(0.0..=1.0).contains(&spec.setup_maturity)

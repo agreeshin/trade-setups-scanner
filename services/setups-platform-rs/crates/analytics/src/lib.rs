@@ -8,6 +8,7 @@ use std::fmt;
 pub const SETUP_CLUSTER_MAX_GAP_SECONDS: i64 = 8 * 60 * 60;
 pub const DEFAULT_CLUSTER_GAP_HOURS: i64 = 8;
 pub const DEFAULT_HORIZON_MINUTES: i64 = 10_080;
+pub const MAX_HORIZON_MINUTES: i64 = 129_600;
 pub const MINUTE_SECONDS: i64 = 60;
 
 /// One scalar state per instrument/slot, owned and cleared by its caller.

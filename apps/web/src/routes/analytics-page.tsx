@@ -50,6 +50,7 @@ import { buildForecastRecipe, forecastRecipeLabel, type ForecastRecipeDraft } fr
 import { buildObservedForecastDays } from "../lib/forecast-observations";
 import type { ForecastCurveRequest } from "../lib/forecast-api";
 import { isTrendBlendLambda } from "../lib/optimization-api";
+import { DEFAULT_TRADE_HORIZON_MINUTES, MAX_TRADE_HORIZON_MINUTES, parseTradeHorizonMinutes, tradeHorizonError } from "../lib/trade-horizon";
 import { SetupChartNavigationDialog } from "./setup-chart-navigation-dialog";
 import type { SetupChartNavigationTarget } from "../lib/setup-chart-navigation";
 
@@ -108,8 +109,10 @@ interface MatrixSectionProps {
   clusterize: boolean;
   maturity: number;
   clusterGapHours: number | null;
+  horizonMinutes: number | null;
   setBounds: AnalyticsPeriod | null;
   initial?: Record<string, unknown> | undefined;
+  horizonInput: string;
   reportState?: ((snapshot: Record<string, unknown>) => void) | undefined;
   onCommit?: (() => void) | undefined;
   runToken: number;
@@ -117,8 +120,8 @@ interface MatrixSectionProps {
 
 function MatrixSection({
   setId, description, direction, tpLevels: defaultTpLevels, slLevels: defaultSlLevels, enablePriceChange,
-  gradientMinDefault, gradientMaxDefault, clusterize, maturity, clusterGapHours, setBounds,
-  initial, reportState, onCommit, runToken, trendBendDays, trendMode, forecast, trendBlendLambda, observationCutoff, scope, onScopeChange,
+  gradientMinDefault, gradientMaxDefault, clusterize, maturity, clusterGapHours, horizonMinutes, setBounds,
+  initial, horizonInput, reportState, onCommit, runToken, trendBendDays, trendMode, forecast, trendBlendLambda, observationCutoff, scope, onScopeChange,
 }: MatrixSectionProps) {
   const { timeRange, persistedTimeRange, timeShiftInput, considerPriceChange, priceChangeInput } = scope;
   const setTimeRange = (value: TimeRangeValue) => onScopeChange({ ...scope, timeRange: value, persistedTimeRange: value });
@@ -138,7 +141,7 @@ function MatrixSection({
   const [cells, setCells] = useState<Map<string, MatrixCellRef>>(new Map());
   const [resultIdentity, setResultIdentity] = useState<string | null>(null);
   const modelIdentity = JSON.stringify({ setId, direction, tpLevels, slLevels, axesError: axes.error, timeRange, shift: appliedTimeShift(scope), gate: appliedPriceGate(scope),
-    clusterize, ...(clusterize ? { maturity, clusterGapHours } : {}),
+    clusterize, ...(clusterize ? { maturity, clusterGapHours } : {}), horizon: horizonMinutes,
     mode: trendMode, bend: trendBendDays, forecast, lambda: trendBlendLambda, cutoff: forecast ? observationCutoff : undefined });
   const currentIdentity = useRef(modelIdentity);
   const [metrics, setMetrics] = useState<SelectionMetrics | null>(null);
@@ -180,6 +183,7 @@ function MatrixSection({
     const stale = () => runIdRef.current !== runId || currentIdentity.current !== modelIdentity;
     try {
     if (axes.error) throw new Error(axes.error);
+    if (horizonMinutes === null) throw new Error(tradeHorizonError(horizonInput) ?? "Некорректный горизонт сделки.");
     requireAnalyticsRange(timeRange);
     const recipe = forecast !== undefined && trendMode !== "mean" ? buildForecastRecipe(forecast) : undefined;
     const lambda = Number(trendBlendLambda);
@@ -197,6 +201,7 @@ function MatrixSection({
         ...(clusterGapHours !== null && clusterGapHours > 0 ? { clusterGapHours } : {}),
       } : {}),
       ...(shiftMinutes > 0 ? { timeShiftMinutes: shiftMinutes } : {}),
+      ...(horizonMinutes !== null ? { horizonMinutes } : {}),
       ...(priceChangePct !== null ? { priceChangePct } : {}),
     };
     setProgress({ done: 0, total: totalCells });
@@ -215,7 +220,7 @@ function MatrixSection({
         setPendingCell(null);
       }
     }
-  }, [setId, direction, axes.error, timeRange, clusterize, maturity, clusterGapHours, tpLevels, slLevels, totalCells, trendBendDays, trendMode, forecast, trendBlendLambda, observationCutoff, modelIdentity]);
+  }, [setId, direction, axes.error, timeRange, clusterize, maturity, clusterGapHours, horizonMinutes, horizonInput, tpLevels, slLevels, totalCells, trendBendDays, trendMode, forecast, trendBlendLambda, observationCutoff, modelIdentity]);
 
   const appliedShift = Math.max(0, Math.round(parseNumberInput(timeShiftInput) ?? 0));
   const appliedPriceChange = enablePriceChange && considerPriceChange ? (parseNumberInput(priceChangeInput) ?? 0) : null;
@@ -593,12 +598,14 @@ interface TradesSectionProps {
   clusterize: boolean;
   maturity: number;
   clusterGapHours: number | null;
+  horizonMinutes: number | null;
   initial?: Record<string, unknown> | undefined;
+  horizonInput: string;
   reportState?: ((snapshot: Record<string, unknown>) => void) | undefined;
   onCommit?: (() => void) | undefined;
 }
 
-function TradesSection({ setId, description, direction, clusterize, maturity, clusterGapHours, initial, reportState, onCommit, trendBendDays, trendMode, forecast, trendBlendLambda, observationCutoff, scope }: TradesSectionProps) {
+function TradesSection({ setId, description, direction, clusterize, maturity, clusterGapHours, horizonMinutes, initial, horizonInput, reportState, onCommit, trendBendDays, trendMode, forecast, trendBlendLambda, observationCutoff, scope }: TradesSectionProps) {
   const [tpInput, setTpInput] = useState(() => savedString(initial?.tpInput, "4"));
   const [slInput, setSlInput] = useState(() => savedString(initial?.slInput, "4"));
   const { timeRange } = scope;
@@ -627,13 +634,14 @@ function TradesSection({ setId, description, direction, clusterize, maturity, cl
     tpPct: parseNumberInput(tpInput) ?? 4,
     slPct: parseNumberInput(slInput) ?? 4,
     ...(shift > 0 ? { timeShiftMinutes: shift } : {}),
+    ...(horizonMinutes !== null ? { horizonMinutes } : {}),
     ...timeRangeParams(timeRange),
     ...(clusterize ? {
       setupMaturity: maturity,
       ...(clusterGapHours !== null && clusterGapHours > 0 ? { clusterGapHours } : {}),
     } : {}),
     ...(gate !== null ? { priceChangePct: gate } : {}),
-  }), [setId, direction, tpInput, slInput, shift, timeRange, clusterize, maturity, clusterGapHours, gate]);
+  }), [setId, direction, tpInput, slInput, shift, timeRange, clusterize, maturity, clusterGapHours, horizonMinutes, gate]);
   const paramsKey = JSON.stringify({ ...params, timeRange, observationCutoff });
   const currentParamsKey = useRef(paramsKey);
   const [displayParamsKey, setDisplayParamsKey] = useState(paramsKey);
@@ -657,6 +665,7 @@ function TradesSection({ setId, description, direction, clusterize, maturity, cl
     setProgress({ done: 0, total: 0 });
     const stale = () => controller.signal.aborted || runIdRef.current !== runId || currentParamsKey.current !== paramsKey;
     try {
+      if (horizonMinutes === null) throw new Error(tradeHorizonError(horizonInput) ?? "Некорректный горизонт сделки.");
       requireAnalyticsRange(timeRange);
       const selection = await fetchAnalyticsSetups(params, controller.signal);
       if (stale()) return;
@@ -698,7 +707,7 @@ function TradesSection({ setId, description, direction, clusterize, maturity, cl
     } finally {
       if (runIdRef.current === runId && currentParamsKey.current === paramsKey) { setRunning(false); runRequest.current = null; }
     }
-  }, [params, paramsKey, timeRange]);
+  }, [params, paramsKey, timeRange, horizonMinutes, horizonInput]);
 
   const { fromUnix, toUnix } = timeRange;
   const scopedRows = useMemo(() => {
@@ -937,6 +946,7 @@ export function AnalyticsPage() {
   const [section, setSection] = useState<AnalyticsSection>("short");
   const [clusterize, setClusterize] = useState(true);
   const [clusterGapInput, setClusterGapInput] = useState("8");
+  const [horizonInput, setHorizonInput] = useState(() => String(DEFAULT_TRADE_HORIZON_MINUTES));
   const [maturityDraft, setMaturityDraft] = useState(0.5);
   const [maturity, setMaturity] = useState(0.5);
   const [autoCalc, setAutoCalc] = useState(false);
@@ -970,6 +980,7 @@ export function AnalyticsPage() {
     setMaturityDraft(settings.maturity);
     setMaturity(settings.maturity);
     setClusterGapInput(settings.clusterGapInput);
+    setHorizonInput(settings.horizonInput);
     setAutoCalc(settings.autoCalc);
     setSavedSettings(settings);
     setShortScope(restoreSelectionScope(settings.sections["short-matrix"], period));
@@ -988,9 +999,10 @@ export function AnalyticsPage() {
     clusterize,
     maturity,
     clusterGapInput,
+    horizonInput,
     autoCalc,
     sections: { ...sectionsRef.current },
-  }), [setId, clusterize, maturity, clusterGapInput, autoCalc]);
+  }), [setId, clusterize, maturity, clusterGapInput, horizonInput, autoCalc]);
   const collectRef = useRef(collectSettings);
   useEffect(() => { collectRef.current = collectSettings; }, [collectSettings]);
 
@@ -1041,6 +1053,8 @@ export function AnalyticsPage() {
   };
 
   const appliedClusterGapHours = parseNumberInput(clusterGapInput);
+  const appliedHorizonMinutes = parseTradeHorizonMinutes(horizonInput);
+  const horizonError = tradeHorizonError(horizonInput);
   const activeSet = sets.find((set) => set.setId === setId);
   const setBounds = activeSet?.fromUnix != null && activeSet?.toUnix != null
     ? { fromUnix: activeSet.fromUnix, toUnix: activeSet.toUnix }
@@ -1086,6 +1100,12 @@ export function AnalyticsPage() {
               <Checkbox checked={autoCalc} onCheckedChange={(checked) => { setAutoCalc(checked === true); onSettingsCommit(); }} />
               Авторасчёт матриц
             </label>
+          </div>
+          <div className="flex flex-wrap items-end gap-3">
+            <Field label="Горизонт сделки, мин" className="w-40" error={horizonError}
+              hint="Целое число от 1 до 129 600 минут. Default 10 080 минут (7 дней); горизонт не обрезается концом выбранного периода.">
+              {(control) => <Input {...control} type="number" min={1} max={MAX_TRADE_HORIZON_MINUTES} step={1} value={horizonInput} onBlur={() => onSettingsCommit()} onChange={(event) => setHorizonInput(event.target.value)} />}
+            </Field>
           </div>
           {setsState === "ready" && activeSet !== undefined && (
             <details>
@@ -1171,8 +1191,10 @@ export function AnalyticsPage() {
         clusterize={clusterize}
         maturity={maturity}
         clusterGapHours={appliedClusterGapHours}
+        horizonMinutes={appliedHorizonMinutes}
         setBounds={setBounds}
         initial={savedSettings?.sections["short-matrix"]}
+        horizonInput={horizonInput}
         reportState={reportShortMatrix}
         onCommit={onSettingsCommit}
         runToken={runToken}
@@ -1183,12 +1205,14 @@ export function AnalyticsPage() {
         trendBendDays={trendBendDays}
         trendMode={trendMode} forecast={forecast} trendBlendLambda={trendBlendLambda} observationCutoff={observationCutoff}
         setId={setId}
-        description="SHORT: построчные сделки — вход по close свечи через time-shift, закрытие по TP или SL за 7 дней. Сначала показываются кешированные строки, недостающие досчитываются."
+        description="SHORT: построчные сделки — вход по close свечи через time-shift, закрытие по TP или SL за выбранный горизонт сделки. Сначала показываются кешированные строки, недостающие досчитываются."
         direction="short"
         clusterize={clusterize}
         maturity={maturity}
         clusterGapHours={appliedClusterGapHours}
+        horizonMinutes={appliedHorizonMinutes}
         initial={savedSettings?.sections["short-trades"]}
+        horizonInput={horizonInput}
         reportState={reportShortTrades}
         onCommit={() => onSettingsCommit(false)}
       />
@@ -1210,8 +1234,10 @@ export function AnalyticsPage() {
         clusterize={clusterize}
         maturity={maturity}
         clusterGapHours={appliedClusterGapHours}
+        horizonMinutes={appliedHorizonMinutes}
         setBounds={setBounds}
         initial={savedSettings?.sections["long-matrix"]}
+        horizonInput={horizonInput}
         reportState={reportLongMatrix}
         onCommit={onSettingsCommit}
         runToken={runToken}
@@ -1227,7 +1253,9 @@ export function AnalyticsPage() {
         clusterize={clusterize}
         maturity={maturity}
         clusterGapHours={appliedClusterGapHours}
+        horizonMinutes={appliedHorizonMinutes}
         initial={savedSettings?.sections["long-trades"]}
+        horizonInput={horizonInput}
         reportState={reportLongTrades}
         onCommit={() => onSettingsCommit(false)}
       />

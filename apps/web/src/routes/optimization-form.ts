@@ -5,6 +5,7 @@ import { replayRange } from "./platform-controls";
 import type { CatalogInstrument } from "./instrument-picker";
 import type { TrendBendDays } from "../lib/analytics-api";
 import { buildForecastRecipe, initialForecastRecipeDraft, type ForecastRecipeDraft } from "../lib/forecast-recipe";
+import { MAX_TRADE_HORIZON_MINUTES } from "../lib/trade-horizon";
 import { getParameter, parameterChoicesText, parameterText, parseParameter, parseParameterChoices, setParameter, type AlgorithmParams, type ParameterField, type ParameterValue } from "../lib/algorithm-parameters";
 
 export type SearchField = ParameterField;
@@ -132,7 +133,7 @@ function buildStudyParameters(algorithm: Algorithm, scope: ScopeDraft, catalog: 
     trendMode, trendBendDays,
     ...(forecast ? { forecast } : {}),
     ...(trendMode === "blend" ? { trendBlendLambda } : {}), minForecastExpectancy,
-    horizonMinutes: integerInput(scope.horizonMinutes, "Горизонт", 1, 43200),
+    horizonMinutes: integerInput(scope.horizonMinutes, "Горизонт", 1, MAX_TRADE_HORIZON_MINUTES),
     tpLevels: parseAxis(scope.tpLevels, "TP"), slLevels: parseAxis(scope.slLevels, "SL"),
     minClosedPerCell: integerInput(scope.minClosedPerCell, "Минимум закрытых на ячейку", 1),
     seed: integerInput(scope.seed, "Seed", 0),

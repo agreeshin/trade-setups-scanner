@@ -6,7 +6,8 @@ use crate::{
     TrendBendDays, TrendBlendLambda, TrendMode,
 };
 use setups_analytics::{
-    CausalCluster, EvaluateLimitOptions, LimitStatus, TradeDirection, evaluate_limit,
+    CausalCluster, EvaluateLimitOptions, LimitStatus, MAX_HORIZON_MINUTES, TradeDirection,
+    evaluate_limit,
     passes_price_change, select_by_maturity,
 };
 
@@ -178,7 +179,7 @@ pub struct ResistanceResearchResult {
 
 fn validate(spec: &ResistanceResearchSpec, options: &ResistanceBatchOptions) -> Result<()> {
     crate::validation::validate_analytics(&spec.analytics).map_err(|e| request(e.to_string()))?;
-    if !(1..=43_200).contains(&spec.horizon_minutes)
+    if !(1..=MAX_HORIZON_MINUTES).contains(&spec.horizon_minutes)
         || spec.min_closed_per_cell == 0
         || !spec.setup_maturity.is_finite()
         || !(0.0..=1.0).contains(&spec.setup_maturity)

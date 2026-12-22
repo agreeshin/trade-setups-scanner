@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { fetchAnalyticsSettings, saveAnalyticsSettings, type AnalyticsUserSettings } from "./analytics-settings";
 import { initialForecastRecipeDraft } from "./forecast-recipe";
+import { DEFAULT_TRADE_HORIZON_MINUTES } from "./trade-horizon";
 
 interface SettingsState {
   status: "idle" | "loading" | "ready" | "error";
@@ -30,7 +31,7 @@ export function loadSharedAnalyticsSettings(): void {
   publish({ ...state, status: "loading", error: null });
   void fetchAnalyticsSettings(controller.signal).then((saved) => {
     if (started !== epoch || controller.signal.aborted) return;
-    const settings = saved ?? { setId: null, clusterize: true, maturity: 0.5, clusterGapInput: "8", autoCalc: false,
+    const settings = saved ?? { setId: null, clusterize: true, maturity: 0.5, clusterGapInput: "8", horizonInput: String(DEFAULT_TRADE_HORIZON_MINUTES), autoCalc: false,
       trendBendDays: "linear", trendMode: "mean", trendBlendLambda: "0.7", forecast: initialForecastRecipeDraft(), sections: {} };
     publish({ ...state, settings, status: "ready" });
   }).catch((cause: unknown) => {

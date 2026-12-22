@@ -2,6 +2,7 @@ import { apiFetch } from "./platform-api";
 import { nextZonedDay, parseZonedDateTimeInput, zonedDayStart } from "./datetime-format";
 import type { TrendBendDays, TrendMode } from "./analytics-api";
 import { restoreForecastRecipeDraft, type ForecastRecipeDraft } from "./forecast-recipe";
+import { DEFAULT_TRADE_HORIZON_MINUTES } from "./trade-horizon";
 
 /** One exact signal-close range per direction; month is only a UI preset. */
 export interface AnalyticsTimeRange {
@@ -104,6 +105,7 @@ export interface AnalyticsUserSettings {
   clusterize: boolean;
   maturity: number;
   clusterGapInput: string;
+  horizonInput: string;
   autoCalc: boolean;
   trendBendDays: TrendBendDays;
   trendMode: TrendMode;
@@ -126,6 +128,9 @@ export async function fetchAnalyticsSettings(signal?: AbortSignal): Promise<Anal
     clusterize: partial.clusterize !== false,
     maturity: typeof partial.maturity === "number" && Number.isFinite(partial.maturity) ? partial.maturity : 0.5,
     clusterGapInput: typeof partial.clusterGapInput === "string" && partial.clusterGapInput !== "" ? partial.clusterGapInput : "8",
+    horizonInput: typeof partial.horizonInput === "string" || typeof partial.horizonInput === "number"
+      ? String(partial.horizonInput)
+      : String(DEFAULT_TRADE_HORIZON_MINUTES),
     autoCalc: partial.autoCalc === true,
     trendBendDays: forecast && forecast.method !== "decayed_probability" ? forecast.bendDays
       : partial.trendBendDays === "7" || partial.trendBendDays === "14" || partial.trendBendDays === "30" ? partial.trendBendDays : "linear",

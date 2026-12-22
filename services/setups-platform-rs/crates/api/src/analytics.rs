@@ -17,7 +17,8 @@ use setups_analytics::manual_trend::{
     fit_weighted_trend,
 };
 use setups_analytics::{
-    AnalyticsSetup, DEFAULT_CLUSTER_GAP_HOURS, DEFAULT_HORIZON_MINUTES, EvaluateLimitOptions,
+    AnalyticsSetup, DEFAULT_CLUSTER_GAP_HOURS, DEFAULT_HORIZON_MINUTES, MAX_HORIZON_MINUTES,
+    EvaluateLimitOptions,
     LimitEvaluation, LimitStatus, OhlcCandle, TradeDirection, aggregate_limit_outcomes,
     day_range_to_unix_bounds, evaluate_limit, filter_by_day_range, filter_by_month,
     passes_price_change, resolve_entry, risk_return, select_by_maturity, setup_months,
@@ -479,7 +480,7 @@ fn parse_analytics_query(
     }
     let horizon_minutes = parse_integer(query.horizon_minutes.as_ref())?;
     let horizon_minutes = horizon_minutes.unwrap_or(DEFAULT_HORIZON_MINUTES);
-    if !(1..=43_200).contains(&horizon_minutes) {
+    if !(1..=MAX_HORIZON_MINUTES).contains(&horizon_minutes) {
         return Err("invalid_query".to_string());
     }
     let price_change_pct = parse_number(query.price_change_pct.as_ref())?;
@@ -2062,6 +2063,18 @@ mod tests {
             set: Some(set.to_string()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn horizon_accepts_ninety_days_and_rejects_one_minute_more() {
+        let mut query = raw("run-2");
+        query.horizon_minutes = Some("129600".into());
+        assert_eq!(
+            parse_analytics_query(&query, false).unwrap().horizon_minutes,
+            129_600
+        );
+        query.horizon_minutes = Some("129601".into());
+        assert!(parse_analytics_query(&query, false).is_err());
     }
 
     #[test]

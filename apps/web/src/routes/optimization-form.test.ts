@@ -137,6 +137,12 @@ it("keeps full baseline, typed dynamic defaults and independent axes", () => {
     setupMaturity: 0, horizonMinutes: 10080, minSetupsPerDay: 4, maxTrials: 256, maxSeconds: 3600,
   });
 });
+it("accepts the ninety-day trade horizon in manual and continuous study specs", () => {
+  expect(build({ horizonMinutes: "129600" }).horizonMinutes).toBe(129600);
+  expect(buildContinuousConfig(algorithm, { ...scope, horizonMinutes: "129600" }, catalog,
+    initialDomains(algorithm.fields, algorithm.params), initialDomains(ANALYTICS_SEARCH_FIELDS, { ...ANALYTICS_BASELINE }),
+    { lookbackDays: "30", minSetupsPerDay: "4", minMeanExpectancy: "0.15", adaptiveEnabled: false }).study.horizonMinutes).toBe(129600);
+});
 describe("fixed setup frequency gate", () => {
   it.each(["4", "0.6", "2.25", "0"])("sends %s as a number only in fixed scope", (raw) => {
     const result = build({ minSetupsPerDay: raw });
@@ -170,7 +176,7 @@ describe("bounded finite inputs", () => {
   });
   it.each([
     { maxTrials: "4097" }, { maxTrials: "0" }, { maxTrials: "1.5" }, { maxSeconds: "86401" },
-    { maxSeconds: "0" }, { minClosedPerCell: "0" }, { horizonMinutes: "0" }, { horizonMinutes: "43201" }, { seed: "NaN" },
+    { maxSeconds: "0" }, { minClosedPerCell: "0" }, { horizonMinutes: "0" }, { horizonMinutes: "129601" }, { seed: "NaN" },
     { setupMaturity: "0.15" }, { from: "2026-02-30T00:00" }, { to: scope.from }, { symbols: "" }, { symbols: "MISSING" },
   ])("rejects invalid fixed scope %j", (overrides) => { expect(() => build(overrides)).toThrow(); });
   it("validates SL identically to TP and limits each axis to 64 unique levels", () => {

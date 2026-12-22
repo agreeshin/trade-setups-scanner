@@ -56,6 +56,16 @@ fn spec() -> StudyRequest {
     }
 }
 
+#[test]
+fn study_horizon_accepts_90_days_and_rejects_one_minute_more() {
+    let mut request = spec();
+    let fields = default_parameter_descriptors(&request.algorithm_id).unwrap();
+    request.horizon_minutes = 129_600;
+    assert!(validate_request(&request, &fields).is_ok());
+    request.horizon_minutes = 129_601;
+    assert!(validate_request(&request, &fields).is_err());
+}
+
 fn input() -> StudyInput {
     let mut detector_bars = Vec::new();
     let mut candles = Vec::new();

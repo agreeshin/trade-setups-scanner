@@ -415,6 +415,23 @@ fn admitted_defaults_are_normalized_without_changing_absent_recipe_semantics() {
 }
 
 #[test]
+fn admitted_accepts_the_ninety_day_horizon_ceiling() {
+    let mut request = frontend_request();
+    request["horizonMinutes"] = json!(129_600);
+    let admitted = admit(&request).unwrap();
+    assert_eq!(admitted.normalized_spec()["horizonMinutes"], json!(129_600));
+    assert_eq!(
+        admitted
+            .bind_execution(execution())
+            .unwrap()
+            .spec
+            .research
+            .horizon_minutes,
+        129_600
+    );
+}
+
+#[test]
 fn admitted_forecast_blend_recipe_and_fixed_nonzero_manual_maturity_survive_mapping() {
     let mut request = frontend_request();
     request["setupMaturity"] = json!(0.7);
@@ -474,7 +491,7 @@ fn admitted_rejects_invalid_remaining_study_fields_before_returning_persistable_
         ("maxSeconds", json!(86401)),
         ("maxSeconds", json!(u64::MAX)),
         ("horizonMinutes", json!(0)),
-        ("horizonMinutes", json!(43201)),
+        ("horizonMinutes", json!(129601)),
         ("minClosedPerCell", json!(0)),
         ("minClosedPerCell", json!(1.5)),
         ("minSetupsPerDay", json!(-0.1)),

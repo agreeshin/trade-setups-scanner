@@ -15,6 +15,7 @@ use std::{
 #[path = "resistance_study_search.rs"]
 mod scheduling;
 use scheduling::{Record, Scheduler};
+use setups_analytics::MAX_HORIZON_MINUTES;
 
 #[path = "resistance_post_chain.rs"]
 pub mod post_chain;
@@ -1262,7 +1263,7 @@ fn validate(spec: &ResistanceNativeStudySpec, limits: &ResistanceStudyLimits) ->
         .map_err(|e| invalid(e.to_string()))?;
     crate::validation::validate_analytics(&spec.research.analytics)
         .map_err(|e| invalid(e.to_string()))?;
-    if !(1..=43_200).contains(&spec.research.horizon_minutes)
+    if !(1..=MAX_HORIZON_MINUTES).contains(&spec.research.horizon_minutes)
         || spec.research.min_closed_per_cell == 0
         || !spec.research.setup_maturity.is_finite()
         || !(0.0..=1.0).contains(&spec.research.setup_maturity)

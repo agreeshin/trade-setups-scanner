@@ -173,6 +173,34 @@ it("uses the exact former axis defaults/dimensions without a write-back migratio
   expect(saved.sections["long-matrix"]).not.toHaveProperty("slAxisInput");
 });
 
+it("edits, saves, and sends the shared trade horizon", async () => {
+  const calls = stubFetch({ shortBulk: [matrixCell(4, 4, 0.1)] });
+  render(<AnalyticsPage />);
+  await screen.findByText("#12 · Утренний прогон");
+  const horizon = screen.getByLabelText("Горизонт сделки, мин");
+  expect(horizon).toHaveValue(10080);
+  fireEvent.change(horizon, { target: { value: "129600" } });
+  fireEvent.blur(horizon);
+  await userEvent.click(screen.getAllByRole("button", { name: "Рассчитать" })[0]!);
+  await waitFor(() => expect(calls.some((call) => call.path === "/v1/analytics/matrix-grid")).toBe(true));
+  const query = new URLSearchParams(calls.find((call) => call.path === "/v1/analytics/matrix-grid")!.search);
+  expect(query.get("horizonMinutes")).toBe("129600");
+  await waitFor(() => expect(calls.some((call) => call.method === "PUT" && call.path === "/v1/settings/web-analytics")).toBe(true), { timeout: 3000 });
+  const sent = JSON.parse(calls.find((call) => call.method === "PUT" && call.path === "/v1/settings/web-analytics")!.body!) as Record<string, unknown>;
+  expect(sent.horizonInput).toBe("129600");
+}, 10_000);
+
+it.each(["0", "129601", "10.5", ""])("keeps an invalid trade horizon visible and suppresses calculations: %s", async (invalid) => {
+  const calls = stubFetch({ savedSettings: { horizonInput: invalid } });
+  render(<AnalyticsPage />);
+  await screen.findByText("#12 · Утренний прогон");
+  const horizon = screen.getByLabelText("Горизонт сделки, мин");
+  expect((horizon as HTMLInputElement).value).toBe(invalid);
+  expect(screen.getByRole("alert")).toHaveTextContent("Горизонт сделки:");
+  await userEvent.click(screen.getAllByRole("button", { name: "Рассчитать" })[0]!);
+  expect(calls.some((call) => call.path.startsWith("/v1/analytics/matrix") || call.path.startsWith("/v1/analytics/setups") || call.path.startsWith("/v1/analytics/trades"))).toBe(false);
+}, 10_000);
+
 it("persists custom axes in entered order, renders that actual matrix shape regardless of response order, and preserves shared settings", async () => {
   const cells = [8, 4, 6].flatMap((tp) => [2, 1].map((sl) => matrixCell(tp, sl, tp / sl))).reverse();
   const calls = stubFetch({ shortBulk: cells, savedSettings: { trendMode: "mean", unrelated: { enabled: true }, sections: {

@@ -8,6 +8,7 @@ import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
 import { ANALYTICS_SEARCH_FIELDS, restoreStudyDirection, type DomainDrafts, type ScopeDraft, type SearchField } from "./optimization-form";
 import { localTimezoneLabel, nowOnTodayDateChange, type Algorithm } from "./platform-controls";
 import { algorithmParameterLabel, formatParameter, groupIndicatorParameters, unlistedParameters } from "../lib/algorithm-parameters";
+import { MAX_TRADE_HORIZON_MINUTES } from "../lib/trade-horizon";
 import { EnumChoices, ParameterInput, TimeframeChoices, TriangleCheckbox, TriangleFlag } from "../components/algorithm-parameter-input";
 import { groupTriangleParameters, triangleSide } from "../lib/triangle-parameter-groups";
 
@@ -69,7 +70,7 @@ export function OptimizationFields({ algorithm, scope, onScopeChange, catalog, r
   const triangles = triangleSide(algorithm.id) ?? algorithm.id === "triangles";
   const numericFields: { key: "setupMaturity" | "horizonMinutes" | "minClosedPerCell" | "minSetupsPerDay" | "seed" | "maxTrials" | "maxSeconds"; label: string; min: number; max?: number; step?: number; hint?: string }[] = [
     { key: "setupMaturity", label: "Зрелость (фиксирована)", min: 0, max: 1, step: 0.1 },
-    { key: "horizonMinutes", label: "Горизонт сделки, мин (фиксирован)", min: 1, max: 43200 },
+    { key: "horizonMinutes", label: "Горизонт сделки, мин (фиксирован)", min: 1, max: MAX_TRADE_HORIZON_MINUTES },
     { key: "minClosedPerCell", label: "Минимум закрытых на ячейку", min: 1 },
     { key: "minSetupsPerDay", label: "Минимум сетапов в день", min: 0, step: 0.1, hint: "Среднее по всем выбранным инструментам за весь точный выбранный период сигналов, включая дробные дни и интервалы без сигналов. 0 отключает только частотный гейт." },
     { key: "seed", label: "Seed", min: 0 }, { key: "maxTrials", label: "Бюджет trials", min: 1, max: 4096 },
