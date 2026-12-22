@@ -165,6 +165,41 @@ impl MarketDataClient {
         Ok(body.instruments)
     }
 
+    /// Request a bounded historical aggregation for a live warm-up window.
+    /// This fills only the frames the detector needs, instead of replaying the
+    /// instrument's entire backlog before the first live evaluation.
+    pub async fn create_aggregation_job(
+        &self,
+        instrument_id: i64,
+        timeframes: &[String],
+        from_unix: i64,
+        to_unix: i64,
+        idempotency_key: &str,
+        timeout: Duration,
+    ) -> Result<(), MdClientError> {
+        let response = self
+            .http
+            .post(format!("{}/v1/aggregates/jobs", self.base_url))
+            .header("x-api-key", &self.api_key)
+            .timeout(timeout)
+            .json(&serde_json::json!({
+                "instrumentId": instrument_id,
+                "fromUnix": from_unix,
+                "toUnix": to_unix,
+                "timeframes": timeframes,
+                "idempotencyKey": idempotency_key,
+            }))
+            .send()
+            .await
+            .map_err(|error| MdClientError::Network(error.to_string()))?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(MdClientError::Http { status, body });
+        }
+        Ok(())
+    }
+
     pub async fn candles(
         &self,
         query: &CandlesQuery,

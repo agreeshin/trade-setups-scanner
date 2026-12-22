@@ -15,17 +15,19 @@ use setups_indicators::{Identity, Timeframe};
 use setups_mdclient::{CatalogInstrument, MarketDataClient};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 const FORMAT: &str = "triangle-saved-frames-v2";
 const LEGACY_JSON_FORMAT: &str = "triangle-frame-v1";
 const STATUS_POLL: Duration = Duration::from_secs(2);
 const CATALOG_TTL: Duration = Duration::from_secs(30);
-const WINDOW: usize = 8;
+const WINDOW: usize = 32;
+const REBUILD_INTERVAL: Duration = Duration::from_secs(60);
+const REBUILD_MAX_INTERVAL: Duration = Duration::from_secs(300);
 const SCRATCH_BYTES: u64 = 1 << 20;
 const MAX_RECENT: usize = 4096;
 
@@ -72,6 +74,8 @@ struct FrameState {
     emit_from_open: i64,
     next_close: i64,
     ready: bool,
+    #[serde(default)]
+    waiting_frames: Option<Vec<String>>,
     pending: Option<PendingReplay>,
     recent: Vec<RecentSetup>,
 }
@@ -89,6 +93,7 @@ struct Claim {
 struct ProcessOutcome {
     ready: bool,
     waiting_frames: Vec<String>,
+    ready_frames: Vec<String>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -346,6 +351,7 @@ fn evaluate<const B: bool>(
     previous: Option<&FrameState>,
     replay: Option<&PendingReplay>,
     suppress_initial_signals: bool,
+    full_window: bool,
 ) -> Result<Evaluated, WorkerError> {
     let current_source = source_identity(instrument, snapshot, floor)?;
     let mut recent = previous
@@ -362,6 +368,14 @@ fn evaluate<const B: bool>(
     let replay_expiry = replay.map(|pending| pending.expires_at);
     let mut pending = None;
     let mut setups = Vec::new();
+    if full_window {
+        let available: Vec<u32> = snapshot
+            .readiness
+            .iter()
+            .map(|frame| frame.available_bars)
+            .collect();
+        detector.set_readiness_override(&available);
+    }
     for (close_at, indices) in groups(snapshot) {
         let missing = indices
             .iter()
@@ -422,7 +436,16 @@ fn evaluate<const B: bool>(
     if recent.len() > MAX_RECENT {
         recent.drain(..recent.len() - MAX_RECENT);
     }
-    let waiting_frames = detector.waiting_frames();
+    let waiting_frames = if full_window {
+        snapshot
+            .readiness
+            .iter()
+            .filter(|frame| frame.available_bars < frame.required_bars)
+            .map(|frame| frame.timeframe.clone())
+            .collect::<Vec<_>>()
+    } else {
+        detector.waiting_frames()
+    };
     let ready = waiting_frames.is_empty();
     let detector_hex = hex(&detector
         .encode_checkpoint(&current_source)
@@ -436,6 +459,7 @@ fn evaluate<const B: bool>(
             emit_from_open: floor,
             next_close: target,
             ready,
+            waiting_frames: Some(waiting_frames.clone()),
             pending,
             recent,
         },
@@ -539,6 +563,8 @@ async fn process_item<const B: bool>(
     ttl: i64,
     reserve: &Reserve,
     stopped: &AtomicBool,
+    force_warmup: bool,
+    warmup_jobs: &Arc<Semaphore>,
 ) -> Result<ProcessOutcome, WorkerError> {
     if stopped.load(Ordering::SeqCst) {
         return Err(invalid("fixed triangle frame live stopped"));
@@ -554,8 +580,19 @@ async fn process_item<const B: bool>(
     } else {
         None
     };
+    let rebuild = force_warmup
+        && state.is_some()
+        && state
+            .as_ref()
+            .and_then(|state| state.pending.as_ref())
+            .is_none_or(|pending| pending.expires_at < target);
     let (from, warmup) = if let Some(pending) = replay {
         (pending.from_close, false)
+    } else if rebuild {
+        // A bounded rebuild re-reads the whole warmup window from saved
+        // aggregates. Late materialisation must not leave the detector stuck
+        // with the state captured at activation.
+        (target, true)
     } else if let Some(state) = state.as_ref() {
         (state.next_close, false)
     } else if let Some(from) = retry_bootstrap {
@@ -576,14 +613,31 @@ async fn process_item<const B: bool>(
             params,
         )
         .map_err(detector_error)?;
+        let waiting_frames = state
+            .waiting_frames
+            .clone()
+            .unwrap_or_else(|| detector.waiting_frames());
+        let ready_frames = ready_frames::<B>(params, &waiting_frames);
         return Ok(ProcessOutcome {
             ready: state.ready,
-            waiting_frames: detector.waiting_frames(),
+            waiting_frames,
+            ready_frames,
         });
     }
     let snapshot =
         load_versioned_frames(market, instrument.id, params, from, target, warmup).await?;
     validate_versioned_frames(market, instrument.id, params, &snapshot).await?;
+    if warmup {
+        request_warmup_jobs(
+            market,
+            instrument,
+            params,
+            &snapshot,
+            target,
+            warmup_jobs,
+        )
+        .await;
+    }
     let bytes_source = replay
         .map(|pending| (&pending.detector_hex, &pending.source))
         .or_else(|| {
@@ -591,7 +645,9 @@ async fn process_item<const B: bool>(
                 .as_ref()
                 .map(|state| (&state.detector_hex, &state.source))
         });
-    let detector = if let Some((bytes, source)) = bytes_source {
+    let detector = if rebuild {
+        TriangleFrameDetector::new_versioned::<B>(params).map_err(detector_error)?
+    } else if let Some((bytes, source)) = bytes_source {
         TriangleFrameDetector::from_checkpoint::<B>(&unhex(bytes)?, source, params)
             .map_err(detector_error)?
     } else {
@@ -602,12 +658,14 @@ async fn process_item<const B: bool>(
         return Ok(ProcessOutcome {
             ready: false,
             waiting_frames: Vec::new(),
+            ready_frames: Vec::new(),
         });
     };
     let Some(_cpu) = memory() else {
         return Ok(ProcessOutcome {
             ready: false,
             waiting_frames: Vec::new(),
+            ready_frames: Vec::new(),
         });
     };
     let evaluated = evaluate(
@@ -621,13 +679,77 @@ async fn process_item<const B: bool>(
         ttl,
         state.as_ref(),
         replay,
-        warmup && retry_bootstrap.is_none(),
+        warmup && !rebuild && retry_bootstrap.is_none(),
+        warmup,
     )?;
     let published = publish(pool, instrument, params, &claim, &evaluated, stopped).await?;
+    let ready_frames = ready_frames::<B>(params, &evaluated.waiting_frames);
     Ok(ProcessOutcome {
         ready: evaluated.state.ready && published,
         waiting_frames: evaluated.waiting_frames,
+        ready_frames,
     })
+}
+
+fn ready_frames<const B: bool>(
+    params: &VersionedTrianglesParams<B>,
+    waiting: &[String],
+) -> Vec<String> {
+    params
+        .indicator_params()
+        .timeframes
+        .iter()
+        .filter(|timeframe| !waiting.contains(timeframe))
+        .cloned()
+        .collect()
+}
+
+async fn request_warmup_jobs<const B: bool>(
+    market: &MarketDataClient,
+    instrument: &CatalogInstrument,
+    params: &VersionedTrianglesParams<B>,
+    snapshot: &TriangleFrameSnapshot,
+    target: i64,
+    warmup_jobs: &Arc<Semaphore>,
+) {
+    let id = params.identity();
+    for frame in &snapshot.warmup {
+        let Some(readiness) = snapshot
+            .readiness
+            .iter()
+            .find(|state| state.timeframe == frame.timeframe)
+        else {
+            continue;
+        };
+        if readiness.available_bars >= readiness.required_bars {
+            continue;
+        }
+        let from = frame.start_unix;
+        let to = target;
+        if to <= from || to - from > 1830 * 86400 {
+            continue;
+        }
+        let key = format!(
+            "live-warmup:{}:{}:{}:{}",
+            id.algorithm_id, instrument.id, frame.timeframe, from
+        );
+        let timeframes = vec![frame.timeframe.clone()];
+        // Admission is best-effort: a full queue or a transient API error must
+        // not fail the live evaluation. The next bounded rebuild retries.
+        let Ok(_permit) = warmup_jobs.acquire().await else {
+            return;
+        };
+        let _ = market
+            .create_aggregation_job(
+                instrument.id,
+                &timeframes,
+                from,
+                to,
+                &key,
+                Duration::from_secs(5),
+            )
+            .await;
+    }
 }
 
 async fn run_side<const B: bool>(
@@ -643,6 +765,10 @@ async fn run_side<const B: bool>(
     let mut catalog: Option<(Instant, Vec<CatalogInstrument>)> = None;
     let mut plan = String::new();
     let mut retry = HashSet::<i64>::new();
+    let mut last_rebuild = HashMap::<i64, (Instant, u32)>::new();
+    let mut outcomes = HashMap::<i64, ProcessOutcome>::new();
+    let mut last_errors = 0usize;
+    let warmup_jobs = Arc::new(Semaphore::new(8));
     loop {
         if stopped.load(Ordering::SeqCst) {
             break;
@@ -669,6 +795,8 @@ async fn run_side<const B: bool>(
         let changed = next_plan != plan;
         if changed {
             retry.clear();
+            last_rebuild.clear();
+            outcomes.clear();
             plan = next_plan;
         }
         if !enabled || params.is_none() {
@@ -733,65 +861,97 @@ async fn run_side<const B: bool>(
                     .collect::<Vec<_>>();
                 let ids: HashSet<_> = selected.iter().map(|item| item.id).collect();
                 retry.retain(|id| ids.contains(id));
-                let work = if changed || boundary {
+                last_rebuild.retain(|id, _| ids.contains(id));
+                outcomes.retain(|id, _| ids.contains(id));
+                let now_instant = Instant::now();
+                let work: Vec<CatalogInstrument> = if changed || boundary {
                     selected.clone()
                 } else {
                     selected
                         .iter()
-                        .filter(|item| retry.contains(&item.id))
+                        .filter(|item| {
+                            retry.contains(&item.id)
+                                && rebuild_due(&last_rebuild, item.id, now_instant)
+                        })
                         .cloned()
                         .collect()
                 };
-                let hash = config_hash(&params).unwrap_or_default();
-                let ttl = notification_ttl(
-                    settings_get(&pool, "notifications")
-                        .await
-                        .ok()
-                        .flatten()
-                        .as_ref(),
-                );
-                let mut errors = 0usize;
-                let mut deferred = 0usize;
-                let mut waiting_frames = BTreeMap::<String, usize>::new();
-                for batch in work.chunks(WINDOW) {
-                    let futures = batch.iter().map(|instrument| {
-                        process_item(
-                            &pool, &market, instrument, &params, &hash, target, ttl, &reserve,
-                            &stopped,
-                        )
-                    });
-                    for (id, result) in batch
-                        .iter()
-                        .map(|item| item.id)
-                        .zip(join_all(futures).await)
-                    {
-                        match result {
-                            Ok(outcome) => {
-                                for frame in outcome.waiting_frames {
-                                    *waiting_frames.entry(frame).or_default() += 1;
+                if !work.is_empty() {
+                    let hash = config_hash(&params).unwrap_or_default();
+                    let ttl = notification_ttl(
+                        settings_get(&pool, "notifications")
+                            .await
+                            .ok()
+                            .flatten()
+                            .as_ref(),
+                    );
+                    let mut errors = 0usize;
+                    for batch in work.chunks(WINDOW) {
+                        let forced: Vec<bool> = batch
+                            .iter()
+                            .map(|item| {
+                                changed
+                                    || (retry.contains(&item.id)
+                                        && rebuild_due(&last_rebuild, item.id, now_instant))
+                            })
+                            .collect();
+                        let futures = batch
+                            .iter()
+                            .zip(&forced)
+                            .map(|(instrument, force)| {
+                                process_item(
+                                    &pool, &market, instrument, &params, &hash, target, ttl,
+                                    &reserve, &stopped, *force, &warmup_jobs,
+                                )
+                            });
+                        for ((id, force), result) in batch
+                            .iter()
+                            .map(|item| item.id)
+                            .zip(forced.iter())
+                            .zip(join_all(futures).await)
+                        {
+                            match result {
+                                Ok(outcome) => {
+                                    if outcome.ready {
+                                        retry.remove(&id);
+                                        if *force {
+                                            last_rebuild.insert(id, (now_instant, 0));
+                                        }
+                                    } else {
+                                        retry.insert(id);
+                                        if *force {
+                                            let failures = last_rebuild
+                                                .get(&id)
+                                                .map(|(_, count)| (*count + 1).min(3))
+                                                .unwrap_or(0);
+                                            last_rebuild.insert(id, (now_instant, failures));
+                                        }
+                                    }
+                                    outcomes.insert(id, outcome);
                                 }
-                                if outcome.ready {
-                                    retry.remove(&id);
-                                } else {
+                                Err(_) => {
                                     retry.insert(id);
-                                    deferred += 1;
+                                    errors += 1;
+                                    if *force {
+                                        let failures = last_rebuild
+                                            .get(&id)
+                                            .map(|(_, count)| (*count + 1).min(3))
+                                            .unwrap_or(0);
+                                        last_rebuild.insert(id, (now_instant, failures));
+                                    }
                                 }
-                            }
-                            Err(_) => {
-                                retry.insert(id);
-                                errors += 1;
                             }
                         }
                     }
+                    last_errors = errors;
                 }
                 let status = scan_status(
                     identity.version,
                     target,
                     selected.len(),
-                    retry.len(),
-                    waiting_frames,
-                    deferred,
-                    errors,
+                    &selected,
+                    &outcomes,
+                    last_errors,
                 );
                 let _ = settings_set(&pool, &status_key, &status).await;
             }
@@ -800,27 +960,59 @@ async fn run_side<const B: bool>(
     }
 }
 
+fn rebuild_interval(failures: u32) -> Duration {
+    (REBUILD_INTERVAL * (1u32 << failures.min(3))).min(REBUILD_MAX_INTERVAL)
+}
+
+fn rebuild_due(last: &HashMap<i64, (Instant, u32)>, id: i64, now: Instant) -> bool {
+    match last.get(&id) {
+        None => true,
+        Some((at, failures)) => now.duration_since(*at) >= rebuild_interval(*failures),
+    }
+}
+
 fn scan_status(
     version: &str,
     target: i64,
     total: usize,
-    waiting: usize,
-    waiting_frames: BTreeMap<String, usize>,
-    deferred: usize,
+    selected: &[CatalogInstrument],
+    outcomes: &HashMap<i64, ProcessOutcome>,
     errors: usize,
 ) -> Value {
+    let mut ready = 0usize;
+    let mut waiting = 0usize;
+    let mut waiting_frames = BTreeMap::<String, usize>::new();
+    let mut ready_frames = BTreeMap::<String, usize>::new();
+    for item in selected {
+        match outcomes.get(&item.id) {
+            Some(outcome) if outcome.ready => {
+                ready += 1;
+                for frame in &outcome.ready_frames {
+                    *ready_frames.entry(frame.clone()).or_default() += 1;
+                }
+            }
+            Some(outcome) => {
+                waiting += 1;
+                for frame in &outcome.waiting_frames {
+                    *waiting_frames.entry(frame.clone()).or_default() += 1;
+                }
+                for frame in &outcome.ready_frames {
+                    *ready_frames.entry(frame.clone()).or_default() += 1;
+                }
+            }
+            None => waiting += 1,
+        }
+    }
     let state = if errors > 0 {
         "error"
-    } else if deferred > 0 {
-        "lagging"
     } else if waiting > 0 {
         "warming"
     } else {
         "ready"
     };
     json!({"state":state,"running":true,"algorithmVersion":version,"total":total,
-        "ready":total.saturating_sub(waiting),"waiting":waiting,"waitingFrames":waiting_frames,
-        "deferred":deferred,"errors":errors,"targetUnix":target,
+        "ready":ready,"waiting":waiting,"waitingFrames":waiting_frames,"readyFrames":ready_frames,
+        "deferred":waiting,"errors":errors,"targetUnix":target,
         "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)})
 }
 
@@ -1168,7 +1360,11 @@ mod tests {
         }
         head.catch_up_through=None;
         let publish = || VerifiedHistory::publication_page::<true>(&market,&item,&head,close,"2");
-        assert!(publish().await.is_err());
+        // A missing timeframe is a local gap: the page advances without
+        // emitting from that timeframe instead of failing the whole instrument.
+        let (at,_,_,signals) = publish().await.unwrap();
+        assert_eq!(at,close);
+        assert!(signals.is_empty());
         phase.store(2, Ordering::SeqCst);
         let (at,_,_,signals) = publish().await.unwrap();
         assert_eq!(at,close);
@@ -1239,9 +1435,11 @@ mod tests {
         let hash = config_hash(&params).unwrap();
         let reserve = setups_api::resources::ComputeBudget::new(1, 0, 1 << 30).fixed_reserve();
         let stopped = AtomicBool::new(false);
+        let warmup_jobs = Arc::new(Semaphore::new(1));
         let run = |at| {
             process_item(
-                pool, &market, &item, &params, &hash, at, 120, &reserve, &stopped,
+                pool, &market, &item, &params, &hash, at, 120, &reserve, &stopped, false,
+                &warmup_jobs,
             )
         };
         let check = async |at: i64, count: i64| {
@@ -1301,6 +1499,7 @@ mod tests {
                 None,
                 None,
                 false,
+                false,
             )
             .unwrap()
         };
@@ -1337,6 +1536,7 @@ mod tests {
                 Some(&state),
                 Some(pending),
                 false,
+                false,
             )
             .unwrap();
             if delay <= 120 {
@@ -1367,6 +1567,7 @@ mod tests {
                 None,
                 None,
                 false,
+                false,
             )
             .unwrap()
         };
@@ -1379,30 +1580,30 @@ mod tests {
         });
         snapshot.events.push(tail[1].clone());
         let first = run(&snapshot);
-        assert_eq!(first.waiting_frames, ["2m"]);
+        // A local gap is carried by the pending replay, not by a full-window
+        // readiness reset: the saved window still has enough bars.
+        assert!(first.waiting_frames.is_empty());
         let status = |result: &Evaluated| {
-            let waiting = usize::from(!result.state.ready);
-            let frames = result
-                .waiting_frames
-                .iter()
-                .cloned()
-                .map(|tf| (tf, 1))
-                .collect();
+            let outcome = ProcessOutcome {
+                ready: result.state.ready,
+                waiting_frames: result.waiting_frames.clone(),
+                ready_frames: ready_frames(&params, &result.waiting_frames),
+            };
+            let outcomes = HashMap::from([(instrument.id, outcome)]);
             scan_status(
                 params.identity().version,
                 target,
                 1,
-                waiting,
-                frames,
-                waiting,
+                std::slice::from_ref(&instrument),
+                &outcomes,
                 0,
             )
         };
         let partial = status(&first);
-        assert_eq!(partial["state"], "lagging");
-        assert_eq!(partial["waitingFrames"], json!({"2m":1}));
-        assert_eq!(partial["ready"], 0);
-        assert_eq!(partial["waiting"], 1);
+        assert_eq!(partial["state"], "ready");
+        assert_eq!(partial["waitingFrames"], json!({}));
+        assert_eq!(partial["ready"], 1);
+        assert_eq!(partial["waiting"], 0);
         assert_eq!(first.setups.len(), 1);
         assert_eq!(first.setups[0].figure.timeframe, "1m");
         assert_eq!(first.setups[0].open_time_unix, floor);
@@ -1430,6 +1631,7 @@ mod tests {
             Some(&state),
             Some(pending),
             false,
+            false,
         )
         .unwrap();
         assert!(retry.setups.is_empty());
@@ -1442,6 +1644,49 @@ mod tests {
         assert_eq!(retry.state.emit_from_open, floor);
         assert_eq!(retry.state.detector_hex, complete.state.detector_hex);
         assert_eq!(first.setups, complete.setups);
+    }
+
+    #[test]
+    fn full_window_readiness_uses_available_bars_not_consecutive_counts() {
+        use crate::triangle_frames::TriangleFrameReadiness;
+        let (params, instrument, mut snapshot) = pair_fixture();
+        // A local gap resets the consecutive count, but the warmup window
+        // still contains the required number of saved bars. Readiness must not
+        // block the instrument for another full window.
+        snapshot.readiness = vec![
+            TriangleFrameReadiness {
+                timeframe: "2m".into(),
+                required_bars: 10,
+                complete_bars: 1,
+                available_bars: 10,
+                latest_complete: true,
+            },
+            TriangleFrameReadiness {
+                timeframe: "1m".into(),
+                required_bars: 10,
+                complete_bars: 10,
+                available_bars: 10,
+                latest_complete: true,
+            },
+        ];
+        let hash = config_hash(&params).unwrap();
+        let result = evaluate(
+            TriangleFrameDetector::new_versioned(&params).unwrap(),
+            &snapshot,
+            &instrument,
+            &params,
+            &hash,
+            snapshot.warmup_target_unix,
+            snapshot.target_unix,
+            120,
+            None,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(result.state.ready);
+        assert!(result.waiting_frames.is_empty());
     }
 
     #[test]

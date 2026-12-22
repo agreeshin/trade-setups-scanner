@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use setups_domain::triangles::VersionedTrianglesParams;
 use setups_domain::{
     MINUTE_SECONDS, RecommendationDirection,
@@ -144,6 +145,10 @@ pub struct TriangleFrameDetector {
     frames: Vec<String>,
     required: u32,
     counts: Vec<u32>,
+    window: Vec<u32>,
+    available: Vec<u32>,
+    rings: Vec<VecDeque<bool>>,
+    readiness_override: Option<Vec<u32>>,
     figures: Vec<(Triangle, Option<u8>)>,
 }
 
@@ -299,8 +304,27 @@ impl TriangleFrameDetector {
             frames: base.timeframes.clone(),
             counts: vec![0; base.timeframes.len()],
             required: base.warmup_frames(0)?[0].bars,
+            window: base
+                .warmup_frames(3_600_000_000)?
+                .iter()
+                .map(|frame| {
+                    frame
+                        .boundaries_until(3_600_000_000)
+                        .map(|values| values.len() as u32)
+                })
+                .collect::<Result<Vec<_>, Error>>()?,
+            available: vec![0; base.timeframes.len()],
+            rings: vec![VecDeque::new(); base.timeframes.len()],
+            readiness_override: None,
             figures: vec![],
         })
+    }
+
+    /// Prime readiness from the saved warmup window. The detector checkpoint
+    /// only stores the consecutive count; a full-window rebuild knows the
+    /// actual number of saved bars and must use it for the emission gate.
+    pub fn set_readiness_override(&mut self, available: &[u32]) {
+        self.readiness_override = Some(available.to_vec());
     }
 
     pub fn encode_checkpoint(&self, source: &Identity) -> Result<Vec<u8>, Error> {
@@ -345,7 +369,29 @@ impl TriangleFrameDetector {
                 }
             }
         };
+        detector.reset_availability();
         Ok(detector)
+    }
+
+    fn reset_availability(&mut self) {
+        self.rings = self
+            .counts
+            .iter()
+            .zip(&self.window)
+            .map(|(count, window)| {
+                let count = (*count).min(*window) as usize;
+                let window = *window as usize;
+                let mut ring = VecDeque::with_capacity(window);
+                ring.extend(std::iter::repeat(false).take(window.saturating_sub(count)));
+                ring.extend(std::iter::repeat(true).take(count));
+                ring
+            })
+            .collect();
+        self.available = self
+            .rings
+            .iter()
+            .map(|ring| ring.iter().filter(|present| **present).count() as u32)
+            .collect();
     }
 
     pub fn figures(&self) -> &[(Triangle, Option<u8>)] {
@@ -353,9 +399,10 @@ impl TriangleFrameDetector {
     }
 
     pub fn waiting_frames(&self) -> Vec<String> {
+        let available = self.readiness_override.as_ref().unwrap_or(&self.available);
         self.frames
             .iter()
-            .zip(&self.counts)
+            .zip(available)
             .filter(|(_, count)| **count < self.required)
             .map(|(tf, _)| tf.clone())
             .collect()
@@ -377,11 +424,18 @@ impl TriangleFrameDetector {
                 return Err(Error::InvalidTimestamp);
             }
             last = Some(i);
-            self.counts[i] = if bar.is_some() {
+            let present = bar.is_some();
+            self.counts[i] = if present {
                 self.counts[i].saturating_add(1)
             } else {
                 0
             };
+            let ring = &mut self.rings[i];
+            ring.push_back(present);
+            while ring.len() > self.window[i] as usize {
+                ring.pop_front();
+            }
+            self.available[i] = ring.iter().filter(|present| **present).count() as u32;
         }
         self.figures.clear();
         let updates = match &mut self.engine {
@@ -397,12 +451,20 @@ impl TriangleFrameDetector {
         };
         self.figures
             .extend(updates.into_iter().map(|(f, q)| (f, Some(q))));
+        // The gate uses saved bars in the warmup window, not the consecutive
+        // count since the last gap. A local gap must not suppress figures for
+        // a whole window when the saved window still has enough bars.
         Ok(self
             .figures
             .iter()
             .filter_map(|(figure, q)| {
                 let i = self.frames.iter().position(|tf| tf == &figure.timeframe)?;
-                if self.counts[i] < self.required {
+                let available = self
+                    .readiness_override
+                    .as_ref()
+                    .map(|values| values[i])
+                    .unwrap_or(self.available[i]);
+                if available < self.required {
                     return None;
                 }
                 let bar = bars.iter().find(|(tf, _, _)| *tf == figure.timeframe)?.1?;
@@ -792,6 +854,9 @@ mod tests {
                 let bytes = saved.encode_checkpoint(&id).unwrap();
                 let restored =
                     TriangleFrameDetector::from_checkpoint(&bytes, &id, &params).unwrap();
+                // The checkpoint stores only the consecutive count. A caller
+                // that re-reads the full warmup window primes readiness from
+                // the saved bars; a bare restore remains conservative.
                 assert_eq!(restored.waiting_frames(), ["2m"]);
             }
         }
