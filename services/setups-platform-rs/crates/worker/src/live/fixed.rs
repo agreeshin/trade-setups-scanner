@@ -1046,7 +1046,7 @@ async fn run_with(
     let fixed = run_fixed(&pool, &client, &stopped, &notify);
     let directional = triangle_frames::run(
         pool.clone(),
-        client.as_ref().clone(),
+        client.as_ref().with_isolated_http(),
         fixed_reserve,
         stopped.clone(),
         notify.clone(),

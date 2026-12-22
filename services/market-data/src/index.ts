@@ -21,7 +21,8 @@ const db = createDb(config.databaseUrl);
 // The first worker owns history/repair plus fresh live; the remaining bounded
 // owners are fresh-live only. DB claims/fences prevent duplicate page work.
 const aggregationLiveWorkers = Math.max(1, config.aggregation.liveWorkers);
-const aggregationDb = createDb(config.databaseUrl, {max:aggregationLiveWorkers,statementTimeoutMs:config.aggregation.statementTimeoutMs,applicationName:"market-data-aggregation"});
+const aggregationCatchupWorkers = Math.max(0, config.aggregation.catchupWorkers);
+const aggregationDb = createDb(config.databaseUrl, {max:aggregationLiveWorkers+aggregationCatchupWorkers,statementTimeoutMs:config.aggregation.statementTimeoutMs,applicationName:"market-data-aggregation"});
 const aggregationHistoryOwner = configuredHistoryOwner(process.env.HISTORY_DISPATCH_DIR);
 
 const migrator = createMigrator(db);
@@ -67,7 +68,20 @@ const aggregationWorkers = Array.from({length:aggregationLiveWorkers},(_,index)=
   undefined,
   aggregationHistoryOwner,
 ));
-for(const worker of aggregationWorkers) worker.start();
+const catchupWorkers = Array.from({length:aggregationCatchupWorkers},()=>new AggregationWorker(
+  aggregationDb,
+  config.aggregation,
+  undefined,
+  (error)=>app.log.error({err:error},"market-data aggregation"),
+  {
+    backfillLimits:config.backfillLimits,
+    canRunHistory:()=>ingestRuntime?.canRunHistory() ?? true,
+    catchupOnly:true,
+  },
+  undefined,
+  aggregationHistoryOwner,
+));
+for(const worker of [...aggregationWorkers,...catchupWorkers]) worker.start();
 
 if (process.env.BYBIT_INGEST_ENABLED === "1") {
   ingestRuntime = await startIngestRuntime({ db, databaseUrl: config.databaseUrl, client: bybit,

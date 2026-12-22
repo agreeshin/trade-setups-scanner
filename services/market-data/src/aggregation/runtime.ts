@@ -100,7 +100,7 @@ export class AggregationWorker {
   constructor(private readonly db: Kysely<MarketDataDB>, private readonly limits: AggregationLimits=DEFAULT_AGGREGATION_LIMITS,
     private readonly now: ()=>number=()=>Math.floor(Date.now()/1000),
     private readonly onError:(error:unknown)=>void=(error)=>console.error("aggregation worker failed",error),
-    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits; liveOnly?: boolean } = {},
+    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits; liveOnly?: boolean; catchupOnly?: boolean } = {},
     private readonly historyMemory = new HistoryPageMemory(),
     private readonly historyOwner?: Pick<HistoryOwner, "runPage">) {}
 
@@ -132,6 +132,22 @@ export class AggregationWorker {
       }
       return n;
     }
+    // A dedicated catch-up lane serves live jobs that are behind the fresh
+    // head. It is admitted from the reserved pending budget, so historical
+    // backfill/repair cannot occupy every slot and starve live warm-up.
+    if(this.hooks.catchupOnly) {
+      let n=0;
+      for(;n<maxPages&&!this.stopped;n++) {
+        await this.refreshHistoryAllowed();
+        if(!this.historyAllowed) break;
+        let job=await this.claim(true,false,true);
+        if(!job&&await this.admitLiveWork())job=await this.claim(true,false,true);
+        if(!job) break;
+        await this.runPage(job);
+        await new Promise<void>((resolve)=>setImmediate(resolve));
+      }
+      return n;
+    }
     // A settings lock or a broken legacy projection must not prevent an
     // already-fresh raw-authoritative owner from committing its next page.
     let n=0;
@@ -142,9 +158,7 @@ export class AggregationWorker {
     try {await reconcileCollectionTargets(this.db);await this.ensureLiveJobs();}
     catch(error){this.onError(new Error("Aggregation live reconciliation failed",{cause:error}));}
     const budget=await aggregationBudget(this.db,this.limits);
-    // Consume admitted derived reservations without charging them twice, but
-    // keep later raw promises protected. New admission still checks all holds.
-    this.historyAllowed=Number(budget.bytes)+Number(budget.rawReserved)+this.limits.rawReserveBytes<this.limits.maxDatabaseBytes&&(this.hooks.canRunHistory?.()??true);
+    await this.refreshHistoryAllowed(budget);
     if(!this.historyAllowed)await this.db.updateTable("aggregation_jobs").set({error:"waiting_raw_reserve_or_fresh_backpressure"})
       .where("kind","!=","live").where("status","=","queued").execute();
     if(!this.historyAllowed)await sql`UPDATE aggregation_jobs j SET error='waiting_raw_reserve_or_fresh_backpressure'
@@ -335,7 +349,13 @@ export class AggregationWorker {
       return allowed;
     });
   }
-  private async claim(backgroundOnly=false,freshOnly=false):Promise<(Job & {fresh:boolean})|undefined> {
+  private async refreshHistoryAllowed(budget?: Awaited<ReturnType<typeof aggregationBudget>>):Promise<void> {
+    const b=budget??await aggregationBudget(this.db,this.limits);
+    // Consume admitted derived reservations without charging them twice, but
+    // keep later raw promises protected. New admission still checks all holds.
+    this.historyAllowed=Number(b.bytes)+Number(b.rawReserved)+this.limits.rawReserveBytes<this.limits.maxDatabaseBytes&&(this.hooks.canRunHistory?.()??true);
+  }
+  private async claim(backgroundOnly=false,freshOnly=false,catchupOnly=false):Promise<(Job & {fresh:boolean})|undefined> {
     return this.db.transaction().execute(async(tx)=>{
       await timeout(tx,this.limits.statementTimeoutMs);
       const token=randomUUID();
@@ -350,7 +370,11 @@ export class AggregationWorker {
         AND (kind<>'live' OR EXISTS(SELECT 1 FROM collection_targets c WHERE c.instrument_id=j.instrument_id AND c.enabled))
         AND (NOT ${freshOnly} OR (${this.freshLive()}))
         AND (NOT ${backgroundOnly} OR NOT (${this.freshLive()}))
+        AND (NOT ${catchupOnly} OR ((kind='live' AND NOT (${this.freshLive()}))
+          OR (kind='history' AND idempotency_key LIKE 'live-warmup:%')))
         ORDER BY CASE WHEN (${this.freshLive()}) THEN 0
+          WHEN ${catchupOnly} AND kind='history' AND idempotency_key LIKE 'live-warmup:%' THEN 1
+          WHEN ${catchupOnly} AND kind='live' THEN 1
           WHEN kind=${["history","live","live","repair"][this.backgroundTurns%4]} THEN 1 ELSE 2 END,j.updated_at,j.id FOR UPDATE SKIP LOCKED LIMIT 1
       ) UPDATE aggregation_jobs j SET status='running',lease_token=${token}::uuid,error=NULL,
         lease_until=now()+${this.limits.leaseMs}*interval '1 millisecond',updated_at=now()

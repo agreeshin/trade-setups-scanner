@@ -500,7 +500,11 @@ impl VerifiedHistory<'_> {
                 source.snapshot = Self::snapshot(instrument.id,&confirmed)?;
                 for group in page.events.chunk_by(|a,b| a.close_at == b.close_at) {
                     let at = group[0].close_at;
-                    if at<=from || at>end || group.iter().any(|e| e.bar.is_none()) {
+                    // A missing bucket is a local gap for that timeframe only.
+                    // Available frames still advance and may emit; the missing
+                    // frame is passed as None so the detector resets its own
+                    // pattern state without blocking the whole instrument.
+                    if at<=from || at>end {
                         return Err(super::invalid("incomplete adaptive triangle frame group"));
                     }
                     let bars:Vec<_> = group.iter().map(|e| (e.timeframe.as_str(),e.bar,e.extrema)).collect();

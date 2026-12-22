@@ -7,13 +7,13 @@ export interface AggregationLimits {
   pageSize: number; maxPendingJobs: number; maxWorkMinutes: number;
   maxDatabaseBytes: number; rawReserveBytes: number; estimatedBytesPerMinute: number;
   statementTimeoutMs: number; leaseMs: number; tickMs: number; maxTargets: number;
-  liveWorkers: number;
+  liveWorkers: number; catchupWorkers: number; liveReserveJobs: number;
 }
 export const DEFAULT_AGGREGATION_LIMITS: AggregationLimits = {
   pageSize: 1000, maxPendingJobs: 100, maxWorkMinutes: 5_270_400,
   maxDatabaseBytes: 100 * 1024 ** 3, rawReserveBytes: 5 * 1024 ** 3,
   estimatedBytesPerMinute: 512, statementTimeoutMs: 5000, leaseMs: 30_000, tickMs: 1000, maxTargets: 4096,
-  liveWorkers: 1,
+  liveWorkers: 1, catchupWorkers: 0, liveReserveJobs: 0,
 };
 export class AggregationError extends Error {
   constructor(public readonly code: string, message: string, public readonly statusCode = 400) { super(message); }
@@ -307,7 +307,10 @@ export async function createAggregationJob(db: Kysely<MarketDataDB>, input: Hist
             AND (checkpoint->'live'->>'phase' <> 'fresh' OR extract(epoch FROM w.latest_open_time)+60-j.cursor_unix > ${Math.max(120,limits.pageSize*60)})
           LIMIT 1`.execute(tx)).rows.length)
       throw new AggregationError("aggregation_capacity", "Waiting for live catch-up capacity",429);
-    if (Number(b.pending) >= limits.maxPendingJobs || minutes > limits.maxWorkMinutes || Number(b.bytes)+Number(b.reserved)+minutes*limits.estimatedBytesPerMinute+limits.rawReserveBytes > limits.maxDatabaseBytes)
+    // History/repair must leave the configured catch-up lane free. Without a
+    // reserve, queued historical work can hold every pending slot forever and
+    // starve the live warm-up that the platform is waiting on.
+    if (Number(b.pending) >= limits.maxPendingJobs - limits.liveReserveJobs || minutes > limits.maxWorkMinutes || Number(b.bytes)+Number(b.reserved)+minutes*limits.estimatedBytesPerMinute+limits.rawReserveBytes > limits.maxDatabaseBytes)
       throw new AggregationError("aggregation_capacity", "Aggregation admission is waiting for queue/disk capacity; raw disk reserve is protected",429);
     const targets=await sql<{n:string;known:boolean}>`SELECT count(distinct instrument_id)::text n,
       bool_or(instrument_id=${input.instrumentId}) known FROM aggregation_targets`.execute(tx);

@@ -38,7 +38,7 @@ function AlgorithmHeading({ algorithm }: { algorithm: Algorithm }) {
 }
 
 type SavedAlgorithm = Partial<Pick<Algorithm, "enabled" | "externalName">> & { adaptiveEnabled?: boolean };
-interface DirectionalLiveStatus { algorithmVersion: "1" | "2"; state: string; running?: boolean; total?: number; ready?: number; waiting?: number; errors?: number; deferred?: number; targetUnix?: number; lastScanAt?: string; warmupFrames?: { timeframe: string; requiredBars: number; startUnix: number }[]; waitingFrames?: Record<string, number> }
+interface DirectionalLiveStatus { algorithmVersion: "1" | "2"; state: string; running?: boolean; total?: number; ready?: number; waiting?: number; errors?: number; deferred?: number; targetUnix?: number; lastScanAt?: string; warmupFrames?: { timeframe: string; requiredBars: number; startUnix: number }[]; waitingFrames?: Record<string, number>; readyFrames?: Record<string, number> }
 function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuousRevision, cleanupRevision, selected, onCleanup, refreshStates }: { algorithm: Algorithm; optimization: OptimizationController; onSaved: (id: string, patch: SavedAlgorithm) => void; onActivity: (id: string, active: boolean) => void; continuousRevision: number; cleanupRevision: number; selected: boolean; onCleanup: () => void; refreshStates: () => void }) {
   const adaptive = supportsAdaptive(algorithm);
   const fixedOnly = !supportsContinuous(algorithm);
@@ -168,6 +168,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
       {directionalStatus.algorithmVersion !== version && <p className="text-muted-foreground">Статус относится к активной v{directionalStatus.algorithmVersion}; сейчас для редактирования выбрана v{version}.</p>}
       {directionalStatus.warmupFrames?.length ? <p className="text-muted-foreground">Требуется: {directionalStatus.warmupFrames.map((frame) => `${frame.timeframe} — ${frame.requiredBars} свечей`).join("; ")}.</p> : null}
       {directionalStatus.waitingFrames && Object.keys(directionalStatus.waitingFrames).length ? <p className="text-muted-foreground">Ожидают по ТФ: {Object.entries(directionalStatus.waitingFrames).map(([timeframe, count]) => `${timeframe} — ${count}`).join(", ")}.</p> : null}
+      {directionalStatus.readyFrames && Object.keys(directionalStatus.readyFrames).length ? <p className="text-muted-foreground">Готовы по ТФ: {Object.entries(directionalStatus.readyFrames).map(([timeframe, count]) => `${timeframe} — ${count}`).join(", ")}.</p> : null}
       {directionalStatus.lastScanAt ? <p className="text-muted-foreground">Последний проход: {formatIsoDateTime(directionalStatus.lastScanAt)}</p> : null}
     </div>}
     {fieldGroups.filter((group) => fields.some((field) => group.keys.includes(field.key))).map((group) => <fieldset key={group.title} className="grid gap-3 sm:grid-cols-2">

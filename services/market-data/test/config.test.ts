@@ -30,4 +30,15 @@ describe("market-data resource config", () => {
       ["BYBIT_FRESH_BATCH_DWELL_MS", "0"], ["BYBIT_FRESH_BATCH_TRANSACTION_TIMEOUT_MS", "30001"]])
       expect(() => loadConfig({ DATABASE_URL: "postgresql://example/market", [key!]: value })).toThrow(key);
   });
+  it("reserves a bounded live catch-up lane", () => {
+    expect(loadConfig({ DATABASE_URL: "postgresql://example/market" }).aggregation)
+      .toMatchObject({ liveWorkers: 1, catchupWorkers: 0, liveReserveJobs: 0 });
+    expect(loadConfig({ DATABASE_URL: "postgresql://example/market",
+      AGGREGATION_CATCHUP_WORKERS: "4", AGGREGATION_LIVE_RESERVE_JOBS: "25" }).aggregation)
+      .toMatchObject({ catchupWorkers: 4, liveReserveJobs: 25 });
+    expect(() => loadConfig({ DATABASE_URL: "postgresql://example/market", AGGREGATION_CATCHUP_WORKERS: "-1" }))
+      .toThrow("AGGREGATION_CATCHUP_WORKERS");
+    expect(() => loadConfig({ DATABASE_URL: "postgresql://example/market", AGGREGATION_LIVE_RESERVE_JOBS: "1001" }))
+      .toThrow("AGGREGATION_LIVE_RESERVE_JOBS");
+  });
 });

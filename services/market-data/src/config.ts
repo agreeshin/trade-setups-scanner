@@ -34,10 +34,20 @@ function positiveInteger(env: Record<string, string | undefined>, key: string, f
   if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${key} must be a positive safe integer`);
   return value;
 }
+function nonNegativeInteger(env: Record<string, string | undefined>, key: string, fallback: number): number {
+  const value = Number(env[key] ?? fallback);
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${key} must be a non-negative safe integer`);
+  return value;
+}
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): AppConfig {
   const bounded = (key: string, fallback: number, max: number) => {
     const value = positiveInteger(env, key, fallback);
+    if (value > max) throw new Error(`${key} must be <= ${max}`);
+    return value;
+  };
+  const nonNegativeBounded = (key: string, fallback: number, max: number) => {
+    const value = nonNegativeInteger(env, key, fallback);
     if (value > max) throw new Error(`${key} must be <= ${max}`);
     return value;
   };
@@ -55,6 +65,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       tickMs: bounded("AGGREGATION_TICK_MS",1000,30_000),
       maxTargets: bounded("AGGREGATION_MAX_INSTRUMENTS",4096,10000),
       liveWorkers: bounded("AGGREGATION_LIVE_WORKERS",1,16),
+      catchupWorkers: nonNegativeBounded("AGGREGATION_CATCHUP_WORKERS",0,16),
+      liveReserveJobs: nonNegativeBounded("AGGREGATION_LIVE_RESERVE_JOBS",0,1000),
     },
     bybit: {
       requestTimeoutMs: bounded("BYBIT_REQUEST_TIMEOUT_MS", 5000, 60_000),

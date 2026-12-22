@@ -30,6 +30,9 @@ pub struct TriangleFrameReadiness {
     pub timeframe: String,
     pub required_bars: u32,
     pub complete_bars: u32,
+    /// Bars actually present in the warmup window; unlike `complete_bars`,
+    /// a local gap does not reset this count.
+    pub available_bars: u32,
     pub latest_complete: bool,
 }
 
@@ -514,6 +517,7 @@ impl TriangleFrameSnapshot {
                 timeframe: frame.timeframe.clone(),
                 required_bars: frame.bars,
                 complete_bars: 0,
+                available_bars: 0,
                 latest_complete: false,
             })
             .collect();
@@ -526,6 +530,9 @@ impl TriangleFrameSnapshot {
                 continue;
             }
             state.latest_complete = event.bar.is_some();
+            if event.bar.is_some() {
+                state.available_bars = state.available_bars.saturating_add(1);
+            }
             state.complete_bars = if state.latest_complete {
                 state.complete_bars.saturating_add(1)
             } else {
