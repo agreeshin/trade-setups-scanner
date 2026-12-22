@@ -148,6 +148,18 @@ impl MarketDataClient {
         self
     }
 
+    /// A separate HTTP connection pool for a latency-sensitive consumer. The
+    /// shared pool can be exhausted by a large historical preparation pass;
+    /// live triangle warm-up must not lose its catalog/frames because of it.
+    pub fn with_isolated_http(&self) -> Self {
+        Self {
+            pressure: self.pressure.clone(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            http: reqwest::Client::new(),
+        }
+    }
+
     pub fn fresh_pressure(&self) -> &FreshPressure {
         &self.pressure
     }

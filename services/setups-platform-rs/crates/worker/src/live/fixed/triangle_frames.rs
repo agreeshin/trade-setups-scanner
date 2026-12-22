@@ -815,11 +815,9 @@ async fn run_side<const B: bool>(
                     .as_ref()
                     .is_none_or(|(at, _)| at.elapsed() >= CATALOG_TTL)
                 {
-                    catalog = market
-                        .chart_instruments()
-                        .await
-                        .ok()
-                        .map(|items| (Instant::now(), items));
+                    if let Ok(items) = market.chart_instruments().await {
+                        catalog = Some((Instant::now(), items));
+                    }
                 }
                 let items = catalog
                     .as_ref()
