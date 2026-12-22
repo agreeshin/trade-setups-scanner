@@ -54,6 +54,12 @@ interface RunRow {
 interface ReplayForm { symbols: string; from: string; to: string; algorithmId: string; geometry?: Record<string, string> | undefined }
 interface RunDetail { run: RunRow; setups: ReplaySetupRow[]; offset: number; limit: number; total: number }
 const RUN_STATUS_LABELS: Record<string, string> = { queued: "В очереди", running: "Выполняется", cancel_requested: "Отмена запрошена" };
+const RUN_ORIGIN_FILTERS = [
+  { value: "all", label: "Все" },
+  { value: "manual", label: "Ручной" },
+  { value: "study_actual", label: "После исследования" },
+  { value: "continuous", label: "Непрерывное исследование" },
+] as const;
 
 function partialBatchStatus(run: RunRow) {
   if (!run.isBatch || run.status !== "partial") return null;
@@ -222,6 +228,19 @@ export function RunsPage() {
   const resultsFallback = useRef<HTMLDivElement | null>(null);
   const [reload, setReload] = useState(0);
   const runs = usePlatformPoll<{ runs: RunRow[] }>("/v1/replay-runs", reload);
+  const [runOriginFilter, setRunOriginFilter] = useState<string>("all");
+  const listedRuns = runs.kind === "ready" ? runs.data.runs : [];
+  const runOriginOptions = [
+    ...RUN_ORIGIN_FILTERS,
+    ...Array.from(new Set(listedRuns
+      .map((run) => run.origin)
+      .filter((origin): origin is string => typeof origin === "string" && !RUN_ORIGIN_FILTERS.some((option) => option.value === origin))))
+      .sort()
+      .map((origin) => ({ value: origin, label: `Другой тип: ${origin}` })),
+  ];
+  const visibleRuns = listedRuns
+    .slice(0, 200)
+    .filter((run) => runOriginFilter === "all" || run.origin === runOriginFilter);
   const [cancelling, setCancelling] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: number; symbol: string; isBatch: boolean } | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -411,6 +430,14 @@ export function RunsPage() {
       </Card>
     </form>
     <div className="mt-10"><SectionHeader title="Последние запуски" actions={<>
+      {runs.kind === "ready" && <Select
+        aria-label="Тип запуска"
+        className="h-8 w-52"
+        value={runOriginFilter}
+        onChange={(event) => setRunOriginFilter(event.target.value)}
+      >
+        {runOriginOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+      </Select>}
       <Button variant="outline" size="sm" onClick={() => setReload((value) => value + 1)}>Обновить</Button>
       <Button variant="outline" size="sm" disabled={busy || checking || purging} onClick={armPurge}>{purging ? "Очищаю…" : purgeArmed ? "Подтвердить очистку всего" : "Очистить все прогоны"}</Button>
     </>} /></div>
@@ -418,9 +445,9 @@ export function RunsPage() {
     {runs.kind === "unreachable" && <Alert className="mt-4" variant="destructive" role="alert">Запуски недоступны ({runs.detail})</Alert>}
     {runs.kind === "ready" && <div ref={resultsFallback} tabIndex={-1} className="mt-4 overflow-x-auto">
       <Table>
-        <caption className="text-left text-muted-foreground">До 200 последних запусков. Время: {localTimezoneLabel()}</caption>
+        <caption className="text-left text-muted-foreground">До 200 последних запусков{runOriginFilter === "all" ? "" : " · показан выбранный тип"}. Время: {localTimezoneLabel()}</caption>
         <TableHeader><TableRow><TableHead>ID</TableHead><TableHead>Имя</TableHead><TableHead>Алгоритм</TableHead><TableHead>Инструмент</TableHead><TableHead>Статус</TableHead><TableHead className="text-center">Сетапов</TableHead><TableHead className="text-center">Действие</TableHead></TableRow></TableHeader>
-        <TableBody>{runs.data.runs.slice(0, 200).map((run) => {
+        <TableBody>{visibleRuns.map((run) => {
           const partial = partialBatchStatus(run);
           return <TableRow key={`${run.isBatch === true ? "batch" : "run"}-${run.id}`}>
           <TableCell><Button variant="outline" size="sm" onClick={(event) => { resultTrigger.current = event.currentTarget; setSelected({ id: run.id, isBatch: run.isBatch === true }); }} aria-label={`Результаты запуска ${run.id}`}>#{run.id}</Button></TableCell>
@@ -442,7 +469,7 @@ export function RunsPage() {
         </TableRow>;
         })}</TableBody>
       </Table>
-      {runs.data.runs.length === 0 && <p className="mt-2 text-sm text-muted-foreground">Запусков пока нет.</p>}
+      {visibleRuns.length === 0 && <p className="mt-2 text-sm text-muted-foreground">{listedRuns.length === 0 ? "Запусков пока нет." : "Запусков выбранного типа пока нет."}</p>}
     </div>}
       <Dialog open={selected !== null} onOpenChange={(open) => { if (!open) setSelected(null); }}>
         <DialogContent className="max-w-6xl" onCloseAutoFocus={(event) => { event.preventDefault(); (resultTrigger.current?.isConnected ? resultTrigger.current : resultsFallback.current)?.focus(); }}>
