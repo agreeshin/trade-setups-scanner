@@ -47,9 +47,11 @@ export function historySocket(address: string, lockPath: string, timeoutMs = 300
     const file = await open(lockPath, "r");
     let held = false;
     try {
-      const child = spawn("flock", ["-n", "-E", "73", "3"], { stdio: ["ignore", "ignore", "inherit", file.fd], timeout: timeoutMs });
+      // Alpine's BusyBox flock has no -E; util-linux flock also returns 1
+      // when the non-blocking lock is already held.
+      const child = spawn("flock", ["-n", "3"], { stdio: ["ignore", "ignore", "inherit", file.fd], timeout: timeoutMs });
       const [code] = await once(child, "exit");
-      if (code === 73) return undefined;
+      if (code === 1) return undefined;
       if (code !== 0) throw new Error(`History flock failed: ${code}`);
       held = true;
       return () => file.close();

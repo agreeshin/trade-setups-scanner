@@ -1,7 +1,7 @@
 FROM node:24-alpine
 WORKDIR /app
 
-RUN apk add --no-cache postgresql-client
+RUN apk add --no-cache postgresql-client util-linux
 
 ARG SERVICE
 ENV NODE_ENV=production
