@@ -610,7 +610,14 @@ fn setup_telegram_message(row: &LiveSetupFull) -> Result<Value, &'static str> {
             .map_err(|_| "saved_recommendation_unsupported")?;
         Ok(json!({"text": caption.text, "entities": caption.entities}))
     } else {
-        let text = setups_worker::telegram::fixed_watch_text(&row.symbol, &row.external_name, &row.exchange_code, row.close_time.timestamp())?;
+        let close = row.close_time.timestamp();
+        let mut text = setups_worker::telegram::fixed_watch_text(&row.symbol, &row.external_name, &row.exchange_code, close)?;
+        if row.adaptive_slot_id.is_none() && row.adaptive_generation_id.is_none()
+            && let Some(fixed) = &row.fixed_recommendation
+        {
+            text = setups_worker::adaptive::fixed_message(text, &json!({"fixedRecommendation":fixed}),
+                &row.algorithm_id, close, &row.close_price)?;
+        }
         Ok(json!({"text": text, "entities": []}))
     }
 }
@@ -676,6 +683,7 @@ mod tests {
             open_time: chrono::DateTime::from_timestamp(86280, 0).unwrap(), close_time: chrono::DateTime::from_timestamp(86340, 0).unwrap(),
             close_price: "0.000000123456789".into(), params: params.clone(), details: None, origin: "continuous".into(),
             adaptive_slot_id: Some(7), adaptive_generation_id: Some(3), trade_outcome: None, external_name: "Saved <name> 😀".into(),
+            fixed_recommendation: None,
             recommendation: Some(json!({"direction":"short","tpPct":14,"slPct":4,"rawR":0.32,"meanR":0.21,"robustScore":0.29,
                 "timeShiftMinutes":3,"priceChangePct":-1,"clusterEnabled":true,"clusterGapMinutes":480,
                 "provenance":{"algorithmId":"price_volume_spike","algorithmVersion":"1.1.1","optimizerVersion":"fixture",
@@ -699,6 +707,45 @@ mod tests {
             assert_eq!(live_setup_dto(&row), before);
             assert!(message["entities"].as_array().unwrap().iter().all(|entity| entity["type"].is_string()));
         }
+    }
+
+    #[test]
+    fn fixed_setup_details_render_saved_terms_without_adaptive_identity() {
+        let mut row = saved_fixture();
+        let adaptive = setup_telegram_message(&row).unwrap();
+        row.fixed_recommendation = Some(json!({"direction":"long","tpPct":30,"slPct":10,
+            "timeShiftMinutes":90,"priceChangePct":0}));
+        assert_eq!(setup_telegram_message(&row).unwrap(), adaptive);
+        row.recommendation = None;
+        row.adaptive_slot_id = None;
+        row.adaptive_generation_id = None;
+        row.origin = "manual".into();
+        row.close_price = "100".into();
+        let watch = setups_worker::telegram::fixed_watch_text(&row.symbol, &row.external_name,
+            &row.exchange_code, row.close_time.timestamp()).unwrap();
+        for (id, direction, gate, condition) in [
+            ("price_volume_spike", "long", Some(0), "не выше 100,00"),
+            ("price_drop_volume_spike", "short", Some(-1), "не ниже 99,00"),
+            ("triangles_bullish", "long", Some(1), "не выше 99,00"),
+            ("triangles_bearish", "short", Some(1), "не ниже 101,00"),
+            ("resistance_short", "short", None, ""),
+        ] {
+            row.algorithm_id = id.into();
+            let fixed = json!({"direction":direction,"tpPct":30,"slPct":10,"timeShiftMinutes":90,"priceChangePct":gate});
+            row.fixed_recommendation = Some(fixed.clone());
+            let expected = setups_worker::adaptive::fixed_message(watch.clone(), &json!({"fixedRecommendation":fixed}),
+                id, row.close_time.timestamp(), &row.close_price).unwrap();
+            let message = setup_telegram_message(&row).unwrap();
+            assert_eq!(message, json!({"text":expected,"entities":[]}));
+            assert!(expected.starts_with(&direction.to_uppercase()) && expected.contains(&row.external_name));
+            assert!(expected.contains("TP = 30%, SL = 10%") && expected.contains("01:29:00 UTC (+90 мин)"));
+            assert_eq!(expected.contains("Заходить в сделку"), gate.is_some());
+            assert!(expected.contains(condition) && !expected.contains("Исследование"));
+        }
+        row.fixed_recommendation = Some(json!({"direction":"short","tpPct":null,"slPct":null}));
+        assert_eq!(setup_telegram_message(&row).unwrap()["text"], watch);
+        row.fixed_recommendation.as_mut().unwrap()["tpPct"] = json!(30);
+        assert!(setup_telegram_message(&row).is_err());
     }
 
     #[test]

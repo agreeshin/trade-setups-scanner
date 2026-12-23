@@ -861,6 +861,7 @@ pub struct LiveSetupFull {
     pub adaptive_slot_id: Option<i64>,
     pub adaptive_generation_id: Option<i64>,
     pub recommendation: Option<Value>,
+    pub fixed_recommendation: Option<Value>,
     pub trade_outcome: Option<Value>,
     pub external_name: String,
 }
@@ -910,7 +911,7 @@ pub fn push_live_setup_filters(query: &mut sqlx::QueryBuilder<'_, sqlx::Postgres
     }
 }
 
-const LIVE_SETUP_COLUMNS: &str = "id, exchange_code, category, symbol, algorithm_id, algorithm_version, open_time, close_time, close_price, params, details, adaptive_slot_id, coalesce(adaptive_generation_id,(adaptive_generation_archive->>'generationId')::bigint) as adaptive_generation_id, recommendation, trade_outcome, external_name";
+const LIVE_SETUP_COLUMNS: &str = "id, exchange_code, category, symbol, algorithm_id, algorithm_version, open_time, close_time, close_price, params, details, adaptive_slot_id, coalesce(adaptive_generation_id,(adaptive_generation_archive->>'generationId')::bigint) as adaptive_generation_id, recommendation, fixed_recommendation, trade_outcome, external_name";
 
 pub async fn live_setups_search_filtered(pool: &PgPool, snapshot_id: i64, offset: i64, limit: i64,
     hide_gate_failed: bool, filter: &LiveSetupFilter) -> Result<(i64, Vec<LiveSetupFull>), DbError> {
@@ -954,6 +955,7 @@ fn live_setup_full(row: &PgRow) -> Result<LiveSetupFull, DbError> {
                 adaptive_slot_id: row.try_get("adaptive_slot_id")?,
                 adaptive_generation_id: row.try_get("adaptive_generation_id")?,
                 recommendation: row.try_get("recommendation")?,
+                fixed_recommendation: row.try_get("fixed_recommendation")?,
                 trade_outcome: row.try_get("trade_outcome")?,
                 external_name: row
                     .try_get::<Option<String>, _>("external_name")?

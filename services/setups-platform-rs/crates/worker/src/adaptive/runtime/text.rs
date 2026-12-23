@@ -2,7 +2,7 @@ use super::*;
 use setups_domain::decimal::Decimal;
 
 /// Keep the carrier's original informational text for legacy and planless signals.
-pub(crate) fn fixed_message(
+pub fn fixed_message(
     mut text: String, payload: &Value, algorithm: &str, close: i64, price: &str,
 ) -> Result<String, &'static str> {
     let bad = "invalid_saved_payload";
