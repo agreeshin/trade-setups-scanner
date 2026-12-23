@@ -41,7 +41,8 @@ struct RecommendationDto {
     direction: String,
     tp_pct: f64,
     sl_pct: f64,
-    mean_r: f64,
+    mean_r: Option<f64>,
+    #[serde(default)]
     time_shift_minutes: i64,
     #[serde(default)]
     price_change_pct: Option<f64>,
@@ -80,13 +81,17 @@ struct ParsedRecommendation {
 }
 
 fn parse_recommendation(value: &Value) -> Result<ParsedRecommendation, String> {
+    parse_terms(value, false)
+}
+
+fn parse_terms(value: &Value, fixed: bool) -> Result<ParsedRecommendation, String> {
     let item: RecommendationDto = serde_json::from_value(value.clone())
         .map_err(|_| "setups_analytics_invalid_recommendation".to_string())?;
     let direction = direction_of(&item.direction)
         .ok_or_else(|| "setups_analytics_invalid_recommendation".to_string())?;
     if !(0.0 < item.tp_pct && item.tp_pct <= 100.0)
         || !(0.0 < item.sl_pct && item.sl_pct <= 100.0)
-        || !item.mean_r.is_finite()
+        || (!fixed && (!item.mean_r.is_some_and(f64::is_finite) || value.get("timeShiftMinutes").is_none()))
         || !(0..=43200).contains(&item.time_shift_minutes)
         || item
             .price_change_pct
@@ -105,7 +110,7 @@ fn parse_recommendation(value: &Value) -> Result<ParsedRecommendation, String> {
         sl_pct: item.sl_pct,
         time_shift_minutes: item.time_shift_minutes,
         price_change_pct: item.price_change_pct,
-        envelope_study_id: id_of(&item.study_id),
+        envelope_study_id: if fixed { None } else { id_of(&item.study_id) },
         external_name: item.external_name,
     })
 }
@@ -173,7 +178,7 @@ fn agg_json(agg: &Agg) -> Value {
 }
 
 #[derive(Clone)]
-struct AnalyticsSetupRow {
+struct AnalyticsSetupRow<Slot = i64> {
     id: i64,
     exchange_code: String,
     category: String,
@@ -181,7 +186,7 @@ struct AnalyticsSetupRow {
     algorithm_id: String,
     close_unix: i64,
     close_price: String,
-    slot_id: i64,
+    slot_id: Slot,
     generation_id: Option<i64>,
     recommendation: Value,
     artifact_id: Option<i64>,
@@ -544,9 +549,9 @@ async fn calculate_outcomes(
     .await
 }
 
-async fn calculate_at(
+async fn calculate_at<Slot>(
     state: &AnalyticsState,
-    parsed: &[(AnalyticsSetupRow, ParsedRecommendation)],
+    parsed: &[(AnalyticsSetupRow<Slot>, ParsedRecommendation)],
     cutoff: i64,
 ) -> Result<Vec<Option<SetupOutcome>>, Response> {
     if parsed.is_empty() {
@@ -658,8 +663,8 @@ struct OutcomeWindow {
     indexes: Vec<usize>,
 }
 
-fn outcome_windows(
-    parsed: &[(AnalyticsSetupRow, ParsedRecommendation)],
+fn outcome_windows<Slot>(
+    parsed: &[(AnalyticsSetupRow<Slot>, ParsedRecommendation)],
     group: &[usize],
     cutoff: i64,
 ) -> Result<Vec<OutcomeWindow>, Response> {
@@ -798,9 +803,9 @@ async fn persisted_outcomes(
         .map(|result| result.0)
 }
 
-async fn materialize_outcomes(
+async fn materialize_outcomes<Slot: Clone>(
     state: &AnalyticsState,
-    parsed: &[(AnalyticsSetupRow, ParsedRecommendation)],
+    parsed: &[(AnalyticsSetupRow<Slot>, ParsedRecommendation)],
     refresh: bool,
     cutoff: i64,
 ) -> Result<(Vec<Option<SetupOutcome>>, usize, usize), Response> {
@@ -917,15 +922,17 @@ async fn refresh_outcomes(
         return error_response(StatusCode::BAD_REQUEST, "invalid_body");
     }
     let now = chrono::Utc::now().timestamp().div_euclid(60) * 60;
+    let eligible = format!("((l.adaptive_slot_id is not null and l.recommendation is not null
+        and exists(select 1 from adaptive_profiles p where p.id=l.adaptive_slot_id and p.owner_id='admin'))
+        or {})", setups_db::live_outcomes::FIXED_ELIGIBLE);
     let cursor = match request.cursor {
         Some(raw) => match RefreshCursor::parse(&raw, now) {
             Some(cursor) => cursor,
             None => return error_response(StatusCode::BAD_REQUEST, "invalid_cursor"),
         },
         None => {
-            let snapshot = sqlx::query_scalar::<_, i32>("select coalesce(max(l.id),0) from live_setups l \
-                where l.adaptive_slot_id is not null and l.recommendation is not null and ($1::text is null or l.algorithm_id=$1) \
-                and exists(select 1 from adaptive_profiles p where p.id=l.adaptive_slot_id and p.owner_id='admin')")
+            let snapshot = sqlx::query_scalar::<_, i32>(&format!("select coalesce(max(l.id),0) from live_setups l \
+                where {eligible} and ($1::text is null or l.algorithm_id=$1)"))
                 .bind(algorithm).fetch_one(&state.pool).await;
             match snapshot {
                 Ok(snapshot) => RefreshCursor {
@@ -937,13 +944,12 @@ async fn refresh_outcomes(
             }
         }
     };
-    let rows = sqlx::query("select id,exchange_code,category,symbol,algorithm_id, \
+    let rows = sqlx::query(&format!("select id,exchange_code,category,symbol,algorithm_id, \
         extract(epoch from close_time)::bigint close_unix,close_price,adaptive_slot_id::bigint slot_id, \
         coalesce(adaptive_generation_id,(adaptive_generation_archive->>'generationId')::bigint) generation_id, \
-        expectancy_artifact_id artifact_id,recommendation,trade_outcome from live_setups l \
-        where id>$1 and id<=$2 and adaptive_slot_id is not null and recommendation is not null and ($4::text is null or l.algorithm_id=$4) \
-        and exists(select 1 from adaptive_profiles p where p.id=l.adaptive_slot_id and p.owner_id='admin') \
-        and (trade_outcome is null or trade_outcome->>'status' in ('unclosed','no_data')) order by id limit $3")
+        expectancy_artifact_id artifact_id,coalesce(recommendation,fixed_recommendation) recommendation,trade_outcome from live_setups l \
+        where id>$1 and id<=$2 and {eligible} and ($4::text is null or l.algorithm_id=$4) \
+        and (trade_outcome is null or trade_outcome->>'status' in ('unclosed','no_data')) order by id limit $3"))
         .bind(cursor.after as i32).bind(cursor.snapshot as i32).bind((limit + 1) as i64).bind(algorithm)
         .fetch_all(&state.pool).await;
     let mut rows = match rows {
@@ -963,13 +969,13 @@ async fn refresh_outcomes(
                 algorithm_id: row.try_get("algorithm_id").map_err(|_| read_error())?,
                 close_unix: row.try_get("close_unix").map_err(|_| read_error())?,
                 close_price: row.try_get("close_price").map_err(|_| read_error())?,
-                slot_id: row.try_get("slot_id").map_err(|_| read_error())?,
+                slot_id: row.try_get::<Option<i64>, _>("slot_id").map_err(|_| read_error())?,
                 generation_id: row.try_get("generation_id").map_err(|_| read_error())?,
                 artifact_id: row.try_get("artifact_id").map_err(|_| read_error())?,
                 recommendation: row.try_get("recommendation").map_err(|_| read_error())?,
                 trade_outcome: row.try_get("trade_outcome").map_err(|_| read_error())?,
             };
-            let recommendation = parse_recommendation(&row.recommendation).map_err(|_| {
+            let recommendation = parse_terms(&row.recommendation, row.slot_id.is_none()).map_err(|_| {
                 error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "setups_analytics_invalid_recommendation",

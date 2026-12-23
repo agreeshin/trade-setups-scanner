@@ -734,6 +734,47 @@ async fn outcome_http_under_compute_pressure() {
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn postgres_refresh_fixed_shift_gate_watch_and_adaptive() {
+    isolated(|pool| async move {
+        let admin = profile(&pool, "admin").await;
+        let foreign = profile(&pool, "other").await;
+        let adaptive = setup(&pool, admin, RAW).await;
+        let other = setup(&pool, foreign, RAW + 60).await;
+        let mut ids = Vec::new();
+        for (shift, gate, tp) in [(5, 0, Some(5)), (4, 10, Some(5)), (3, 0, None)] {
+            let fixed = json!({"direction":"long","tpPct":tp,"slPct":30,"timeShiftMinutes":shift,"priceChangePct":gate});
+            let id: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,fixed_recommendation)
+                values('bybit','linear','TESTUSDT','price_volume_spike','1.1.1','{}',to_timestamp($1-60),to_timestamp($1),'100',$2) returning id")
+                .bind((ENTRY-shift*60) as f64).bind(fixed).fetch_one(&pool).await.unwrap();
+            ids.push(id);
+        }
+        let (app, market, server, _) = app(pool.clone()).await;
+        *market.candles.lock().unwrap() = vec![bar(ENTRY, "101", "99"), bar(ENTRY+60, "107", "79")];
+        let url = "/v1/setups/outcomes/refresh?algorithmId=price_volume_spike";
+        let mut input = json!({"limit":1});
+        for index in 0..3 {
+            let (status, page) = request(&app, "POST", url, input).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            assert_eq!(page["updated"], 1, "{page}");
+            assert_eq!(page["snapshotId"], ids[1]);
+            assert_eq!(page["nextCursor"].is_null(), index == 2);
+            input = json!({"limit":1,"cursor":page["nextCursor"]});
+        }
+        for (id, expected) in [(adaptive as i32, "sl"), (ids[0], "tp"), (ids[1], "gate_failed")] {
+            let saved: Value = sqlx::query_scalar("select trade_outcome from live_setups where id=$1")
+                .bind(id).fetch_one(&pool).await.unwrap();
+            assert_eq!(saved["status"], expected, "{saved}");
+            if expected == "tp" { assert_eq!(saved["entryTimeUnix"], ENTRY); }
+        }
+        let untouched: i64 = sqlx::query_scalar("select count(*) from live_setups where id in ($1,$2) and trade_outcome is null")
+            .bind(other as i32).bind(ids[2]).fetch_one(&pool).await.unwrap();
+        assert_eq!(untouched, 2);
+        server.abort();
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn postgres_http_persist_refresh_cached_reads_pagination_failures_and_auth() {
     isolated(|pool| async move {
         let slot = profile(&pool, "admin").await;
