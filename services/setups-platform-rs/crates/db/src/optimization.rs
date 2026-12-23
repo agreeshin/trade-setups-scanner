@@ -148,7 +148,7 @@ pub fn forecast_best_pair(result: Option<&Value>, spec: &Value) -> Option<Foreca
         })
 }
 
-/// Detail-only scalar projection of the persisted selectedCell. `meanR` here
+/// Scalar projection of the persisted choice. `meanR` here
 /// means the pair's period mean (rawR), never selectedCell.meanR (matrix mean).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -215,12 +215,74 @@ fn recommended_pair(result: &Value, spec: &Value) -> Result<Option<RecommendedPa
     }))
 }
 
+fn archived_recommended_pair(source: &Value, cell: &Value, spec: &Value) -> Result<RecommendedPair, DbError> {
+    let invalid = || DbError::Json("manual_recommended_pair_identity_mismatch".into());
+    if !source.get("analytics").is_some_and(Value::is_object)
+        || source["tpPct"].as_f64() != cell["tpPct"].as_f64() || source["slPct"].as_f64() != cell["slPct"].as_f64()
+    {
+        return Err(invalid());
+    }
+    let mode = spec.get("trendMode").and_then(Value::as_str).unwrap_or("mean");
+    let raw = match mode {
+        "mean" => cell.get("riskExpectancy"),
+        "forecast" | "blend" => cell.get("meanRiskExpectancy"),
+        _ => return Err(invalid()),
+    }.and_then(Value::as_f64).filter(|value| value.is_finite()).ok_or_else(invalid)?;
+    let mut selected = json!({"tpPct":source["tpPct"],"slPct":source["slPct"],"rawR":raw});
+    match mode {
+        "mean" => {}
+        "forecast" => selected["forecastR"] = cell.get("forecastRiskExpectancy")
+            .or_else(||cell.get("riskExpectancy")).cloned().ok_or_else(invalid)?,
+        "blend" => {
+            selected["forecastR"] = cell.get("forecastRiskExpectancy").cloned().ok_or_else(invalid)?;
+            selected["blendR"] = cell.get("riskExpectancy").cloned().ok_or_else(invalid)?;
+        }
+        _ => unreachable!(),
+    }
+    let pair = recommended_pair(&json!({"selectedCell":selected}), spec)?.ok_or_else(invalid)?;
+    if pair.decision_r.is_none() || (mode == "blend" && pair.forecast_r.is_none()) {
+        return Err(invalid());
+    }
+    Ok(pair)
+}
+
+fn checked_archive_pair(same_source: Option<bool>, source: &Value, cell: Option<&Value>, spec: &Value)
+    -> Result<RecommendedPair, &'static str>
+{
+    if same_source != Some(true) {
+        return Err("manual_recommended_pair_frozen_source_mismatch");
+    }
+    let cell = cell.ok_or("manual_recommended_pair_cell_missing")?;
+    archived_recommended_pair(source, cell, spec).map_err(|_| "manual_recommended_pair_cell_invalid")
+}
+
+async fn manual_archived_pair(pool: &PgPool, study: &StudyRecord) -> Result<Option<RecommendedPair>, DbError> {
+    if study.origin != "manual" { return Ok(None); }
+    let row = sqlx::query("select o.owner_id=s.owner_id and o.study_identity=md5(s.spec::text||coalesce(s.result::text,'null'))
+            and o.source->>'ownerId'=s.owner_id and o.source->>'studyId'=s.id::text
+            and o.source->>'studyIdentity'=o.study_identity and o.source->'analytics'=s.result#>'{best,analytics}' as same_source,
+            o.source,(select cell from jsonb_array_elements(case when jsonb_typeof(s.result#>'{best,matrix}')='array'
+                then s.result#>'{best,matrix}' else '[]'::jsonb end) cell
+                where cell->'tpPct'=o.source->'tpPct' and cell->'slPct'=o.source->'slPct' limit 1) cell
+        from study_manual_original_outcomes o join optimization_studies s on s.id=o.study_id
+        where o.study_id=$1 and s.owner_id=$2")
+        .bind(study.id).bind(&study.owner_id).fetch_optional(pool).await?;
+    let Some(row) = row else { return Ok(None) };
+    let source: Value = row.try_get("source")?;
+    let cell: Option<Value> = row.try_get("cell")?;
+    checked_archive_pair(row.try_get("same_source")?, &source, cell.as_ref(), &study.spec)
+        .map(Some).map_err(|reason| DbError::Json(reason.into()))
+}
+
 /// Read only the exact original generation, not current profile pointers. The
 /// SQL projection retains no matrix/candles; scratch lives for this request.
 pub async fn get_recommended_pair(
     pool: &PgPool,
     study: &StudyRecord,
 ) -> Result<Option<RecommendedPair>, DbError> {
+    if let Some(pair) = manual_archived_pair(pool, study).await? {
+        return Ok(Some(pair));
+    }
     if study.origin == "continuous" && study.spec["algorithmId"] == resistance_read::ID {
         return resistance_read::get_pair(pool, study).await;
     }
@@ -260,6 +322,7 @@ pub struct StudySummary {
     pub updated_at: DateTime<Utc>,
     pub best_score: Option<f64>,
     pub forecast_best: Option<ForecastBestPair>,
+    pub recommended_pair: Option<RecommendedPair>,
     pub origin: String,
     pub owner_id: String,
     pub continuous_generation_id: Option<i64>,
@@ -305,6 +368,8 @@ pub async fn list(
     let rows = sqlx::query(&[
         "select page.id,page.status,page.spec,page.progress,page.error,page.created_at,page.updated_at, \
          page.origin,page.owner_id,page.continuous_generation_id,page.continuous_slot_id,page.manual_format_version,page.manual_control_revision, \
+         page.result->'selectedCell' legacy_selected_cell,archive.source manual_source,archive.cell manual_cell,archive.same_source manual_same_source, \
+         generation.selection continuous_selection,generation.accepted continuous_accepted, \
          (",
         resistance_read::SUMMARY_SCORE_SQL,
         ")::double precision as best_score, \
@@ -340,8 +405,27 @@ pub async fn list(
            and case when jsonb_typeof(entry.cell->'slPct')='number' then (entry.cell->>'slPct')::numeric > 0 \
             and (entry.cell->>'slPct')::numeric <= 100 else false end \
           order by (metric.forecast#>>'{}')::numeric desc,entry.position limit 1 \
-         ) winner on true \
-         order by (page.status in ('queued','running','pausing','paused','cancel_requested')) desc,page.id desc",
+          ) winner on true \
+          left join lateral (select o.source, \
+            o.owner_id=page.owner_id and o.study_identity=md5(page.spec::text||coalesce(page.result::text,'null')) \
+             and o.source->>'ownerId'=page.owner_id and o.source->>'studyId'=page.id::text \
+             and o.source->>'studyIdentity'=o.study_identity and o.source->'analytics'=page.result#>'{best,analytics}' same_source, \
+            (select m.cell from jsonb_array_elements(case when jsonb_typeof(page.result#>'{best,matrix}')='array' \
+              then page.result#>'{best,matrix}' else '[]'::jsonb end) as m(cell) \
+              where m.cell->'tpPct'=o.source->'tpPct' and m.cell->'slPct'=o.source->'slPct' limit 1) cell \
+            from study_manual_original_outcomes o where o.study_id=page.id) archive on page.origin='manual' \
+          left join lateral (select g.accepted,case when page.algorithm_id=$8 then \
+              jsonb_build_object('selectedCell',g.result#>'{analytics,winner,recommendation}') \
+            else jsonb_build_object('selectedCell',g.result->'selectedCell','recommendation',g.result->'recommendation') end selection \
+            from continuous_generations g where g.id=page.continuous_generation_id and g.study_id=page.id \
+             and g.owner_id=page.owner_id and g.status='completed' and ((page.algorithm_id<>$8 and g.spec=page.spec \
+               and g.result->'best'=page.result->'best') or (page.algorithm_id=$8 and page.spec->>'algorithmVersion'=$9 \
+               and page.result->>'format'=$10 and g.spec=page.spec and g.result#>'{analytics,winner}'=page.result->'best' \
+               and g.result#>>'{analytics,origin,studyHash}'=page.result->>'studyHash' \
+               and g.result#>>'{analytics,origin,inputHash}'=page.result->>'inputHash' \
+               and g.result#>>'{analytics,origin,candidateId}'=page.result#>>'{best,trial,candidate_id}' \
+               and g.result#>>'{analytics,origin,researchHash}'=page.result#>>'{best,research_hash}'))) generation on page.origin='continuous' \
+          order by (page.status in ('queued','running','pausing','paused','cancel_requested')) desc,page.id desc",
     ].concat())
     .bind(algorithm)
     .bind(limit)
@@ -352,11 +436,35 @@ pub async fn list(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    let mut invalid_archives = 0;
+    let mut first_invalid = None;
     let studies = rows
         .into_iter()
         .map(|row| {
             let cell: Option<Value> = row.try_get("best_forecast_cell")?;
             let mode: Option<Value> = row.try_get("forecast_mode")?;
+            let manual_source: Option<Value> = row.try_get("manual_source")?;
+            let recommended_pair = if let Some(source) = manual_source {
+                let cell:Option<Value> = row.try_get("manual_cell")?;
+                match checked_archive_pair(row.try_get("manual_same_source")?, &source, cell.as_ref(), &row.try_get("spec")?) {
+                    Ok(pair) => Some(pair),
+                    Err(reason) => {
+                        invalid_archives += 1;
+                        first_invalid.get_or_insert((row.try_get::<i64, _>("id")?, reason));
+                        None // Never substitute a legacy choice or the best forecast.
+                    }
+                }
+            } else {
+                let selection:Option<Value> = if row.try_get::<String, _>("origin")? == "continuous" {
+                    row.try_get("continuous_selection")?
+                } else {
+                    row.try_get::<Option<Value>, _>("legacy_selected_cell")?
+                        .filter(|value| !value.is_null()).map(|value|json!({"selectedCell":value}))
+                };
+                let mut pair = selection.as_ref().map(|value|recommended_pair(value, &row.get::<Value, _>("spec"))).transpose()?.flatten();
+                if let Some(pair) = &mut pair { pair.adaptive_accepted = row.try_get("continuous_accepted")?; }
+                pair
+            };
             Ok(StudySummary {
                 manual_control: manual_control(&row)?,
                 id: row.try_get("id")?,
@@ -370,6 +478,7 @@ pub async fn list(
                 forecast_best: cell
                     .as_ref()
                     .and_then(|cell| forecast_pair(cell, mode.as_ref().and_then(Value::as_str))),
+                recommended_pair,
                 origin: row.try_get("origin")?,
                 owner_id: row.try_get("owner_id")?,
                 continuous_generation_id: row.try_get("continuous_generation_id")?,
@@ -385,6 +494,9 @@ pub async fn list(
             })
         })
         .collect::<Result<_, DbError>>()?;
+    if let Some((id, reason)) = first_invalid {
+        eprintln!("optimization_list invalid_archives={invalid_archives} first_study_id={id} reason={reason}");
+    }
     Ok(StudyPage {
         studies,
         total,
@@ -688,6 +800,23 @@ mod forecast_tests {
         let pair = recommended_pair(&json!({"selectedCell":{"tpPct":20,"slPct":6,"rawR":0.42}}), &json!({"trendMode":"forecast"})).unwrap().unwrap();
         assert_eq!((pair.forecast_r,pair.decision_r),(None,None));
         assert!(recommended_pair(&json!({"selectedCell":{"tpPct":0,"slPct":6,"rawR":0.42}}),&json!({})).is_err());
+    }
+
+    #[test]
+    fn immutable_manual_archive_projects_mean_and_blend_pairs_without_selected_cell() {
+        let analytics=json!({"clusterEnabled":false,"clusterGapMinutes":null,"timeShiftMinutes":0,
+            "priceChangePct":null,"setupMaturity":0,"horizonMinutes":10080});
+        let mean_source=json!({"tpPct":30,"slPct":10,"analytics":analytics});
+        let mean_cell=json!({"tpPct":30,"slPct":10,"riskExpectancy":0.25,"closedCount":9});
+        assert_eq!(json!(archived_recommended_pair(&mean_source,&mean_cell,&json!({"trendMode":"mean"})).unwrap()),
+            json!({"tpPct":30.0,"slPct":10.0,"meanR":0.25,"forecastR":null,"decisionR":0.25,"adaptiveAccepted":null}));
+
+        let blend_source=json!({"tpPct":20,"slPct":4,"analytics":analytics});
+        let blend_cell=json!({"tpPct":20,"slPct":4,"riskExpectancy":0.31,
+            "meanRiskExpectancy":-0.2,"forecastRiskExpectancy":0.53});
+        assert_eq!(json!(archived_recommended_pair(&blend_source,&blend_cell,&json!({"trendMode":"blend"})).unwrap()),
+            json!({"tpPct":20.0,"slPct":4.0,"meanR":-0.2,"forecastR":0.53,"decisionR":0.31,"adaptiveAccepted":null}));
+        assert!(archived_recommended_pair(&blend_source,&json!({"tpPct":18,"slPct":4}),&json!({"trendMode":"blend"})).is_err());
     }
 
     #[test]

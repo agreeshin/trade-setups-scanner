@@ -240,6 +240,73 @@ fn schema(value: &Value, id: i64) {
     assert_eq!(value.as_object().unwrap().len(), KEYS.len());
 }
 
+#[tokio::test]
+#[ignore = "requires isolated local PostgreSQL with CREATEDB"]
+async fn manual_archive_list_and_detail_keep_the_frozen_pair_separate_from_forecast() {
+    isolated(|pool| async move {
+        use setups_domain::parameter_metadata as metadata;
+        let cases = [
+            (160_i64, "triangles_bullish", "long", 30, 10, 90, 1),
+            (91, "price_volume_spike", "short", 20, 4, 15, 6),
+            (92, "price_drop_volume_spike", "long", 15, 5, 0, 0),
+            (93, "triangles_bearish", "short", 12, 6, 30, -2),
+            (94, "resistance_short", "short", 16, 8, 60, 3),
+        ];
+        for (id, algorithm, direction, tp, sl, shift, gate) in cases {
+            let version = metadata::algorithm_registration(algorithm).map_or("1", |r| r.identity.version);
+            let params = metadata::algorithm_description(algorithm, version).unwrap().defaults();
+            let spec = json!({"algorithmId":algorithm,"algorithmVersion":version,"direction":direction,
+                "algorithmParams":params,"trendMode":"mean","fromUnix":600,"toUnix":6000});
+            let result = json!({"best":{"params":params,"score":0.25,
+                "analytics":{"timeShiftMinutes":shift,"priceChangePct":gate},
+                "matrix":[{"tpPct":2,"slPct":1,"forecastRiskExpectancy":0.9,"meanRiskExpectancy":0.1},
+                    {"tpPct":tp,"slPct":sl,"riskExpectancy":0.25}]}});
+            sqlx::query("insert into optimization_studies(id,algorithm_id,status,spec,progress,result,owner_id,execution_started_at)
+                overriding system value values($1,$2,'completed',$3,'{}',$4,'admin',to_timestamp(6100))")
+                .bind(id).bind(algorithm).bind(spec).bind(result).execute(&pool).await.unwrap();
+        }
+        // A plausible legacy selection must not rescue a broken archive.
+        sqlx::raw_sql("insert into optimization_studies(id,algorithm_id,status,spec,progress,result,owner_id,execution_started_at)
+            overriding system value select n,algorithm_id,status,spec,progress,
+                jsonb_set(result,'{best,matrix,1,riskExpectancy}',case when n=203 then '\"invalid\"'::jsonb else '0.25'::jsonb end)
+                || '{\"selectedCell\":{\"tpPct\":2,\"slPct\":1,\"rawR\":0.1}}'::jsonb,owner_id,execution_started_at
+            from optimization_studies cross join generate_series(201,203) n where id=91")
+            .execute(&pool).await.unwrap();
+        sqlx::raw_sql("insert into study_manual_original_outcomes(study_id,owner_id,study_identity,source_key,kernel,source,minutes,payload_sha256,payload_bytes)
+            select id,owner_id,identity,repeat('a',64),'original-manual-close-1',
+              jsonb_build_object('ownerId',owner_id,'studyId',id,'studyIdentity',identity,'analytics',result#>'{best,analytics}',
+                'tpPct',case when id=202 then 99 else (result#>>'{best,matrix,1,tpPct}')::numeric(8,1) end,
+                'slPct',result#>'{best,matrix,1,slPct}'),'[]',repeat('b',64),2
+            from (select *,case when id=201 then repeat('0',32) else md5(spec::text||result::text) end identity from optimization_studies) s")
+            .execute(&pool).await.unwrap();
+        let (app, cookie) = fixture(&pool);
+        let (status, page) = http(&app, &cookie, "GET", "/v1/optimization-studies?limit=100").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let rows = page["studies"].as_array().unwrap();
+        assert_eq!(rows.len(), 8);
+        let listed = |id: i64| rows.iter().find(|row| row["id"] == id).unwrap();
+        let forecast = json!({"tpPct":2.0,"slPct":1.0,"forecastR":0.9,"meanR":0.1});
+        for (id, _, direction, tp, sl, shift, gate) in cases {
+            let (status, detail) = http(&app, &cookie, "GET", &format!("/v1/optimization-studies/{id}")).await;
+            assert_eq!(status, StatusCode::OK, "{id}: {detail}");
+            assert!(detail["result"].get("selectedCell").is_none());
+            assert_eq!(detail["result"]["best"]["analytics"], json!({"timeShiftMinutes":shift,"priceChangePct":gate}));
+            for record in [listed(id), &detail] {
+                assert_eq!(record["spec"]["direction"], direction);
+                assert_eq!(record["forecastBest"], forecast, "{id}");
+                assert_eq!(record["recommendedPair"], json!({"tpPct":tp as f64,"slPct":sl as f64,
+                    "meanR":0.25,"decisionR":0.25,"forecastR":null,"adaptiveAccepted":null}), "{id}");
+            }
+        }
+        for id in 201..=203 {
+            assert_eq!(listed(id).get("recommendedPair"), Some(&Value::Null));
+            assert_eq!(listed(id)["forecastBest"], forecast);
+            assert_eq!(http(&app, &cookie, "GET", &format!("/v1/optimization-studies/{id}")).await.0,
+                StatusCode::INTERNAL_SERVER_ERROR, "{id}");
+        }
+    }).await;
+}
+
 async fn listed(app: &Router, cookie: &str, id: i64) -> Value {
     let (status, page) = http(app, cookie, "GET", "/v1/optimization-studies?limit=100").await;
     assert_eq!(status, StatusCode::OK, "{page}");
