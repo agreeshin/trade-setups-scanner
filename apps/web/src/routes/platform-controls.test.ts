@@ -2,10 +2,27 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "../lib/datetime-format";
 import {
   endOfRangeDateChange, localDateInput, localTime, localTimezoneLabel, nowOnTodayDateChange,
-  replayRange, utcMidnightOnDateChange, writePlatform,
+  parseFixedAnalytics, replayRange, utcMidnightOnDateChange, writePlatform,
 } from "./platform-controls";
 
 const unix = (iso: string): number => Date.parse(iso) / 1000;
+
+describe("fixed live analytics", () => {
+  const draft = { direction: "long", tpPct: "", slPct: "", timeShiftMinutes: "", priceChangePct: null } as const;
+  it("clears both levels and distinguishes disabled, zero and signed gates", () => {
+    expect(parseFixedAnalytics(draft)).toEqual({ direction: "long", tpPct: null, slPct: null, timeShiftMinutes: 0, priceChangePct: null });
+    for (const gate of [0, -2, 1000]) {
+      expect(parseFixedAnalytics({ direction: "short", tpPct: "2.5", slPct: "1", timeShiftMinutes: "90", priceChangePct: String(gate) }))
+        .toEqual({ direction: "short", tpPct: 2.5, slPct: 1, timeShiftMinutes: 90, priceChangePct: gate });
+    }
+  });
+  it("rejects incomplete or invalid trade conditions", () => {
+    for (const patch of [{ tpPct: "1" }, { slPct: "1" }, { tpPct: "0", slPct: "1" }, { tpPct: "1", slPct: "101" },
+      { timeShiftMinutes: "1.5" }, { timeShiftMinutes: "43201" }, { priceChangePct: "" }, { priceChangePct: "-101" }, { priceChangePct: "NaN" }]) {
+      expect(() => parseFixedAnalytics({ ...draft, ...patch })).toThrow();
+    }
+  });
+});
 
 afterEach(() => {
   vi.useRealTimers();

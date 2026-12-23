@@ -14,7 +14,7 @@ import { fetchPlatform, type PlatformState } from "../lib/platform-api";
 import { formatIsoDateTime } from "../lib/datetime-format";
 import type { OptimizationStudyAction } from "../lib/optimization-api";
 import { isContinuousWorkActive } from "../lib/continuous-api";
-import { algorithmDisplayName, errorText, writePlatform, type Algorithm } from "./platform-controls";
+import { algorithmDisplayName, errorText, parseFixedAnalytics, writePlatform, type Algorithm } from "./platform-controls";
 import { AlgorithmOptimizer, OptimizationDraftButton, OptimizationStudyDialog } from "./algorithm-optimizer";
 import { OptimizationDeleteDialog, OptimizationHistory } from "./optimization-history";
 import { useOptimizationStudies, type OptimizationController } from "./use-optimization-studies";
@@ -81,6 +81,20 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const optimizerAlgorithm = useMemo(() => ({ ...algorithm, params: baseline }), [algorithm, baseline]);
   const { history, dialogs, optimizerTriggerId } = useResearchPanel(algorithm, optimization, selected && liveMode === "flexible", cleanupRevision, optimizerAlgorithm);
   const [enabled, setEnabled] = useState(algorithm.enabled);
+  const [analytics, setAnalytics] = useState(() => {
+    const saved = algorithm.fixedAnalytics;
+    if (!saved) return;
+    return {
+      direction: algorithm.studyDirections.length === 1 ? algorithm.studyDirections[0] : saved.direction,
+      tpPct: String(saved.tpPct ?? ""), slPct: String(saved.slPct ?? ""),
+      timeShiftMinutes: String(saved.timeShiftMinutes), priceChangePct: saved.priceChangePct?.toString() ?? null,
+    };
+  });
+  function editAnalytics(patch: Partial<NonNullable<typeof analytics>>) {
+    setAnalytics(previous => previous && { ...previous, ...patch });
+    setSaved(false);
+    setError(null);
+  }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -108,7 +122,9 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     catch (cause) { setError(errorText(cause)); return; }
     setBusy(true);
     try {
-      await writePlatform(`/v1/algorithms/${encodeURIComponent(algorithm.id)}`, { params: values, enabled, algorithmVersion: geometry ? version : undefined });
+      if (analytics && !analytics.timeShiftMinutes.trim()) throw new Error("Укажите сдвиг входа в минутах.");
+      const fixedAnalytics = analytics && parseFixedAnalytics(analytics);
+      await writePlatform(`/v1/algorithms/${encodeURIComponent(algorithm.id)}`, { params: values, enabled, algorithmVersion: geometry ? version : undefined, fixedAnalytics });
       if (version === "1") setBaseline(values);
       onSaved(algorithm.id, { enabled });
       setSaved(true);
@@ -179,6 +195,21 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
       <h4 className="font-semibold">{group.title}</h4>
       <div className="grid gap-3 sm:grid-cols-2">{group.fields.map(renderParameter)}</div>
     </section>)}
+    {analytics && <fieldset disabled={busy} className="grid min-w-0 gap-3 rounded-lg border border-input p-3">
+      <legend className="px-1 font-semibold">Аналитика постоянного live</legend>
+      <p className="text-sm text-muted-foreground">Для новых сетапов. Заполните TP и SL вместе или оставьте оба поля пустыми для публикации без расчётного плана. Исследования и прошлые сетапы не изменятся.</p>
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+        {algorithm.studyDirections.length === 1 ? <p className="text-sm">Направление сделки: <strong>{analytics.direction.toUpperCase()}</strong></p> :
+          <Field label="Направление сделки">{control => <Select {...control} value={analytics.direction} onChange={event => {
+            const direction = algorithm.studyDirections.find(side => side === event.target.value);
+            if (direction) editAnalytics({ direction });
+          }}>{algorithm.studyDirections.map(side => <option key={side} value={side}>{side.toUpperCase()}</option>)}</Select>}</Field>}
+        <Field label="Сдвиг входа, мин" hint="От 0 до 43 200 минут после сигнала.">{control => <Input {...control} type="number" step="any" value={analytics.timeShiftMinutes} onChange={event => editAnalytics({ timeShiftMinutes: event.target.value })} />}</Field>
+        {(["tpPct", "slPct"] as const).map(key => <Field key={key} label={key === "tpPct" ? "TP, %" : "SL, %"} hint="Больше 0 и не более 100%.">{control => <Input {...control} type="number" step="any" value={analytics[key]} onChange={event => editAnalytics({ [key]: event.target.value })} />}</Field>)}
+      </div>
+      <label className="flex items-center gap-2 text-sm"><Checkbox disabled={busy} checked={analytics.priceChangePct !== null} onCheckedChange={checked => editAnalytics({ priceChangePct: checked === true ? "0" : null })} />Учитывать смещение цены</label>
+      {analytics.priceChangePct !== null && <Field label="Смещение цены, %" hint={`От −100 до 1000%. В момент входа цена должна быть ${analytics.direction === "short" ? "не ниже цены сигнала плюс указанный процент (SHORT)" : "не выше цены сигнала минус указанный процент (LONG)"}. Отрицательное значение допускает движение в обратную сторону. При 0% сравнение с ценой сигнала включено.`}>{control => <Input {...control} type="number" step="any" value={analytics.priceChangePct ?? ""} onChange={event => editAnalytics({ priceChangePct: event.target.value })} />}</Field>}
+    </fieldset>}
     {error && <Alert variant="destructive" role="alert">{error}</Alert>}
     {saved && <Alert variant="success" role="status">Настройки алгоритма сохранены.</Alert>}
     <div><Button disabled={busy} type="submit">{busy ? "Сохранение…" : "Сохранить алгоритм"}</Button></div>

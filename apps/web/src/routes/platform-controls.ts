@@ -6,6 +6,33 @@ import type { AlgorithmParams, ParameterField } from "../lib/algorithm-parameter
 
 export type StudyDirection = "short" | "long";
 
+export interface FixedAnalytics {
+  direction: StudyDirection;
+  tpPct: number | null;
+  slPct: number | null;
+  timeShiftMinutes: number;
+  priceChangePct: number | null;
+}
+
+export function parseFixedAnalytics(draft: {
+  direction: StudyDirection; tpPct: string; slPct: string; timeShiftMinutes: string; priceChangePct: string | null;
+}): FixedAnalytics {
+  const tpPct = draft.tpPct.trim() ? Number(draft.tpPct) : null;
+  const slPct = draft.slPct.trim() ? Number(draft.slPct) : null;
+  if ((tpPct === null) !== (slPct === null) || [tpPct, slPct].some(v => v !== null && !(v > 0 && v <= 100))) {
+    throw new Error("Укажите TP и SL вместе: больше 0 и не более 100%, либо очистите оба поля.");
+  }
+  const timeShiftMinutes = Number(draft.timeShiftMinutes);
+  if (!Number.isInteger(timeShiftMinutes) || timeShiftMinutes < 0 || timeShiftMinutes > 43200) {
+    throw new Error("Сдвиг времени должен быть целым числом от 0 до 43 200 минут.");
+  }
+  const priceChangePct = draft.priceChangePct === null ? null : Number(draft.priceChangePct);
+  if (priceChangePct !== null && (!draft.priceChangePct?.trim() || !(priceChangePct >= -100 && priceChangePct <= 1000))) {
+    throw new Error("Укажите порог изменения цены от −100 до 1000%.");
+  }
+  return { direction: draft.direction, tpPct, slPct, timeShiftMinutes, priceChangePct };
+}
+
 export interface Algorithm {
   id: string;
   name: string;
@@ -18,6 +45,7 @@ export interface Algorithm {
   draftSupported?: boolean;
   fixedVersion?: "1" | "2";
   fixedParams?: AlgorithmParams;
+  fixedAnalytics?: FixedAnalytics;
   geometryDraft?: { version: "2"; params: AlgorithmParams; fields: ParameterField[] };
   version: string;
   description: string;

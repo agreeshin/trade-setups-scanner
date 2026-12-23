@@ -268,15 +268,57 @@ it.each(["bullish", "bearish"])("keeps %s geometry v2 edits separate from v1 and
   ]);
 });
 
+it("loads, validates, saves and clears constant live analytics independently of scanning", async () => {
+  const fixedAnalytics = { direction: "long" as const, tpPct: 20, slPct: 4, timeShiftMinutes: 15, priceChangePct: -6 };
+  listedAlgorithms = [{ ...algorithm, enabled: false, fixedAnalytics }];
+  render(<AlgorithmsPage />);
+  await userEvent.click(await screen.findByRole("tab", { name: /с постоянными параметрами/ }));
+  const panel = within(screen.getByRole("group", { name: "Аналитика постоянного live" }));
+  const change = (label: string, value: string) => fireEvent.change(panel.getByLabelText(label), { target: { value } });
+  const submit = () => fireEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
+  const writes = () => requests.filter(r => r.method !== "GET");
+  expect(panel.getByLabelText("Направление сделки")).toHaveValue("long");
+  expect(panel.getByLabelText("TP, %")).toHaveValue(20);
+  expect(panel.getByLabelText("SL, %")).toHaveValue(4);
+  expect(panel.getByLabelText("Сдвиг входа, мин")).toHaveValue(15);
+  expect(panel.getByLabelText("Смещение цены, %")).toHaveValue(-6);
+  expect(panel.getByText(/не выше цены сигнала/)).toBeVisible();
+  change("TP, %", ""); submit();
+  expect(await screen.findByText(/Укажите TP и SL вместе/)).toBeVisible();
+  change("TP, %", "30"); change("Сдвиг входа, мин", "1.5"); submit();
+  expect(await screen.findByText(/Сдвиг времени должен/)).toBeVisible();
+  change("Сдвиг входа, мин", "90"); change("Смещение цены, %", "-101"); submit();
+  expect(await screen.findByText(/Укажите порог изменения цены/)).toBeVisible();
+  expect(writes()).toHaveLength(0);
+  change("Направление сделки", "short"); change("Смещение цены, %", "0");
+  expect(panel.getByText(/не ниже цены сигнала/)).toBeVisible();
+  submit(); await screen.findByText("Настройки алгоритма сохранены.");
+  expect(writes().at(-1)?.body).toEqual({ params: algorithm.params, enabled: false,
+    fixedAnalytics: { direction: "short", tpPct: 30, slPct: 4, timeShiftMinutes: 90, priceChangePct: 0 } });
+  change("TP, %", ""); change("SL, %", "");
+  fireEvent.click(panel.getByRole("checkbox", { name: "Учитывать смещение цены" }));
+  expect(panel.queryByLabelText("Смещение цены, %")).toBeNull();
+  submit(); await screen.findByText("Настройки алгоритма сохранены.");
+  expect(writes().at(-1)?.body).toEqual({ params: algorithm.params, enabled: false,
+    fixedAnalytics: { direction: "short", tpPct: null, slPct: null, timeShiftMinutes: 90, priceChangePct: null } });
+});
+
 it.each(["bullish", "bearish"])("isolates fixed %s versions until save", async side => {
   const id = `triangles_${side}`;
+  const direction = side === "bullish" ? "long" : "short";
+  const fixedAnalytics = { direction, tpPct: 30, slPct: 10, timeShiftMinutes: 90, priceChangePct: 0 } as const;
   listedAlgorithms = [{ ...triangles, id, version: "1", manualOnly: true, manualSupported: true, enabled: false,
+    studyDirections: [direction], fixedAnalytics,
     liveSupport: { fixed: true, adaptive: false }, fixedVersion: "2", fixedParams: { minQuality: 73 },
     params: { atrPeriod: 7 }, fields: [{ key: "atrPeriod", type: "integer", label: "ATR", unit: "" }],
     geometryDraft: { version: "2", params: { minQuality: 0 }, fields: [{ key: "minQuality", type: "integer", label: "Качество", unit: "" }] } }];
   render(<AlgorithmsPage />);
   const version = await screen.findByLabelText("Версия треугольников");
   expect(version).toHaveValue("2");
+  const panel = within(screen.getByRole("group", { name: "Аналитика постоянного live" }));
+  expect(panel.getByText(direction.toUpperCase())).toBeVisible();
+  expect(panel.queryByRole("combobox")).toBeNull();
+  expect(panel.getByLabelText("Смещение цены, %")).toHaveValue(0);
   fireEvent.change(screen.getByDisplayValue("73"), { target: { value: "81" } });
   fireEvent.change(version, { target: { value: "1" } });
   expect(screen.getByDisplayValue("7")).toBeVisible();
@@ -288,7 +330,7 @@ it.each(["bullish", "bearish"])("isolates fixed %s versions until save", async s
     fireEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
     await screen.findByText("Настройки алгоритма сохранены.");
     expect(requests.filter(r => r.method !== "GET").at(-1)).toMatchObject({ path: `/v1/algorithms/${id}`, method: "PUT" });
-    expect(requests.filter(r => r.method !== "GET").at(-1)?.body).toEqual({ algorithmVersion, params, enabled: false });
+    expect(requests.filter(r => r.method !== "GET").at(-1)?.body).toEqual({ algorithmVersion, params, enabled: false, fixedAnalytics });
   }
 });
 
