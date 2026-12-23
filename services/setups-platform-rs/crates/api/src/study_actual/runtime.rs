@@ -1507,7 +1507,7 @@ impl setups_replay::OhlcSource for ResistanceInput {
 impl Source {
     pub(crate) async fn resistance_market_setups(
         &self, index: usize, cutoff: i64, work: i64, url: &str, key: &str, stop: &CancellationToken,
-    ) -> Result<ResistanceSetups, &'static str> {
+    ) -> Result<(ResistanceSetups, Vec<(AnalyticsSetup, TradeOutcome)>), &'static str> {
         validate_resistance_job(self, cutoff, work)?;
         let instrument = self.instruments.get(index).ok_or("study_actual_source_invalid")?;
         let reserved = self.canonical_inputs[index];
@@ -1530,7 +1530,19 @@ impl Source {
             _ = stop.cancelled() => { cancel.cancel(); Err("study_actual_cancelled") },
             result = async {
                 let _cpu = memory.acquire_reserved_cpu().await;
-                self.resistance_setups(index, &input, cutoff, work, &cancel, Default::default()).await
+                let replay = self.resistance_setups(index, &input, cutoff, work, &cancel, Default::default()).await?;
+                let raw: Vec<_> = replay.setups.iter().map(|signal| AnalyticsSetup {
+                    exchange_code: instrument.exchange.clone(),
+                    category: instrument.category.clone(),
+                    symbol: instrument.symbol.clone(),
+                    open_time_unix: signal.open_time_unix,
+                    close_time_unix: signal.close_time_unix,
+                    close_price: signal.close_price.to_string(),
+                }).collect();
+                let (selected, _, _) = emitted(self, &raw, cutoff)?;
+                drop(raw);
+                let outcomes = directional_outcomes(self, &selected, input.0.retained_rows(), cutoff, stop)?;
+                Ok((replay, selected.into_iter().zip(outcomes).collect()))
             } => result,
         }
     }
@@ -1979,6 +1991,8 @@ pub(crate) mod tests {
         let input = bars(90, 0..0);
         assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, limits).await.unwrap(), expected);
         use axum::{Json, Router, extract::Query, routing::{get, post}};
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = reads.clone();
         let app = Router::new()
             .route("/v1/instruments", get(|| async { Json(json!({"instruments":[{"id":42,"exchange":"fixture","category":"linear","symbol":"FIX","status":"active"}]})) }))
             .route("/v1/candles/tail-batch", post(|Json(body): Json<Value>| async move {
@@ -1987,7 +2001,9 @@ pub(crate) mod tests {
                 Json(json!({"checkedAt":"2026-12-15T00:00:00Z","instruments":[{"instrumentId":42,"status":"known",
                     "earliestStoredOpenTimeUnix":0,"readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
             }))
-            .route("/v1/candles", get(|Query(q): Query<std::collections::HashMap<String,i64>>| async move {
+            .route("/v1/candles", get(move |Query(q): Query<std::collections::HashMap<String,i64>>| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
                 assert_eq!((q["instrumentId"], q["fromUnix"], q["toUnix"]), (42,0,3600));
                 let candles: Vec<_> = (0..60).map(|i| {
                     let (h,l,c) = match i { 0 => (80,70,75), 1 => (100,1,80), _ => (99,50,if i%2==0 {99} else {98}) };
@@ -1995,12 +2011,27 @@ pub(crate) mod tests {
                         "close":c.to_string(),"volume":"1","quoteTurnover":"1"})
                 }).collect();
                 Json(json!({"candles":candles,"nextCursorUnix":null}))
-            }));
+            }}));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let stop = CancellationToken::new();
-        assert_eq!(job.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap(), expected);
+        job.tp_pct = 10.0;
+        job.sl_pct = 5.0;
+        job.analytics.time_shift_minutes = 2;
+        let (actual, trades) = job.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let (signal, outcome) = &trades[0];
+        assert_eq!(outcome.entry_time_unix, Some(signal.close_time_unix + 120));
+        assert_eq!(outcome.status, "tp");
+        assert_eq!(outcome.risk_return, Some(2.0));
+        assert!(trades.iter().all(|(_, t)| t.close_time_unix.is_none_or(|at| at + 60 <= 3600)));
+        job.analytics.price_change_pct = Some(10.0);
+        let (_, gated) = job.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(gated[0].1.status, "gate_failed");
+        assert_eq!(gated[0].1.risk_return, None);
         let mut changed = job.clone();
         changed.canonical_inputs[0].0 = 43;
         assert_eq!(changed.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap_err(), "study_actual_source_changed");
