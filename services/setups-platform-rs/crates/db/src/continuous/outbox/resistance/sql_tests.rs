@@ -57,9 +57,20 @@ where
             include_str!("../../../../migrations/0023_standalone_adaptive_profiles.sql"),
             include_str!("../../../../migrations/0034_resistance_live_state.sql"),
             include_str!("../../../../migrations/0035_resistance_fixed_fence.sql"),
+            include_str!("../../../../migrations/0055_telegram_routes.sql"),
+            include_str!("../../../../migrations/0057_fixed_recommendation.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&owned).await.unwrap();
         }
+        sqlx::raw_sql(r#"
+            insert into telegram_registry(owner_id,channels)
+              select owner_id,'[{"id":"fixture","name":"Fixture"}]'::jsonb
+              from (values ('admin'),('owner')) owners(owner_id)
+              on conflict(owner_id) do update set channels=excluded.channels;
+            insert into telegram_routes(owner_id,algorithm_id,channel_ids,mode)
+              select owner_id,algorithm_id,array['fixture'],'immediate' from telegram_registry
+              cross join (values ('resistance_short'),('price_volume_spike')) algorithms(algorithm_id);
+        "#).execute(&owned).await.unwrap();
         test(owned).await;
     })
     .await;
@@ -139,10 +150,15 @@ async fn native_carrier_sql_atomic_checkpoint_outboxes_retry_and_conflict() {
         let counts:(i64,i64,i64,i64)=sqlx::query_as("select (select count(*) from resistance_live_states),(select count(*) from live_setups),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(counts,(1,1,1,1));
+        let mut expected = event.payload.clone();
+        expected["fixedRecommendation"] = json!({"direction":"short","tpPct":null,"slPct":null,"timeShiftMinutes":0,"priceChangePct":null});
+        let snapshot:Value = sqlx::query_scalar("select fixed_recommendation from live_setups where id=$1 and recommendation is null")
+            .bind(setup_id as i32).fetch_one(&pool).await.unwrap();
+        assert_eq!(snapshot,expected["fixedRecommendation"]);
         let rows:Vec<(Value,i64,i64,Value)>=sqlx::query_as("select payload,raw_close_unix,extract(epoch from expires_at)::bigint,fixed_config from adaptive_notification_outbox union all select payload,raw_close_unix,extract(epoch from expires_at)::bigint,fixed_config from telegram_delivery_outbox")
             .fetch_all(&pool).await.unwrap();
         for (payload,close,expiry,config) in &rows {
-            assert_eq!(payload,&event.payload); assert_eq!(*close,setup.close_time_unix);
+            assert_eq!(payload,&expected); assert_eq!(*close,setup.close_time_unix);
             assert_eq!(*expiry,setup.close_time_unix+86400);
             assert_eq!(config["resistanceFence"],json!(fence));
             assert_eq!(crate::telegram::resistance_fixed_fence("admin",*close,payload,config),Some(fence.clone()));
@@ -155,7 +171,7 @@ async fn native_carrier_sql_atomic_checkpoint_outboxes_retry_and_conflict() {
         tx.commit().await.unwrap();
         let original:Value=sqlx::query_scalar("select payload from adaptive_notification_outbox where setup_id=$1")
             .bind(setup_id as i32).fetch_one(&pool).await.unwrap();
-        assert_eq!(original,event.payload);
+        assert_eq!(original,expected);
 
         // A bad event must not advance the checkpoint that shares its tx.
         let mut altered=setup.clone();altered.close_price=serde_json::from_value(json!("100.00000001")).unwrap();
@@ -230,8 +246,17 @@ async fn native_carrier_sql_atomic_checkpoint_outboxes_retry_and_conflict() {
         let params=setups_domain::AlgorithmParams::default();
         let legacy=setups_domain::SpikeSetup { algorithm_id:params.algorithm_id().into(),algorithm_version:params.algorithm_version().into(),
             params,open_time_unix:setup.open_time_unix,close_time_unix:setup.close_time_unix,close_price:"100".into(),details:None };
-        super::super::commit_fixed_setup(&pool,"bybit","linear","LEGACY",&legacy).await.unwrap().unwrap();
+        let key = format!("algorithm:{}",legacy.algorithm_id);
+        let analytics=json!({"direction":"long","tpPct":2.0,"slPct":1.0,"timeShiftMinutes":7,"priceChangePct":0.0});
+        crate::settings_set(&pool,&key,&json!({"fixedAnalytics":analytics})).await.unwrap();
+        let id=super::super::commit_fixed_setup(&pool,"bybit","linear","LEGACY",&legacy).await.unwrap().unwrap();
+        crate::settings_set(&pool,&key,&json!({})).await.unwrap();
+        assert!(super::super::commit_fixed_setup(&pool,"bybit","linear","LEGACY",&legacy).await.unwrap().is_none());
+        let snapshot:Value=sqlx::query_scalar("select fixed_recommendation from live_setups where id=$1 and recommendation is null")
+            .bind(id as i32).fetch_one(&pool).await.unwrap();
+        assert_eq!(snapshot,analytics);
         let legacy_job=super::super::claim_notifications(&pool,worker,1).await.unwrap().pop().unwrap();
+        assert_eq!(legacy_job.payload["fixedRecommendation"],analytics);
         assert_eq!(legacy_job.algorithm_id,setups_domain::SPIKE_ALGORITHM_ID);
         assert!(super::super::notification_permitted(&pool,worker,&legacy_job).await.unwrap());
 

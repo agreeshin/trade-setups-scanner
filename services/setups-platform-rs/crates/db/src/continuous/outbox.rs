@@ -111,6 +111,15 @@ pub(super) async fn enqueue(
 
 /// Fixed scanner entry point; the historical/reference insert_live_setup API is unchanged.
 /// The setup's effective parameters/version are the config fence, not an opaque worker hash.
+pub async fn fixed_recommendation_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, id: &str,
+) -> Result<Value, DbError> {
+    let stored: Option<Value> = sqlx::query_scalar("select value from settings where key=$1")
+        .bind(format!("algorithm:{id}")).fetch_optional(&mut **tx).await?;
+    setups_domain::parameter_metadata::fixed_analytics(id, stored.as_ref().and_then(|v| v.get("fixedAnalytics")))
+        .map_err(|e| DbError::Json(e.into()))
+}
+
 pub async fn commit_fixed_setup(
     pool: &PgPool,
     exchange: &str,
@@ -169,15 +178,17 @@ pub async fn commit_fixed_setup(
         return Err(DbError::Json("invalid fixed setup external name".into()));
     }
     let params = serde_json::to_value(&setup.params).map_err(crate::json_error)?;
-    let id: Option<i32> = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,external_name) values($1,$2,$3,$4,$5,$6,to_timestamp($7),to_timestamp($8),$9,$10,$11) on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time) where adaptive_slot_id is null and algorithm_id not in ('triangles_bullish','triangles_bearish') do nothing returning id")
+    let fixed = setups_domain::parameter_metadata::fixed_analytics(&setup.algorithm_id, algorithm.get("fixedAnalytics"))
+        .map_err(|e| DbError::Json(e.into()))?;
+    let id: Option<i32> = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,external_name,fixed_recommendation) values($1,$2,$3,$4,$5,$6,to_timestamp($7),to_timestamp($8),$9,$10,$11,$12) on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time) where adaptive_slot_id is null and algorithm_id not in ('triangles_bullish','triangles_bearish') do nothing returning id")
         .bind(exchange).bind(category).bind(symbol).bind(&setup.algorithm_id).bind(&setup.algorithm_version).bind(&params)
         .bind(setup.open_time_unix as f64).bind(setup.close_time_unix as f64).bind(&setup.close_price)
-        .bind(details).bind(&external_name).fetch_optional(&mut *tx).await?;
+        .bind(details).bind(&external_name).bind(&fixed).fetch_optional(&mut *tx).await?;
     let Some(id) = id else {
         return Ok(None);
     };
     let expiry = notification_expiry(&mut tx, setup.close_time_unix).await?;
-    let payload = json!({"instrument":{"exchange":exchange,"category":category,"symbol":symbol},"raw":setup,"recommendation":null,"externalName":external_name});
+    let payload = json!({"instrument":{"exchange":exchange,"category":category,"symbol":symbol},"raw":setup,"recommendation":null,"fixedRecommendation":fixed,"externalName":external_name});
     let fence = json!({"algorithmVersion":setup.algorithm_version,"params":params});
     sqlx::query("insert into adaptive_notification_outbox(setup_id,owner_id,algorithm_id,fixed_config,raw_close_unix,expires_at,payload) values($1,'admin',$2,$3,$4,to_timestamp($5),$6)")
         .bind(id).bind(&setup.algorithm_id).bind(&fence).bind(setup.close_time_unix).bind(expiry as f64).bind(&payload).execute(&mut *tx).await?;

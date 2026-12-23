@@ -39,6 +39,7 @@ pub const RESISTANCE_SHORT_IDENTITY: AlgorithmIdentity = AlgorithmIdentity {
 };
 
 pub struct AlgorithmRegistration {
+    pub fixed_directions: &'static [RecommendationDirection],
     pub identity: AlgorithmIdentity,
     pub numeric: Option<NumericParameters>,
     pub fixed: FixedLivePath,
@@ -101,12 +102,14 @@ pub fn directional_warmup_registration(
 pub const ALGORITHMS: &[AlgorithmRegistration] = &[
     AlgorithmRegistration {
         identity: SPIKE_IDENTITY,
+        fixed_directions: &[RecommendationDirection::Short, RecommendationDirection::Long],
         numeric: Some(SPIKE_PARAMETERS),
         fixed: FixedLivePath::Numeric { checkpoint_suffix: "" },
         adaptive: AdaptiveLivePath::Numeric,
     },
     AlgorithmRegistration {
         identity: SPIKE_DROP_IDENTITY,
+        fixed_directions: &[RecommendationDirection::Long, RecommendationDirection::Short],
         numeric: Some(SPIKE_DROP_PARAMETERS),
         fixed: FixedLivePath::Numeric {
             checkpoint_suffix: ":price_drop_volume_spike",
@@ -115,6 +118,7 @@ pub const ALGORITHMS: &[AlgorithmRegistration] = &[
     },
     AlgorithmRegistration {
         identity: RESISTANCE_SHORT_IDENTITY,
+        fixed_directions: &[RecommendationDirection::Short],
         numeric: None,
         fixed: FixedLivePath::Native,
         adaptive: AdaptiveLivePath::Native,
@@ -122,6 +126,37 @@ pub const ALGORITHMS: &[AlgorithmRegistration] = &[
 ];
 
 pub type ParameterDecoder = fn(Value) -> serde_json::Result<AlgorithmParams>;
+
+/// First registered side is the fixed-live default. Never part of detector params.
+pub fn fixed_analytics(id: &str, raw: Option<&Value>) -> Result<Value, &'static str> {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Analytics {
+        direction: RecommendationDirection,
+        tp_pct: Option<f64>,
+        sl_pct: Option<f64>,
+        #[serde(default)]
+        time_shift_minutes: u32,
+        price_change_pct: Option<f64>,
+    }
+    let single = algorithm_direction(id);
+    let sides = algorithm_registration(id).map_or(single.as_slice(), |r| r.fixed_directions);
+    let default = sides.first().ok_or("unknown_algorithm")?;
+    let mut value = raw.cloned().unwrap_or_else(|| json!({}));
+    let fields = value.as_object_mut().ok_or("invalid_body")?;
+    if raw.is_none() || sides.len() == 1 {
+        fields.entry("direction").or_insert_with(|| json!(default));
+    }
+    let a: Analytics = serde_json::from_value(value).map_err(|_| "invalid_body")?;
+    if !sides.contains(&a.direction) || a.time_shift_minutes > 43_200
+        || a.tp_pct.is_some() != a.sl_pct.is_some()
+        || [a.tp_pct, a.sl_pct].into_iter().flatten().any(|v| !(v > 0.0 && v <= 100.0))
+        || a.price_change_pct.is_some_and(|v| !(-100.0..=1000.0).contains(&v))
+    {
+        return Err("invalid_body");
+    }
+    Ok(json!(a))
+}
 
 #[derive(Clone, Copy)]
 pub struct NumericParameters {

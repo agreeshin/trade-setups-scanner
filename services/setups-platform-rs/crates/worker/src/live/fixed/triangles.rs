@@ -1014,20 +1014,23 @@ impl<const B: bool> ClaimedTriangles<B> {
             tx.rollback().await?;
             return Ok(None);
         }
+        let fixed = if setups.is_empty() { None } else {
+            Some(setups_db::continuous::outbox::fixed_recommendation_in(&mut tx, id.algorithm_id).await?)
+        };
         for setup in setups {
             check_stop(stopped)?;
             // A unique conflict is not proof of an identical figure. Never skip it.
             let setup_id=sqlx::query_scalar::<_, i32>(
                 "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,
-                 params,open_time,close_time,close_price,details) values
-                 ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id")
+                 params,open_time,close_time,close_price,details,fixed_recommendation) values
+                 ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id")
                 .bind(&source.venue).bind(category).bind(symbol).bind(id.algorithm_id).bind(id.version)
                 .bind(&self.params)
                 .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix, 0)
                     .ok_or_else(|| super::invalid("invalid triangle open time"))?)
                 .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix, 0)
                     .ok_or_else(|| super::invalid("invalid triangle close time"))?)
-                .bind(setup.close_price.to_string()).bind(sqlx::types::Json(&setup))
+                .bind(setup.close_price.to_string()).bind(sqlx::types::Json(&setup)).bind(&fixed)
                 .fetch_one(&mut *tx).await?;
             setups_db::telegram::fixed_triangle(&mut tx,setup_id,id.algorithm_id,&self.params,setup.close_time_unix,serde_json::json!(setup)).await?;
         }

@@ -372,6 +372,7 @@ fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
         "version": identity.version,
         "description": description,
         "studyDirections": study_directions,
+        "fixedAnalytics": parameter_metadata::fixed_analytics(id, stored.as_ref().and_then(|v| v.get("fixedAnalytics"))).ok(),
         "continuousSupported": crate::continuous::research_control_algorithm(id),
         "actualRefreshSupported": parameter_metadata::automatic_actual_supported(id),
         "params": params,
@@ -441,6 +442,7 @@ fn directional_card(identity: AlgorithmIdentity, stored: Option<Value>) -> Optio
     Some(json!({
         "id": id, "version": identity.version, "name": name,
         "fixedVersion": fixed_version, "fixedParams": fixed_params,
+        "fixedAnalytics": parameter_metadata::fixed_analytics(id, stored.as_ref().and_then(|v| v.get("fixedAnalytics"))).ok()?,
         "geometryDraft": {"version":"2", "params":geometry.defaults(), "fields":(geometry.fields)()},
         "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
         "studyDirections": [direction], "params": params, "fields": (schema.fields)(),
@@ -595,11 +597,17 @@ async fn update_algorithm(
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AlgorithmUpdateBody {
+    #[serde(default, deserialize_with = "deserialize_fixed_analytics")]
+    fixed_analytics: Option<Value>,
     #[serde(default, deserialize_with = "deserialize_version")]
     algorithm_version: Option<String>,
     params: Option<Value>,
     enabled: Option<bool>,
     external_name: Option<String>,
+}
+
+fn deserialize_fixed_analytics<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    <Value as serde::Deserialize>::deserialize(d).map(Some)
 }
 
 fn deserialize_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -611,6 +619,9 @@ fn algorithm_update_value(id: &str, body: AlgorithmUpdateBody) -> Result<Value, 
         return Err("native_live_unavailable");
     }
     let mut value = serde_json::Map::new();
+    if let Some(raw) = body.fixed_analytics {
+        value.insert("fixedAnalytics".into(), parameter_metadata::fixed_analytics(id, Some(&raw))?);
+    }
     if let Some(version) = &body.algorithm_version {
         if directional_identity(id).is_none() || body.params.is_none() || !matches!(version.as_str(), "1" | "2") {
             return Err("invalid_body");
@@ -1846,6 +1857,7 @@ mod tests {
             assert_eq!(card["geometryDraft"]["version"], "2");
             assert!(card["params"].get("minQuality").is_none());
             let fixed_update = |params| algorithm_update_value(id, AlgorithmUpdateBody {
+                fixed_analytics: None,
                 params: Some(params), enabled: None, external_name: None, algorithm_version: None,
             });
             assert_eq!(fixed_update(card["params"].clone()).unwrap()["params"], card["params"]);
@@ -2155,6 +2167,44 @@ mod tests {
         assert_eq!(dto["enabled"], json!(true));
         let dto = algorithm_dto(SPIKE_ALGORITHM_ID, None);
         assert_eq!(dto["enabled"], json!(true));
+    }
+
+    #[test]
+    fn fixed_analytics_settings_contract() {
+        let update = |id: &str, raw: Value| algorithm_update_value(id,
+            serde_json::from_value(json!({"fixedAnalytics":raw})).unwrap());
+        for (id, side) in [(SPIKE_ALGORITHM_ID,"short"),(SPIKE_DROP_ALGORITHM_ID,"long"),
+            (RESISTANCE_SHORT_ALGORITHM_ID,"short"),("triangles_bullish","long"),("triangles_bearish","short")] {
+            let defaults = parameter_metadata::fixed_analytics(id, None).unwrap();
+            assert_eq!(defaults, json!({"direction":side,"tpPct":null,"slPct":null,"timeShiftMinutes":0,"priceChangePct":null}));
+            let other = if side == "short" { "long" } else { "short" };
+            assert_eq!(update(id,json!({"direction":other})).is_ok(), matches!(id,SPIKE_ALGORITHM_ID|SPIKE_DROP_ALGORITHM_ID));
+            let patch = update(id,json!({"direction":side,"tpPct":100,"slPct":0.01,"timeShiftMinutes":43200,"priceChangePct":0})).unwrap();
+            assert_eq!(patch.as_object().unwrap().len(), 1);
+            assert_eq!(patch["fixedAnalytics"]["priceChangePct"], json!(0.0));
+            if let Some(identity) = directional_identity(id) {
+                for version in ["1", "2"] {
+                    let mut saved = patch.clone();
+                    saved["algorithmVersion"] = json!(version);
+                    saved["params"] = parameter_metadata::algorithm_description(id, version).unwrap().defaults();
+                    let card = directional_card(identity, Some(saved.clone())).unwrap();
+                    assert_eq!(card["fixedParams"], saved["params"]);
+                    assert_eq!(card["fixedAnalytics"], patch["fixedAnalytics"]);
+                }
+            } else {
+                assert_eq!(algorithm_dto(id, Some(patch.clone()))["fixedAnalytics"], patch["fixedAnalytics"]);
+            }
+        }
+        for raw in [Value::Null, json!([]), json!({"tpPct":1}),json!({"slPct":1}),
+            json!({"tpPct":0,"slPct":1}),json!({"slPct":101,"tpPct":1}),json!({"timeShiftMinutes":-1}),
+            json!({"timeShiftMinutes":43201}),json!({"timeShiftMinutes":0.5}),json!({"priceChangePct":-101}),json!({"priceChangePct":1001})] {
+            assert!(update(RESISTANCE_SHORT_ALGORITHM_ID, raw).is_err());
+        }
+        for gate in [-100,1000] {
+            assert!(update(RESISTANCE_SHORT_ALGORITHM_ID, json!({"priceChangePct":gate})).is_ok());
+        }
+        let legacy = serde_json::from_value(json!({"enabled":false})).unwrap();
+        assert_eq!(algorithm_update_value(SPIKE_ALGORITHM_ID,legacy).unwrap(), json!({"enabled":false}));
     }
 
     #[test]

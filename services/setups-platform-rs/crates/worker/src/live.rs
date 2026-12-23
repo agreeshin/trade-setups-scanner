@@ -39,6 +39,13 @@ struct LiveAlgorithm {
     stored: Option<Arc<Value>>,
 }
 
+fn detector_settings(mut value: Value) -> Value {
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("fixedAnalytics");
+    }
+    value
+}
+
 fn live_config_hash(version: &str, params_value: &Value) -> String {
     let payload = json!([version, params_value]);
     let mut hasher = Sha256::new();
@@ -56,12 +63,13 @@ async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, Wor
         let registration = live.numeric.ok_or_else(|| {
             WorkerError::Source(format!("fixed live algorithm is not registered: {algorithm_id}"))
         })?;
-        let stored = settings_get(pool, &format!("algorithm:{algorithm_id}")).await?;
+        let stored = settings_get(pool, &format!("algorithm:{algorithm_id}")).await?.map(detector_settings);
         if stored.as_ref().and_then(|value| value.get("enabled")) == Some(&Value::Bool(false)) {
             continue;
         }
         let params = get_algorithm_params(pool, algorithm_id).await?;
-        if settings_get(pool, &format!("algorithm:{algorithm_id}")).await? != stored {
+        if settings_get(pool, &format!("algorithm:{algorithm_id}")).await?.map(detector_settings).unwrap_or_else(|| serde_json::json!({}))
+            != *stored.as_ref().unwrap_or(&serde_json::json!({})) {
             return Err(WorkerError::Source("fixed live configuration changed during read".into()));
         }
         let params_value = serde_json::to_value(&params).unwrap_or(Value::Null);

@@ -49,6 +49,7 @@ const TRIANGLE_STUDY_ACTUAL_CONTINUOUS: &str = "0054_triangle_study_actual_conti
 const TELEGRAM_ROUTES: &str = "0055_telegram_routes.sql";
 const TRIANGLE_BOUNDED_FRAME_CHECKPOINTS: &str = "0056_triangle_bounded_frame_checkpoints.sql";
 const TRIANGLE_FIXED_GEOMETRY: &str = "0056_triangle_fixed_geometry.sql";
+const FIXED_RECOMMENDATION: &str = "0057_fixed_recommendation.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -101,6 +102,7 @@ const MIGRATIONS: &[&str] = &[
     TELEGRAM_ROUTES,
     TRIANGLE_BOUNDED_FRAME_CHECKPOINTS,
     TRIANGLE_FIXED_GEOMETRY,
+    FIXED_RECOMMENDATION,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -158,6 +160,7 @@ fn migration_source(name: &str) -> &'static str {
         TRIANGLE_STUDY_ACTUAL_CONTINUOUS => include_str!("../migrations/0054_triangle_study_actual_continuous.sql"),
         TELEGRAM_ROUTES => include_str!("../migrations/0055_telegram_routes.sql"),
         TRIANGLE_FIXED_GEOMETRY => include_str!("../migrations/0056_triangle_fixed_geometry.sql"),
+        FIXED_RECOMMENDATION => include_str!("../migrations/0057_fixed_recommendation.sql"),
         TRIANGLE_BOUNDED_FRAME_CHECKPOINTS => include_str!(
             "../migrations/0056_triangle_bounded_frame_checkpoints.sql"
         ),
@@ -295,6 +298,7 @@ mod tests {
                 TELEGRAM_ROUTES,
                 TRIANGLE_BOUNDED_FRAME_CHECKPOINTS,
                 TRIANGLE_FIXED_GEOMETRY,
+                FIXED_RECOMMENDATION,
             ]
         );
         let source = migration_source(RUN_NAMES);

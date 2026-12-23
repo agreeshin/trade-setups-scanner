@@ -923,7 +923,7 @@ pub async fn confirm(pool:&PgPool,worker:&str,job:&TelegramJob,passed:Option<boo
 
 pub async fn fixed_triangle(tx:&mut Transaction<'_,Postgres>,setup_id:i32,algorithm:&str,params:&Value,close:i64,raw:Value)->Result<(),DbError>{
     let expiry=crate::continuous::outbox::notification_expiry(tx,close).await?;
-    let payload:Value=sqlx::query_scalar("select jsonb_build_object('instrument',jsonb_build_object('exchange',exchange_code,'category',category,'symbol',symbol),'raw',$2::jsonb,'recommendation',null,'externalName',coalesce((select value->>'externalName' from settings where key='algorithm:'||algorithm_id),algorithm_id)) from live_setups where id=$1").bind(setup_id).bind(raw).fetch_one(&mut **tx).await?;
+    let payload:Value=sqlx::query_scalar("select jsonb_build_object('instrument',jsonb_build_object('exchange',exchange_code,'category',category,'symbol',symbol),'raw',$2::jsonb,'recommendation',null,'fixedRecommendation',fixed_recommendation,'externalName',coalesce((select value->>'externalName' from settings where key='algorithm:'||algorithm_id),algorithm_id)) from live_setups where id=$1").bind(setup_id).bind(raw).fetch_one(&mut **tx).await?;
     enqueue(tx,Enqueue{setup_id,owner_id:"admin",algorithm_id:algorithm,slot_id:None,generation_id:None,config_revision:None,fixed_config:Some(&json!({"params":params})),raw_close_unix:close,expires_at_unix:expiry,payload:&payload}).await
 }
 

@@ -533,7 +533,7 @@ async fn fence(
                 .bind(key)
                 .fetch_optional(&mut **tx)
                 .await?;
-        if current.as_ref().unwrap_or(&json!({}))
+        if current.map(super::detector_settings).as_ref().unwrap_or(&json!({}))
             != profile.algorithm.stored.as_deref().unwrap_or(&json!({}))
         {
             return Err(invalid("fixed live configuration changed before commit"));
@@ -1131,7 +1131,7 @@ async fn run_fixed(pool: &PgPool, client: &Arc<MarketDataClient>, stopped: &Arc<
                     let next_plan = json!([
                         next_algorithms
                             .iter()
-                            .map(|a| json!([a.config_hash, a.stored.as_deref()]))
+                            .map(|a| json!([a.config_hash, a.stored.as_deref().unwrap_or(&json!({}))]))
                             .collect::<Vec<_>>(),
                         instruments
                     ])

@@ -473,8 +473,13 @@ pub async fn persist_in(
     } else {
         "on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time) where adaptive_slot_id is null and algorithm_id not in ('triangles_bullish','triangles_bearish') do nothing returning id"
     };
+    let mut payload = std::borrow::Cow::Borrowed(&event.payload);
+    if event.slot_id.is_none() {
+        payload.to_mut()["fixedRecommendation"] = super::fixed_recommendation_in(tx, ALGORITHM).await?;
+        bounded_json(&payload, MAX_PAYLOAD_BYTES)?;
+    }
     let insert = format!(
-        "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,external_name,adaptive_slot_id,adaptive_generation_id,recommendation) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) {conflict}"
+        "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,external_name,adaptive_slot_id,adaptive_generation_id,recommendation,fixed_recommendation) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) {conflict}"
     );
     let recommendation = event
         .payload
@@ -499,6 +504,7 @@ pub async fn persist_in(
         .bind(event.slot_id)
         .bind(event.generation_id)
         .bind(recommendation)
+        .bind(payload.get("fixedRecommendation"))
         .fetch_optional(&mut **tx)
         .await?;
     let Some(id) = id else {
@@ -530,7 +536,7 @@ pub async fn persist_in(
     sqlx::query("insert into adaptive_notification_outbox(setup_id,owner_id,algorithm_id,slot_id,generation_id,config_revision,fixed_config,raw_close_unix,expires_at,payload) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
         .bind(id).bind(&event.owner_id).bind(ALGORITHM).bind(event.slot_id).bind(event.generation_id)
         .bind(event.config_revision).bind(&event.fixed_config).bind(event.close.timestamp()).bind(expires_at)
-        .bind(&event.payload).execute(&mut **tx).await?;
+        .bind(payload.as_ref()).execute(&mut **tx).await?;
     crate::telegram::enqueue(
         tx,
         crate::telegram::Enqueue {
@@ -543,7 +549,7 @@ pub async fn persist_in(
             fixed_config: event.fixed_config.as_ref(),
             raw_close_unix: event.close.timestamp(),
             expires_at_unix: expiry,
-            payload: &event.payload,
+            payload: &payload,
         },
     )
     .await?;

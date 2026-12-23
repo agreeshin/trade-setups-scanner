@@ -179,7 +179,8 @@ async fn lock_settings<const B: bool>(
             .fetch_optional(&mut **tx)
             .await?;
     let current = current.ok_or_else(|| invalid("fixed triangle settings disappeared"))?;
-    if expected_stored.is_some_and(|stored| stored != &current)
+    // Analytics is sampled at commit, not part of the detector claim.
+    if expected_stored.is_some_and(|stored| *stored != super::super::detector_settings(current.clone()))
         || decode_params::<B>(&current)?.as_ref() != Some(expected)
         || fixed_version(&current)? != id.version
     {
@@ -209,7 +210,7 @@ async fn claim<const B: bool>(
     let id = params.identity();
     let key = format!("{}:{}", instrument.category, instrument.symbol);
     let mut tx = pool.begin().await?;
-    let stored = lock_settings(&mut tx, instrument, params, None).await?;
+    let stored = super::super::detector_settings(lock_settings(&mut tx, instrument, params, None).await?);
     let row = sqlx::query(
         "select generation,next_open,checkpoint,emit_from_open from triangle_fixed_checkpoints \
         where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4 for update",
@@ -483,7 +484,9 @@ async fn publish<const B: bool>(
     let params_value =
         serde_json::to_value(params).map_err(|error| WorkerError::Json(error.to_string()))?;
     let mut tx = pool.begin().await?;
-    lock_settings(&mut tx, instrument, params, Some(&claim.stored)).await?;
+    let current = lock_settings(&mut tx, instrument, params, Some(&claim.stored)).await?;
+    let fixed = setups_domain::parameter_metadata::fixed_analytics(id.algorithm_id, current.get("fixedAnalytics"))
+        .map_err(invalid)?;
     let updated = sqlx::query(
         "update triangle_fixed_checkpoints set generation=generation+1,next_open=$7,checkpoint=$8 \
         where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4 \
@@ -511,12 +514,12 @@ async fn publish<const B: bool>(
             return Err(invalid("fixed triangle frame live stopped"));
         }
         let setup_id: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version, \
-            params,open_time,close_time,close_price,details) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id")
+            params,open_time,close_time,close_price,details,fixed_recommendation) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id")
             .bind(&instrument.exchange).bind(&instrument.category).bind(&instrument.symbol)
             .bind(id.algorithm_id).bind(id.version).bind(&params_value)
             .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix,0).ok_or_else(|| invalid("invalid triangle open time"))?)
             .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix,0).ok_or_else(|| invalid("invalid triangle close time"))?)
-            .bind(setup.close_price.to_string()).bind(sqlx::types::Json(setup)).fetch_one(&mut *tx).await?;
+            .bind(setup.close_price.to_string()).bind(sqlx::types::Json(setup)).bind(&fixed).fetch_one(&mut *tx).await?;
         setups_db::telegram::fixed_triangle(
             &mut tx,
             setup_id,

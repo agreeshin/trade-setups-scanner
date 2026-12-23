@@ -1009,9 +1009,11 @@ pub async fn insert_live_setup(
         DateTime::<Utc>::from_timestamp(setup.open_time_unix, 0).unwrap_or_else(Utc::now);
     let close_time =
         DateTime::<Utc>::from_timestamp(setup.close_time_unix, 0).unwrap_or_else(Utc::now);
+    let mut tx = pool.begin().await?;
+    let fixed = crate::continuous::outbox::fixed_recommendation_in(&mut tx, &setup.algorithm_id).await?;
     let row = sqlx::query(
         "insert into live_setups (exchange_code, category, symbol, algorithm_id, algorithm_version, \
-         params, open_time, close_time, close_price, details, external_name) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, coalesce((select value->>'externalName' from settings where key='algorithm:'||$4),$11)) \
+         params, open_time, close_time, close_price, details, external_name, fixed_recommendation) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, coalesce((select value->>'externalName' from settings where key='algorithm:'||$4),$11),$12) \
          on conflict (exchange_code, category, symbol, algorithm_id, algorithm_version, open_time) where adaptive_slot_id is null \
          and algorithm_id not in ('triangles_bullish','triangles_bearish') \
          do nothing returning id",
@@ -1027,8 +1029,10 @@ pub async fn insert_live_setup(
     .bind(&setup.close_price)
     .bind(details)
     .bind(crate::algorithm_name(&setup.algorithm_id))
-    .fetch_optional(pool)
+    .bind(fixed)
+    .fetch_optional(&mut *tx)
     .await?;
+    tx.commit().await?;
     match row {
         Some(row) => Ok(Some(i64::from(row.try_get::<i32, _>("id")?))),
         None => Ok(None),
