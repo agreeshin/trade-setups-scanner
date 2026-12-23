@@ -196,7 +196,7 @@ async fn recognition<const B: bool>(pool: &PgPool) {
         symbol: format!("T{id}"),
         status: "active".into(),
     });
-    let end = 1_800_000_000;
+    let end = (chrono::Utc::now().timestamp() - 53 * 60).div_euclid(900) * 900;
     assert!(!engine.boundary(end - 180).unwrap());
     engine.select(&catalog[..1], end - 180).await.unwrap();
     assert!(engine.states.is_empty());
@@ -256,6 +256,19 @@ async fn recognition<const B: bool>(pool: &PgPool) {
         (end - 60, end)
     );
     assert!(evaluate(2).is_empty());
+    let mut mixed = stored.clone();
+    mixed["params"]["timeframes"] = json!(["5m", "15m"]);
+    let mixed = super::super::triangle_frames::decode_params::<B>(&mixed)
+        .unwrap()
+        .unwrap();
+    let mixed_windows = [
+        windows[0].clone(),
+        VecDeque::from([missing_event(1, "15m", end - 900, end)]),
+    ];
+    assert_eq!(
+        evaluate_instrument(&mixed, &mixed_windows, &HashSet::from([end]), end - 180).unwrap(),
+        first
+    );
     let mut late = windows[0].clone();
     let last = late.pop_back().unwrap();
     late.push_back(missing_event(0, "5m", end - 300, end));
@@ -428,6 +441,99 @@ async fn restart_pair<const B: bool>(
     .await
     .unwrap();
     assert_eq!(rows, vec![json!(signal)]);
+    let mut late = items[..1].to_vec();
+    late[0].symbol = "GAP".into();
+    let mut engine = make();
+    engine.admit(&late, end - 180);
+    engine
+        .admit_durable(&late, end - 180, stored, &stop)
+        .await
+        .unwrap();
+    sqlx::query("delete from aggregated_candles where end_time_unix=$1")
+        .bind(end - 300)
+        .execute(pool)
+        .await
+        .unwrap();
+    let frames = engine.frames(end).unwrap();
+    engine.warmup(&late, &frames, end).await.unwrap();
+    let state = &engine.states[&201];
+    assert!(state.windows[0].len() > frames[0].bars as usize);
+    assert_eq!(
+        state.windows[0].front().unwrap().open_at,
+        frames[0].start_unix
+    );
+    assert!(state.windows[0].back().unwrap().bar.is_some());
+    assert!(
+        evaluate_instrument(
+            params,
+            &state.windows,
+            &HashSet::from([end]),
+            state.emit_from
+        )
+        .unwrap()
+        .is_empty()
+    );
+    engine
+        .persist(&late, end, &mut BatchOutcome::default(), stored, &stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.states[&201].pending,
+        [(end, end)],
+        "live lost warmup gap"
+    );
+    let later = end + 50 * 60;
+    engine
+        .warmup(&late, &engine.frames(later).unwrap(), later)
+        .await
+        .unwrap();
+    engine
+        .persist(&late, later, &mut BatchOutcome::default(), stored, &stop)
+        .await
+        .unwrap();
+    drop(engine);
+    let now = end + 53 * 60;
+    let mut engine = make();
+    engine.admit(&late, now);
+    engine
+        .admit_durable(&late, now, stored, &stop)
+        .await
+        .unwrap();
+    let mut cursor = (0, 0);
+    engine
+        .recover(&late, now, stored, &stop, &mut cursor)
+        .await
+        .unwrap();
+    assert_eq!(cursor, (end, 201));
+    assert_eq!(
+        engine.states[&201].pending[0].0, end,
+        "recovery lost warmup gap"
+    );
+    sqlx::raw_sql("update telegram_relay_config set enabled=true,endpoint_url='https://relay.example/',revision=1 where id=1;update telegram_registry set channels='[{\"id\":\"fixture\",\"name\":\"Fixture\"}]' where owner_id='admin'").execute(pool).await.unwrap();
+    sqlx::query("insert into telegram_routes(owner_id,algorithm_id,channel_ids,mode) values('admin',$1,array['fixture'],'immediate')").bind(id).execute(pool).await.unwrap();
+    let bar = window[window.len() - 2].bar.unwrap();
+    sqlx::query("insert into aggregated_candles values(201,'5m',$1,$2,$3::text::numeric,$4::text::numeric,$5::text::numeric,$6::text::numeric,1,5,5,jsonb_build_object('highTimeUnix',$1::bigint,'lowTimeUnix',$1::bigint)),(201,'5m',$7,$8,'NaN',1,1,1,1,5,5,'{}')").bind(bar.open_at).bind(end-300).bind(bar.open.to_string()).bind(bar.high.to_string()).bind(bar.low.to_string()).bind(bar.close.to_string()).bind(end).bind(end+300).execute(pool).await.unwrap();
+    for until in [now, end] {
+        let mut engine = make();
+        engine.admit(&late, now);
+        engine
+            .admit_durable(&late, now, stored, &stop)
+            .await
+            .unwrap();
+        let mut cursor = (0, 0);
+        engine
+            .recover(&late, until, stored, &stop, &mut cursor)
+            .await
+            .unwrap();
+        if until == now {
+            assert_eq!(cursor, (end, 201));
+            assert_eq!(engine.states[&201].recent.len(), 1);
+        }
+        assert_eq!(engine.states[&201].committed_open, later);
+        assert_eq!(engine.states[&201].pending[0].0, end + 300);
+    }
+    let rows=sqlx::query_as::<_,(Value,String)>("select details,telegram_delivery_status from live_setups where algorithm_id=$1 and symbol='GAP'").bind(id).fetch_all(pool).await.unwrap();
+    assert_eq!(rows, vec![(json!(signal), "expired".into())]);
 }
 
 #[tokio::test]

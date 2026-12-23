@@ -154,10 +154,10 @@ impl<const B: bool> Engine<B> {
             );
         }
         history.warmup(&batch, &frames, at).await?;
-        let incomplete: HashSet<_> = history
-            .pending_frames(&batch, at)
-            .into_iter()
-            .map(|(id, _, _)| id)
+        let incomplete: HashSet<_> = batch
+            .iter()
+            .filter(|item| history.states[&item.id].needs_replay(at))
+            .map(|item| item.id)
             .collect();
         let mut outcome = BatchOutcome::default();
         let targets = HashSet::from([at]);

@@ -247,6 +247,21 @@ struct InstrumentState {
 }
 
 impl InstrumentState {
+    fn needs_replay(&self, close: i64) -> bool {
+        self.windows.iter().any(|window| {
+            let Some(last) = window.back().filter(|e| e.close_at == close) else {
+                return false;
+            };
+            // Leading empty slots may predate listing. An internal gap resets
+            // this frame's pattern even when the target bar itself is present.
+            last.bar.is_none()
+                || window
+                    .iter()
+                    .skip_while(|e| e.bar.is_none())
+                    .any(|e| e.bar.is_none())
+        })
+    }
+
     fn new(timeframes: usize, emit_from: i64, config_hash: String) -> Self {
         Self {
             generation: 0,
@@ -357,7 +372,7 @@ fn build_window(
 ) -> Result<VecDeque<TriangleFrameEvent>, WorkerError> {
     let seconds = timeframe_seconds(&frame.timeframe)?;
     let closes = frame.boundaries_until(boundary).map_err(detector_error)?;
-    let mut window = VecDeque::with_capacity(frame.bars as usize);
+    let mut window = VecDeque::with_capacity(closes.len());
     for close in closes {
         let row = if close == boundary {
             saved.get(&close).or(head)
@@ -369,9 +384,6 @@ fn build_window(
             _ => missing_event(frame_index, &frame.timeframe, close - seconds, close),
         };
         window.push_back(event);
-        if window.len() > frame.bars as usize {
-            window.pop_front();
-        }
     }
     Ok(window)
 }
@@ -405,7 +417,7 @@ fn append_event(
         _ => missing_event(frame_index, &frame.timeframe, boundary - seconds, boundary),
     };
     window.push_back(event);
-    if window.len() > frame.bars as usize {
+    while window.front().is_some_and(|e| e.open_at < frame.start_unix) {
         window.pop_front();
     }
     Ok(())
@@ -1217,10 +1229,7 @@ impl<const B: bool> Engine<B> {
                     } else {
                         staged.finish(&self.params, *at)?;
                     }
-                } else if state.windows.iter().any(|w| {
-                    w.back()
-                        .is_some_and(|e| e.close_at == max_close && e.bar.is_none())
-                }) {
+                } else if state.needs_replay(max_close) {
                     staged.defer(&self.params, max_close, max_close)?;
                 } else if max_close == boundary && !state.windows.iter().all(VecDeque::is_empty) {
                     staged.finish(&self.params, max_close)?;
