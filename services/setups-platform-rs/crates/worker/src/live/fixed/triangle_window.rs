@@ -607,6 +607,7 @@ struct Engine<const B: bool> {
     config_hash: String,
     catalog: Option<(Instant, Vec<CatalogInstrument>)>,
     states: HashMap<i64, InstrumentState>,
+    admitted: HashMap<i64, i64>,
     /// The last boundary whose full pass (including the checkpoint write) has
     /// completed. Without it the loop would repeat the whole pass on every
     /// status poll during the boundary minute and rewrite every checkpoint.
@@ -630,6 +631,7 @@ impl<const B: bool> Engine<B> {
             version,
             catalog: None,
             states: HashMap::new(),
+            admitted: HashMap::new(),
             last_processed: 0,
         }
     }
@@ -670,40 +672,49 @@ impl<const B: bool> Engine<B> {
     }
 
     async fn select(
-        &self,
-        pool: &PgPool,
+        &mut self,
         catalog: &[CatalogInstrument],
+        minute: i64,
     ) -> Result<Vec<CatalogInstrument>, WorkerError> {
-        let configured = setups_db::settings_get(pool, "instrument-list:live")
+        let configured = setups_db::settings_get(&self.pool, "instrument-list:live")
             .await?
             .is_some_and(|value| value["configured"] == serde_json::json!(true));
-        if !configured {
-            return Ok(catalog
-                .iter()
-                .filter(|item| item.status == "active")
-                .cloned()
-                .collect());
-        }
-        let rows = setups_db::controls::instrument_list_by_kind(pool, "live").await?;
+        let rows = if configured {
+            setups_db::controls::instrument_list_by_kind(&self.pool, "live").await?
+        } else {
+            Vec::new()
+        };
         let selected: HashSet<_> = rows
             .iter()
             .map(|row| (&row.exchange_code, &row.category, &row.symbol))
             .collect();
-        Ok(catalog
+        let items: Vec<_> = catalog
             .iter()
             .filter(|item| {
                 item.status == "active"
-                    && selected.contains(&(&item.exchange, &item.category, &item.symbol))
+                    && (!configured
+                        || selected.contains(&(&item.exchange, &item.category, &item.symbol)))
             })
             .cloned()
-            .collect())
+            .collect();
+        // Record membership even between HTF closes. Loading bars can wait.
+        self.admit(&items, minute);
+        Ok(items)
+    }
+
+    fn admit(&mut self, selected: &[CatalogInstrument], minute: i64) {
+        let ids: HashSet<_> = selected.iter().map(|item| item.id).collect();
+        self.states.retain(|id, _| ids.contains(id));
+        self.admitted.retain(|id, _| ids.contains(id));
+        for id in ids {
+            self.admitted.entry(id).or_insert(minute);
+        }
     }
 
     async fn load_states(
         &mut self,
         selected: &[CatalogInstrument],
         frames: &[TriangleWarmupFrame],
-        boundary: i64,
     ) -> Result<(), WorkerError> {
         let keys: Vec<String> = selected
             .iter()
@@ -796,7 +807,11 @@ impl<const B: bool> Engine<B> {
                     }
                 }
             } else {
-                InstrumentState::new(frames.len(), boundary, self.config_hash.clone())
+                let floor = self
+                    .admitted
+                    .get(&item.id)
+                    .ok_or_else(|| invalid("missing triangle admission"))?;
+                InstrumentState::new(frames.len(), *floor, self.config_hash.clone())
             };
             self.states.insert(item.id, state);
         }
@@ -1268,7 +1283,8 @@ impl<const B: bool> Engine<B> {
                 break;
             }
             let now = chrono::Utc::now().timestamp();
-            let target = retry_target.unwrap_or(now.div_euclid(60) * 60);
+            let minute = now.div_euclid(60) * 60;
+            let target = retry_target.unwrap_or(minute);
             let enabled = setups_db::settings_get(&self.pool, "live")
                 .await?
                 .is_some_and(|value| value["enabled"] == serde_json::json!(true));
@@ -1281,6 +1297,14 @@ impl<const B: bool> Engine<B> {
                 return Ok(());
             };
             if stored.get("enabled").and_then(Value::as_bool) != Some(true) {
+                return Ok(());
+            }
+            if !enabled {
+                self.admit(&[], minute);
+                repaired.clear();
+                retry_target = None;
+                plan.clear();
+                self.catalog = None;
                 let _ = setups_db::settings_set(
                     &self.pool,
                     &status_key,
@@ -1308,37 +1332,7 @@ impl<const B: bool> Engine<B> {
             let next_plan = serde_json::json!([enabled, stored]).to_string();
             let changed = next_plan != plan;
             plan = next_plan;
-            if !enabled {
-                let _ = setups_db::settings_set(&self.pool, &status_key, &serde_json::json!({
-                    "state":"disabled","running":false,"algorithmVersion":self.version,
-                    "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
-                })).await;
-                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-                continue;
-            }
-            let boundary = self.boundary(target)?;
-            if !boundary {
-                // Mid-boundary ticks must not run a full pass: there is no
-                // closed frame to append and no setup to emit. A changed plan
-                // still refreshes the published status so the UI leaves the
-                // disabled state without waiting for the next boundary.
-                if changed {
-                    let _ = setups_db::settings_set(
-                        &self.pool,
-                        &status_key,
-                        &settings_status(&self.version, target, 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
-                    )
-                    .await;
-                }
-                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-                continue;
-            }
-            if target <= self.last_processed && !changed && retry_target.is_none() {
-                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-                continue;
-            }
             let started = Instant::now();
-            let _priority = setups_domain::live_priority::Guard::acquire();
             let catalog = match self.catalog(&market).await {
                 Ok(items) => items,
                 Err(error) => {
@@ -1365,7 +1359,7 @@ impl<const B: bool> Engine<B> {
                     continue;
                 }
             };
-            let mut selected = match self.select(&self.pool, &catalog).await {
+            let mut selected = match self.select(&catalog, minute).await {
                 Ok(items) => items,
                 Err(error) => {
                     let _ = setups_db::settings_set(
@@ -1391,7 +1385,9 @@ impl<const B: bool> Engine<B> {
                     continue;
                 }
             };
+            repaired.retain(|(id, _)| self.admitted.contains_key(id));
             if selected.is_empty() {
+                retry_target = None;
                 let _ = setups_db::settings_set(
                     &self.pool,
                     &status_key,
@@ -1401,6 +1397,21 @@ impl<const B: bool> Engine<B> {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
+            if !self.boundary(target)?
+                || (target <= self.last_processed && !changed && retry_target.is_none())
+            {
+                if changed {
+                    let _ = setups_db::settings_set(
+                        &self.pool,
+                        &status_key,
+                        &settings_status(&self.version, target, 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
+                    )
+                    .await;
+                }
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
+            let _priority = setups_domain::live_priority::Guard::acquire();
             let frames = match self.frames(target) {
                 Ok(frames) => frames,
                 Err(error) => {
@@ -1431,7 +1442,7 @@ impl<const B: bool> Engine<B> {
                 .iter()
                 .any(|item| !self.states.contains_key(&item.id))
             {
-                if let Err(error) = self.load_states(&selected, &frames, target).await {
+                if let Err(error) = self.load_states(&selected, &frames).await {
                     let _ = setups_db::settings_set(
                         &self.pool,
                         &status_key,

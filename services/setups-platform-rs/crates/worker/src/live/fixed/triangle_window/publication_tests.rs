@@ -42,10 +42,8 @@ async fn exercise<const B: bool>(pool: &PgPool) {
     });
     let end = chrono::Utc::now().timestamp().div_euclid(60) * 60;
     let frames = engine.frames(end).unwrap();
-    engine
-        .load_states(&selected, &frames, end - 600)
-        .await
-        .unwrap();
+    engine.admit(&selected, end - 600);
+    engine.load_states(&selected, &frames).await.unwrap();
     for state in engine.states.values_mut() {
         state.last_close.fill(end);
     }
@@ -137,7 +135,10 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         .unwrap_err();
     assert!(err.to_string().contains("CAS lost"), "{err}");
     assert!(engine.states.is_empty());
-    engine.load_states(&selected, &frames, end).await.unwrap();
+    engine.admitted.clear();
+    engine.admit(&selected, end);
+    engine.load_states(&selected, &frames).await.unwrap();
+    assert_eq!(engine.states[&1].emit_from, end - 600);
     assert_eq!(engine.states[&1].generation, 2);
     assert_eq!(engine.states[&2].committed_open, end + 60);
     sqlx::query("update triangle_fixed_checkpoints set generation=generation+1 where algorithm_id=$1 and instrument='linear:TWO'").bind(id).execute(pool).await.unwrap();
@@ -147,7 +148,7 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("CAS lost"), "{err}");
-    engine.load_states(&selected, &frames, end).await.unwrap();
+    engine.load_states(&selected, &frames).await.unwrap();
     assert_eq!(engine.states[&1].generation, 2);
     assert_eq!(engine.states[&2].generation, 3);
     assert_eq!(
@@ -162,4 +163,103 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         .execute(pool)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn first_admitted_close() {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    recognition::<true>(&db.pool).await;
+    recognition::<false>(&db.pool).await;
+    db.close().await;
+}
+
+async fn recognition<const B: bool>(pool: &PgPool) {
+    let stored = json!({"enabled":true,"algorithmVersion":"2","params":{
+        "signalMode":"recognition","timeframes":["5m"],"atrPeriod":2,
+        "leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
+        "breakoutAtr":0.0,"minCompressionPct":20.0,"multiScale":true,"useWicks":true,
+        "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0
+    }});
+    assert!(stored_timeframes_supported(&stored));
+    let params = super::super::triangle_frames::decode_params::<B>(&stored)
+        .unwrap()
+        .unwrap();
+    let id = params.identity().algorithm_id;
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
+    let catalog = [1, 2].map(|id| CatalogInstrument {
+        id,
+        exchange: "fixture".into(),
+        category: "linear".into(),
+        symbol: format!("T{id}"),
+        status: "active".into(),
+    });
+    let end = 1_800_000_000;
+    assert!(!engine.boundary(end - 180).unwrap());
+    engine.select(&catalog[..1], end - 180).await.unwrap();
+    assert!(engine.states.is_empty());
+    assert!(engine.boundary(end).unwrap());
+    let selected = engine.select(&catalog, end).await.unwrap();
+    let frames = engine.frames(end).unwrap();
+    engine.load_states(&selected, &frames).await.unwrap();
+    assert_eq!(engine.states[&1].emit_from, end - 180);
+    assert_eq!(engine.states[&2].emit_from, end);
+    let price = |n: i128| Fixed::from_units(n * Fixed::SCALE).unwrap();
+    let window = (12 - i64::from(frames[0].bars)..12)
+        .map(|i| {
+            let (h, l, c) = match i {
+                ..=0 => (72, 68, 70),
+                2 | 6 | 10 => (120, 98, 100),
+                4 => (102, 80, 100),
+                8 => (102, 88, 100),
+                _ => (102, 98, 100),
+            };
+            let (h, l, c) = if B {
+                (h, l, c)
+            } else {
+                (200 - l, 200 - h, 200 - c)
+            };
+            let at = end + (i - 12) * 300;
+            TriangleFrameEvent {
+                frame_index: 0,
+                timeframe: "5m".into(),
+                open_at: at,
+                close_at: at + 300,
+                extrema: Some((at, at)),
+                bar: Some(TriangleBar {
+                    open_at: at,
+                    open: price(c),
+                    high: price(h),
+                    low: price(l),
+                    close: price(c),
+                    volume: price(1),
+                }),
+            }
+        })
+        .collect();
+    let windows = [window];
+    let evaluate = |id: i64| {
+        evaluate_instrument(
+            &engine.params,
+            &windows,
+            &HashSet::from([end]),
+            engine.states[&id].emit_from,
+        )
+        .unwrap()
+    };
+    let first = evaluate(1);
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        (first[0].open_time_unix, first[0].close_time_unix),
+        (end - 60, end)
+    );
+    assert!(evaluate(2).is_empty());
+    engine.select(&catalog[1..], end + 60).await.unwrap();
+    engine.select(&catalog, end + 120).await.unwrap();
+    assert_eq!(engine.admitted[&1], end + 120);
+    assert_eq!(engine.admitted[&2], end);
+    engine.admit(&[], end + 180);
+    engine.select(&catalog, end + 240).await.unwrap();
+    assert_eq!(engine.admitted[&2], end + 240);
 }
