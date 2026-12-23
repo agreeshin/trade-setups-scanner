@@ -1427,25 +1427,40 @@ impl<const B: bool> Engine<B> {
             for (id, close) in &repaired {
                 target_closes.entry(*id).or_default().insert(*close);
             }
-            let evaluated: Vec<(i64, Vec<TriangleSetup>)> = {
+            let (evaluated, evaluation_errors): (Vec<(i64, Vec<TriangleSetup>)>, usize) = {
                 let states = &self.states;
                 let params = &self.params;
                 use rayon::prelude::*;
                 selected
                     .par_iter()
-                    .filter_map(|item| {
-                        let state = states.get(&item.id)?;
-                        let targets = target_closes.get(&item.id)?;
-                        let setups = evaluate_instrument::<B>(
-                            params,
-                            &state.windows,
-                            targets,
-                            state.emit_from,
-                        )
-                        .ok()?;
-                        Some((item.id, setups))
-                    })
-                    .collect()
+                    .fold(
+                        || (Vec::new(), 0usize),
+                        |(mut out, mut errors), item| {
+                            let Some(state) = states.get(&item.id) else {
+                                return (out, errors);
+                            };
+                            let Some(targets) = target_closes.get(&item.id) else {
+                                return (out, errors);
+                            };
+                            match evaluate_instrument::<B>(
+                                params,
+                                &state.windows,
+                                targets,
+                                state.emit_from,
+                            ) {
+                                Ok(setups) => out.push((item.id, setups)),
+                                Err(_) => errors += 1,
+                            }
+                            (out, errors)
+                        },
+                    )
+                    .reduce(
+                        || (Vec::new(), 0usize),
+                        |(mut left, left_errors), (right, right_errors)| {
+                            left.extend(right);
+                            (left, left_errors + right_errors)
+                        },
+                    )
             };
             let mut outcome = BatchOutcome {
                 setups: Vec::new(),
@@ -1513,6 +1528,8 @@ impl<const B: bool> Engine<B> {
                 continue;
             }
             self.last_processed = target;
+            let evaluation_error = (evaluation_errors > 0)
+                .then(|| format!("triangle detector failed for {evaluation_errors} instruments"));
             let _ = setups_db::settings_set(
                 &self.pool,
                 &status_key,
@@ -1522,13 +1539,13 @@ impl<const B: bool> Engine<B> {
                     selected.len(),
                     ready,
                     waiting,
-                    0,
+                    evaluation_errors,
                     started.elapsed().as_millis(),
                     archive_lag,
                     requests,
                     outcome.late,
                     outcome.skipped,
-                    None,
+                    evaluation_error.as_deref(),
                 ),
             )
             .await;
