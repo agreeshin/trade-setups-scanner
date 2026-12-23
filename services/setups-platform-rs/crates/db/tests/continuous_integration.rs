@@ -202,27 +202,39 @@ async fn fixed_setup(pool: &PgPool, open: i64) -> i32 {
 }
 
 async fn accepted(pool: &PgPool) -> db::ActiveAdaptiveSlot {
-    let slot = configured(pool, OWNER, ALGORITHM).await;
-    let generation = generation(pool, OWNER, ALGORITHM, slot, "completed").await;
+    accepted_numeric(pool, AlgorithmParams::Spike(SpikeParams::default())).await
+}
+
+async fn accepted_numeric(pool: &PgPool, params: AlgorithmParams) -> db::ActiveAdaptiveSlot {
+    let algorithm = params.algorithm_id();
+    let slot = configured(pool, OWNER, algorithm).await;
+    let generation = generation(pool, OWNER, algorithm, slot, "completed").await;
     let study = study(
         pool,
         OWNER,
-        ALGORITHM,
+        algorithm,
         "completed",
         Some(generation),
         Some(slot),
     )
     .await;
     let selected = json!({"tpPct":14,"slPct":4,"rawR":0.32,"robustScore":0.29});
-    let result = json!({"best":{"params":SpikeParams::default(),"analytics":{"clusterEnabled":true,
-        "clusterGapMinutes":480,"timeShiftMinutes":5,"priceChangePct":1}},
+    let mut recipe = spec(algorithm);
+    if algorithm == OTHER_ALGORITHM {
+        recipe["direction"] = json!("long");
+        recipe["algorithmVersion"] = json!(params.algorithm_version());
+        recipe["algorithmParams"] = json!(params);
+        recipe["analyticsParams"]["priceChangePct"] = json!(-1.25);
+    }
+    let result = json!({"best":{"params":params,"analytics":recipe["analyticsParams"]},
         "selectedCell":selected,"meanExpectancy":0.21,"immutable":"accepted-profile"});
     sqlx::query(
-        "update continuous_generations set study_id=$2,accepted=true,result=$3 where id=$1",
+        "update continuous_generations set study_id=$2,accepted=true,result=$3,spec=$4 where id=$1",
     )
     .bind(generation)
     .bind(study)
     .bind(result)
+    .bind(recipe)
     .execute(pool)
     .await
     .unwrap();
@@ -231,9 +243,9 @@ async fn accepted(pool: &PgPool) -> db::ActiveAdaptiveSlot {
     sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")
         .bind(slot).bind(generation).execute(pool).await.unwrap();
     sqlx::query("update continuous_processes set active_generation_id=$3,active_study_id=$4 where owner_id=$1 and algorithm_id=$2")
-        .bind(OWNER).bind(ALGORITHM).bind(generation).bind(study).execute(pool).await.unwrap();
+        .bind(OWNER).bind(algorithm).bind(generation).bind(study).execute(pool).await.unwrap();
     sqlx::query("insert into settings(key,value) values('live','{\"enabled\":true}'),($1,$2) on conflict(key) do update set value=excluded.value")
-        .bind(format!("algorithm:{ALGORITHM}")).bind(json!({"externalName":"accepted external"}))
+        .bind(format!("algorithm:{algorithm}")).bind(json!({"externalName":"accepted external"}))
         .execute(pool).await.unwrap();
     db::active_adaptive_slots(pool, OWNER)
         .await
@@ -1156,6 +1168,32 @@ async fn telegram_fixed_independent_enqueue_raw_bytes_fences_capacity_expiry_and
         assert!(db::outbox::commit_fixed_setup(&pool,"bybit","linear","ROLLBACK",&raw).await.is_err());
         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&pool).await.unwrap(),count);
         assert_eq!(sqlx::query_scalar::<_,i64>("select pending_jobs from telegram_delivery_budget").fetch_one(&pool).await.unwrap(),0);
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn adaptive_drop_snapshot_readback() {
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        let params = AlgorithmParams::SpikeDrop(setups_domain::SpikeDropParams::default());
+        let profile = accepted_numeric(&pool, params.clone()).await;
+        let mut row = profile_write(&profile, CUTOFF-60);
+        row.setup.algorithm_id = OTHER_ALGORITHM.into();
+        row.setup.algorithm_version = params.algorithm_version().into();
+        row.setup.params = params;
+        row.recommendation["direction"] = json!("long");
+        row.recommendation["priceChangePct"] = json!(-1.25);
+        let committed = db::commit_adaptive_scan_cas(&pool, &profile, INSTRUMENT, None,
+            &json!({"nextOpenUnix":CUTOFF}), &[row]).await.unwrap();
+        assert_eq!(committed.inserted.len(), 1);
+        let saved: Value = sqlx::query_scalar("select recommendation from live_setups where id::bigint=$1 and algorithm_id=$2 and adaptive_generation_id=$3")
+            .bind(committed.inserted[0].id).bind(OTHER_ALGORITHM).bind(profile.generation_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(saved["direction"], "long");
+        assert_eq!(saved["tpPct"], 14);
+        assert_eq!(saved["slPct"], 4);
+        assert_eq!(saved["timeShiftMinutes"], 5);
+        assert_eq!(saved["priceChangePct"], -1.25);
     }).await;
 }
 

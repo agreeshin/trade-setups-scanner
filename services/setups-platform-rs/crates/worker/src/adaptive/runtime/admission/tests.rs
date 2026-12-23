@@ -1785,6 +1785,14 @@ async fn directional_scope(scope: DirectionalScope) {
                     from live_setups l join adaptive_notification_outbox o on o.setup_id=l.id where l.adaptive_generation_id=$1 order by l.id")
                     .bind(p.generation_id).fetch_all(&pool).await.unwrap();
                 assert_eq!(rows,[("2".into(),json!(signals[0]),json!(signals[0]))]);
+                let issued: Value = sqlx::query_scalar("select recommendation from live_setups where algorithm_id=$1 and adaptive_generation_id=$2 and adaptive_slot_id=$3")
+                    .bind(&p.algorithm_id).bind(p.generation_id).bind(p.slot_id).fetch_one(&pool).await.unwrap();
+                assert_eq!(issued["direction"], p.direction);
+                for key in ["tpPct", "slPct"] {
+                    assert_eq!(issued[key].as_f64().unwrap(), p.selected_cell[key].as_f64().unwrap());
+                }
+                assert_eq!(issued["timeShiftMinutes"], 3);
+                assert_eq!(issued["priceChangePct"], 0.25);
 
                 // Replay the incumbent's signal window silently with a distinct winner.
                 let mut winner=p.params.clone();

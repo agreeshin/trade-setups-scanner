@@ -317,6 +317,12 @@ async fn native_adaptive_delivery_sql_saved_identity_promotion_revision_and_lega
         let mut tx = pool.begin().await.unwrap();
         let Persisted::Inserted { setup_id } = persist_in(&mut tx, &event).await.unwrap() else { panic!("insert"); };
         tx.commit().await.unwrap();
+        let saved: Value = sqlx::query_scalar("select recommendation from live_setups where id::bigint=$1 and algorithm_id=$2 and adaptive_slot_id=$3 and adaptive_generation_id=$4")
+            .bind(setup_id).bind(ALGORITHM).bind(slot).bind(original).fetch_one(&pool).await.unwrap();
+        assert_eq!(saved["direction"], "short");
+        assert_eq!((saved["tpPct"].as_f64(), saved["slPct"].as_f64()), (Some(4.), Some(6.)));
+        assert_eq!(saved["timeShiftMinutes"], 5);
+        assert_eq!(saved["priceChangePct"].as_f64(), Some(-1.));
         let worker = "native-adaptive-binding";
         let push = super::super::claim_notifications(&pool, worker, 1).await.unwrap().pop().unwrap();
         let telegram = crate::telegram::claim(&pool, worker, 1).await.unwrap().pop().unwrap();
