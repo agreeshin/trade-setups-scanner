@@ -273,6 +273,8 @@ Web Push передаёт время сигнала и абсолютный ср
 
 **Запись.** Сетапы и компактный checkpoint пишутся одной транзакцией: `live_setups` — батчевым insert с dedup по figure id, checkpoint — батчевым upsert. Per-instrument `claim`/`publish` и 190 KB detector checkpoint удаляются; остаётся компактное состояние (последняя обработанная граница, emission floor, recent fingerprints). Это убирает ~1 696 транзакций и ~161 MB JSON на границу.
 
+**Агрегаты.** Market-data не переписывает неизменённые закрытые агрегаты: upsert `aggregated_candles` выполняется только при изменении OHLCV, `real_minutes`/`expected_minutes`, `data_through_unix`/`max_minute_unix`, `quality` или `provenance` (включая `highTimeUnix`/`lowTimeUnix`). Это не поднимает `revision` и не инвалидирует снимки читателей на каждом минутном пересчёте. Nullable-поля сравниваются через `IS DISTINCT FROM`, чтобы переход NULL ↔ значение не оставался незамеченным.
+
 **Retry.** Пропущенный/неполный head повторяется каждые 2–5 с в пределах bounded-окна (например, 60 с), а не через 60–120 с. Если head так и не появился, инструмент остаётся waiting с причиной; сетап не теряется молча, а считается late/skipped и виден в статусе.
 
 **Приоритет live.** В окне границы (например, за 5 с до и 60 с после) live-чтения HTF/head имеют приоритет над historical/actual/research-чтениями market-data/PostgreSQL; новые порции actual/research не допускаются до окончания граничного прохода. Уже выполняемая работа не отменяется, но не должна задерживать live.
