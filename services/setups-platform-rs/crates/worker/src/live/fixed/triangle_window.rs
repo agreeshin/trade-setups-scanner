@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+mod recovery;
+
 const STATUS_POLL: Duration = Duration::from_secs(2);
 const CATALOG_TTL: Duration = Duration::from_secs(30);
 const READINESS_POLL: Duration = Duration::from_secs(1);
@@ -222,6 +224,8 @@ struct RecentSetup {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WindowState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<(i64, i64)>,
     format: String,
     config_hash: String,
     emit_from: i64,
@@ -231,6 +235,7 @@ struct WindowState {
 
 #[derive(Debug, Clone)]
 struct InstrumentState {
+    pending: Vec<(i64, i64)>,
     generation: i64,
     committed_open: i64,
     config_hash: String,
@@ -245,6 +250,7 @@ impl InstrumentState {
     fn new(timeframes: usize, emit_from: i64, config_hash: String) -> Self {
         Self {
             generation: 0,
+            pending: Vec::new(),
             committed_open: emit_from,
             config_hash,
             emit_from,
@@ -257,6 +263,7 @@ impl InstrumentState {
 
     fn state(&self, recent: Option<&Vec<RecentSetup>>) -> WindowState {
         WindowState {
+            pending: self.pending.clone(),
             format: WINDOW_FORMAT.into(),
             config_hash: self.config_hash.clone(),
             emit_from: self.emit_from,
@@ -505,7 +512,9 @@ fn replace_missing(
     Ok(repaired)
 }
 
+#[derive(Default)]
 struct BatchOutcome {
+    recovered: Option<(i64, HashSet<i64>)>,
     setups: Vec<(i64, TriangleSetup)>,
     recent: HashMap<i64, Vec<RecentSetup>>,
     late: usize,
@@ -614,6 +623,7 @@ struct Engine<const B: bool> {
     /// completed. Without it the loop would repeat the whole pass on every
     /// status poll during the boundary minute and rewrite every checkpoint.
     last_processed: i64,
+    recovery_resume: Option<Instant>,
 }
 
 impl<const B: bool> Engine<B> {
@@ -635,6 +645,7 @@ impl<const B: bool> Engine<B> {
             states: HashMap::new(),
             admitted: HashMap::new(),
             last_processed: 0,
+            recovery_resume: None,
         }
     }
 
@@ -780,6 +791,7 @@ impl<const B: bool> Engine<B> {
                             config_hash: self.config_hash.clone(),
                             emit_from: saved.emit_from,
                             last_close: saved.last_close,
+                            pending: saved.pending,
                             recent: saved.recent,
                             windows: vec![VecDeque::new(); frames.len()],
                             warmup_done: false,
@@ -791,6 +803,7 @@ impl<const B: bool> Engine<B> {
                             config_hash: self.config_hash.clone(),
                             emit_from: *emit_from,
                             last_close: vec![*next_open; frames.len()],
+                            pending: Vec::new(),
                             recent: Vec::new(),
                             windows: vec![VecDeque::new(); frames.len()],
                             warmup_done: false,
@@ -803,6 +816,7 @@ impl<const B: bool> Engine<B> {
                         config_hash: self.config_hash.clone(),
                         emit_from: *emit_from,
                         last_close: vec![*next_open; frames.len()],
+                        pending: Vec::new(),
                         recent: Vec::new(),
                         windows: vec![VecDeque::new(); frames.len()],
                         warmup_done: false,
@@ -1152,8 +1166,9 @@ impl<const B: bool> Engine<B> {
         }
         check_stop()?;
         tx.commit().await?;
-        for (item, cursor) in selected.iter().zip(next_opens) {
+        for (item, (cursor, pending)) in selected.iter().zip(next_opens) {
             let state = self.states.get_mut(&item.id).unwrap();
+            state.pending = pending;
             state.committed_open = cursor;
             state.generation += 1;
             if let Some(recent) = outcome.recent.remove(&item.id) {
@@ -1169,7 +1184,7 @@ impl<const B: bool> Engine<B> {
         selected: &[CatalogInstrument],
         boundary: i64,
         outcome: &BatchOutcome,
-    ) -> Result<Vec<i64>, WorkerError> {
+    ) -> Result<Vec<(i64, Vec<(i64, i64)>)>, WorkerError> {
         let mut venues = Vec::new();
         let mut instruments = Vec::new();
         let mut generations = Vec::new();
@@ -1177,18 +1192,43 @@ impl<const B: bool> Engine<B> {
         let mut checkpoints = Vec::new();
         let mut emit_froms = Vec::new();
         let mut expected_opens = Vec::new();
+        let mut pending = Vec::new();
         for item in selected {
             let state = &self.states[&item.id];
-            let staged = state.state(outcome.recent.get(&item.id));
-            let max_close = state
-                .last_close
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(boundary)
-                .max(state.committed_open);
+            let mut staged = state.state(outcome.recent.get(&item.id));
+            let max_close = if let Some((at, _)) = &outcome.recovered {
+                state.committed_open.max(*at)
+            } else {
+                state
+                    .last_close
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(boundary)
+                    .max(state.committed_open)
+            };
+            if max_close > state.emit_from {
+                if max_close > state.committed_open {
+                    staged.defer(&self.params, state.committed_open + 60, max_close - 60)?;
+                }
+                if let Some((at, incomplete)) = &outcome.recovered {
+                    if incomplete.contains(&item.id) {
+                        staged.defer(&self.params, *at, *at)?;
+                    } else {
+                        staged.finish(&self.params, *at)?;
+                    }
+                } else if state.windows.iter().any(|w| {
+                    w.back()
+                        .is_some_and(|e| e.close_at == max_close && e.bar.is_none())
+                }) {
+                    staged.defer(&self.params, max_close, max_close)?;
+                } else if max_close == boundary && !state.windows.iter().all(VecDeque::is_empty) {
+                    staged.finish(&self.params, max_close)?;
+                }
+            }
             let bytes =
                 serde_json::to_vec(&staged).map_err(|e| WorkerError::Json(e.to_string()))?;
+            pending.push(staged.pending);
             venues.push(item.exchange.clone());
             instruments.push(format!("{}:{}", item.category, item.symbol));
             generations.push(
@@ -1219,7 +1259,7 @@ impl<const B: bool> Engine<B> {
             self.states.clear();
             return Err(invalid("triangle checkpoint CAS lost; reload required"));
         }
-        Ok(next_opens)
+        Ok(next_opens.into_iter().zip(pending).collect())
     }
 
     async fn run(
@@ -1235,6 +1275,7 @@ impl<const B: bool> Engine<B> {
         let mut missing = BTreeSet::<(i64, usize, i64)>::new();
         let mut polling: Option<(i64, Instant)> = None;
         let mut retry_target = None;
+        let mut after = (0, 0);
         loop {
             if stopped.load(Ordering::SeqCst) {
                 break;
@@ -1269,6 +1310,8 @@ impl<const B: bool> Engine<B> {
                 self.admit(&[], minute);
                 repaired.clear();
                 missing.clear();
+                after = (0, 0);
+                self.recovery_resume = None;
                 polling = None;
                 retry_target = None;
                 plan.clear();
@@ -1367,12 +1410,26 @@ impl<const B: bool> Engine<B> {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
+            if let Err(error) = self
+                .admit_durable(&selected, minute, &stored, &stopped)
+                .await
+            {
+                eprintln!("triangle admission {} failed: {error}", self.algorithm_id);
+                tokio::time::sleep(STATUS_POLL).await;
+                continue;
+            }
             if !self.boundary(target)?
                 || (target <= self.last_processed
                     && !changed
                     && retry_target.is_none()
                     && polling.is_none())
             {
+                if let Err(error) = self
+                    .recover(&selected, minute, &stored, &stopped, &mut after)
+                    .await
+                {
+                    eprintln!("triangle recovery {} failed: {error}", self.algorithm_id);
+                }
                 if changed {
                     let _ = setups_db::settings_set(
                         &self.pool,
@@ -1672,6 +1729,7 @@ impl<const B: bool> Engine<B> {
                     )
             };
             let mut outcome = BatchOutcome {
+                recovered: None,
                 setups: Vec::new(),
                 recent: HashMap::new(),
                 late: 0,

@@ -59,6 +59,7 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         expires_at: end + 3600,
     };
     let mut batch = BatchOutcome {
+        recovered: None,
         setups: vec![(2, setup)],
         recent: HashMap::from([(2, vec![recent])]),
         late: 0,
@@ -302,6 +303,7 @@ async fn recognition<const B: bool>(pool: &PgPool) {
         .unwrap();
         assert_eq!(signals, first);
         let mut batch = BatchOutcome {
+            recovered: None,
             setups: vec![(1, signals[0].clone())],
             recent: HashMap::new(),
             late: 0,
@@ -333,6 +335,99 @@ async fn recognition<const B: bool>(pool: &PgPool) {
     engine.admit(&[], end + 180);
     engine.select(&catalog, end + 240).await.unwrap();
     assert_eq!(engine.admitted[&2], end + 240);
+    restart_pair(pool, &stored, &windows[0], &first[0], &engine.params).await;
+}
+
+async fn restart_pair<const B: bool>(
+    pool: &PgPool,
+    stored: &Value,
+    window: &VecDeque<TriangleFrameEvent>,
+    signal: &TriangleSetup,
+    params: &VersionedTrianglesParams<B>,
+) {
+    let end = signal.close_time_unix;
+    let id = params.identity().algorithm_id;
+    let stop = AtomicBool::new(false);
+    let make = || Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into());
+    let items: Vec<_> = (1..=201)
+        .rev()
+        .map(|id| CatalogInstrument {
+            id,
+            exchange: "fixture".into(),
+            category: "linear".into(),
+            symbol: format!("R{id}"),
+            status: "active".into(),
+        })
+        .collect();
+    setups_db::settings_set(pool, "live", &json!({"enabled":true}))
+        .await
+        .unwrap();
+    setups_db::settings_set(pool, &format!("algorithm:{id}"), stored)
+        .await
+        .unwrap();
+    sqlx::raw_sql("create table if not exists aggregated_candles(instrument_id int,timeframe text,open_time_unix bigint,end_time_unix bigint,open numeric,high numeric,low numeric,close numeric,volume numeric,real_minutes int,expected_minutes int,provenance jsonb);create table if not exists aggregation_heads(like aggregated_candles);truncate aggregated_candles").execute(pool).await.unwrap();
+    let mut engine = make();
+    engine.admit(&items, end - 180);
+    engine
+        .admit_durable(&items, end - 180, stored, &stop)
+        .await
+        .unwrap();
+    drop(engine);
+    for event in window {
+        let b = event.bar.unwrap();
+        sqlx::query("insert into aggregated_candles values(201,'5m',$1,$2,$3::text::numeric,$4::text::numeric,$5::text::numeric,$6::text::numeric,1,5,5,jsonb_build_object('highTimeUnix',$1::bigint,'lowTimeUnix',$1::bigint))").bind(event.open_at).bind(event.close_at).bind(b.open.to_string()).bind(b.high.to_string()).bind(b.low.to_string()).bind(b.close.to_string()).execute(pool).await.unwrap();
+    }
+    let mut engine = make();
+    engine.admit(&items, end + 60);
+    engine
+        .admit_durable(&items, end + 60, stored, &stop)
+        .await
+        .unwrap();
+    assert_eq!(engine.states[&201].emit_from, end - 180);
+    let mut after = (0, 0);
+    engine
+        .recover(&items, end + 60, stored, &stop, &mut after)
+        .await
+        .unwrap();
+    assert_eq!(after, (end, 200));
+    assert_eq!(engine.states[&201].committed_open, end - 180);
+    assert_eq!(engine.states[&1].pending, [(end, end)]);
+    engine
+        .recover(&items, end + 60, stored, &stop, &mut after)
+        .await
+        .unwrap();
+    assert_eq!(after, (end, 201));
+    assert_eq!(engine.states[&201].recent.len(), 1);
+    engine
+        .recover(&items, end + 60, stored, &stop, &mut after)
+        .await
+        .unwrap();
+    assert!(engine.recovery_resume.unwrap() > Instant::now());
+    engine
+        .recover(&items, end + 60, stored, &stop, &mut after)
+        .await
+        .unwrap();
+    assert_eq!(after, (0, 0));
+    let mut engine = make();
+    engine.admit(&items, end + 120);
+    engine
+        .admit_durable(&items, end + 120, stored, &stop)
+        .await
+        .unwrap();
+    assert_eq!(engine.states[&201].recent.len(), 1);
+    assert_eq!(engine.states[&1].pending, [(end, end)]);
+    engine
+        .recover(&items, end + 120, stored, &stop, &mut after)
+        .await
+        .unwrap();
+    let rows = sqlx::query_scalar::<_, Value>(
+        "select details from live_setups where algorithm_id=$1 and symbol='R201'",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, vec![json!(signal)]);
 }
 
 #[tokio::test]
@@ -388,7 +483,73 @@ async fn partial_boundary_retries_each_frame() {
                 missing,
                 BTreeSet::from([(9, 0, end), (10, 0, end), (10, 1, end)])
             );
+            let stored = json!({"enabled":true,"algorithmVersion":"1","params":engine.params});
+            setups_db::settings_set(pool, "live", &json!({"enabled":true}))
+                .await
+                .unwrap();
+            setups_db::settings_set(pool, "algorithm:triangles_bullish", &stored)
+                .await
+                .unwrap();
+            let one = &items[8..9];
+            let stop = AtomicBool::new(false);
+            engine
+                .persist(one, end, &mut BatchOutcome::default(), &stored, &stop)
+                .await
+                .unwrap();
+            let mut other = Engine::new(
+                pool.clone(),
+                pool.clone(),
+                engine.params.clone(),
+                engine.algorithm_id,
+                "1".into(),
+            );
+            other.admit(one, end + 600);
+            other
+                .admit_durable(one, end + 600, &stored, &stop)
+                .await
+                .unwrap();
+            assert_eq!(other.states[&9].pending, [(end, end)]);
+            other
+                .warmup(one, &other.frames(end + 600).unwrap(), end + 600)
+                .await
+                .unwrap();
+            other
+                .persist(one, end + 600, &mut BatchOutcome::default(), &stored, &stop)
+                .await
+                .unwrap();
+            assert_eq!(other.states[&9].committed_open, end + 600);
+            assert!(
+                other.states[&9]
+                    .pending
+                    .iter()
+                    .any(|&(a, b)| a <= end + 300 && b >= end + 300)
+            );
             sqlx::query("insert into aggregation_heads values(9,'5m',1799999700,1800000000,1,2,1,2,1,5,5,'{}')").execute(pool).await.unwrap();
+            let mut after = (0, 0);
+            sqlx::query("alter table triangle_fixed_checkpoints add constraint reject_retry check(false) not valid").execute(pool).await.unwrap();
+            let err = other
+                .recover(one, end + 600, &stored, &stop, &mut after)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("reject_retry"), "{err}");
+            assert_eq!(after, (0, 0));
+            sqlx::query("alter table triangle_fixed_checkpoints drop constraint reject_retry")
+                .execute(pool)
+                .await
+                .unwrap();
+            other.states.clear();
+            other
+                .admit_durable(one, end + 600, &stored, &stop)
+                .await
+                .unwrap();
+            assert_eq!(other.states[&9].pending[0].0, end);
+            other
+                .recover(one, end + 600, &stored, &stop, &mut after)
+                .await
+                .unwrap();
+            assert_eq!(after, (end, 9));
+            assert_eq!(other.states[&9].committed_open, end + 600);
+            assert_eq!(other.states[&9].pending[0].0, end + 300);
         } else if remaining == 2 {
             assert_eq!(missing, BTreeSet::from([(10, 0, end), (10, 1, end)]));
             sqlx::query("insert into aggregated_candles select 10,timeframe,open_time_unix,end_time_unix,open,high,low,close,volume,real_minutes,expected_minutes,provenance from aggregation_heads where instrument_id=9").execute(pool).await.unwrap();

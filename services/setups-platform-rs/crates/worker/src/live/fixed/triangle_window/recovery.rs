@@ -1,0 +1,205 @@
+use super::*;
+
+// Store ranges rather than expanding a long outage into one entry per close.
+fn next<const B: bool>(
+    params: &VersionedTrianglesParams<B>,
+    from: i64,
+) -> Result<i64, WorkerError> {
+    let mut at = i64::MAX;
+    for tf in &params.indicator_params().timeframes {
+        let step = timeframe_seconds(tf)?;
+        let origin = if tf == "1w" { 4 * 86400 } else { 0 };
+        at = at.min(from.saturating_add((origin - from).rem_euclid(step)));
+    }
+    Ok(at)
+}
+
+impl WindowState {
+    pub(super) fn defer<const B: bool>(
+        &mut self,
+        p: &VersionedTrianglesParams<B>,
+        start: i64,
+        end: i64,
+    ) -> Result<(), WorkerError> {
+        let start = next(p, start)?;
+        if start > end {
+            return Ok(());
+        }
+        self.pending.push((start, end));
+        self.pending.sort_unstable();
+        self.pending.dedup_by(|b, a| {
+            if b.0 <= a.1 + 60 {
+                a.1 = a.1.max(b.1);
+                true
+            } else {
+                false
+            }
+        });
+        // A fragmented history can be replayed conservatively: publication is idempotent.
+        if self.pending.len() > 256 {
+            let end = self.pending.last().unwrap().1;
+            self.pending.truncate(256);
+            self.pending[255].1 = end;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish<const B: bool>(
+        &mut self,
+        p: &VersionedTrianglesParams<B>,
+        at: i64,
+    ) -> Result<(), WorkerError> {
+        if let Some(i) = self.pending.iter().position(|&(a, b)| a <= at && at <= b) {
+            let (a, b) = self.pending.remove(i);
+            self.defer(p, a, at - 60)?;
+            self.defer(p, at + 60, b)?;
+        }
+        Ok(())
+    }
+}
+
+impl<const B: bool> Engine<B> {
+    pub(super) async fn admit_durable(
+        &mut self,
+        items: &[CatalogInstrument],
+        minute: i64,
+        stored: &Value,
+        stop: &AtomicBool,
+    ) -> Result<(), WorkerError> {
+        if items.iter().any(|i| !self.states.contains_key(&i.id)) {
+            self.load_states(items, &self.frames(minute)?).await?;
+        }
+        let fresh: Vec<_> = items
+            .iter()
+            .filter(|i| self.states.get(&i.id).is_some_and(|s| s.generation == 0))
+            .cloned()
+            .collect();
+        if !fresh.is_empty() {
+            self.persist(&fresh, minute, &mut BatchOutcome::default(), stored, stop)
+                .await?;
+        }
+        Ok(())
+    }
+
+    // One bounded historical batch between live passes. Rotate past still absent bars.
+    pub(super) async fn recover(
+        &mut self,
+        items: &[CatalogInstrument],
+        minute: i64,
+        stored: &Value,
+        stop: &AtomicBool,
+        after: &mut (i64, i64),
+    ) -> Result<(), WorkerError> {
+        if self
+            .recovery_resume
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return Ok(());
+        }
+        let mut at = i64::MAX;
+        for item in items {
+            let Some(s) = self.states.get(&item.id) else {
+                continue;
+            };
+            let lower = (after.0 + if item.id > after.1 { 0 } else { 60 }).max(s.emit_from + 60);
+            at = at.min(next(&self.params, lower.max(s.committed_open + 60))?);
+            for &(a, b) in &s.pending {
+                let candidate = next(&self.params, lower.max(a))?;
+                if candidate <= b {
+                    at = at.min(candidate);
+                    break;
+                }
+            }
+        }
+        if at > minute {
+            if after.0 != 0 {
+                self.recovery_resume = Some(Instant::now() + Duration::from_secs(60));
+            }
+            *after = (0, 0);
+            return Ok(());
+        }
+        let mut batch: Vec<_> = items
+            .iter()
+            .filter(|i| {
+                (at, i.id) > *after
+                    && self.states.get(&i.id).is_some_and(|s| {
+                        at > s.emit_from
+                            && (at > s.committed_open
+                                || s.pending.iter().any(|&(a, b)| a <= at && at <= b))
+                    })
+            })
+            .collect();
+        batch.sort_unstable_by_key(|i| i.id);
+        let batch: Vec<_> = batch.into_iter().take(200).cloned().collect();
+        let last = batch
+            .last()
+            .ok_or_else(|| invalid("empty triangle recovery batch"))?
+            .id;
+        let frames = self.frames(at)?;
+        let mut history = Engine::new(
+            self.pool.clone(),
+            self.market.clone(),
+            self.params.clone(),
+            self.algorithm_id,
+            self.version.clone(),
+        );
+        for item in &batch {
+            history.states.insert(
+                item.id,
+                InstrumentState::new(
+                    frames.len(),
+                    self.states[&item.id].emit_from,
+                    self.config_hash.clone(),
+                ),
+            );
+        }
+        history.warmup(&batch, &frames, at).await?;
+        let incomplete: HashSet<_> = history
+            .pending_frames(&batch, at)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        let mut outcome = BatchOutcome::default();
+        let targets = HashSet::from([at]);
+        let now = chrono::Utc::now().timestamp();
+        let mut changed = Vec::new();
+        for item in batch {
+            let s = &self.states[&item.id];
+            let mut recent = s.recent.clone();
+            recent.retain(|entry| entry.expires_at >= now);
+            for setup in evaluate_instrument(
+                &self.params,
+                &history.states[&item.id].windows,
+                &targets,
+                s.emit_from,
+            )? {
+                let fingerprint = fingerprint(&self.params, &setup)?;
+                if recent.iter().any(|entry| entry.fingerprint == fingerprint) {
+                    continue;
+                }
+                recent.push(RecentSetup {
+                    fingerprint,
+                    expires_at: now + LATE_DEDUP_SECONDS,
+                });
+                outcome.setups.push((item.id, setup));
+                outcome.recent.entry(item.id).or_default();
+            }
+            if incomplete.contains(&item.id)
+                && at <= s.committed_open
+                && !outcome.recent.contains_key(&item.id)
+            {
+                continue;
+            }
+            recent.drain(..recent.len().saturating_sub(MAX_RECENT));
+            outcome.recent.insert(item.id, recent);
+            changed.push(item);
+        }
+        outcome.recovered = Some((at, incomplete));
+        if !changed.is_empty() {
+            self.persist(&changed, at, &mut outcome, stored, stop)
+                .await?;
+        }
+        *after = (at, last);
+        Ok(())
+    }
+}
