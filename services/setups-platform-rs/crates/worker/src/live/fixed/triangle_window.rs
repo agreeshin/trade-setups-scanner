@@ -1175,6 +1175,19 @@ impl<const B: bool> Engine<B> {
                 // configuration instead of publishing with stale parameters.
                 return Ok(());
             };
+            if stored.get("enabled").and_then(Value::as_bool) != Some(true) {
+                let _ = setups_db::settings_set(
+                    &self.pool,
+                    &status_key,
+                    &serde_json::json!({
+                        "state":"disabled","running":false,"algorithmVersion":self.version,
+                        "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
+                    }),
+                )
+                .await;
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
             match crate::live::fixed::triangle_frames::decode_params::<B>(&stored) {
                 Ok(Some(current)) => {
                     let current_value = serde_json::to_value(&current)
@@ -1615,6 +1628,15 @@ pub(crate) async fn run_side_batched<const B: bool>(
         };
         let Some(stored) = stored else {
             // The algorithm may be configured later; keep the runtime alive.
+            let _ = setups_db::settings_set(
+                &pool,
+                &format!("live-directional-status:{algorithm_id}"),
+                &serde_json::json!({
+                    "state":"disabled","running":false,
+                    "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
+                }),
+            )
+            .await;
             tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
             continue;
         };
@@ -1622,6 +1644,15 @@ pub(crate) async fn run_side_batched<const B: bool>(
             .ok()
             .flatten()
         else {
+            let _ = setups_db::settings_set(
+                &pool,
+                &format!("live-directional-status:{algorithm_id}"),
+                &serde_json::json!({
+                    "state":"disabled","running":false,
+                    "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
+                }),
+            )
+            .await;
             tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
             continue;
         };
