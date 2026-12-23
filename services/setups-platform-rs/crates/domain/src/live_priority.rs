@@ -8,12 +8,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-pub fn set_active(value: bool) {
-    // Kept for callers that need a hard reset; a live pass uses the counted
-    // guard below so two concurrent sides cannot clear each other's priority.
-    ACTIVE.store(usize::from(value), Ordering::SeqCst);
-}
-
 pub fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst) > 0
 }
