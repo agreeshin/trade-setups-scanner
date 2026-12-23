@@ -232,6 +232,7 @@ struct WindowState {
 #[derive(Debug, Clone)]
 struct InstrumentState {
     generation: i64,
+    committed_open: i64,
     config_hash: String,
     emit_from: i64,
     last_close: Vec<i64>,
@@ -244,6 +245,7 @@ impl InstrumentState {
     fn new(timeframes: usize, emit_from: i64, config_hash: String) -> Self {
         Self {
             generation: 0,
+            committed_open: emit_from,
             config_hash,
             emit_from,
             last_close: vec![0; timeframes],
@@ -253,13 +255,13 @@ impl InstrumentState {
         }
     }
 
-    fn state(&self) -> WindowState {
+    fn state(&self, recent: Option<&Vec<RecentSetup>>) -> WindowState {
         WindowState {
             format: WINDOW_FORMAT.into(),
             config_hash: self.config_hash.clone(),
             emit_from: self.emit_from,
             last_close: self.last_close.clone(),
-            recent: self.recent.clone(),
+            recent: recent.unwrap_or(&self.recent).clone(),
         }
     }
 }
@@ -503,6 +505,7 @@ fn replace_missing(
 
 struct BatchOutcome {
     setups: Vec<(i64, TriangleSetup)>,
+    recent: HashMap<i64, Vec<RecentSetup>>,
     late: usize,
     skipped: usize,
 }
@@ -566,13 +569,20 @@ async fn upsert_checkpoints(
     next_opens: Vec<i64>,
     checkpoints: Vec<Vec<u8>>,
     emit_froms: Vec<i64>,
-) -> Result<(), WorkerError> {
-    sqlx::query(
-        "insert into triangle_fixed_checkpoints(algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open) \
-         select $1,$2,v.venue,v.instrument,v.generation,v.next_open,v.checkpoint,v.emit_from \
-         from unnest($3::text[],$4::text[],$5::bigint[],$6::bigint[],$7::bytea[],$8::bigint[]) as v(venue,instrument,generation,next_open,checkpoint,emit_from) \
-         on conflict (algorithm_id,algorithm_version,venue,instrument) do update set \
-         generation=excluded.generation,next_open=excluded.next_open,checkpoint=excluded.checkpoint,emit_from_open=excluded.emit_from_open",
+    expected_opens: &[i64],
+) -> Result<bool, WorkerError> {
+    // Separate insert and update: a concurrently deleted claim must not be recreated.
+    let count: i64 = sqlx::query_scalar(
+        "with input as (select * from unnest($3::text[],$4::text[],$5::bigint[],$6::bigint[],$7::bytea[],$8::bigint[],$9::bigint[])
+            as v(venue,instrument,generation,next_open,checkpoint,emit_from,expected)),
+         created as (insert into triangle_fixed_checkpoints(algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open)
+            select $1,$2,venue,instrument,generation,next_open,checkpoint,emit_from from input where generation=1
+            on conflict do nothing returning 1),
+         advanced as (update triangle_fixed_checkpoints c set generation=v.generation,next_open=v.next_open,checkpoint=v.checkpoint
+            from input v where v.generation>1 and c.algorithm_id=$1 and c.algorithm_version=$2
+            and c.venue=v.venue and c.instrument=v.instrument and c.generation=v.generation-1
+            and c.next_open=v.expected and c.emit_from_open=v.emit_from returning 1)
+         select (select count(*) from created)+(select count(*) from advanced)",
     )
     .bind(algorithm_id)
     .bind(version)
@@ -582,9 +592,10 @@ async fn upsert_checkpoints(
     .bind(&next_opens)
     .bind(&checkpoints)
     .bind(&emit_froms)
-    .execute(&mut **tx)
+    .bind(expected_opens)
+    .fetch_one(&mut **tx)
     .await?;
-    Ok(())
+    Ok(count as usize == venues.len())
 }
 
 struct Engine<const B: bool> {
@@ -720,7 +731,7 @@ impl<const B: bool> Engine<B> {
             let bytes: Vec<u8> = row
                 .try_get("checkpoint")
                 .map_err(|e| invalid(e.to_string()))?;
-            let emit_from: i64 = row
+            let emit_from: Option<i64> = row
                 .try_get("emit_from_open")
                 .map_err(|e| invalid(e.to_string()))?;
             by_key.insert(
@@ -737,13 +748,22 @@ impl<const B: bool> Engine<B> {
                 continue;
             }
             let state = if let Some((generation, next_open, bytes, emit_from)) = by_key.get(&key) {
+                let Some(emit_from) = emit_from else {
+                    eprintln!(
+                        "triangle checkpoint missing emission floor: {} {}",
+                        self.algorithm_id, item.id
+                    );
+                    continue;
+                };
                 if let Ok(saved) = serde_json::from_slice::<WindowState>(bytes) {
                     if saved.format == WINDOW_FORMAT
                         && saved.config_hash == self.config_hash
+                        && saved.emit_from == *emit_from
                         && saved.last_close.len() == frames.len()
                     {
                         InstrumentState {
                             generation: *generation,
+                            committed_open: *next_open,
                             config_hash: self.config_hash.clone(),
                             emit_from: saved.emit_from,
                             last_close: saved.last_close,
@@ -754,6 +774,7 @@ impl<const B: bool> Engine<B> {
                     } else {
                         InstrumentState {
                             generation: *generation,
+                            committed_open: *next_open,
                             config_hash: self.config_hash.clone(),
                             emit_from: *emit_from,
                             last_close: vec![*next_open; frames.len()],
@@ -765,6 +786,7 @@ impl<const B: bool> Engine<B> {
                 } else {
                     InstrumentState {
                         generation: *generation,
+                        committed_open: *next_open,
                         config_hash: self.config_hash.clone(),
                         emit_from: *emit_from,
                         last_close: vec![*next_open; frames.len()],
@@ -878,8 +900,8 @@ impl<const B: bool> Engine<B> {
         selected: &[CatalogInstrument],
         frames: &[TriangleWarmupFrame],
         boundary: i64,
-    ) -> Result<BTreeSet<(i64, i64)>, WorkerError> {
-        let mut repaired = BTreeSet::new();
+        repaired: &mut BTreeSet<(i64, i64)>,
+    ) -> Result<(), WorkerError> {
         let mut missing: Vec<(i64, usize, i64)> = Vec::new();
         for item in selected {
             if let Some(state) = self.states.get(&item.id) {
@@ -889,7 +911,7 @@ impl<const B: bool> Engine<B> {
             }
         }
         if missing.is_empty() {
-            return Ok(repaired);
+            return Ok(());
         }
         for (index, frame) in frames.iter().enumerate() {
             let entries: Vec<(i64, i64)> = missing
@@ -926,7 +948,7 @@ impl<const B: bool> Engine<B> {
                 }
             }
         }
-        Ok(repaired)
+        Ok(())
     }
 
     async fn readiness(
@@ -1055,17 +1077,51 @@ impl<const B: bool> Engine<B> {
         &mut self,
         selected: &[CatalogInstrument],
         boundary: i64,
-        outcome: &BatchOutcome,
+        outcome: &mut BatchOutcome,
+        expected: &Value,
+        stopped: &AtomicBool,
     ) -> Result<(), WorkerError> {
-        let mut tx = self.pool.begin().await?;
-        if let Some(reason) = super::live_rejection(&mut tx, &selected[0]).await? {
-            return Err(invalid(reason));
+        let check_stop = || {
+            if stopped.load(Ordering::SeqCst) {
+                Err(invalid("triangle live stopped"))
+            } else {
+                Ok(())
+            }
+        };
+        check_stop()?;
+        if selected.is_empty()
+            || selected
+                .iter()
+                .any(|item| item.status != "active" || !self.states.contains_key(&item.id))
+        {
+            return Err(invalid("invalid triangle selection"));
         }
-        // `live_rejection` lowers the statement timeout for its own short
-        // reads; restore the batch budget before the 848-row checkpoint write.
+        let mut tx = self.pool.begin().await?;
         sqlx::query("set local statement_timeout='30s'")
             .execute(&mut *tx)
             .await?;
+        let live: Option<Value> =
+            sqlx::query_scalar("select value from settings where key='live' for share")
+                .fetch_optional(&mut *tx)
+                .await?;
+        if !live.is_some_and(|s| s["enabled"] == true) {
+            return Err(invalid("fixed live disabled before commit"));
+        }
+        let list: Option<Value> = sqlx::query_scalar(
+            "select value from settings where key='instrument-list:live' for share",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if list.is_some_and(|s| s["configured"] == true) {
+            let rows = sqlx::query("select i.id from instrument_lists i join unnest($1::text[],$2::text[],$3::text[]) as v(exchange_code,category,symbol) using(exchange_code,category,symbol) where i.list_type='live' for share of i")
+                .bind(selected.iter().map(|s| s.exchange.as_str()).collect::<Vec<_>>())
+                .bind(selected.iter().map(|s| s.category.as_str()).collect::<Vec<_>>())
+                .bind(selected.iter().map(|s| s.symbol.as_str()).collect::<Vec<_>>())
+                .fetch_all(&mut *tx).await?;
+            if rows.len() != selected.len() {
+                return Err(invalid("fixed live instrument deselected before commit"));
+            }
+        }
         let current: Option<serde_json::Value> =
             sqlx::query_scalar("select value from settings where key=$1 for share")
                 .bind(format!("algorithm:{}", self.algorithm_id))
@@ -1074,25 +1130,36 @@ impl<const B: bool> Engine<B> {
         let Some(current) = current else {
             return Err(invalid("triangle settings disappeared"));
         };
-        if current.get("enabled") != Some(&serde_json::Value::Bool(true)) {
-            return Err(invalid("triangle disabled before commit"));
-        }
-        if crate::live::fixed::triangle_frames::decode_params::<B>(&current)?.as_ref()
-            != Some(&self.params)
+        if super::super::detector_settings(current.clone())
+            != super::super::detector_settings(expected.clone())
+            || super::triangle_frames::fixed_version(&current)? != self.version
+            || crate::live::fixed::triangle_frames::decode_params::<B>(&current)?.as_ref()
+                != Some(&self.params)
         {
             return Err(invalid("triangle params changed before commit"));
         }
+        let fixed = setups_domain::parameter_metadata::fixed_analytics(
+            self.algorithm_id,
+            current.get("fixedAnalytics"),
+        )
+        .map_err(invalid)?;
+        // Fence the entire batch before taking setup/outbox locks, as in HTTP publication.
+        check_stop()?;
+        let next_opens = self
+            .stage_checkpoints(&mut tx, selected, boundary, outcome)
+            .await?;
         let params_value =
             serde_json::to_value(&self.params).map_err(|e| WorkerError::Json(e.to_string()))?;
         for (instrument_id, setup) in &outcome.setups {
+            check_stop()?;
             let Some(item) = selected.iter().find(|item| item.id == *instrument_id) else {
-                continue;
+                return Err(invalid("unselected triangle setup"));
             };
             let details =
                 serde_json::to_value(setup).map_err(|e| WorkerError::Json(e.to_string()))?;
             let id: Option<i32> = sqlx::query_scalar(
-                "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details) \
-                 values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) \
+                "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_recommendation) \
+                 values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
                  on conflict (exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,coalesce(details#>>'{figure,id}','')) \
                  where adaptive_slot_id is null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id"
             )
@@ -1100,7 +1167,7 @@ impl<const B: bool> Engine<B> {
             .bind(self.algorithm_id).bind(&self.version).bind(&params_value)
             .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix, 0).ok_or_else(|| invalid("invalid triangle open time"))?)
             .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix, 0).ok_or_else(|| invalid("invalid triangle close time"))?)
-            .bind(setup.close_price.to_string()).bind(&details)
+            .bind(setup.close_price.to_string()).bind(&details).bind(&fixed)
             .fetch_optional(&mut *tx).await?;
             let Some(id) = id else { continue };
             setups_db::telegram::fixed_triangle(
@@ -1109,45 +1176,80 @@ impl<const B: bool> Engine<B> {
                 self.algorithm_id,
                 &params_value,
                 setup.close_time_unix,
-                details.clone(),
+                details,
             )
             .await?;
         }
+        check_stop()?;
+        tx.commit().await?;
+        for (item, cursor) in selected.iter().zip(next_opens) {
+            let state = self.states.get_mut(&item.id).unwrap();
+            state.committed_open = cursor;
+            state.generation += 1;
+            if let Some(recent) = outcome.recent.remove(&item.id) {
+                state.recent = recent;
+            }
+        }
+        Ok(())
+    }
+
+    async fn stage_checkpoints(
+        &mut self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        selected: &[CatalogInstrument],
+        boundary: i64,
+        outcome: &BatchOutcome,
+    ) -> Result<Vec<i64>, WorkerError> {
         let mut venues = Vec::new();
         let mut instruments = Vec::new();
         let mut generations = Vec::new();
         let mut next_opens = Vec::new();
         let mut checkpoints = Vec::new();
         let mut emit_froms = Vec::new();
+        let mut expected_opens = Vec::new();
         for item in selected {
-            let Some(state) = self.states.get_mut(&item.id) else {
-                continue;
-            };
-            state.generation = state.generation.saturating_add(1);
-            let max_close = state.last_close.iter().copied().max().unwrap_or(boundary);
+            let state = &self.states[&item.id];
+            let staged = state.state(outcome.recent.get(&item.id));
+            let max_close = state
+                .last_close
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(boundary)
+                .max(state.committed_open);
             let bytes =
-                serde_json::to_vec(&state.state()).map_err(|e| WorkerError::Json(e.to_string()))?;
+                serde_json::to_vec(&staged).map_err(|e| WorkerError::Json(e.to_string()))?;
             venues.push(item.exchange.clone());
             instruments.push(format!("{}:{}", item.category, item.symbol));
-            generations.push(state.generation);
+            generations.push(
+                state
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("triangle generation overflow"))?,
+            );
+            expected_opens.push(state.committed_open);
             next_opens.push(max_close);
             checkpoints.push(bytes);
             emit_froms.push(state.emit_from);
         }
-        upsert_checkpoints(
-            &mut tx,
+        if !upsert_checkpoints(
+            tx,
             self.algorithm_id,
             &self.version,
             venues,
             instruments,
             generations,
-            next_opens,
+            next_opens.clone(),
             checkpoints,
             emit_froms,
+            &expected_opens,
         )
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        .await?
+        {
+            self.states.clear();
+            return Err(invalid("triangle checkpoint CAS lost; reload required"));
+        }
+        Ok(next_opens)
     }
 
     async fn run(
@@ -1158,12 +1260,15 @@ impl<const B: bool> Engine<B> {
     ) -> Result<(), WorkerError> {
         let status_key = format!("live-directional-status:{}", self.algorithm_id);
         let mut plan = String::new();
+        // A repaired bar is no longer missing on retry, even if persistence failed.
+        let mut repaired = BTreeSet::new();
+        let mut retry_target = None;
         loop {
             if stopped.load(Ordering::SeqCst) {
                 break;
             }
             let now = chrono::Utc::now().timestamp();
-            let target = now.div_euclid(60) * 60;
+            let target = retry_target.unwrap_or(now.div_euclid(60) * 60);
             let enabled = setups_db::settings_get(&self.pool, "live")
                 .await?
                 .is_some_and(|value| value["enabled"] == serde_json::json!(true));
@@ -1228,7 +1333,7 @@ impl<const B: bool> Engine<B> {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
-            if target <= self.last_processed && !changed {
+            if target <= self.last_processed && !changed && retry_target.is_none() {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
@@ -1260,7 +1365,7 @@ impl<const B: bool> Engine<B> {
                     continue;
                 }
             };
-            let selected = match self.select(&self.pool, &catalog).await {
+            let mut selected = match self.select(&self.pool, &catalog).await {
                 Ok(items) => items,
                 Err(error) => {
                     let _ = setups_db::settings_set(
@@ -1349,6 +1454,13 @@ impl<const B: bool> Engine<B> {
                     tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                     continue;
                 }
+            }
+            let before = selected.len();
+            selected.retain(|item| self.states.contains_key(&item.id));
+            let missing_floor = before - selected.len();
+            if selected.is_empty() {
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
             }
             let needs_warmup = self.states.values().any(|state| !state.warmup_done)
                 || self.states.values().any(|state| {
@@ -1443,8 +1555,9 @@ impl<const B: bool> Engine<B> {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
-            let repaired = match self.repair(&selected, &frames, target).await {
-                Ok(value) => value,
+            retry_target = Some(target);
+            match self.repair(&selected, &frames, target, &mut repaired).await {
+                Ok(()) => (),
                 Err(error) => {
                     let _ = setups_db::settings_set(
                         &self.pool,
@@ -1513,47 +1626,50 @@ impl<const B: bool> Engine<B> {
             };
             let mut outcome = BatchOutcome {
                 setups: Vec::new(),
+                recent: HashMap::new(),
                 late: 0,
                 skipped: 0,
             };
             for (id, setups) in evaluated {
-                let Some(state) = self.states.get_mut(&id) else {
+                let Some(state) = self.states.get(&id) else {
                     continue;
                 };
                 let now = chrono::Utc::now().timestamp();
-                state.recent.retain(|entry| entry.expires_at >= now);
-                let mut known: HashSet<String> = state
-                    .recent
+                let mut recent = state.recent.clone();
+                recent.retain(|entry| entry.expires_at >= now);
+                let mut known: HashSet<String> = recent
                     .iter()
                     .map(|entry| entry.fingerprint.clone())
                     .collect();
                 for setup in setups {
-                    if setup.close_time_unix < now - LATE_DEDUP_SECONDS {
-                        outcome.skipped += 1;
-                        continue;
-                    }
-                    let fingerprint = match fingerprint::<B>(&self.params, &setup) {
-                        Ok(value) => value,
-                        Err(_) => continue,
-                    };
+                    let fingerprint = fingerprint::<B>(&self.params, &setup)?;
                     if !known.insert(fingerprint.clone()) {
                         continue;
                     }
                     if setup.close_time_unix < target {
                         outcome.late += 1;
                     }
-                    state.recent.push(RecentSetup {
+                    recent.push(RecentSetup {
                         fingerprint,
                         expires_at: setup.close_time_unix.max(now) + LATE_DEDUP_SECONDS,
                     });
                     outcome.setups.push((id, setup));
                 }
-                if state.recent.len() > MAX_RECENT {
-                    let excess = state.recent.len() - MAX_RECENT;
-                    state.recent.drain(..excess);
+                if recent.len() > MAX_RECENT {
+                    let excess = recent.len() - MAX_RECENT;
+                    recent.drain(..excess);
                 }
+                outcome.recent.insert(id, recent);
             }
-            if let Err(error) = self.persist(&selected, target, &outcome).await {
+            let result = if evaluation_errors > 0 {
+                Err(invalid(format!(
+                    "triangle detector failed for {evaluation_errors} instruments"
+                )))
+            } else {
+                self.persist(&selected, target, &mut outcome, &stored, &stopped)
+                    .await
+            };
+            if let Err(error) = result {
                 let _ = setups_db::settings_set(
                     &self.pool,
                     &status_key,
@@ -1567,7 +1683,7 @@ impl<const B: bool> Engine<B> {
                         started.elapsed().as_millis(),
                         archive_lag,
                         requests,
-                        outcome.late,
+                        0,
                         outcome.skipped,
                         Some(&error.to_string()),
                     ),
@@ -1576,9 +1692,14 @@ impl<const B: bool> Engine<B> {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
+            repaired.clear();
+            retry_target = None;
             self.last_processed = target;
-            let evaluation_error = (evaluation_errors > 0)
-                .then(|| format!("triangle detector failed for {evaluation_errors} instruments"));
+            let evaluation_error = (missing_floor > 0).then(|| {
+                format!(
+                    "missing triangle checkpoint emission floor for {missing_floor} instruments"
+                )
+            });
             let _ = setups_db::settings_set(
                 &self.pool,
                 &status_key,
@@ -1588,7 +1709,7 @@ impl<const B: bool> Engine<B> {
                     selected.len(),
                     ready,
                     waiting,
-                    evaluation_errors,
+                    missing_floor,
                     started.elapsed().as_millis(),
                     archive_lag,
                     requests,
@@ -1676,6 +1797,9 @@ pub(crate) async fn run_side_batched<const B: bool>(
         }
     }
 }
+
+#[cfg(test)]
+mod publication_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1955,6 +2079,7 @@ mod tests {
             vec![60],
             vec![first.clone()],
             vec![0],
+            &[0],
         )
         .await
         .unwrap();
@@ -1980,6 +2105,7 @@ mod tests {
             vec![120],
             vec![second.clone()],
             vec![0],
+            &[60],
         )
         .await
         .unwrap();

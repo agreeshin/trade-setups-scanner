@@ -1,0 +1,165 @@
+use super::*;
+use serde_json::json;
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn atomic_fixed_publication() {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let pool = &db.pool;
+    setups_db::settings_set(pool, "live", &json!({"enabled":true}))
+        .await
+        .unwrap();
+    setups_db::settings_set(pool, "instrument-list:live", &json!({"configured":true}))
+        .await
+        .unwrap();
+    sqlx::raw_sql("update telegram_relay_config set enabled=true,endpoint_url='https://relay.example/',revision=1 where id=1;
+        update telegram_registry set channels='[{\"id\":\"fixture\",\"name\":\"Fixture\"}]' where owner_id='admin';
+        insert into instrument_lists(list_type,exchange_code,category,symbol) values('live','fixture','linear','ONE')")
+        .execute(pool).await.unwrap();
+    exercise::<true>(pool).await;
+    exercise::<false>(pool).await;
+    db.close().await;
+}
+
+async fn exercise<const B: bool>(pool: &PgPool) {
+    let params = VersionedTrianglesParams::V1(DirectionalTrianglesParams::<B>::default());
+    let id = params.identity().algorithm_id;
+    let key = format!("algorithm:{id}");
+    let expected = json!({"enabled":true,"algorithmVersion":"1","params":params});
+    let mut stored = expected.clone();
+    stored["fixedAnalytics"] =
+        json!({"tpPct":12.0,"slPct":4.0,"timeShiftMinutes":15,"priceChangePct":-2.0});
+    setups_db::settings_set(pool, &key, &stored).await.unwrap();
+    sqlx::query("insert into telegram_routes(owner_id,algorithm_id,channel_ids,mode) values('admin',$1,array['fixture'],'immediate')").bind(id).execute(pool).await.unwrap();
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "1".into());
+    let selected = ["ONE", "TWO"].map(|symbol| CatalogInstrument {
+        id: if symbol == "ONE" { 1 } else { 2 },
+        exchange: "fixture".into(),
+        category: "linear".into(),
+        symbol: symbol.into(),
+        status: "active".into(),
+    });
+    let end = chrono::Utc::now().timestamp().div_euclid(60) * 60;
+    let frames = engine.frames(end).unwrap();
+    engine
+        .load_states(&selected, &frames, end - 600)
+        .await
+        .unwrap();
+    for state in engine.states.values_mut() {
+        state.last_close.fill(end);
+    }
+    let price = Fixed::from_units(100 * Fixed::SCALE).unwrap();
+    let setup:TriangleSetup=serde_json::from_value(json!({
+        "openTimeUnix":end-60,"closeTimeUnix":end,"closePrice":price,"direction":if B {"long"} else {"short"},"signalMode":"recognition",
+        "figure":{"id":"fixture","timeframe":"5m","kind":"symmetrical","direction":if B {"bullish"} else {"bearish"},"state":"active",
+        "startAt":end-600,"availableAt":end,"endAt":end,"upperStart":price,"upperEnd":price,"lowerStart":price,"lowerEnd":price,
+        "touches":[],"compressionPct":20.0,"poleRatio":1.0}
+    })).unwrap();
+    let recent = RecentSetup {
+        fingerprint: fingerprint(&engine.params, &setup).unwrap(),
+        expires_at: end + 3600,
+    };
+    let mut batch = BatchOutcome {
+        setups: vec![(2, setup)],
+        recent: HashMap::from([(2, vec![recent])]),
+        late: 0,
+        skipped: 0,
+    };
+    let stop = AtomicBool::new(false);
+    let err = engine
+        .persist(&selected, end, &mut batch, &expected, &stop)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("deselected"), "{err}");
+    sqlx::query("insert into instrument_lists(list_type,exchange_code,category,symbol) values('live','fixture','linear','TWO')").execute(pool).await.unwrap();
+    stop.store(true, Ordering::SeqCst);
+    assert!(
+        engine
+            .persist(&selected, end, &mut batch, &expected, &stop)
+            .await
+            .is_err()
+    );
+    stop.store(false, Ordering::SeqCst);
+    sqlx::query(
+        "alter table telegram_delivery_outbox add constraint reject_fixture check(false) not valid",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let err = engine
+        .persist(&selected, end, &mut batch, &expected, &stop)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("reject_fixture"), "{err}");
+    assert_eq!(engine.states[&2].generation, 0);
+    assert!(engine.states[&2].recent.is_empty());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from triangle_fixed_checkpoints where algorithm_id=$1"
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from live_setups where algorithm_id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query("alter table telegram_delivery_outbox drop constraint reject_fixture")
+        .execute(pool)
+        .await
+        .unwrap();
+    engine
+        .persist(&selected, end, &mut batch, &expected, &stop)
+        .await
+        .unwrap();
+    assert_eq!(engine.states[&2].recent.len(), 1);
+    engine
+        .persist(&selected, end, &mut batch, &expected, &stop)
+        .await
+        .unwrap();
+    let rows=sqlx::query_as::<_,(Value,Value)>("select s.fixed_recommendation,o.payload->'fixedRecommendation' from live_setups s join telegram_delivery_outbox o on o.setup_id=s.id where s.algorithm_id=$1").bind(id).fetch_all(pool).await.unwrap();
+    let fixed =
+        setups_domain::parameter_metadata::fixed_analytics(id, stored.get("fixedAnalytics"))
+            .unwrap();
+    assert_eq!(rows, vec![(fixed.clone(), fixed)]);
+    sqlx::query("update triangle_fixed_checkpoints set next_open=next_open+60 where algorithm_id=$1 and instrument='linear:TWO'").bind(id).execute(pool).await.unwrap();
+    let err = engine
+        .persist(&selected, end, &mut batch, &expected, &stop)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("CAS lost"), "{err}");
+    assert!(engine.states.is_empty());
+    engine.load_states(&selected, &frames, end).await.unwrap();
+    assert_eq!(engine.states[&1].generation, 2);
+    assert_eq!(engine.states[&2].committed_open, end + 60);
+    sqlx::query("update triangle_fixed_checkpoints set generation=generation+1 where algorithm_id=$1 and instrument='linear:TWO'").bind(id).execute(pool).await.unwrap();
+    batch.setups[0].1.figure.id = "stale".into();
+    let err = engine
+        .persist(&selected, end, &mut batch, &expected, &stop)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("CAS lost"), "{err}");
+    engine.load_states(&selected, &frames, end).await.unwrap();
+    assert_eq!(engine.states[&1].generation, 2);
+    assert_eq!(engine.states[&2].generation, 3);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from live_setups where algorithm_id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        1
+    );
+    sqlx::query("delete from instrument_lists where symbol='TWO'")
+        .execute(pool)
+        .await
+        .unwrap();
+}
