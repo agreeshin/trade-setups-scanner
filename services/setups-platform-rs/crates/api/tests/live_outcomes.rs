@@ -468,6 +468,55 @@ async fn postgres_forecast_view_calendar_unavailable_and_user_zone_model_are_rea
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn analytics_mixed_fixed_adaptive_forecast() {
+    isolated(|pool| async move {
+        let admin = profile(&pool, "admin").await;
+        let other = profile(&pool, "foreign").await;
+        let adaptive = setup(&pool, admin, RAW).await;
+        setup(&pool, other, RAW + 60).await;
+        sqlx::query("update live_setups set trade_outcome=$1 where id=$2")
+            .bind(final_outcome(-1.0)).bind(adaptive as i32).execute(&pool).await.unwrap();
+        for (index, tp) in [Some(12), Some(12), None].into_iter().enumerate() {
+            let fixed = json!({"direction":"long","tpPct":tp,"slPct":6,"timeShiftMinutes":5-index});
+            sqlx::query("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,fixed_recommendation,trade_outcome)
+                values('bybit','linear','TESTUSDT','price_drop_volume_spike','1.1.1','{}',to_timestamp($1-60),to_timestamp($1),'100',$2,$3)")
+                .bind((RAW+index as i64*60) as f64).bind(fixed).bind(final_outcome(2.0)).execute(&pool).await.unwrap();
+        }
+        let (app, market, server, _) = app(pool.clone()).await;
+        let query = format!("fromUnix={RAW}&toUnix={}", RAW+3600);
+        for method in ["GET", "POST"] {
+            let (status, data) = request(&app, method, &format!("/v1/setups/analytics?{query}"), json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{data}");
+            assert_eq!(data["totals"]["selected"], 3);
+            assert_eq!(data["totals"]["closed"], 3);
+            assert_eq!(data["totals"]["meanR"], 1.0);
+            assert_eq!(data["studies"].as_array().unwrap().len(), 1);
+            assert_eq!(data["studies"][0]["studyId"], 40);
+            assert_eq!(data["studies"][0]["selected"], 1);
+            for row in data["setups"].as_array().unwrap() {
+                if row["id"] != adaptive {
+                    assert_eq!(row.get("slotId"), Some(&Value::Null));
+                    assert_eq!(row.get("studyId"), Some(&Value::Null));
+                }
+            }
+            let input = json!({"snapshot":data["snapshot"],"forecast":{"method":"trend","version":1,"bendDays":"linear"},
+                "trendMode":"forecast","trendBlendLambda":0.7,"timeZone":"UTC"});
+            let (status, view) = request(&app, "POST", &format!("/v1/setups/analytics/forecast-view?{query}"), input).await;
+            assert_eq!(status, StatusCode::OK, "{view}");
+            assert_eq!(view["snapshot"], data["snapshot"]);
+            for key in ["selected", "closed", "meanR"] { assert_eq!(view[key], data["totals"][key]); }
+        }
+        let (status, fixed) = request(&app, "GET", &format!("/v1/setups/analytics?{query}&studies=41"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{fixed}");
+        assert_eq!(fixed["totals"]["selected"], 2);
+        assert_eq!(fixed["studies"], json!([]));
+        assert_eq!(market.calls.load(Ordering::SeqCst), 0);
+        server.abort();
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn analytics_all_algorithms_share_filters_owner_and_cap() {
     isolated(|pool| async move {
         let slot = profile(&pool, "admin").await;

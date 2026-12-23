@@ -178,7 +178,7 @@ fn agg_json(agg: &Agg) -> Value {
 }
 
 #[derive(Clone)]
-struct AnalyticsSetupRow<Slot = i64> {
+struct AnalyticsSetupRow {
     id: i64,
     exchange_code: String,
     category: String,
@@ -186,7 +186,7 @@ struct AnalyticsSetupRow<Slot = i64> {
     algorithm_id: String,
     close_unix: i64,
     close_price: String,
-    slot_id: Slot,
+    slot_id: Option<i64>,
     generation_id: Option<i64>,
     recommendation: Value,
     artifact_id: Option<i64>,
@@ -211,6 +211,12 @@ fn outcome_read_limit() -> Response {
     )
 }
 
+fn eligible_setups_sql() -> String {
+    format!("((l.adaptive_slot_id is not null and l.recommendation is not null
+        and exists(select 1 from adaptive_profiles p where p.id=l.adaptive_slot_id and p.owner_id='admin'))
+        or {})", setups_db::live_outcomes::FIXED_ELIGIBLE)
+}
+
 async fn load_setup_rows(
     pool: &sqlx::PgPool,
     algorithm_id: Option<&str>,
@@ -225,9 +231,9 @@ async fn load_setup_rows(
         "select id, exchange_code, category, symbol, algorithm_id, (extract(epoch from close_time))::bigint as close_unix, \
          close_price, adaptive_slot_id::bigint as slot_id, \
          coalesce(adaptive_generation_id, (adaptive_generation_archive->>'generationId')::bigint) as generation_id, \
-         expectancy_artifact_id as artifact_id, recommendation, trade_outcome from live_setups where adaptive_slot_id is not null and recommendation is not null \
-         and exists(select 1 from adaptive_profiles p where p.id=adaptive_slot_id and p.owner_id='admin')",
+         expectancy_artifact_id as artifact_id, coalesce(recommendation,fixed_recommendation) as recommendation, trade_outcome from live_setups l where ",
     );
+    query.push(eligible_setups_sql());
     debug_assert!(!with_bounds || (from_unix.is_some() && to_unix.is_some()));
     setups_db::runs::push_live_setup_filters(
         &mut query,
@@ -353,7 +359,7 @@ pub(crate) async fn verify_directional_setups(pool: &sqlx::PgPool) {
             assert_eq!(row.recommendation["provenance"]["algorithmId"], identity.algorithm_id);
             assert_eq!(row.recommendation["provenance"]["algorithmVersion"], identity.version);
             assert!(row.recommendation["params"].is_object());
-            assert_eq!(row.recommendation["slotId"].as_i64(), Some(row.slot_id));
+            assert_eq!(row.recommendation["slotId"].as_i64(), row.slot_id);
             assert_eq!(row.recommendation["generationId"].as_i64(), row.generation_id);
             assert_eq!(row.recommendation["rawSignalAt"].as_i64(), Some(row.close_unix));
             assert!(row.recommendation["recommendedEntryAt"].as_i64().is_some_and(|at| at >= row.close_unix));
@@ -479,7 +485,7 @@ async fn analytics_request(
     };
     let mut parsed: Vec<(AnalyticsSetupRow, ParsedRecommendation)> = Vec::with_capacity(rows.len());
     for row in rows {
-        let recommendation = match parse_recommendation(&row.recommendation) {
+        let recommendation = match parse_terms(&row.recommendation, row.slot_id.is_none()) {
             Ok(value) => value,
             Err(message) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &message),
         };
@@ -549,9 +555,9 @@ async fn calculate_outcomes(
     .await
 }
 
-async fn calculate_at<Slot>(
+async fn calculate_at(
     state: &AnalyticsState,
-    parsed: &[(AnalyticsSetupRow<Slot>, ParsedRecommendation)],
+    parsed: &[(AnalyticsSetupRow, ParsedRecommendation)],
     cutoff: i64,
 ) -> Result<Vec<Option<SetupOutcome>>, Response> {
     if parsed.is_empty() {
@@ -663,8 +669,8 @@ struct OutcomeWindow {
     indexes: Vec<usize>,
 }
 
-fn outcome_windows<Slot>(
-    parsed: &[(AnalyticsSetupRow<Slot>, ParsedRecommendation)],
+fn outcome_windows(
+    parsed: &[(AnalyticsSetupRow, ParsedRecommendation)],
     group: &[usize],
     cutoff: i64,
 ) -> Result<Vec<OutcomeWindow>, Response> {
@@ -803,9 +809,9 @@ async fn persisted_outcomes(
         .map(|result| result.0)
 }
 
-async fn materialize_outcomes<Slot: Clone>(
+async fn materialize_outcomes(
     state: &AnalyticsState,
-    parsed: &[(AnalyticsSetupRow<Slot>, ParsedRecommendation)],
+    parsed: &[(AnalyticsSetupRow, ParsedRecommendation)],
     refresh: bool,
     cutoff: i64,
 ) -> Result<(Vec<Option<SetupOutcome>>, usize, usize), Response> {
@@ -922,9 +928,7 @@ async fn refresh_outcomes(
         return error_response(StatusCode::BAD_REQUEST, "invalid_body");
     }
     let now = chrono::Utc::now().timestamp().div_euclid(60) * 60;
-    let eligible = format!("((l.adaptive_slot_id is not null and l.recommendation is not null
-        and exists(select 1 from adaptive_profiles p where p.id=l.adaptive_slot_id and p.owner_id='admin'))
-        or {})", setups_db::live_outcomes::FIXED_ELIGIBLE);
+    let eligible = eligible_setups_sql();
     let cursor = match request.cursor {
         Some(raw) => match RefreshCursor::parse(&raw, now) {
             Some(cursor) => cursor,
@@ -1754,7 +1758,7 @@ mod tests {
             algorithm_id: "price_volume_spike".into(),
             close_unix,
             close_price: "100".into(),
-            slot_id: 1,
+            slot_id: Some(1),
             generation_id,
             recommendation,
             artifact_id,

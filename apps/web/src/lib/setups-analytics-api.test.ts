@@ -35,6 +35,14 @@ it.each(["GET", "POST"] as const)("omits algorithmId for all algorithms on %s an
   expect(fetch).toHaveBeenCalledWith("/v1/setups/analytics?fromUnix=1&toUnix=2&q=%25_&studies=", expect.objectContaining({ method }));
 });
 
+it("accepts fixed analytics without slot or study but rejects attributed slotless rows", async () => {
+  const fixed = { ...setup, slotId: null, studyId: null };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(json({ ...result, setups: [setup, fixed] }))
+    .mockResolvedValueOnce(json({ ...result, setups: [{ ...fixed, studyId: 40 }] })));
+  expect((await fetchSetupsAnalytics(ALL_ALGORITHMS, 1, 2, null)).setups[1]).toEqual(fixed);
+  await expect(fetchSetupsAnalytics(ALL_ALGORITHMS, 1, 2, null)).rejects.toThrow(SetupsAnalyticsApiError);
+});
+
 it("loads releaser studies for the algorithm and range", async () => {
   const items = await fetchSetupsAnalyticsStudies("price_volume_spike", 1, 2);
   expect(items).toHaveLength(1);

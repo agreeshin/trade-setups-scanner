@@ -520,7 +520,7 @@ pub(super) async fn handle(
     let mut parsed = Vec::with_capacity(rows.len());
     let mut outcomes = Vec::with_capacity(rows.len());
     for row in rows {
-        let rec = match parse_recommendation(&row.recommendation) {
+        let rec = match parse_terms(&row.recommendation, row.slot_id.is_none()) {
             Ok(rec) => rec,
             Err(_) => return read_error(),
         };
@@ -592,7 +592,7 @@ mod tests {
                 algorithm_id: "test".into(),
                 close_unix,
                 close_price: "100".into(),
-                slot_id: 1,
+                slot_id: Some(1),
                 generation_id: Some(1),
                 recommendation: json!({"tpPct":tp_pct,"slPct":sl_pct}),
                 artifact_id: None,
