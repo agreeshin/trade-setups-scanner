@@ -521,6 +521,41 @@ fn settings_status(
     })
 }
 
+/// One statement for every instrument of the boundary. `checkpoints` is bound
+/// as `bytea[]`; the SQL was kept separate so a real database test can prove
+/// the array binding and the conflict target without running the whole engine.
+#[allow(clippy::too_many_arguments)]
+async fn upsert_checkpoints(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    algorithm_id: &str,
+    version: &str,
+    venues: Vec<String>,
+    instruments: Vec<String>,
+    generations: Vec<i64>,
+    next_opens: Vec<i64>,
+    checkpoints: Vec<Vec<u8>>,
+    emit_froms: Vec<i64>,
+) -> Result<(), WorkerError> {
+    sqlx::query(
+        "insert into triangle_fixed_checkpoints(algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open) \
+         select $1,$2,v.venue,v.instrument,v.generation,v.next_open,v.checkpoint,v.emit_from \
+         from unnest($3::text[],$4::text[],$5::bigint[],$6::bigint[],$7::bytea[],$8::bigint[]) as v(venue,instrument,generation,next_open,checkpoint,emit_from) \
+         on conflict (algorithm_id,algorithm_version,venue,instrument) do update set \
+         generation=excluded.generation,next_open=excluded.next_open,checkpoint=excluded.checkpoint,emit_from_open=excluded.emit_from_open",
+    )
+    .bind(algorithm_id)
+    .bind(version)
+    .bind(&venues)
+    .bind(&instruments)
+    .bind(&generations)
+    .bind(&next_opens)
+    .bind(&checkpoints)
+    .bind(&emit_froms)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 struct Engine<const B: bool> {
     pool: PgPool,
     market: PgPool,
@@ -1055,16 +1090,18 @@ impl<const B: bool> Engine<B> {
             checkpoints.push(bytes);
             emit_froms.push(state.emit_from);
         }
-        sqlx::query(
-            "insert into triangle_fixed_checkpoints(algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open) \
-             select $1,$2,v.venue,v.instrument,v.generation,v.next_open,v.checkpoint,v.emit_from \
-             from unnest($3::text[],$4::text[],$5::bigint[],$6::bigint[],$7::bytea[],$8::bigint[]) as v(venue,instrument,generation,next_open,checkpoint,emit_from) \
-             on conflict (algorithm_id,algorithm_version,venue,instrument) do update set \
-             generation=excluded.generation,next_open=excluded.next_open,checkpoint=excluded.checkpoint,emit_from_open=excluded.emit_from_open"
+        upsert_checkpoints(
+            &mut tx,
+            self.algorithm_id,
+            &self.version,
+            venues,
+            instruments,
+            generations,
+            next_opens,
+            checkpoints,
+            emit_froms,
         )
-        .bind(self.algorithm_id).bind(&self.version)
-        .bind(&venues).bind(&instruments).bind(&generations).bind(&next_opens).bind(&checkpoints).bind(&emit_froms)
-        .execute(&mut *tx).await?;
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1803,6 +1840,66 @@ mod tests {
             timeframes.len(),
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn batch_checkpoint_upsert_binds_bytea_array() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL absent; batch checkpoint binding test skipped");
+            return;
+        };
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        let db = super::super::tests::Database::create(options).await;
+        let first = vec![b'x'; 48];
+        let mut tx = db.pool.begin().await.unwrap();
+        upsert_checkpoints(
+            &mut tx,
+            "triangles_bullish",
+            "1",
+            vec!["bybit".into()],
+            vec!["linear:T1".into()],
+            vec![1],
+            vec![60],
+            vec![first.clone()],
+            vec![0],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let row: (i64, i64, Vec<u8>) = sqlx::query_as(
+            "select generation,next_open,checkpoint from triangle_fixed_checkpoints \
+             where algorithm_id='triangles_bullish' and venue='bybit' and instrument='linear:T1'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (1, 60, first));
+
+        let second = vec![b'y'; 48];
+        let mut tx = db.pool.begin().await.unwrap();
+        upsert_checkpoints(
+            &mut tx,
+            "triangles_bullish",
+            "1",
+            vec!["bybit".into()],
+            vec!["linear:T1".into()],
+            vec![2],
+            vec![120],
+            vec![second.clone()],
+            vec![0],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let row: (i64, i64, Vec<u8>) = sqlx::query_as(
+            "select generation,next_open,checkpoint from triangle_fixed_checkpoints \
+             where algorithm_id='triangles_bullish' and venue='bybit' and instrument='linear:T1'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (2, 120, second));
+        db.close().await;
     }
 
 }
