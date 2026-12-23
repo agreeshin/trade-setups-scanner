@@ -475,6 +475,19 @@ async fn analytics_all_algorithms_share_filters_owner_and_cap() {
                 assert_eq!(status, StatusCode::OK, "{body}");
                 assert_eq!(body["totals"]["selected"],count);
                 assert_eq!(body["totals"]["meanR"],mean);
+                if method == "GET" && extra.is_empty() {
+                    let url = format!("/v1/setups/analytics/forecast-view?{bounds}");
+                    let input = json!({"snapshot":body["snapshot"],"forecast":{"method":"trend","version":1,"bendDays":"linear"},
+                        "trendMode":"forecast","trendBlendLambda":0.7,"timeZone":"UTC"});
+                    let (status, view) = request(&app, "POST", &url, input.clone()).await;
+                    assert_eq!(status, StatusCode::OK, "{view}");
+                    assert_eq!(view["snapshot"], body["snapshot"]);
+                    for key in ["selected", "closed", "meanR"] {
+                        assert_eq!(view[key], body["totals"][key], "{key}");
+                    }
+                    let (status, mismatch) = request(&app, "POST", &format!("{url}&algorithmId=price_volume_spike"), input).await;
+                    assert_eq!(status, StatusCode::CONFLICT, "{mismatch}");
+                }
             }
             let (status, options) = request(&app, "GET", &format!("/v1/setups/analytics/studies?{bounds}{extra}"), json!({})).await;
             assert_eq!(status, StatusCode::OK, "{options}");
