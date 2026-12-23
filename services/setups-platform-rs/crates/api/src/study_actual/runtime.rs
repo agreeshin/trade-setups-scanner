@@ -1485,7 +1485,56 @@ pub(crate) struct ResistanceSetups {
     pub unavailable_export_minutes: u64,
 }
 
+struct ResistanceInput(ExactSnapshot);
+
+impl setups_replay::OhlcSource for ResistanceInput {
+    async fn read(&self, q: &setups_replay::OhlcSourceQuery) -> setups_replay::OhlcSourceResult {
+        if q.from_unix < self.0.canonical_start || q.to_unix > self.0.cutoff || q.limit == Some(0) {
+            return Err("study_actual_source_invalid".into());
+        }
+        let rows = self.0.retained_rows();
+        let start = rows.partition_point(|(at, _)| *at < q.from_unix || q.after_unix.is_some_and(|after| *at <= after));
+        let rows = &rows[start..];
+        let count = rows.partition_point(|(at, _)| *at < q.to_unix);
+        let n = count.min(q.limit.unwrap_or(u32::MAX) as usize).min(setups_replay::PAGE_LIMIT);
+        let bars = rows[..n].iter().map(|&(at, bar)| setups_replay::OhlcBarDto {
+            open_time_unix: at, close_time_unix: at + 60, high: bar.high, low: bar.low, close: bar.close,
+        }).collect();
+        Ok(setups_replay::OhlcPage { bars, next_cursor_unix: (n < count).then(|| rows[n-1].0) })
+    }
+}
+
 impl Source {
+    pub(crate) async fn resistance_market_setups(
+        &self, index: usize, cutoff: i64, work: i64, url: &str, key: &str, stop: &CancellationToken,
+    ) -> Result<ResistanceSetups, &'static str> {
+        validate_resistance_job(self, cutoff, work)?;
+        let instrument = self.instruments.get(index).ok_or("study_actual_source_invalid")?;
+        let reserved = self.canonical_inputs[index];
+        let budget = crate::resources::ComputeBudget::process();
+        let mut memory = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err("study_actual_cancelled"),
+            lease = budget.reserve_replay((MAX_INPUT_BYTES + MAX_INSTRUMENT_OUTPUT) as u64) => lease.map_err(|_| "study_actual_input_budget_exceeded")?,
+        };
+        let (mut inputs, _) = acquire_instruments(std::slice::from_ref(instrument), cutoff, url, key, MAX_INPUT_BYTES, stop, reserved.1)
+            .await.map_err(|e| if stop.is_cancelled() { "study_actual_cancelled" } else { e.code })?;
+        let snapshot = inputs.pop().ok_or("study_actual_source_invalid")?;
+        if (snapshot.instrument_id, snapshot.canonical_start) != reserved || snapshot.cutoff != cutoff {
+            return Err("study_actual_source_changed");
+        }
+        let input = ResistanceInput(snapshot);
+        let cancel = setups_replay::CancelToken::new();
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => { cancel.cancel(); Err("study_actual_cancelled") },
+            result = async {
+                let _cpu = memory.acquire_reserved_cpu().await;
+                self.resistance_setups(index, &input, cutoff, work, &cancel, Default::default()).await
+            } => result,
+        }
+    }
+
     /// The caller supplies frozen, exhaustive OHLC for the indexed canonical instrument.
     pub(crate) async fn resistance_setups<S: setups_replay::OhlcSource>(
         &self, index: usize, input: &S, cutoff: i64, work: i64,
@@ -1929,6 +1978,33 @@ pub(crate) mod tests {
         let limits = ResistanceReplayLimits { max_minutes:7, source_page_bars:3, ..Default::default() };
         let input = bars(90, 0..0);
         assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, limits).await.unwrap(), expected);
+        use axum::{Json, Router, extract::Query, routing::{get, post}};
+        let app = Router::new()
+            .route("/v1/instruments", get(|| async { Json(json!({"instruments":[{"id":42,"exchange":"fixture","category":"linear","symbol":"FIX","status":"active"}]})) }))
+            .route("/v1/candles/tail-batch", post(|Json(body): Json<Value>| async move {
+                let guard = &body["readGuards"][0];
+                assert_eq!(guard["toUnix"], 3600);
+                Json(json!({"checkedAt":"2026-12-15T00:00:00Z","instruments":[{"instrumentId":42,"status":"known",
+                    "earliestStoredOpenTimeUnix":0,"readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
+            }))
+            .route("/v1/candles", get(|Query(q): Query<std::collections::HashMap<String,i64>>| async move {
+                assert_eq!((q["instrumentId"], q["fromUnix"], q["toUnix"]), (42,0,3600));
+                let candles: Vec<_> = (0..60).map(|i| {
+                    let (h,l,c) = match i { 0 => (80,70,75), 1 => (100,1,80), _ => (99,50,if i%2==0 {99} else {98}) };
+                    json!({"instrumentId":42,"openTimeUnix":i*60,"open":c.to_string(),"high":h.to_string(),"low":l.to_string(),
+                        "close":c.to_string(),"volume":"1","quoteTurnover":"1"})
+                }).collect();
+                Json(json!({"candles":candles,"nextCursorUnix":null}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let stop = CancellationToken::new();
+        assert_eq!(job.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap(), expected);
+        let mut changed = job.clone();
+        changed.canonical_inputs[0].0 = 43;
+        assert_eq!(changed.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap_err(), "study_actual_source_changed");
+        server.abort();
         let missing = bars(60, 44..60);
         let partial = job.resistance_setups(0, &missing, 3600, 60, &cancel, limits).await.unwrap();
         assert_eq!(partial, job.resistance_setups(0, &missing, 3600, 60, &cancel, Default::default()).await.unwrap());
