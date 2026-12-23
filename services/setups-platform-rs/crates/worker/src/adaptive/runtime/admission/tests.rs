@@ -892,6 +892,17 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 assert_eq!(signal.close_time_unix-anchor,14*60);
                 let saved = live::cluster_triangle_fixture(pool,database,p,Some((&retry,&active)),&advanced,&proof,end,&body,&signal,
                     i64::from(minutes<14)).await.unwrap();
+                if minutes == 13 {
+                    let issued: Value = sqlx::query_scalar("select recommendation from live_setups where algorithm_id=$1 and algorithm_version='1' and adaptive_slot_id=$2 and adaptive_generation_id=$3")
+                        .bind(&p.algorithm_id).bind(p.slot_id).bind(p.generation_id).fetch_one(pool).await.unwrap();
+                    assert_eq!(issued["direction"], if B { "long" } else { "short" });
+                    for key in ["tpPct", "slPct"] {
+                        assert_eq!(issued[key].as_f64().unwrap(), p.selected_cell[key].as_f64().unwrap());
+                    }
+                    assert_eq!(issued["timeShiftMinutes"], 3);
+                    assert_eq!(issued["priceChangePct"], -0.25);
+                    assert_eq!(issued["recommendedEntryAt"], signal.close_time_unix + 180);
+                }
                 let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&saved).await.unwrap();
                 assert_eq!(restored.encode_checkpoint(&proof).unwrap(),reference.encode_checkpoint(&proof).unwrap());
                 if minutes==16 {
@@ -2638,7 +2649,8 @@ async fn triangle_handoff(pool:&PgPool,p:&ActiveAdaptiveSlot,outcome:Value) -> l
 fn directional_outcome(mut spec: Value, params: Value, mode: setups_optimizer::TrendMode, explicit: bool, gap: Option<i64>) -> (Value,Value) {
     use setups_optimizer::{self as core,TrendMode};
     use setups_domain::{forecast::ForecastRecipe,trend::TrendBendDays};
-    spec["analyticsParams"] = json!({"clusterEnabled":gap.is_some(),"clusterGapMinutes":gap.unwrap_or(480),"timeShiftMinutes":3,"priceChangePct":0.25});
+    let gate = spec["analyticsParams"]["priceChangePct"].as_f64().unwrap_or(0.25);
+    spec["analyticsParams"] = json!({"clusterEnabled":gap.is_some(),"clusterGapMinutes":gap.unwrap_or(480),"timeShiftMinutes":3,"priceChangePct":gate});
     spec["toUnix"] = json!(180);
     spec["tpLevels"] = json!([2,3]);
     spec["slLevels"] = json!([1]);
@@ -2669,7 +2681,7 @@ fn directional_outcome(mut spec: Value, params: Value, mode: setups_optimizer::T
     };
     let best: core::StudyBest = serde_json::from_value(json!({"params":params,"analytics":{"clusterEnabled":gap.is_some(),
         "clusterGapMinutes":gap,"setupMaturity":gap.map(|_|0.0),
-        "timeShiftMinutes":3,"priceChangePct":0.25,"horizonMinutes":spec.horizon_minutes},"support":evaluation.evaluation.summary,
+        "timeShiftMinutes":3,"priceChangePct":gate,"horizonMinutes":spec.horizon_minutes},"support":evaluation.evaluation.summary,
         "score":score,"meanScore":(!mode.is_mean()).then_some(selected.mean_r),"matrix":matrix,"partial":false,
         "trendMode":mode,"trendBendDays":bend,"trendBlendLambda":spec.trend_blend_lambda,"forecast":spec.forecast,
         "observationCutoff":explicit.then_some(180),"conclusions":[],"trialIndex":0,"provenance":{
@@ -2733,6 +2745,9 @@ async fn directional_case(fresh: bool, rollback_first: Option<bool>, revise_sign
                 params["touchAtr"] = json!(0.01);
             }
             // Multi-instrument races vary writer order, not the forecast recipe.
+            if !multi && !batch && gap == Some(13) {
+                spec["analyticsParams"] = json!({"priceChangePct":-0.25});
+            }
             let (spec,outcome) = directional_outcome(spec,params,mode,revise_signal && !multi,gap);
             let study:i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin) values($1,$2,'completed',$3,'{}','continuous') returning id")
                 .bind(owner).bind(id).bind(&spec).fetch_one(&pool).await.unwrap();
