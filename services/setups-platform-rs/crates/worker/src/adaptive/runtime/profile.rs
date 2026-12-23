@@ -69,6 +69,28 @@ mod tests {
             drop_slot.result["recommendation"]["provenance"]["algorithmId"] = json!(drop_params.algorithm_id());
             drop_slot.result["recommendation"]["provenance"]["algorithmVersion"] = json!(drop_params.algorithm_version());
             assert_eq!(LiveProfile::parse(&drop_slot).unwrap().params, drop_params);
+            for (mut saved, side, gate) in [(slot.clone(), "short", -1.25), (drop_slot.clone(), "long", 0.75)] {
+                saved.direction = side.into();
+                saved.spec["direction"] = json!(side);
+                let request: StudyRequest = serde_json::from_value(saved.spec.clone()).unwrap();
+                let mut winner = StudyCandidate { params: request.algorithm_params.clone(), analytics: request.analytics_params.clone() };
+                winner.analytics.time_shift_minutes = 17;
+                winner.analytics.price_change_pct = Some(gate);
+                let snapshot = recommend_continuous(&request, &winner, &result, &Provenance {
+                    optimizer_version:p.optimizer_version.clone(), seed:p.seed, snapshot_hash:p.snapshot_hash.clone(), captured_at:p.captured_at.clone(),
+                }, ContinuousContext { observation_cutoff:p.observation_cutoff }, 0.0).unwrap().unwrap();
+                saved.analytics = json!(winner.analytics);
+                saved.result["recommendation"] = json!(snapshot);
+                let live = LiveProfile::parse(&saved).unwrap();
+                let issued = &live.recommendation;
+                assert_eq!(issued["direction"], side);
+                assert_eq!(issued["tpPct"], saved.selected_cell["tpPct"]);
+                assert_eq!(issued["slPct"], saved.selected_cell["slPct"]);
+                assert_eq!(issued["timeShiftMinutes"], 17);
+                assert_eq!(issued["priceChangePct"], gate);
+                saved.analytics["priceChangePct"] = json!(-gate);
+                assert!(LiveProfile::parse(&saved).is_err());
+            }
             let mut wrong_spec = drop_slot.clone();
             wrong_spec.spec["algorithmId"] = slot.spec["algorithmId"].clone();
             assert!(LiveProfile::parse(&wrong_spec).is_err(), "spec must match the slot even when versions coincide");
