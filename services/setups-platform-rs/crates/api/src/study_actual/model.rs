@@ -139,6 +139,39 @@ pub(super) async fn source_with_work(
     .await
     .map_err(|_| "study_actual_storage_unavailable")?
     .ok_or("study_not_found")?;
+    if row_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID && spec_id.as_ref() == Some(&row_id) {
+        let manual: bool = sqlx::query_scalar("select origin='manual' from optimization_studies where id=$1 and owner_id=$2")
+            .bind(study).bind(owner).fetch_one(pool).await.map_err(|_| "study_actual_storage_unavailable")?;
+        if !manual { return Err("study_actual_native_refresh_unsupported"); }
+        let original = native_original::load(pool, study, owner).await?;
+        let artifact = original.artifact.ok_or(original.model_unavailable.unwrap_or("original_series_unavailable"))?;
+        let end = original.research_period_end_unix.ok_or("study_period_unavailable")?;
+        if end > cutoff || artifact.source.provenance.observation_cutoff > cutoff { return Err("combined_cutoff_invalid"); }
+        let universe: Value = sqlx::query_scalar("select spec->'instruments' from optimization_studies where id=$1 and owner_id=$2 and origin='manual' and md5(spec::text||coalesce(result::text,'null'))=$3 and octet_length(spec::text)<=8388608")
+            .bind(study).bind(owner).bind(&original.source_identity).fetch_optional(pool).await
+            .map_err(|_| "study_actual_storage_unavailable")?.ok_or("study_actual_source_invalid")?;
+        let instruments: Vec<StudyInstrument> = serde_json::from_value(universe).map_err(|_| "study_universe_unavailable")?;
+        validate_universe(&instruments)?;
+        let first = first_signal_open(DateTime::from_timestamp(end, 0).ok_or("study_period_unavailable")?);
+        let mut selection = first;
+        if original.analytics.cluster_enabled {
+            let maturity = original.analytics.setup_maturity.ok_or("selection_recipe_unavailable")?;
+            selection -= original.analytics.cluster_gap_minutes.ok_or("selection_recipe_unavailable")? * 60;
+            if maturity > 0.0 { selection = selection.min(artifact.source.provenance.from_unix); }
+        }
+        let source = Source {
+            algorithm_id: original.algorithm_id, algorithm_version: original.algorithm_version,
+            params: Value::Null, native_params: original.native_params, instruments,
+            start_unix: original.start_unix, execution_started_at: original.execution_started_at,
+            research_period_end_unix: Some(end), direction: original.direction, analytics: original.analytics,
+            tp_pct: original.tp_pct, sl_pct: original.sl_pct, continuous: false, objective: original.objective,
+            original_endpoint: original.original_endpoint, source_artifact_id: None, artifact: Some(artifact),
+            source_identity: original.source_identity, selection_from_open_unix: selection, canonical_inputs: Vec::new(),
+        };
+        super::runtime::validate_resistance_source(&source, cutoff)?;
+        let work = source.refresh_eligibility(cutoff, 0, true)?;
+        return Ok((source, work));
+    }
     if crate::optimization::triangle_direction(&row_id).is_some()
         || spec_id.as_deref().and_then(crate::optimization::triangle_direction).is_some() {
         if spec_id.as_deref()!=Some(row_id.as_str()) { return Err("study_actual_native_refresh_unsupported"); }
@@ -367,19 +400,7 @@ async fn load_source(
         }
         Err(_) => return Err("winning_parameters_unavailable"),
     }};
-    if spec.instruments.is_empty() || spec.instruments.len() > 1000 {
-        return Err("study_universe_unavailable");
-    }
-    let mut identities = std::collections::BTreeSet::new();
-    if spec.instruments.iter().any(|i| {
-        i.exchange.is_empty()
-            || i.category.is_empty()
-            || i.symbol.is_empty()
-            || i.exchange.len() + i.category.len() + i.symbol.len() > 390
-            || !identities.insert((i.exchange.clone(), i.category.clone(), i.symbol.clone()))
-    }) {
-        return Err("study_universe_unavailable");
-    }
+    validate_universe(&spec.instruments)?;
     let a = &best.analytics;
     if a.horizon_minutes <= 0
         || a.horizon_minutes > 525_600
@@ -561,6 +582,16 @@ pub(crate) fn saved_objective(
         .validate()
         .map_err(|_| "objective_recipe_invalid")?;
     Ok(objective)
+}
+
+fn validate_universe(instruments: &[StudyInstrument]) -> Result<(), &'static str> {
+    let mut identities = std::collections::BTreeSet::new();
+    if instruments.is_empty() || instruments.len() > 1000 || instruments.iter().any(|i| {
+        i.exchange.is_empty() || i.category.is_empty() || i.symbol.is_empty()
+            || i.exchange.len() + i.category.len() + i.symbol.len() > 390
+            || !identities.insert((&i.exchange, &i.category, &i.symbol))
+    }) { return Err("study_universe_unavailable"); }
+    Ok(())
 }
 
 pub fn first_signal_open(start: DateTime<Utc>) -> i64 {

@@ -1509,7 +1509,7 @@ impl setups_replay::OhlcSource for ResistanceInput {
 impl Source {
     pub(crate) async fn resistance_market_setups(
         &self, index: usize, cutoff: i64, work: i64, url: &str, key: &str, stop: &CancellationToken,
-    ) -> Result<(ResistanceSetups, Vec<(AnalyticsSetup, TradeOutcome)>), &'static str> {
+    ) -> Result<(ResistanceSetups, Vec<(AnalyticsSetup, TradeOutcome)>, Value), &'static str> {
         validate_resistance_job(self, cutoff, work)?;
         let instrument = self.instruments.get(index).ok_or("study_actual_source_invalid")?;
         let reserved = self.canonical_inputs[index];
@@ -1544,7 +1544,18 @@ impl Source {
                 let (selected, _, _) = emitted(self, &raw, cutoff)?;
                 drop(raw);
                 let outcomes = directional_outcomes(self, &selected, input.0.retained_rows(), cutoff, stop)?;
-                Ok((replay, selected.into_iter().zip(outcomes).collect()))
+                let mut hash = Sha256::new();
+                hash.update(b"resistance-exact-ohlcv-v1");
+                for v in [reserved.0, reserved.1, cutoff] { hash.update(v.to_le_bytes()); }
+                for chunk in input.0.retained_rows().chunks(1024) {
+                    if stop.is_cancelled() { return Err("study_actual_cancelled"); }
+                    for (at, row) in chunk {
+                        hash.update(at.to_le_bytes());
+                        for v in [row.open,row.high,row.low,row.close,row.volume] { hash.update(v.units().to_le_bytes()); }
+                    }
+                }
+                let manifest = json!({"capturedAt":input.0.captured_at,"candles":input.0.retained_rows().len(),"inputSha256":format!("{:x}",hash.finalize())});
+                Ok((replay, selected.into_iter().zip(outcomes).collect(), manifest))
             } => result,
         }
     }
@@ -1708,7 +1719,7 @@ async fn compute(
             if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
             let stop = CancellationToken::new();
             let _guard = stop.clone().drop_guard();
-            let (signals, trades) = source.resistance_market_setups(index, job.cutoff, job.work_minutes,
+            let (signals, trades, capture) = source.resistance_market_setups(index, job.cutoff, job.work_minutes,
                 &state.market_url, &state.market_key, &stop).await?;
             let minutes = |from: i64, to: i64| ((to.min(job.cutoff) - from.max(first_open)).max(0) / 60) as u64;
             let evaluated: u64 = signals.readiness.iter().filter(|r| r.score == setups_indicators::ResistanceReadiness::Ready
@@ -1745,6 +1756,7 @@ async fn compute(
             }
             let (id, start) = source.canonical_inputs[index];
             let item = json!({"instrumentId":id,"exchange":instrument.exchange,"category":instrument.category,"symbol":instrument.symbol,
+                "capturedAt":capture["capturedAt"],"candles":capture["candles"],"inputSha256":capture["inputSha256"],
                 "readFromUnix":start,"observedThroughUnix":job.cutoff,"quality":quality,"rawDetectedCount":raw,
                 "clusterExcludedCount":excluded,"artifactSetupCount":rows.len()});
             manifest_bytes += serde_json::to_vec(&item).map_err(|_| "study_actual_manifest_invalid")?.len();
@@ -2115,12 +2127,30 @@ pub(crate) mod tests {
             s.research_period_end_unix = original.research_period_end_unix;
             s.selection_from_open_unix = 2640;
             let (url, server, reads) = resistance_http().await;
-            let (s, work) = super::super::prepare_canonical_source(s, 3600, &url, "fixture").await.unwrap();
             let state = ReplayState { pool:pool.clone(), auth:Arc::new(crate::SessionAuth::new(&["fixture-key".into()])),
                 market_url:url, market_key:"fixture".into(), limits:Default::default() };
-            assert!(matches!(db::admit(&pool, db::Request { owner:"admin", study, job:"native-actual-test", start:s.execution_started_at,
-                cutoff:3600, source:&json!(s), identity:&s.source_identity, work, limits:&Default::default() }).await.unwrap(), db::Admission::Created(_)));
+            use tower::ServiceExt;
+            let state = Arc::new(state);
+            let app = super::super::study_actual_router(state.clone()).layer(axum::Extension(chrono::DateTime::<chrono::Utc>::from_timestamp(3600,0).unwrap()));
+            let http = async |method: &str, id: i64, suffix: &str| {
+                let response = app.clone().oneshot(axum::http::Request::builder().method(method)
+                    .uri(format!("/v1/optimization-studies/{id}/actual{suffix}"))
+                    .header("x-api-key", "fixture-key").header("content-type", "application/json")
+                    .body(axum::body::Body::from("{}")).unwrap()).await.unwrap();
+                let status = response.status().as_u16();
+                let body: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1<<20).await.unwrap()).unwrap();
+                (status, body)
+            };
+            let foreign:i64 = sqlx::query_scalar("insert into optimization_studies(algorithm_id,status,spec,progress,owner_id,execution_started_at,result) values('resistance_short','completed',$1,'{}','other',to_timestamp(2700),$2) returning id")
+                .bind(&spec).bind(&result).fetch_one(&pool).await.unwrap();
+            assert_eq!(http("POST",foreign,"/refresh").await.0,404);
+            let (status, accepted) = http("POST",study,"/refresh").await;
+            assert_eq!(status,202,"{accepted}");
+            assert_eq!(accepted["fromUnix"],2700);
+            assert_eq!(http("POST",study,"/refresh").await.0,409);
             let mut job = db::claim(&pool, 1).await.unwrap().unwrap();
+            s.canonical_inputs = vec![(42, 0)];
+            assert_eq!(job.source, json!(s));
             let cancel = setups_replay::CancelToken::new();
             job.token += 1;
             assert_eq!(compute(&state, &job, &cancel, &ActualReplay::Legacy).await, Err("study_actual_fence_lost"));
@@ -2129,6 +2159,11 @@ pub(crate) mod tests {
             assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
             let head = db::get(&pool,"admin",study).await.unwrap().unwrap();
             assert_eq!(head["status"], "completed");
+            let (status, detail) = http("GET",study,"").await;
+            assert_eq!(status,200);
+            assert_eq!(detail["status"],"completed");
+            assert_eq!(detail["counts"],head["totals"]);
+            assert_eq!(detail["report"]["provenance"]["manifest"][0]["inputSha256"].as_str().unwrap().len(),64);
             assert_eq!(head["totals"]["meanR"], 2.0);
             assert!(head["totals"]["closed"].as_u64().unwrap() > 0);
             assert_eq!(head["report"]["actual"]["daily"][0]["closedCount"], head["totals"]["closed"]);
@@ -2179,7 +2214,7 @@ pub(crate) mod tests {
         job.tp_pct = 10.0;
         job.sl_pct = 5.0;
         job.analytics.time_shift_minutes = 2;
-        let (actual, trades) = job.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap();
+        let (actual, trades, _) = job.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap();
         assert_eq!(&actual, expected);
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
         let (signal, outcome) = &trades[0];
@@ -2188,7 +2223,7 @@ pub(crate) mod tests {
         assert_eq!(outcome.risk_return, Some(2.0));
         assert!(trades.iter().all(|(_, t)| t.close_time_unix.is_none_or(|at| at + 60 <= 3600)));
         job.analytics.price_change_pct = Some(10.0);
-        let (_, gated) = job.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap();
+        let (_, gated, _) = job.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap();
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(gated[0].1.status, "gate_failed");
         assert_eq!(gated[0].1.risk_return, None);
