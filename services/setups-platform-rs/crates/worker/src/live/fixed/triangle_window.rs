@@ -943,6 +943,11 @@ impl<const B: bool> Engine<B> {
             .iter()
             .map(|set| set.len().max(1))
             .collect();
+        let mut eligible_all: HashSet<i64> =
+            eligible_per_frame.first().cloned().unwrap_or_default();
+        for set in eligible_per_frame.iter().skip(1) {
+            eligible_all.retain(|id| set.contains(id));
+        }
         let ids: Vec<i64> = selected.iter().map(|item| item.id).collect();
         loop {
             let mut ready_per_frame: Vec<HashSet<i64>> = Vec::with_capacity(closing.len());
@@ -997,7 +1002,7 @@ impl<const B: bool> Engine<B> {
             if all_frames_ready || elapsed >= READINESS_MAX {
                 return Ok((
                     ready.len(),
-                    selected.len().saturating_sub(ready.len()),
+                    eligible_all.len().saturating_sub(ready.len()),
                     elapsed.as_millis(),
                     requests,
                     rows,
