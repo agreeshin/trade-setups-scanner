@@ -44,6 +44,42 @@ it("keeps WATCH/null outcomes visible and pins paging and route-return reads to 
   expect(params.get("snapshotId")).toBe("90"); expect(params.get("offset")).toBe("25");
 });
 
+it("keeps fixed plans, WATCH and adaptive studies separate in the same history page", async () => {
+  const fixedRecommendation = { direction: "long", tpPct: 30, slPct: 10, timeShiftMinutes: 90, priceChangePct: 0 };
+  const outcome = { status: "unclosed", entryTimeUnix: 180, entryPrice: 100, gateThreshold: null, tpPrice: 70, slPrice: 110,
+    closeTimeUnix: null, closePrice: null, riskReturn: null, evaluatedAtUnix: 300, observedThroughUnix: 300, isFinal: false };
+  const setups = [
+    { ...row(1), externalName: "Saved <literal>", fixedRecommendation },
+    { ...row(2), fixedRecommendation: { ...fixedRecommendation, slPct: null }, tradeOutcome: { ...outcome, riskReturn: 0 } },
+    { ...row(3), adaptiveSlotId: 7, recommendation: { direction: "short", studyId: 42 }, fixedRecommendation, tradeOutcome: { ...outcome, tpPrice: 80, slPrice: 104 } },
+    { ...row(4), adaptiveGenerationId: 8, fixedRecommendation },
+    { ...row(5), fixedRecommendation: { ...fixedRecommendation, direction: "short" }, tradeOutcome: outcome },
+  ];
+  history = () => json({ setups, total: setups.length, offset: 0, limit: 25, snapshotId: 90 });
+  render(<SetupHistoryTable filter={filter} />); await settle();
+  expect(screen.getByRole("columnheader", { name: "Алгоритм" })).toBeVisible();
+  const item = (id: number) => within(screen.getByText(`WATCH${id}`).closest("tr")!);
+  for (const id of [1, 5]) {
+    expect(item(id).getByText(id === 1 ? "LONG" : "SHORT")).toBeVisible();
+    expect(item(id).getByText("30%")).toBeVisible();
+    expect(item(id).getByText("10%")).toBeVisible();
+    expect(item(id).queryByText(/№|Неприменимо/)).toBeNull();
+  }
+  expect(item(1).getByText("Saved <literal>")).toBeVisible();
+  expect(item(5).getByText("price_volume_spike")).toBeVisible();
+  expect(item(5).getByText("70")).toBeVisible();
+  expect(item(5).getByText("110")).toBeVisible();
+  for (const id of [2, 4]) {
+    expect(item(id).getByText("WATCH")).toBeVisible();
+    expect(item(id).getByText("Неприменимо")).toBeVisible();
+    expect(item(id).queryByText(/%|0\.00R/)).toBeNull();
+  }
+  expect(item(3).getByText("SHORT")).toBeVisible();
+  expect(item(3).getByText("№42")).toBeVisible();
+  expect(item(3).getByText("80")).toBeVisible();
+  expect(item(3).queryByText("30%")).toBeNull();
+});
+
 it("opens chart navigation from the instrument name without reading the chart catalog", async () => {
   render(<RouteActiveContext.Provider value><SetupHistoryTable filter={filter} /></RouteActiveContext.Provider>);
   await settle();

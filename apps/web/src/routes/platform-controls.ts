@@ -68,6 +68,7 @@ export interface SetupRow<Id extends number | string = number> {
   adaptiveSlotId?: number | null;
   adaptiveGenerationId?: number | null;
   recommendation?: AdaptiveRecommendation | null;
+  fixedRecommendation?: FixedAnalytics | null;
   tradeOutcome?: SetupTradeOutcome | null;
   algorithmVersion?: string;
   params?: AlgorithmParams;

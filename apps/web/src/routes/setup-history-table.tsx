@@ -102,19 +102,26 @@ export function SetupHistoryTable({ filter, revision = 0 }: { filter: SetupHisto
     {state !== null && <p className="text-xs text-muted-foreground">Последнее успешное чтение: {localTime(state.readAt)}{stale ? " · предыдущие фильтры/страница" : ""}</p>}
     {page?.setups.length === 0 && <EmptyState title="Сетапы не найдены." />}
     {((busy && page === undefined) || (page !== undefined && page.setups.length > 0)) && <div className="overflow-x-auto rounded-md border border-input/60"><Table>
-      <TableHeader><TableRow><TableHead>Биржа</TableHead><TableHead>Инструмент</TableHead><TableHead>Направление</TableHead><TableHead>Время сетапа</TableHead>
+      <TableHeader><TableRow><TableHead>Биржа</TableHead><TableHead>Инструмент</TableHead><TableHead>Алгоритм</TableHead><TableHead>Направление</TableHead><TableHead>Время сетапа</TableHead>
         <TableHead numeric>Вход</TableHead><TableHead numeric>TP</TableHead><TableHead numeric>SL</TableHead><TableHead>Закрытие</TableHead><TableHead numeric>Цена закрытия</TableHead>
         <TableHead numeric>Результат</TableHead><TableHead>Статус</TableHead><TableHead>Исследование</TableHead><TableHead>Подробности</TableHead></TableRow></TableHeader>
-      <TableBody>{page === undefined ? <TableSkeletonRows rows={8} columns={13} /> : page.setups.map((setup) => {
-        const outcome = setup.tradeOutcome;
-        const direction = setup.recommendation?.direction;
+      <TableBody>{page === undefined ? <TableSkeletonRows rows={8} columns={14} /> : page.setups.map((setup) => {
+        const snapshot = setup.recommendation == null && setup.adaptiveSlotId == null && setup.adaptiveGenerationId == null
+          ? setup.fixedRecommendation : null;
+        const fixed = snapshot && (snapshot.direction === "long" || snapshot.direction === "short")
+          && [snapshot.tpPct, snapshot.slPct].every(p => typeof p === "number" && p > 0 && p <= 100) ? snapshot : null;
+        const direction = setup.recommendation?.direction ?? fixed?.direction;
         const recommended = direction === "long" || direction === "short";
+        const outcome = snapshot && !fixed ? null : setup.tradeOutcome;
         return <TableRow key={setup.id}><TableCell>{setup.exchange}</TableCell><TableCell className="font-medium"><button type="button" className="cursor-pointer font-medium text-primary underline-offset-4 transition-colors hover:text-foreground hover:underline" aria-label={`Открыть график ${setup.symbol}`} onClick={() => setChartTarget({ exchange: setup.exchange, ...(setup.category === undefined ? {} : { category: setup.category }), symbol: setup.symbol, atUnix: setup.closeTimeUnix })}>{setup.symbol}</button></TableCell>
+          <TableCell className="max-w-60 break-words">{setup.externalName?.trim() || setup.algorithmId}</TableCell>
           <TableCell><Badge variant={direction === "long" ? "success" : direction === "short" ? "danger" : "neutral"}>{recommended ? direction.toUpperCase() : "WATCH"}</Badge></TableCell>
-          <TableCell className="whitespace-nowrap">{localTime(setup.closeTimeUnix)}</TableCell><TableCell numeric>{price(outcome?.entryPrice)}</TableCell><TableCell numeric>{price(outcome?.tpPrice)}</TableCell><TableCell numeric>{price(outcome?.slPrice)}</TableCell>
+          <TableCell className="whitespace-nowrap">{localTime(setup.closeTimeUnix)}</TableCell><TableCell numeric>{price(outcome?.entryPrice)}</TableCell>
+          <TableCell numeric>{fixed && <div>{fixed.tpPct}%</div>}{(!fixed || outcome?.tpPrice != null) && price(outcome?.tpPrice)}</TableCell>
+          <TableCell numeric>{fixed && <div>{fixed.slPct}%</div>}{(!fixed || outcome?.slPrice != null) && price(outcome?.slPrice)}</TableCell>
           <TableCell className="whitespace-nowrap">{outcome?.closeTimeUnix === null || outcome?.closeTimeUnix === undefined ? "—" : localTime(outcome.closeTimeUnix)}</TableCell><TableCell numeric>{price(outcome?.closePrice)}</TableCell>
           <TableCell numeric className={outcomeMeanClass(outcome?.riskReturn ?? null)}>{formatOutcomeRisk(outcome?.riskReturn ?? null)}</TableCell>
-          <TableCell><SetupOutcomeBadge status={outcome?.status} recommended={!!setup.recommendation} /></TableCell>
+          <TableCell><SetupOutcomeBadge status={outcome?.status} recommended={!!setup.recommendation || !!fixed} /></TableCell>
           <TableCell>{setup.recommendation?.studyId ? `№${setup.recommendation.studyId}` : "—"}</TableCell>
           <TableCell><div className="flex items-center gap-2"><Button id={`setup-details-${setup.id}`} variant="outline" size="sm" aria-label={`Подробности ${setup.symbol}`} onClick={() => { if (setup.id !== undefined) setSelection({ id: setup.id, symbol: setup.symbol }); }}>Подробности</Button>
           </div></TableCell></TableRow>;
