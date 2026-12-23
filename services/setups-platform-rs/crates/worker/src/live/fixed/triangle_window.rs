@@ -223,6 +223,7 @@ struct RecentSetup {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WindowState {
     format: String,
+    config_hash: String,
     emit_from: i64,
     last_close: Vec<i64>,
     recent: Vec<RecentSetup>,
@@ -231,6 +232,7 @@ struct WindowState {
 #[derive(Debug, Clone)]
 struct InstrumentState {
     generation: i64,
+    config_hash: String,
     emit_from: i64,
     last_close: Vec<i64>,
     recent: Vec<RecentSetup>,
@@ -239,9 +241,10 @@ struct InstrumentState {
 }
 
 impl InstrumentState {
-    fn new(timeframes: usize, emit_from: i64) -> Self {
+    fn new(timeframes: usize, emit_from: i64, config_hash: String) -> Self {
         Self {
             generation: 0,
+            config_hash,
             emit_from,
             last_close: vec![0; timeframes],
             recent: Vec::new(),
@@ -253,11 +256,18 @@ impl InstrumentState {
     fn state(&self) -> WindowState {
         WindowState {
             format: WINDOW_FORMAT.into(),
+            config_hash: self.config_hash.clone(),
             emit_from: self.emit_from,
             last_close: self.last_close.clone(),
             recent: self.recent.clone(),
         }
     }
+}
+
+fn params_hash<const B: bool>(params: &VersionedTrianglesParams<B>) -> String {
+    serde_json::to_vec(params)
+        .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+        .unwrap_or_default()
 }
 
 fn timeframe_seconds(name: &str) -> Result<i64, WorkerError> {
@@ -583,6 +593,7 @@ struct Engine<const B: bool> {
     params: VersionedTrianglesParams<B>,
     algorithm_id: &'static str,
     version: String,
+    config_hash: String,
     catalog: Option<(Instant, Vec<CatalogInstrument>)>,
     states: HashMap<i64, InstrumentState>,
     /// The last boundary whose full pass (including the checkpoint write) has
@@ -602,6 +613,7 @@ impl<const B: bool> Engine<B> {
         Self {
             pool,
             market,
+            config_hash: params_hash(&params),
             params,
             algorithm_id,
             version,
@@ -726,9 +738,13 @@ impl<const B: bool> Engine<B> {
             }
             let state = if let Some((generation, next_open, bytes, emit_from)) = by_key.get(&key) {
                 if let Ok(saved) = serde_json::from_slice::<WindowState>(bytes) {
-                    if saved.format == WINDOW_FORMAT && saved.last_close.len() == frames.len() {
+                    if saved.format == WINDOW_FORMAT
+                        && saved.config_hash == self.config_hash
+                        && saved.last_close.len() == frames.len()
+                    {
                         InstrumentState {
                             generation: *generation,
+                            config_hash: self.config_hash.clone(),
                             emit_from: saved.emit_from,
                             last_close: saved.last_close,
                             recent: saved.recent,
@@ -738,6 +754,7 @@ impl<const B: bool> Engine<B> {
                     } else {
                         InstrumentState {
                             generation: *generation,
+                            config_hash: self.config_hash.clone(),
                             emit_from: *emit_from,
                             last_close: vec![*next_open; frames.len()],
                             recent: Vec::new(),
@@ -748,6 +765,7 @@ impl<const B: bool> Engine<B> {
                 } else {
                     InstrumentState {
                         generation: *generation,
+                        config_hash: self.config_hash.clone(),
                         emit_from: *emit_from,
                         last_close: vec![*next_open; frames.len()],
                         recent: Vec::new(),
@@ -756,7 +774,7 @@ impl<const B: bool> Engine<B> {
                     }
                 }
             } else {
-                InstrumentState::new(frames.len(), boundary)
+                InstrumentState::new(frames.len(), boundary, self.config_hash.clone())
             };
             self.states.insert(item.id, state);
         }
@@ -1716,7 +1734,7 @@ mod tests {
             bars: 2,
             start_unix: boundary - 2 * 900,
         };
-        let mut state = InstrumentState::new(1, 0);
+        let mut state = InstrumentState::new(1, 0, "test".into());
         state.windows[0].push_back(missing_event(0, "15m", boundary - 1800, boundary - 900));
         state.windows[0].push_back(
             row(7, "15m", boundary - 900, boundary)
