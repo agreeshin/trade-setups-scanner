@@ -1574,12 +1574,39 @@ mod tests {
             assert!(matches!(run(floor).await, Err(WorkerError::Source(_))));
             check(floor, 0).await;
             phase.store(1, Ordering::SeqCst);
-            assert_eq!(run(close).await.unwrap().waiting_frames, ["2m"]);
+            // The warmup has enough bars; the missing close needs replay, not a new warmup.
+            let outcome = run(close).await.unwrap();
+            assert!(outcome.ready && outcome.waiting_frames.is_empty());
+            assert_eq!(outcome.ready_frames, ["2m"]);
+            let saved = async || {
+                let bytes = sqlx::query_scalar::<_, Vec<u8>>(
+                    "select checkpoint from triangle_fixed_checkpoints",
+                )
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                serde_json::from_slice::<FrameState>(&bytes).unwrap()
+            };
+            let state = saved().await;
+            assert!(state.ready);
+            let pending = state.pending.unwrap();
+            assert_eq!(
+                (pending.from_close, pending.expires_at),
+                (floor, close + 120)
+            );
             check(close, 0).await;
             phase.store(2, Ordering::SeqCst);
             for _ in 0..2 {
                 assert!(run(close + 60).await.unwrap().ready);
                 check(close + 60, 1).await;
+                assert!(saved().await.pending.is_none());
+                let times: (i64, i64) = sqlx::query_as(
+                    "select extract(epoch from open_time)::bigint, extract(epoch from close_time)::bigint from live_setups",
+                )
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                assert_eq!(times, (floor, close));
             }
         } else {
             assert!(run(floor).await.unwrap().ready);
