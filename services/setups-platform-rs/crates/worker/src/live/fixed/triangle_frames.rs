@@ -138,7 +138,7 @@ fn config_hash<const B: bool>(params: &VersionedTrianglesParams<B>) -> Result<St
     Ok(format!("{:x}", Sha256::digest(value)))
 }
 
-fn fixed_version(stored: &Value) -> Result<&str, WorkerError> {
+pub(super) fn fixed_version(stored: &Value) -> Result<&str, WorkerError> {
     match stored.get("algorithmVersion") {
         None => Ok("1"),
         Some(value) => value
@@ -147,7 +147,7 @@ fn fixed_version(stored: &Value) -> Result<&str, WorkerError> {
     }
 }
 
-fn decode_params<const B: bool>(
+pub(super) fn decode_params<const B: bool>(
     stored: &Value,
 ) -> Result<Option<VersionedTrianglesParams<B>>, WorkerError> {
     if stored.get("enabled").and_then(Value::as_bool) != Some(true) {
@@ -293,7 +293,7 @@ fn setup_fingerprint<const B: bool>(
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-fn notification_ttl(value: Option<&Value>) -> i64 {
+pub(super) fn notification_ttl(value: Option<&Value>) -> i64 {
     value
         .and_then(|value| value.get("maxAgeSeconds"))
         .and_then(Value::as_i64)
@@ -1022,8 +1022,49 @@ pub(crate) async fn run(
     reserve: Reserve,
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    market_data: Option<PgPool>,
 ) {
     let market = Arc::new(market);
+    if let Some(market_data) = market_data {
+        let bytes = 2048usize
+            .saturating_mul(3)
+            .saturating_mul(192)
+            .saturating_mul(std::mem::size_of::<crate::triangle_frames::TriangleFrameEvent>())
+            .saturating_add(1 << 20) as u64;
+        let batched = match (reserve(bytes), reserve(bytes)) {
+            (Some(memory_long), Some(memory_short)) => match (memory_long(), memory_short()) {
+                (Some(cpu_long), Some(cpu_short)) => Some((market_data, memory_long, cpu_long, memory_short, cpu_short)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((market_data, _memory_long, _cpu_long, _memory_short, _cpu_short)) = batched {
+            let (long, short) = tokio::join!(
+                super::triangle_window::run_side_batched::<true>(
+                    pool.clone(),
+                    market_data.clone(),
+                    market.clone(),
+                    stopped.clone(),
+                    notify.clone(),
+                ),
+                super::triangle_window::run_side_batched::<false>(
+                    pool,
+                    market_data,
+                    market,
+                    stopped,
+                    notify,
+                ),
+            );
+            if let Err(error) = long {
+                eprintln!("triangle batched live bullish failed: {error}");
+            }
+            if let Err(error) = short {
+                eprintln!("triangle batched live bearish failed: {error}");
+            }
+            return;
+        }
+        eprintln!("triangle batch window memory unavailable; falling back to per-instrument live");
+    }
     tokio::join!(
         run_side::<true>(
             pool.clone(),

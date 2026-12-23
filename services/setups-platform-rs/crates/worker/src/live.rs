@@ -198,7 +198,8 @@ pub type FixedMemory = Box<dyn Fn() -> Option<Box<dyn Send>> + Send + Sync>;
 pub type FixedReserve = Arc<dyn Fn(u64) -> Option<FixedMemory> + Send + Sync>;
 
 pub fn start_live_runtime(data_pool: PgPool, control_pool: PgPool, market_url: String, market_key: String,
-    pressure: setups_mdclient::FreshPressure, try_extra: TryLiveExtra, fixed_reserve: FixedReserve) -> LiveHandle {
+    pressure: setups_mdclient::FreshPressure, try_extra: TryLiveExtra, fixed_reserve: FixedReserve,
+    market_data: Option<PgPool>) -> LiveHandle {
     let stopped = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(Notify::new());
     let task_stopped = stopped.clone();
@@ -213,6 +214,7 @@ pub fn start_live_runtime(data_pool: PgPool, control_pool: PgPool, market_url: S
                 task_stopped.clone(),
                 task_notify.clone(),
                 fixed_reserve,
+                market_data,
             ),
             crate::adaptive::adaptive_live_loop(
                 data_pool.clone(),

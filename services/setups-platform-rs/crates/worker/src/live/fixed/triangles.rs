@@ -1988,10 +1988,10 @@ mod tests {
                     send.try_send((item.id, pass.long, pass.short)).unwrap();
                 };
                 let mut fixed = if recovery.is_none() {
-                    tokio::spawn(super::super::run(pool.clone(), market.clone(), stopped.clone(), notify.clone(), reserve))
+                    tokio::spawn(super::super::run(pool.clone(), market.clone(), stopped.clone(), notify.clone(), reserve, None))
                 } else {
                     tokio::spawn(super::super::run_with(pool.clone(), market.clone(), stopped.clone(),
-                        notify.clone(), reserve, clock, report))
+                        notify.clone(), reserve, None, clock, report))
                 };
                 // Dropping a JoinHandle alone detaches the controller on a fixture panic or timeout.
                 struct Cleanup(Arc<AtomicBool>, Arc<tokio::sync::Notify>, tokio::task::AbortHandle);
@@ -2169,7 +2169,7 @@ mod tests {
                     reads.lock().unwrap().clear();
                     reset_tails.send([false; 2]).unwrap();
                     let mut fixed = tokio::spawn(super::super::run_with(pool.clone(), market.clone(), stopped.clone(),
-                        notify.clone(), budget.fixed_reserve(), move || *clock.borrow() * 1000,
+                        notify.clone(), budget.fixed_reserve(), None, move || *clock.borrow() * 1000,
                         move |item, pass| send.try_send((item.id, pass.long, pass.short)).unwrap()));
                     let _cleanup = Cleanup(stopped.clone(), notify.clone(), fixed.abort_handle());
                     for target in [restored, restored + 60] {
