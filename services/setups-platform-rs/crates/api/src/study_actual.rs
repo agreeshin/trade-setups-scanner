@@ -374,6 +374,7 @@ async fn detail(
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
+#[derive(Debug)]
 enum PreparationError {
     Ineligible(&'static str),
     Resource,
@@ -385,7 +386,11 @@ async fn prepare_source(
     state: &ReplayState, owner: &str, id: i64, cutoff: i64,
 ) -> Result<(model::Source, i64), PreparationError> {
     use PreparationError::*;
-    let (mut source, work) = model::source_with_work(&state.pool, id, owner, cutoff).await.map_err(Ineligible)?;
+    let (source, work) = model::source_with_work(&state.pool, id, owner, cutoff).await.map_err(Ineligible)?;
+    if source.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+        let _permit = crate::resources::ComputeBudget::process().try_acquire(1, 64 << 20, 0).ok_or(Resource)?;
+        return prepare_canonical_source(source, cutoff, &state.market_url, &state.market_key).await;
+    }
     if crate::optimization::triangle_direction(&source.algorithm_id).is_none() {
         return Ok((source, work));
     }
@@ -407,13 +412,59 @@ async fn prepare_source(
         return Err(Ineligible("combined_cutoff_invalid"));
     }
     drop(artifact);
+    prepare_canonical_source(source, cutoff, &state.market_url, &state.market_key).await
+}
+
+async fn prepare_canonical_source(
+    mut source: model::Source, cutoff: i64, url: &str, key: &str,
+) -> Result<(model::Source, i64), PreparationError> {
+    use PreparationError::*;
+    if source.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+        runtime::validate_resistance_source(&source, cutoff).map_err(Ineligible)?;
+        if cutoff <= 0 || cutoff % 60 != 0 { return Err(Ineligible("study_actual_source_invalid")); }
+    }
     let inputs = crate::optimization::snapshot::exact::actual_prefixes(
-        &source.instruments, cutoff, &state.market_url, &state.market_key,
+        &source.instruments, cutoff, url, key,
     );
     source.canonical_inputs = tokio::time::timeout(std::time::Duration::from_secs(15), inputs).await
         .map_err(|_| Timeout)?.map_err(|e| Market(e.code))?;
     let work = source.canonical_work(cutoff).map_err(Ineligible)?;
     Ok((source, work))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn resistance_preparation_uses_each_history_origin_and_rejects_future_history() {
+    use axum::{Router, routing::{get, post}};
+    use setups_domain::resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION};
+    let mut source = runtime::tests::source();
+    source.algorithm_id = RESISTANCE_SHORT_ALGORITHM_ID.into();
+    source.algorithm_version = RESISTANCE_SHORT_ALGORITHM_VERSION.into();
+    source.params = serde_json::Value::Null;
+    source.native_params = Some(Default::default());
+    source.research_period_end_unix = Some(600);
+    let mut second = source.instruments[0].clone();
+    second.symbol = "SECOND".into();
+    source.instruments.push(second);
+    let app = Router::new().route("/v1/instruments", get(|| async { Json(json!({"instruments":[
+        {"id":42,"exchange":"fixture","category":"linear","symbol":"FIX","status":"active"},
+        {"id":43,"exchange":"fixture","category":"linear","symbol":"SECOND","status":"active"}
+    ]})) })).route("/v1/candles/tail-batch", post(|Json(body): Json<serde_json::Value>| async move {
+        let id = &body["readGuards"][0]["instrumentId"];
+        Json(json!({"checkedAt":"2026-12-15T00:00:00Z","instruments":[{
+            "instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":if id == 42 { 60 } else { 720 },
+            "candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+            "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (prepared, work) = prepare_canonical_source(source.clone(), 1200, &url, "fixture").await.unwrap();
+    assert_eq!(prepared.canonical_inputs, [(42, 60), (43, 720)]);
+    assert_eq!(work, 19 + 8);
+    assert_eq!(prepared.native_params, source.native_params);
+    assert!(matches!(prepare_canonical_source(source, 660, &url, "fixture").await, Err(PreparationError::Market(_))));
+    server.abort();
 }
 
 async fn refresh(

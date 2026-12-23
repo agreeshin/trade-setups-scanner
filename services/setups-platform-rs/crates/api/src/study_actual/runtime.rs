@@ -1460,7 +1460,7 @@ async fn evaluate_selected(
     Ok(rows)
 }
 
-fn validate_resistance_job(source: &Source, cutoff: i64, work: i64) -> Result<(), &'static str> {
+pub(super) fn validate_resistance_source(source: &Source, cutoff: i64) -> Result<(), &'static str> {
     use setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION;
     if source.algorithm_version != RESISTANCE_SHORT_ALGORITHM_VERSION {
         return Err("study_actual_algorithm_version_unavailable");
@@ -1472,6 +1472,11 @@ fn validate_resistance_job(source: &Source, cutoff: i64, work: i64) -> Result<()
     {
         return Err("study_actual_source_invalid");
     }
+    Ok(())
+}
+
+fn validate_resistance_job(source: &Source, cutoff: i64, work: i64) -> Result<(), &'static str> {
+    validate_resistance_source(source, cutoff)?;
     // Charge the full detector prefix, not the numeric baseline window.
     if source.canonical_work(cutoff)? != work {
         return Err("study_actual_source_invalid");
