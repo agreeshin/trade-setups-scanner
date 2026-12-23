@@ -7,6 +7,7 @@
 //! unchanged; only the live input path is batched.
 use crate::WorkerError;
 use crate::triangle_frames::TriangleFrameEvent;
+use serde_json::Value;
 use setups_detector::triangles::{TriangleFrameDetector, TriangleSetup};
 use setups_domain::triangles::{DirectionalTrianglesParams, VersionedTrianglesParams};
 use setups_indicators::{Fixed, TriangleBar, TriangleWarmupFrame};
@@ -274,6 +275,23 @@ fn timeframe_seconds(name: &str) -> Result<i64, WorkerError> {
         "1w" => Ok(604800),
         _ => Err(invalid("unsupported live triangle timeframe")),
     }
+}
+
+/// The batched window assumes a fixed number of seconds per timeframe. A
+/// calendar timeframe such as `1M` has no such constant; the caller must use
+/// the per-instrument HTTP path instead of failing every boundary.
+pub(crate) fn stored_timeframes_supported(stored: &Value) -> bool {
+    stored
+        .get("params")
+        .and_then(|value| value.get("timeframes"))
+        .and_then(Value::as_array)
+        .is_none_or(|values| {
+            values.iter().all(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|tf| timeframe_seconds(tf).is_ok())
+            })
+        })
 }
 
 fn require_extrema<const B: bool>(params: &VersionedTrianglesParams<B>) -> bool {

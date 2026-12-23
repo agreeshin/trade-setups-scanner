@@ -625,15 +625,7 @@ async fn process_item<const B: bool>(
         load_versioned_frames(market, instrument.id, params, from, target, warmup).await?;
     validate_versioned_frames(market, instrument.id, params, &snapshot).await?;
     if warmup {
-        request_warmup_jobs(
-            market,
-            instrument,
-            params,
-            &snapshot,
-            target,
-            warmup_jobs,
-        )
-        .await;
+        request_warmup_jobs(market, instrument, params, &snapshot, target, warmup_jobs).await;
     }
     let bytes_source = replay
         .map(|pending| (&pending.detector_hex, &pending.source))
@@ -890,15 +882,21 @@ async fn run_side<const B: bool>(
                                         && rebuild_due(&last_rebuild, item.id, now_instant))
                             })
                             .collect();
-                        let futures = batch
-                            .iter()
-                            .zip(&forced)
-                            .map(|(instrument, force)| {
-                                process_item(
-                                    &pool, &market, instrument, &params, &hash, target, ttl,
-                                    &reserve, &stopped, *force, &warmup_jobs,
-                                )
-                            });
+                        let futures = batch.iter().zip(&forced).map(|(instrument, force)| {
+                            process_item(
+                                &pool,
+                                &market,
+                                instrument,
+                                &params,
+                                &hash,
+                                target,
+                                ttl,
+                                &reserve,
+                                &stopped,
+                                *force,
+                                &warmup_jobs,
+                            )
+                        });
                         for ((id, force), result) in batch
                             .iter()
                             .map(|item| item.id)
@@ -1026,14 +1024,44 @@ pub(crate) async fn run(
 ) {
     let market = Arc::new(market);
     if let Some(market_data) = market_data {
+        let mut supported = true;
+        for algorithm_id in ["triangles_bullish", "triangles_bearish"] {
+            if let Ok(Some(stored)) =
+                settings_get(&pool, &format!("algorithm:{algorithm_id}")).await
+                && stored.get("enabled").and_then(Value::as_bool) == Some(true)
+                && !super::triangle_window::stored_timeframes_supported(&stored)
+            {
+                supported = false;
+            }
+        }
+        if !supported {
+            eprintln!(
+                "triangle batch window has a calendar timeframe; falling back to per-instrument live"
+            );
+            tokio::join!(
+                run_side::<true>(
+                    pool.clone(),
+                    market.clone(),
+                    reserve.clone(),
+                    stopped.clone(),
+                    notify.clone()
+                ),
+                run_side::<false>(pool, market, reserve, stopped, notify)
+            );
+            return;
+        }
         let bytes = 2048usize
             .saturating_mul(3)
             .saturating_mul(192)
-            .saturating_mul(std::mem::size_of::<crate::triangle_frames::TriangleFrameEvent>())
+            .saturating_mul(std::mem::size_of::<
+                crate::triangle_frames::TriangleFrameEvent,
+            >())
             .saturating_add(1 << 20) as u64;
         let batched = match (reserve(bytes), reserve(bytes)) {
             (Some(memory_long), Some(memory_short)) => match (memory_long(), memory_short()) {
-                (Some(cpu_long), Some(cpu_short)) => Some((market_data, memory_long, cpu_long, memory_short, cpu_short)),
+                (Some(cpu_long), Some(cpu_short)) => {
+                    Some((market_data, memory_long, cpu_long, memory_short, cpu_short))
+                }
                 _ => None,
             },
             _ => None,
@@ -1236,16 +1264,27 @@ mod tests {
         let mut bytes = vec![0; 1 << 20];
         let len = snapshot.write_study_frames(&mut bytes).unwrap();
         bytes.truncate(len);
-        let read = |data: &[u8], cap| TriangleFrameSnapshot::read_study_frames(data, &[0;32], &digest, len, cap);
+        let read = |data: &[u8], cap| {
+            TriangleFrameSnapshot::read_study_frames(data, &[0; 32], &digest, len, cap)
+        };
         let restored = read(&bytes, 1 << 20).unwrap();
-        assert_eq!(restored.study_digest(&[0;32]).unwrap(), digest);
-        assert_eq!(restored.readiness[0].complete_bars, snapshot.readiness[0].complete_bars);
+        assert_eq!(restored.study_digest(&[0; 32]).unwrap(), digest);
+        assert_eq!(
+            restored.readiness[0].complete_bars,
+            snapshot.readiness[0].complete_bars
+        );
         assert!(read(&bytes, restored.retained_bytes - 1).is_err());
-        assert!(TriangleFrameSnapshot::read_study_frames(&bytes, &[0;32], &digest, len-1, 1<<20).is_err());
-        assert!(TriangleFrameSnapshot::read_study_frames(&bytes, &[1;32], &digest, len, 1<<20).is_err());
+        assert!(
+            TriangleFrameSnapshot::read_study_frames(&bytes, &[0; 32], &digest, len - 1, 1 << 20)
+                .is_err()
+        );
+        assert!(
+            TriangleFrameSnapshot::read_study_frames(&bytes, &[1; 32], &digest, len, 1 << 20)
+                .is_err()
+        );
         bytes[1] = b'2';
-        assert!(read(&bytes, 1<<20).is_err());
-        assert!(snapshot.write_study_frames(&mut bytes[..len-1]).is_err());
+        assert!(read(&bytes, 1 << 20).is_err());
+        assert!(snapshot.write_study_frames(&mut bytes[..len - 1]).is_err());
         assert_ne!(digest, snapshot.study_digest(&[1; 32]).unwrap());
         let mut copy = snapshot.clone();
         copy.retained_bytes += 1;
@@ -1339,8 +1378,13 @@ mod tests {
         run_http_fixture(app, params, item, close, Some(phase)).await;
     }
 
-    fn pair_server() -> (axum::Router, VersionedTrianglesParams<true>, CatalogInstrument, i64,
-        std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    fn pair_server() -> (
+        axum::Router,
+        VersionedTrianglesParams<true>,
+        CatalogInstrument,
+        i64,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
         use std::{
             collections::HashMap,
@@ -1376,41 +1420,68 @@ mod tests {
         use crate::live::VerifiedHistory;
         use axum::{Json, routing::post};
         let (app, params, item, close, phase) = pair_server();
-        let app = app.route("/v1/candles/tail-batch", post(move |Json(body): Json<Value>| async move {
-            Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":1,"status":"known",
+        let app = app.route(
+            "/v1/candles/tail-batch",
+            post(move |Json(body): Json<Value>| async move {
+                Json(
+                    json!({"checkedAt":"fixture","instruments":[{"instrumentId":1,"status":"known",
                 "earliestStoredOpenTimeUnix":0,"latestStoredOpenTimeUnix":close-60,"candles":[],
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
-                "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
-        }));
+                "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}),
+                )
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let market = MarketDataClient::new(format!("http://{}",listener.local_addr().unwrap()),"fixture");
+        let market = MarketDataClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "fixture",
+        );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         phase.store(1, Ordering::SeqCst);
         let mut head = setups_db::continuous::live::ActiveTriangleCheckpoint {
-            source: setups_indicators::Identity { venue:"test".into(), instrument:"linear:ABC".into(),
-                source:"closed".into(), snapshot:"ft:1:fixture:1".into(), canonical_start:0,
-                timeframe:setups_indicators::Timeframe::MINUTE },
-            algorithm_id:"triangles_bullish".into(), instrument_id:1, generation_id:1, control_revision:1,
-            winner:json!(params), cursor:0, body:vec![], watermark:close-60, emit_from:close,
-            catch_up_through:Some(close-60), gap_minutes:None,
+            source: setups_indicators::Identity {
+                venue: "test".into(),
+                instrument: "linear:ABC".into(),
+                source: "closed".into(),
+                snapshot: "ft:1:fixture:1".into(),
+                canonical_start: 0,
+                timeframe: setups_indicators::Timeframe::MINUTE,
+            },
+            algorithm_id: "triangles_bullish".into(),
+            instrument_id: 1,
+            generation_id: 1,
+            control_revision: 1,
+            winner: json!(params),
+            cursor: 0,
+            body: vec![],
+            watermark: close - 60,
+            emit_from: close,
+            catch_up_through: Some(close - 60),
+            gap_minutes: None,
         };
         while head.cursor < head.watermark {
-            let (at,body,source,_) = VerifiedHistory::warm_triangle::<true>(&market,&item,&head,head.watermark,"2").await.unwrap();
+            let (at, body, source, _) =
+                VerifiedHistory::warm_triangle::<true>(&market, &item, &head, head.watermark, "2")
+                    .await
+                    .unwrap();
             assert!(at > head.cursor && at <= head.watermark);
-            head.cursor=at; head.body=body; head.source=source;
+            head.cursor = at;
+            head.body = body;
+            head.source = source;
         }
-        head.catch_up_through=None;
-        let publish = || VerifiedHistory::publication_page::<true>(&market,&item,&head,close,"2");
+        head.catch_up_through = None;
+        let publish =
+            || VerifiedHistory::publication_page::<true>(&market, &item, &head, close, "2");
         // A missing timeframe is a local gap: the page advances without
         // emitting from that timeframe instead of failing the whole instrument.
-        let (at,_,_,signals) = publish().await.unwrap();
-        assert_eq!(at,close);
+        let (at, _, _, signals) = publish().await.unwrap();
+        assert_eq!(at, close);
         assert!(signals.is_empty());
         phase.store(2, Ordering::SeqCst);
-        let (at,_,_,signals) = publish().await.unwrap();
-        assert_eq!(at,close);
-        assert_eq!(signals.len(),1);
-        assert_eq!(signals[0].close_time_unix,close);
+        let (at, _, _, signals) = publish().await.unwrap();
+        assert_eq!(at, close);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].close_time_unix, close);
         server.abort();
     }
 
@@ -1479,7 +1550,16 @@ mod tests {
         let warmup_jobs = Arc::new(Semaphore::new(1));
         let run = |at| {
             process_item(
-                pool, &market, &item, &params, &hash, at, 120, &reserve, &stopped, false,
+                pool,
+                &market,
+                &item,
+                &params,
+                &hash,
+                at,
+                120,
+                &reserve,
+                &stopped,
+                false,
                 &warmup_jobs,
             )
         };
