@@ -80,6 +80,28 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
     expect(await db.selectFrom("candle_insert_heads").selectAll().where("instrument_id","=",id).executeTakeFirstOrThrow()).toEqual(rawBefore);
     expect(await db.selectFrom("aggregation_fences").selectAll().where("job_id","=",job.id).execute()).toHaveLength(0);
   });
+  it("keeps closed revisions stable across jobs but republishes corrected source identity and extrema",async()=>{
+    await insertCandles(db,id,[bar(0),bar(1)]);
+    const rebuild=async()=>{
+      await finish((await history(["2m"],FROM,FROM+120)).id);
+      return db.selectFrom("aggregated_candles").select(["revision","computed_at","provenance"])
+        .where("instrument_id","=",id).where("timeframe","=","2m").executeTakeFirstOrThrow();
+    };
+    const initial=await rebuild();
+    expect(await rebuild()).toEqual(initial);
+    await sql`UPDATE aggregated_candles SET provenance=provenance || '{"sourceEpoch":"previous"}'::jsonb
+      WHERE instrument_id=${id} AND timeframe='2m'`.execute(db);
+    const restored=await rebuild();
+    expect(BigInt(restored.revision)).toBeGreaterThan(BigInt(initial.revision));
+    const source=await db.selectFrom("candle_source_identity").select("epoch").where("id","=",1).executeTakeFirstOrThrow();
+    expect(restored.provenance).toMatchObject({sourceEpoch:source.epoch});
+    await sql`UPDATE aggregated_candles SET provenance=provenance - 'highTimeUnix'
+      WHERE instrument_id=${id} AND timeframe='2m'`.execute(db);
+    const repaired=await rebuild();
+    expect(BigInt(repaired.revision)).toBeGreaterThan(BigInt(restored.revision));
+    expect(repaired.provenance).toMatchObject({highTimeUnix:FROM});
+    expect(await rebuild()).toEqual(repaired);
+  });
   it("keeps partial and no-trade separate; real rows override overlapping marker unions",async()=>{
     await insertCandles(db,id,[bar(0),bar(3)]);
     await insertNoTradeVerification(db,{instrumentId:id,fromTs:at(1),toTs:at(3),source:"download"});

@@ -739,8 +739,9 @@ export class AggregationWorker {
           sql<boolean>`aggregated_candles.close is distinct from excluded.close`,
           sql<boolean>`aggregated_candles.volume is distinct from excluded.volume`,
           sql<boolean>`aggregated_candles.quote_turnover is distinct from excluded.quote_turnover`,
-          sql<boolean>`coalesce((aggregated_candles.provenance->>'highTimeUnix')::bigint,0) <> coalesce((excluded.provenance->>'highTimeUnix')::bigint,0)`,
-          sql<boolean>`coalesce((aggregated_candles.provenance->>'lowTimeUnix')::bigint,0) <> coalesce((excluded.provenance->>'lowTimeUnix')::bigint,0)`,
+          // A new job, fence or page end alone does not change a closed candle.
+          sql<boolean>`(aggregated_candles.provenance - '{jobId,sourceGeneration,sourceThroughUnix}'::text[])
+            is distinct from (excluded.provenance - '{jobId,sourceGeneration,sourceThroughUnix}'::text[])`,
         ]))).execute();
       for(const row of rows.filter((r)=>Number(r.end_time_unix)>now)) {
           const enabled=await tx.selectFrom("aggregation_targets").select("enabled").where("instrument_id","=",job.instrument_id).where("timeframe","=",row.timeframe).executeTakeFirst();
