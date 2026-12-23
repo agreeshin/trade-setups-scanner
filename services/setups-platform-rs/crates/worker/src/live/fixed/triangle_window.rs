@@ -982,6 +982,8 @@ impl<const B: bool> Engine<B> {
         if let Some(reason) = super::live_rejection(&mut tx, &selected[0]).await? {
             return Err(invalid(reason));
         }
+        // `live_rejection` lowers the statement timeout for its own short
+        // reads; restore the batch budget before the 848-row checkpoint write.
         sqlx::query("set local statement_timeout='30s'")
             .execute(&mut *tx)
             .await?;
@@ -1512,14 +1514,27 @@ pub(crate) async fn run_side_batched<const B: bool>(
         if stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let stored = setups_db::settings_get(&pool, &format!("algorithm:{algorithm_id}")).await?;
+        let stored = match setups_db::settings_get(&pool, &format!("algorithm:{algorithm_id}")).await {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("triangle batched live {algorithm_id} settings read failed: {error}");
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
+        };
         let Some(stored) = stored else {
-            return Ok(());
+            // The algorithm may be configured later; keep the runtime alive.
+            tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+            continue;
         };
-        let Some(params) = crate::live::fixed::triangle_frames::decode_params::<B>(&stored)? else {
-            return Ok(());
+        let Some(params) = crate::live::fixed::triangle_frames::decode_params::<B>(&stored).ok().flatten() else {
+            tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+            continue;
         };
-        let version = crate::live::fixed::triangle_frames::fixed_version(&stored)?.to_owned();
+        let version = crate::live::fixed::triangle_frames::fixed_version(&stored)
+            .ok()
+            .unwrap_or("1")
+            .to_owned();
         let mut engine = Engine::new(
             pool.clone(),
             market_data.clone(),
@@ -1527,9 +1542,13 @@ pub(crate) async fn run_side_batched<const B: bool>(
             algorithm_id,
             version,
         );
-        engine
+        if let Err(error) = engine
             .run(market.clone(), stopped.clone(), notify.clone())
-            .await?;
+            .await
+        {
+            eprintln!("triangle batched live {algorithm_id} pass failed: {error}");
+            tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+        }
     }
 }
 
