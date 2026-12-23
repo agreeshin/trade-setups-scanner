@@ -345,6 +345,21 @@ fn append_event(
     require_extrema: bool,
 ) -> Result<(), WorkerError> {
     let seconds = timeframe_seconds(&frame.timeframe)?;
+    // Idempotent boundary append: a repeated pass in the same minute or a
+    // warmup that already loaded this frame must not duplicate the last bar.
+    // A missing placeholder is replaced once the closed row becomes visible.
+    if window
+        .back()
+        .is_some_and(|event| event.close_at == boundary && event.bar.is_some())
+    {
+        return Ok(());
+    }
+    if window
+        .back()
+        .is_some_and(|event| event.close_at == boundary)
+    {
+        window.pop_back();
+    }
     let event = match head {
         Some(row) if row.complete() => row.event(frame_index, require_extrema)?,
         _ => missing_event(frame_index, &frame.timeframe, boundary - seconds, boundary),
@@ -514,6 +529,10 @@ struct Engine<const B: bool> {
     version: String,
     catalog: Option<(Instant, Vec<CatalogInstrument>)>,
     states: HashMap<i64, InstrumentState>,
+    /// The last boundary whose full pass (including the checkpoint write) has
+    /// completed. Without it the loop would repeat the whole pass on every
+    /// status poll during the boundary minute and rewrite every checkpoint.
+    last_processed: i64,
 }
 
 impl<const B: bool> Engine<B> {
@@ -532,6 +551,7 @@ impl<const B: bool> Engine<B> {
             version,
             catalog: None,
             states: HashMap::new(),
+            last_processed: 0,
         }
     }
 
@@ -696,7 +716,6 @@ impl<const B: bool> Engine<B> {
         let ids: Vec<i64> = selected.iter().map(|item| item.id).collect();
         for chunk in ids.chunks(200) {
             for (index, frame) in frames.iter().enumerate() {
-                let seconds = timeframe_seconds(&frame.timeframe)?;
                 let saved = saved_frames(
                     &self.market,
                     chunk,
@@ -725,7 +744,7 @@ impl<const B: bool> Engine<B> {
                     };
                     let saved = by_instrument.remove(id).unwrap_or_default();
                     let head = heads_by_instrument.get(id);
-                    state.windows[index] = build_window(
+                    let window = build_window(
                         frame,
                         index,
                         boundary,
@@ -733,9 +752,12 @@ impl<const B: bool> Engine<B> {
                         head,
                         require_extrema(&self.params),
                     )?;
-                    state.last_close[index] = boundary;
+                    state.last_close[index] = window
+                        .back()
+                        .map(|event| event.close_at)
+                        .unwrap_or(0);
+                    state.windows[index] = window;
                 }
-                let _ = index;
             }
         }
         for state in self.states.values_mut() {
@@ -749,9 +771,12 @@ impl<const B: bool> Engine<B> {
         selected: &[CatalogInstrument],
         frames: &[TriangleWarmupFrame],
         boundary: i64,
+        rows: &HashMap<(i64, String), FrameRow>,
     ) -> Result<(), WorkerError> {
-        let ids: Vec<i64> = selected.iter().map(|item| item.id).collect();
-        for chunk in ids.chunks(200) {
+        for item in selected {
+            let Some(state) = self.states.get_mut(&item.id) else {
+                continue;
+            };
             for (index, frame) in frames.iter().enumerate() {
                 if frame
                     .boundaries_until(boundary)
@@ -761,45 +786,16 @@ impl<const B: bool> Engine<B> {
                 {
                     continue;
                 }
-                let seconds = timeframe_seconds(&frame.timeframe)?;
-                let saved = saved_frames(
-                    &self.market,
-                    chunk,
-                    &frame.timeframe,
-                    boundary - seconds,
+                let row = rows.get(&(item.id, frame.timeframe.clone()));
+                append_event(
+                    &mut state.windows[index],
+                    frame,
+                    index,
                     boundary,
-                )
-                .await?;
-                let mut saved_by_instrument: HashMap<i64, FrameRow> = HashMap::new();
-                for row in saved {
-                    if row.complete() && row.end_time_unix == boundary {
-                        saved_by_instrument.insert(row.instrument_id, row);
-                    }
-                }
-                let heads = head_frames(&self.market, chunk, &frame.timeframe, boundary).await?;
-                let mut heads_by_instrument: HashMap<i64, FrameRow> = HashMap::new();
-                for row in heads {
-                    if row.complete() {
-                        heads_by_instrument.insert(row.instrument_id, row);
-                    }
-                }
-                for id in chunk {
-                    let Some(state) = self.states.get_mut(id) else {
-                        continue;
-                    };
-                    let row = saved_by_instrument
-                        .get(id)
-                        .or_else(|| heads_by_instrument.get(id));
-                    append_event(
-                        &mut state.windows[index],
-                        frame,
-                        index,
-                        boundary,
-                        row,
-                        require_extrema(&self.params),
-                    )?;
-                    state.last_close[index] = boundary;
-                }
+                    row,
+                    require_extrema(&self.params),
+                )?;
+                state.last_close[index] = boundary;
             }
         }
         Ok(())
@@ -866,7 +862,7 @@ impl<const B: bool> Engine<B> {
         selected: &[CatalogInstrument],
         frames: &[TriangleWarmupFrame],
         boundary: i64,
-    ) -> Result<(usize, usize, u128, usize), WorkerError> {
+    ) -> Result<(usize, usize, u128, usize, HashMap<(i64, String), FrameRow>), WorkerError> {
         let started = Instant::now();
         let mut requests = 0usize;
         let deadline = Instant::now() + READINESS_MAX;
@@ -884,6 +880,7 @@ impl<const B: bool> Engine<B> {
         let ids: Vec<i64> = selected.iter().map(|item| item.id).collect();
         loop {
             let mut ready_per_frame: Vec<HashSet<i64>> = Vec::with_capacity(closing.len());
+            let mut rows: HashMap<(i64, String), FrameRow> = HashMap::new();
             for &index in &closing {
                 let frame = &frames[index];
                 let seconds = timeframe_seconds(&frame.timeframe)?;
@@ -900,18 +897,18 @@ impl<const B: bool> Engine<B> {
                     let heads =
                         head_frames(&self.market, chunk, &frame.timeframe, boundary).await?;
                     requests += 2;
-                    ready_ids.extend(
-                        saved
-                            .iter()
-                            .filter(|row| row.complete() && row.end_time_unix == boundary)
-                            .map(|row| row.instrument_id),
-                    );
-                    ready_ids.extend(
-                        heads
-                            .iter()
-                            .filter(|row| row.complete() && row.end_time_unix == boundary)
-                            .map(|row| row.instrument_id),
-                    );
+                    for row in saved {
+                        if row.complete() && row.end_time_unix == boundary {
+                            ready_ids.insert(row.instrument_id);
+                            rows.entry((row.instrument_id, row.timeframe.clone())).or_insert(row);
+                        }
+                    }
+                    for row in heads {
+                        if row.complete() && row.end_time_unix == boundary {
+                            ready_ids.insert(row.instrument_id);
+                            rows.entry((row.instrument_id, row.timeframe.clone())).or_insert(row);
+                        }
+                    }
                 }
                 ready_per_frame.push(ready_ids);
             }
@@ -933,6 +930,7 @@ impl<const B: bool> Engine<B> {
                     selected.len().saturating_sub(ready.len()),
                     elapsed.as_millis(),
                     requests,
+                    rows,
                 ));
             }
             tokio::select! {
@@ -945,7 +943,6 @@ impl<const B: bool> Engine<B> {
     async fn persist(
         &mut self,
         selected: &[CatalogInstrument],
-        frames: &[TriangleWarmupFrame],
         boundary: i64,
         outcome: &BatchOutcome,
     ) -> Result<(), WorkerError> {
@@ -1083,7 +1080,36 @@ impl<const B: bool> Engine<B> {
                 continue;
             }
             let boundary = self.boundary(target)?;
-            if !boundary && !changed {
+            if !boundary {
+                // Mid-boundary ticks must not run a full pass: there is no
+                // closed frame to append and no setup to emit. A changed plan
+                // still refreshes the published status so the UI leaves the
+                // disabled state without waiting for the next boundary.
+                if changed {
+                    let _ = setups_db::settings_set(
+                        &self.pool,
+                        &status_key,
+                        &settings_status(
+                            &self.version,
+                            target,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            None,
+                        ),
+                    )
+                    .await;
+                }
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
+            if target <= self.last_processed && !changed {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
@@ -1205,35 +1231,6 @@ impl<const B: bool> Engine<B> {
                     continue;
                 }
             }
-            let (ready, waiting, archive_lag, requests) = match self
-                .readiness(&selected, &frames, target)
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => {
-                    let _ = setups_db::settings_set(
-                        &self.pool,
-                        &status_key,
-                        &settings_status(
-                            &self.version,
-                            target,
-                            selected.len(),
-                            0,
-                            0,
-                            1,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            Some(&error.to_string()),
-                        ),
-                    )
-                    .await;
-                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-                    continue;
-                }
-            };
             let needs_warmup = self.states.values().any(|state| !state.warmup_done)
                 || self.states.values().any(|state| {
                     state
@@ -1268,7 +1265,43 @@ impl<const B: bool> Engine<B> {
                     tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                     continue;
                 }
-            } else if let Err(error) = self.append_boundary(&selected, &frames, target).await {
+            }
+            // The just-closed frame may have been absent during the warmup
+            // bulk read and appear only now. Wait for the archive/head gate,
+            // then run the idempotent append for every closing timeframe.
+            let (ready, waiting, archive_lag, requests, boundary_rows) = match self
+                .readiness(&selected, &frames, target)
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = setups_db::settings_set(
+                        &self.pool,
+                        &status_key,
+                        &settings_status(
+                            &self.version,
+                            target,
+                            selected.len(),
+                            0,
+                            0,
+                            1,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(&error.to_string()),
+                        ),
+                    )
+                    .await;
+                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                    continue;
+                }
+            };
+            if let Err(error) = self
+                .append_boundary(&selected, &frames, target, &boundary_rows)
+                .await
+            {
                 let _ = setups_db::settings_set(
                     &self.pool,
                     &status_key,
@@ -1276,12 +1309,12 @@ impl<const B: bool> Engine<B> {
                         &self.version,
                         target,
                         selected.len(),
-                        0,
-                        0,
+                        ready,
+                        waiting,
                         1,
-                        0,
-                        0,
-                        0,
+                        started.elapsed().as_millis(),
+                        archive_lag,
+                        requests,
                         0,
                         0,
                         Some(&error.to_string()),
@@ -1386,7 +1419,7 @@ impl<const B: bool> Engine<B> {
                     state.recent.drain(..excess);
                 }
             }
-            if let Err(error) = self.persist(&selected, &frames, target, &outcome).await {
+            if let Err(error) = self.persist(&selected, target, &outcome).await {
                 let _ = setups_db::settings_set(
                     &self.pool,
                     &status_key,
@@ -1409,6 +1442,7 @@ impl<const B: bool> Engine<B> {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
+            self.last_processed = target;
             let _ = setups_db::settings_set(
                 &self.pool,
                 &status_key,
@@ -1516,6 +1550,31 @@ mod tests {
         assert!(window[1].bar.is_some());
         assert!(window[2].bar.is_some());
         assert_eq!(window[2].close_at, boundary);
+    }
+
+    #[test]
+    fn append_event_is_idempotent_and_replaces_a_missing_boundary() {
+        let boundary = 1_800_000;
+        let frame = TriangleWarmupFrame {
+            timeframe: "15m".into(),
+            bars: 3,
+            start_unix: boundary - 3 * 900,
+        };
+        let closed = row(7, "15m", boundary - 900, boundary);
+        let mut window = VecDeque::new();
+        window.push_back(row(7, "15m", boundary - 1800, boundary - 900).event(0, false).unwrap());
+        append_event(&mut window, &frame, 0, boundary, Some(&closed), false).unwrap();
+        assert_eq!(window.len(), 2);
+        assert_eq!(window.back().unwrap().close_at, boundary);
+        assert!(window.back().unwrap().bar.is_some());
+
+        let mut missing = VecDeque::new();
+        missing.push_back(missing_event(0, "15m", boundary - 900, boundary));
+        append_event(&mut missing, &frame, 0, boundary, Some(&closed), false).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].bar.is_some());
+        append_event(&mut missing, &frame, 0, boundary, Some(&closed), false).unwrap();
+        assert_eq!(missing.len(), 1);
     }
 
     #[test]
