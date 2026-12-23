@@ -63,7 +63,7 @@ beforeEach(() => {
     if (path === "/v1/history/instruments/1/coverage") data = { instrumentId: 1, firstMinuteUnix: null, lastMinuteUnix: null, totalCandles: 0, intervals: [], gaps: [] };
     if (path === "/v1/history/instruments/coverage-summary") data = { instruments: instruments.map((instrument) => ({ instrumentId: instrument.id, exchange: instrument.exchange, category: instrument.category, symbol: instrument.symbol, status: instrument.status, firstMinuteUnix: null, lastMinuteUnix: null, totalCandles: 0, missingMinutes: 0, verifiedMinutes: 0 })) };
     if (path === "/v1/settings/ui") data = { value: { existing: "keep" } };
-    if (path === "/v1/setups/outcomes/refresh") data = { snapshotId: 601, observedThroughUnix: 200, processed: 0, computed: 0, updated: 0, nextCursor: null };
+    if (path.startsWith("/v1/setups/outcomes/refresh")) data = { snapshotId: 601, observedThroughUnix: 200, processed: 0, computed: 0, updated: 0, nextCursor: null };
     if (path.startsWith("/v1/setups/analytics/studies?")) data = { studies: [] };
     if (path.startsWith("/v1/setups/analytics?")) data = { totals: { selected: 0, gatePassed: 0, closed: 0, meanR: null }, studies: [], setups: [] };
     if (path === "/v1/replay-runs") data = replayRunsResponse;
@@ -559,7 +559,7 @@ describe("platform screens", () => {
     await userEvent.click(screen.getByRole("button", { name: "Обновить результаты сетапов" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Обновить результаты сетапов" })).toBeEnabled());
     expect(history.getByRole("cell", { name: "BTC600" })).toBeInTheDocument();
-    expect(requests.filter((request) => request.path === "/v1/setups/outcomes/refresh")).toHaveLength(2);
+    expect(requests.filter((request) => request.path.startsWith("/v1/setups/outcomes/refresh"))).toHaveLength(2);
     expect(requests.filter((request) => request.path.startsWith("/v1/setups/analytics?") && request.method === "POST")).toHaveLength(1);
     expect(requests.some((request) => request.method === "PUT")).toBe(false);
   });

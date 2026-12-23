@@ -28,7 +28,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
     requests.push(path);
     if (init?.method && init.method !== "GET") mutations.push(path);
-    if (path === "/v1/setups/outcomes/refresh") { refreshSignals.push(init?.signal); return Promise.resolve(refreshResponse()); }
+    if (path.startsWith("/v1/setups/outcomes/refresh")) { refreshSignals.push(init?.signal); return Promise.resolve(refreshResponse()); }
     let data: unknown = {};
     if (path === "/v1/status") data = { platform: "ready", marketData: "ready" };
     if (path === "/v1/settings/ui") data = { value: {} };
@@ -91,9 +91,9 @@ describe("keep-alive navigation tabs", () => {
     const user = userEvent.setup();
     const view = renderAppAt("/setups", true);
     const icon = await screen.findByRole("button", { name: "Обновить результаты сетапов" });
+    expect(await screen.findByRole("status", { name: "Обновление результатов сделок" })).toBeVisible();
     expect(icon).toBeDisabled(); expect(refreshSignals).toHaveLength(1);
     expect(refreshSignals[0]?.aborted).toBe(false);
-    expect(screen.getByRole("status", { name: "Обновление результатов сделок" })).toBeVisible();
     expect(screen.queryByRole("tab", { name: "Лента" })).not.toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Аналитика" })).not.toBeInTheDocument();
     expect(analyticsPosts()).toHaveLength(0);
@@ -111,7 +111,8 @@ describe("keep-alive navigation tabs", () => {
     await user.click(screen.getByRole("link", { name: "Сетапы" }));
     expect(refreshSignals).toHaveLength(1); expect(refreshSignals[0]?.aborted).toBe(false);
     expect(analyticsPosts()).toHaveLength(1);
-    const refreshIndex = requests.indexOf("/v1/setups/outcomes/refresh");
+    const refreshIndex = requests.findIndex(path => path.startsWith("/v1/setups/outcomes/refresh"));
+    expect(refreshIndex).toBeGreaterThanOrEqual(0);
     const optionsIndex = requests.findIndex((path) => path.startsWith("/v1/setups/analytics/studies?"));
     const calculateIndex = requests.findIndex((path) => path.startsWith("/v1/setups/analytics?"));
     expect(refreshIndex).toBeLessThan(optionsIndex); expect(optionsIndex).toBeLessThan(calculateIndex);

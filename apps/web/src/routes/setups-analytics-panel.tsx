@@ -23,6 +23,7 @@ import { useSharedAnalyticsSettings } from "../lib/analytics-settings-store";
 import { buildForecastRecipe, forecastRecipeLabel } from "../lib/forecast-recipe";
 import { fetchSetupsProjection, type SetupsProjection, type SetupsProjectionRequest } from "../lib/setups-projection-api";
 import {
+  ALL_ALGORITHMS,
   fetchSetupsAnalytics,
   fetchSetupsAnalyticsStudies,
   fetchIssuedStudyExpectancy,
@@ -420,7 +421,7 @@ function initialSelectedStudies(): ReadonlySet<number> | null {
 
 interface InitialLoad { loadedAtUnix: number; interfaceReady: boolean; ready: boolean }
 
-export function SetupsAnalyticsPanel({ initialLoad, refreshControl, outcomesRevision = 0 }: { initialLoad?: InitialLoad; refreshControl?: ReactNode; outcomesRevision?: number } = {}) {
+export function SetupsAnalyticsPanel({ initialLoad, refreshControl, outcomesRevision = 0, onAlgorithm, refreshing }: { initialLoad?: InitialLoad; refreshControl?: ReactNode; outcomesRevision?: number; onAlgorithm?: (id: string) => void; refreshing?: boolean } = {}) {
   useSyncExternalStore(subscribeInterfaceSettings, interfaceSettings, interfaceSettings);
   const shared = useSharedAnalyticsSettings();
   const active = useRouteActive();
@@ -540,11 +541,15 @@ export function SetupsAnalyticsPanel({ initialLoad, refreshControl, outcomesRevi
       if (controller.signal.aborted) return;
       const list = state.kind === "ready" && Array.isArray(state.data.algorithms) ? state.data.algorithms : [];
       setAlgorithms(list);
-      setAlgorithmId((current) => list.some((algorithm) => algorithm.id === current) ? current : (list[0]?.id ?? ""));
+      setAlgorithmId((current) => current === ALL_ALGORITHMS || list.some((algorithm) => algorithm.id === current) ? current : (list[0]?.id ?? ALL_ALGORITHMS));
       if (state.kind === "unreachable") setStudiesError(`Список алгоритмов недоступен (${state.detail})`);
     });
     return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    if (algorithms !== null && algorithmId !== "") onAlgorithm?.(algorithmId);
+  }, [algorithms, algorithmId, onAlgorithm]);
 
   useEffect(() => {
     if (algorithmId === "" || committedFrom === null || committedTo === null || !queriesReady || (unified && !initialLoad?.ready)) return;
@@ -708,7 +713,11 @@ export function SetupsAnalyticsPanel({ initialLoad, refreshControl, outcomesRevi
           {(control) => <Input {...control} placeholder="Инструмент, биржа или алгоритм" maxLength={200} value={search} disabled={!preferencesReady} onChange={(event) => { setSearch(event.target.value); setSearchMessage(null); setResult(null); }} />}
         </Field>}
         <Field label="Алгоритм" className="w-full max-w-xs">
-          {(control) => <Select {...control} value={algorithmId} disabled={algorithms === null} onChange={(event) => { setAlgorithmId(event.target.value); setResult(null); }}>
+          {(control) => <Select {...control} value={algorithmId} disabled={algorithms === null || refreshing} onChange={(event) => {
+            restoredSelection.current = selectedStudies;
+            setAlgorithmId(event.target.value); setResult(null);
+          }}>
+            <option value={ALL_ALGORITHMS}>Все</option>
             {(algorithms ?? []).map((algorithm) => <option key={algorithm.id} value={algorithm.id}>{algorithmDisplayName(algorithm)}</option>)}
           </Select>}
         </Field>

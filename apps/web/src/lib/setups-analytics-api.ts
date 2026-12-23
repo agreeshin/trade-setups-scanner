@@ -164,6 +164,8 @@ async function readBody(response: Response): Promise<unknown> {
   return body;
 }
 
+export const ALL_ALGORITHMS = "*";
+
 export async function fetchSetupsAnalyticsStudies(
   algorithmId: string,
   fromUnix: number,
@@ -172,6 +174,7 @@ export async function fetchSetupsAnalyticsStudies(
   q = "",
 ): Promise<SetupsAnalyticsStudyMeta[]> {
   const params = new URLSearchParams({ algorithmId, fromUnix: String(fromUnix), toUnix: String(toUnix) });
+  if (algorithmId === ALL_ALGORITHMS) params.delete("algorithmId");
   if (q !== "") params.set("q", q);
   const response = await apiFetch(`/v1/setups/analytics/studies?${params}`, signal === undefined ? {} : { signal });
   const body = await readBody(response);
@@ -188,11 +191,13 @@ export async function fetchSetupsAnalytics(
   studies: readonly number[] | null,
   signal?: AbortSignal,
   q = "",
+  method: "GET" | "POST" = "POST",
 ): Promise<SetupsAnalyticsResult> {
   const params = new URLSearchParams({ algorithmId, fromUnix: String(fromUnix), toUnix: String(toUnix) });
+  if (algorithmId === ALL_ALGORITHMS) params.delete("algorithmId");
   if (q !== "") params.set("q", q);
   if (studies !== null) params.set("studies", studies.join(","));
-  const response = await apiFetch(`/v1/setups/analytics?${params}`, { method: "POST", ...(signal === undefined ? {} : { signal }) });
+  const response = await apiFetch(`/v1/setups/analytics?${params}`, { method, ...(signal === undefined ? {} : { signal }) });
   const body = await readBody(response);
   if (!isRecord(body) || !isTotals(body.totals) || !Array.isArray(body.studies) || !Array.isArray(body.setups)
     || (body.snapshot !== undefined && !isSetupsAnalyticsSnapshot(body.snapshot))) {
@@ -233,6 +238,7 @@ function savedSetup(value: unknown): SetupRow {
 export async function fetchSetupHistory(filter: SetupHistoryFilter, offset: number, snapshotId: number | undefined, signal: AbortSignal): Promise<SetupHistoryPage> {
   const params = new URLSearchParams({ algorithmId: filter.algorithmId, fromUnix: String(filter.fromUnix), toUnix: String(filter.toUnix),
     q: filter.q, hideGateFailed: String(filter.hideGateFailed), offset: String(offset), limit: "25" });
+  if (filter.algorithmId === ALL_ALGORITHMS) params.delete("algorithmId");
   if (filter.studies !== null) params.set("studies", filter.studies.join(","));
   if (snapshotId !== undefined) params.set("snapshotId", String(snapshotId));
   const response = await apiFetch(`/v1/setups?${params}`, { signal });

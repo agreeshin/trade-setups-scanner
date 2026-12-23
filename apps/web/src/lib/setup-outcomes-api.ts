@@ -60,7 +60,7 @@ export function parseSetupTradeOutcome(value: unknown): SetupTradeOutcome | null
 }
 
 /** One bounded page; a user operation owns serial continuation and keeps only counters/cursor. */
-export async function refreshSetupOutcomesPage(cursor?: string, signal?: AbortSignal): Promise<SetupOutcomesRefreshPage> {
+export async function refreshSetupOutcomesPage(cursor?: string, signal?: AbortSignal, algorithmId?: string): Promise<SetupOutcomesRefreshPage> {
   const controller = new AbortController();
   const cancel = () => controller.abort();
   signal?.addEventListener("abort", cancel, { once: true });
@@ -70,7 +70,8 @@ export async function refreshSetupOutcomesPage(cursor?: string, signal?: AbortSi
   try {
     if (signal?.aborted) controller.abort();
     controller.signal.throwIfAborted();
-    const response = await apiFetch("/v1/setups/outcomes/refresh", {
+    const query = algorithmId === undefined ? "" : `?${new URLSearchParams({ algorithmId })}`;
+    const response = await apiFetch(`/v1/setups/outcomes/refresh${query}`, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify(cursor === undefined ? { limit: 50 } : { cursor, limit: 50 }),
       signal: controller.signal,

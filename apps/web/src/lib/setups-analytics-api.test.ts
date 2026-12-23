@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ALL_ALGORITHMS } from "./setups-analytics-api";
 import { SetupsAnalyticsApiError, evaluateIssuedStudyExpectancy, fetchExpectancyPngUrl, fetchIssuedStudyExpectancy, fetchSetupsAnalytics, fetchSetupsAnalyticsStudies, parseIssuedStudyExpectancy, type IssuedStudyExpectancy } from "./setups-analytics-api";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -27,6 +28,12 @@ beforeEach(() => {
   }));
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+it.each(["GET", "POST"] as const)("omits algorithmId for all algorithms on %s and keeps explicit empty studies", async method => {
+  vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(json({ ...result, setups: [] }))));
+  await fetchSetupsAnalytics(ALL_ALGORITHMS, 1, 2, [], undefined, "%_", method);
+  expect(fetch).toHaveBeenCalledWith("/v1/setups/analytics?fromUnix=1&toUnix=2&q=%25_&studies=", expect.objectContaining({ method }));
+});
 
 it("loads releaser studies for the algorithm and range", async () => {
   const items = await fetchSetupsAnalyticsStudies("price_volume_spike", 1, 2);

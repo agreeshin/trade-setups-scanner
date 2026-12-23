@@ -13,7 +13,7 @@ interface RefreshState {
 }
 
 /** Owned by the keep-alive Setups page, across both subsections. No retained setup collections. */
-export function useSetupOutcomesRefresh(active: boolean) {
+export function useSetupOutcomesRefresh(active: boolean, algorithmId?: string) {
   const attempted = useRef(false);
   const mounted = useRef(false);
   const operation = useRef<AbortController | null>(null);
@@ -42,7 +42,7 @@ export function useSetupOutcomesRefresh(active: boolean) {
     let snapshotId: number | undefined;
     try {
       do {
-        const page = await refreshSetupOutcomesPage(cursor, controller.signal);
+        const page = await refreshSetupOutcomesPage(cursor, controller.signal, algorithmId);
         if (controller.signal.aborted || !mounted.current) return;
         if (snapshotId !== undefined && page.snapshotId !== snapshotId) throw new Error("Изменился снимок обновления. Повторите обновление вручную.");
         snapshotId = page.snapshotId;
@@ -59,7 +59,7 @@ export function useSetupOutcomesRefresh(active: boolean) {
     } finally {
       if (operation.current === controller) operation.current = null;
     }
-  }, []);
+  }, [algorithmId]);
 
   useEffect(() => {
     if (!active || attempted.current) return;

@@ -2,7 +2,7 @@ import { apiFetch } from "./platform-api";
 import type { TrendMode } from "./analytics-api";
 import { sameForecastRecipe } from "./forecast-api";
 import type { ForecastRecipe } from "./forecast-recipe";
-import { isSetupsAnalyticsSnapshot, type SetupsAnalyticsSnapshot } from "./setups-analytics-api";
+import { ALL_ALGORITHMS, isSetupsAnalyticsSnapshot, type SetupsAnalyticsSnapshot } from "./setups-analytics-api";
 
 export interface SetupsProjectionRequest {
   /** Full calculated cohort identity, not a history page/cursor. The server re-reads
@@ -52,6 +52,7 @@ const point = (v: unknown): v is ModelPoint => record(v) && count(v.atUnix) && m
 export async function fetchSetupsProjection(request: SetupsProjectionRequest, signal: AbortSignal): Promise<SetupsProjection> {
   const expectedTarget = request.forecast.method !== "decayed_probability" ? "daily_sum_r" : "closed_trade_r";
   const query = new URLSearchParams({ algorithmId: request.algorithmId, fromUnix: String(request.fromUnix), toUnix: String(request.toUnix) });
+  if (request.algorithmId === ALL_ALGORITHMS) query.delete("algorithmId");
   if (request.studies !== null) query.set("studies", request.studies.join(","));
   if (request.q !== "") query.set("q", request.q);
   const response = await apiFetch(`/v1/setups/analytics/forecast-view?${query}`, { method: "POST", signal,

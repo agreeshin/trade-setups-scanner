@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { fetchSetupsProjection, type SetupsProjectionRequest } from "./setups-projection-api";
 import { forecastViewFixture } from "../../test/setups-forecast-fixture";
+import { ALL_ALGORITHMS } from "./setups-analytics-api";
 
 const cutoff = Date.parse("2026-11-13T12:00:00Z") / 1000;
 const request: SetupsProjectionRequest = { snapshot: { snapshotId: 50, observationCutoff: cutoff, fingerprint: "a".repeat(64) },
@@ -27,6 +28,15 @@ function unavailableNowFixture(trendMode: "forecast" | "blend") {
       points: [historical, { atUnix: cutoff, forecastR: null, decisionR: null }],
       endpoint: { atUnix: value.nowUnix, forecastR: null, decisionR: null } } } };
 }
+
+it("omits only the algorithm filter for an all-algorithm forecast", async () => {
+  stub(forecastViewFixture(request));
+  await fetchSetupsProjection({ ...request, algorithmId: ALL_ALGORITHMS }, new AbortController().signal);
+  const query = new URL(String(vi.mocked(fetch).mock.calls[0]![0]), "https://fixture").searchParams;
+  expect(query.has("algorithmId")).toBe(false);
+  expect(query.get("studies")).toBe("40");
+  expect(query.get("q")).toBe("%_");
+});
 
 it("requests the entire fixed cohort fingerprint and original filters, without page rows or outcome refresh", async () => {
   stub(forecastViewFixture(request));

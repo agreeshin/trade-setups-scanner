@@ -46,7 +46,7 @@ function historyPage(params: URLSearchParams) {
   const offset = Number(params.get("offset"));
   return json({ setups: filtered.slice(offset, offset + 25), total: total ?? filtered.length, offset, limit: 25, snapshotId: snapshot });
 }
-const refreshes = () => requests.filter((request) => request.path === "/v1/setups/outcomes/refresh");
+const refreshes = () => requests.filter((request) => request.path.startsWith("/v1/setups/outcomes/refresh"));
 const calculations = () => requests.filter((request) => request.path.startsWith("/v1/setups/analytics?") && request.method === "POST");
 const studyReads = () => requests.filter((request) => request.path.startsWith("/v1/setups/analytics/studies?"));
 const historyReads = () => requests.filter((request) => request.path.startsWith("/v1/setups?"));
@@ -61,7 +61,7 @@ beforeEach(() => {
   refreshResponse = refreshed; studiesResponse = () => json(options); analyticsResponse = () => json(analyticsResult); historyResponse = historyPage;
   vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
     requests.push({ path, method: init?.method ?? "GET", signal: init?.signal });
-    if (path === "/v1/setups/outcomes/refresh") return Promise.resolve(refreshResponse());
+    if (path.startsWith("/v1/setups/outcomes/refresh")) return Promise.resolve(refreshResponse());
     if (path === "/v1/settings/ui") return Promise.resolve(json({ value: { setupFilter: "BTC" } }));
     if (path === "/v1/settings/web-analytics") return Promise.resolve(json({ settings: { trendMode: "mean" } }));
     if (path === "/v1/algorithms") return Promise.resolve(json({ algorithms: [{ id: "price_volume_spike", name: "Рост цены и объёма", version: "1", description: "", enabled: true, params: {}, fields: [] }] }));
@@ -78,6 +78,32 @@ beforeEach(() => {
   }));
 });
 afterEach(() => { cleanup(); applyInterfaceSettings(DEFAULT_INTERFACE_SETTINGS); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it("switches between a concrete algorithm and all without leaking the previous cohort or cursor scope", async () => {
+  let pages = 0;
+  refreshResponse = () => ++pages % 2 === 0 ? refreshed() : json({ snapshotId: 60, observedThroughUnix: loadedAt - 60,
+    processed: 1, computed: 1, updated: 1, nextCursor: "next" });
+  render(<SetupsPage />); await settle();
+  const selector = screen.getByLabelText("Алгоритм");
+  const all = within(selector).getByRole("option", { name: "Все" }) as HTMLOptionElement;
+  const id = "price_volume_spike";
+  expect(refreshes().map(r => params(r).get("algorithmId"))).toEqual([id, id]);
+  for (const value of [all.value, id]) {
+    fireEvent.change(selector, { target: { value } }); await settle();
+    expect(screen.queryByTestId("setups-analytics-mean")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Обновить результаты сетапов" })); await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Рассчитать" })); await settle();
+    const expected = value === id ? id : null;
+    expect(refreshes().slice(-2).map(r => params(r).get("algorithmId"))).toEqual([expected, expected]);
+    for (const reads of [historyReads(), studyReads(), calculations()]) {
+      const query = params(reads.at(-1)!);
+      expect(query.get("algorithmId")).toBe(expected);
+      expect(query.get("q")).toBe("BTC");
+      expect(query.get("toUnix")).toBe(String(loadedAt));
+    }
+  }
+  expect(refreshes()).toHaveLength(6);
+});
 
 it("orders the sole StrictMode first calculation after outcome refresh and fresh options, without Feed or sidebar", async () => {
   let finishRefresh: ((response: Response) => void) | undefined;
