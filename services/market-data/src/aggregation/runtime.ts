@@ -688,12 +688,16 @@ export class AggregationWorker {
       if(acc.openTimeUnix<ceiling)states.accumulators[tf]=acc;
       else {delete states.accumulators[tf];states.markedReal![tf]=0;}
     }
-    // Closed-by-clock but not fully traversed accumulators are CHECKPOINT ONLY.
-    // Publishing a three-minute prefix of a closed 10m bucket would otherwise
-    // replace a complete result owned by another job. Open mutable heads remain
-    // explicit provisional output; finalized traversed buckets publish above.
+    // At the live watermark, roll the visible head by clock without consuming
+    // absent minutes. Keep the accumulator so late raw input completes it.
     const heads=Object.values(states.accumulators).filter((acc)=>acc.endTimeUnix>now&&relevant(acc.timeframe,acc.openTimeUnix,acc.endTimeUnix)).map((acc)=>project(acc,now));
     for(const p of heads)markedByBucket.set(`${p.timeframe}:${p.openTimeUnix}`,states.markedReal?.[p.timeframe]??0);
+    const liveEdge=job.kind==="live"&&finished&&through===availableEnd&&cp.live?.phase==="fresh";
+    if(liveEdge)for(const acc of Object.values(states.accumulators)) {
+      if(acc.endTimeUnix>now||!relevant(acc.timeframe,acc.openTimeUnix,acc.endTimeUnix))continue;
+      publish(acc);
+      heads.push(project(createAccumulator(acc.timeframe,now),now));
+    }
     const unchangedLive=job.kind==="live"&&job.source_generation!==null&&source.candles.length===0&&through===cursor&&published.length===0;
     const rows=unchangedLive?[]:await this.projections(job,[...published,...heads],generation,through,markedByBucket);
     let liveError:string|null=null;
@@ -726,7 +730,10 @@ export class AggregationWorker {
           real_minutes:eb.ref("excluded.real_minutes"),expected_minutes:eb.ref("excluded.expected_minutes"),data_through_unix:eb.ref("excluded.data_through_unix"),
           max_minute_unix:eb.ref("excluded.max_minute_unix"),quality:eb.ref("excluded.quality"),provenance:eb.ref("excluded.provenance"),
           revision:sql`nextval('aggregation_generation_seq')`,computed_at:new Date(),
-        })).where((eb)=>eb.or([
+        })).where(sql<boolean>`(excluded.end_time_unix <= ${through}::bigint OR
+          (aggregated_candles.real_minutes <= excluded.real_minutes AND
+           coalesce((aggregated_candles.provenance->>'sourceThroughUnix')::bigint,0) <= ${through}::bigint))`)
+        .where((eb)=>eb.or([
           sql<boolean>`aggregated_candles.end_time_unix <> excluded.end_time_unix`,
           sql<boolean>`aggregated_candles.real_minutes <> excluded.real_minutes`,
           sql<boolean>`aggregated_candles.expected_minutes <> excluded.expected_minutes`,
@@ -754,7 +761,7 @@ export class AggregationWorker {
         // Atomic rollover even with no new candle; don't let an expired mutable
         // head linger separately from the closed-by-time saved result.
         await tx.deleteFrom("aggregation_heads").where("instrument_id","=",job.instrument_id).where("timeframe","in",tfs)
-          .where("end_time_unix","<=",String(now)).execute();
+          .where("end_time_unix","<=",String(through)).execute();
       }
       const done=finished&&job.kind!=="live";
       if(done&&job.kind==="repair"&&cp.ackFrom!==undefined&&cp.ackTo!==undefined)await sql`UPDATE aggregation_dirty

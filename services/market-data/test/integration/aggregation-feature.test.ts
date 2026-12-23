@@ -210,6 +210,7 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
     let heads=await db.selectFrom("aggregation_heads").selectAll().where("instrument_id","=",id).execute();
     expect(heads.find((head)=>head.timeframe==="2m")).toMatchObject({real_minutes:1,volume:"0.1"});
     now=FROM+120;await worker().pollOnce(1);
+    expect((await read("2m")).candles).toEqual([]);
     expect((await read("2m",true)).candles[0]).toMatchObject({timeClosed:true,realComplete:false,candle:{volume:"0.1"}});
     heads=await db.selectFrom("aggregation_heads").selectAll().where("instrument_id","=",id).execute();
     expect(heads.find((head)=>head.timeframe==="2m")).toMatchObject({open_time_unix:String(FROM+120),real_minutes:0,open:null});

@@ -200,7 +200,7 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(errors).toEqual([]);
   });
 
-  it("keeps a closed higher-timeframe bucket checkpoint-only until its final source minute arrives", async () => {
+  it("keeps the raw cursor and accumulator until the last minute completes a provisional close", async () => {
     await seed([BASE]); await setCollectionTarget(db, id, true);
     // Admit the bucket while open. First admission at BASE + 120 starts the next bucket.
     await worker(BASE + 60).pollOnce(1);
@@ -210,12 +210,28 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(job.cursor_unix).toBe(String(BASE + 60));
     expect(job.checkpoint).toMatchObject({ accumulators: { "2m": { openTimeUnix: BASE, observedMinutes: 1 } } });
     expect(await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id)
-      .where("timeframe", "=", "2m").where("open_time_unix", "=", String(BASE)).execute()).toEqual([]);
+      .where("timeframe", "=", "2m").where("open_time_unix", "=", String(BASE)).executeTakeFirstOrThrow())
+      .toMatchObject({ real_minutes: 1, expected_minutes: 2, data_through_unix: String(BASE + 60), volume: "0.1" });
     await seed([BASE + 60]);
     await worker(BASE + 180).pollOnce(1);
     const closed = await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id)
       .where("timeframe", "=", "2m").where("open_time_unix", "=", String(BASE)).executeTakeFirst();
     expect(closed).toMatchObject({ real_minutes: 2, expected_minutes: 2, volume: "0.2" });
+    expect(errors).toEqual([]);
+  });
+
+  it("does not replace another writer's complete candle with a provisional rollover", async () => {
+    await seed([BASE]); await setCollectionTarget(db, id, true);
+    await worker(BASE + 60).pollOnce(1);
+    const saved = await db.insertInto("aggregated_candles").values({
+      instrument_id: id, timeframe: "2m", open_time_unix: String(BASE), end_time_unix: String(BASE + 120),
+      open: "10", high: "12", low: "9", close: "11", volume: "0.2", quote_turnover: "2.2",
+      real_minutes: 2, expected_minutes: 2, data_through_unix: String(BASE + 120), max_minute_unix: String(BASE + 60),
+      quality: {}, provenance: { highTimeUnix: BASE, lowTimeUnix: BASE },
+    }).returningAll().executeTakeFirstOrThrow();
+    await worker(BASE + 120).pollOnce(1);
+    expect(await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id)
+      .where("timeframe", "=", "2m").executeTakeFirstOrThrow()).toEqual(saved);
     expect(errors).toEqual([]);
   });
 
