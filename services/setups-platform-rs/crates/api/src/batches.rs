@@ -585,6 +585,9 @@ fn live_setup_dto(row: &LiveSetupFull) -> Value {
                 "adaptiveSlotId": row.adaptive_slot_id,
                 "adaptiveGenerationId": row.adaptive_generation_id,
                 "recommendation": row.recommendation,
+                "fixedRecommendation": row.fixed_recommendation.as_ref().filter(|_| {
+                    row.adaptive_slot_id.is_none() && row.adaptive_generation_id.is_none() && row.recommendation.is_none()
+                }),
                 "tradeOutcome": row.trade_outcome,
                 "openTimeUnix": row.open_time.timestamp(),
                 "params": row.params,
@@ -716,8 +719,10 @@ mod tests {
         row.fixed_recommendation = Some(json!({"direction":"long","tpPct":30,"slPct":10,
             "timeShiftMinutes":90,"priceChangePct":0}));
         assert_eq!(setup_telegram_message(&row).unwrap(), adaptive);
+        assert_eq!(live_setup_dto(&row)["fixedRecommendation"], Value::Null);
         row.recommendation = None;
         row.adaptive_slot_id = None;
+        assert_eq!(live_setup_dto(&row)["fixedRecommendation"], Value::Null);
         row.adaptive_generation_id = None;
         row.origin = "manual".into();
         row.close_price = "100".into();

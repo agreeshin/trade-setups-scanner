@@ -287,6 +287,62 @@ async fn fixed_analytics_round_trip_all_algorithms() {
     }).await;
 }
 
+#[tokio::test]
+#[ignore = "requires isolated local PostgreSQL with CREATEDB"]
+async fn fixed_snapshot_matches_unfiltered_feed_search_and_details() {
+    isolated(|pool| async move {
+        let fixed = json!({"direction":"long","tpPct":30.0,"slPct":10.0,
+            "timeShiftMinutes":90,"priceChangePct":0.0});
+        sqlx::query("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,
+            params,open_time,close_time,close_price,external_name,fixed_recommendation)
+            values('bybit','linear','FIXEDUSDT','price_volume_spike','1.1.1','{}',to_timestamp(0),to_timestamp(60),'100','Saved name',$1)")
+            .bind(&fixed).execute(&pool).await.unwrap();
+        let slot = profile(&pool, "admin").await;
+        let adaptive = setup(&pool, slot, RAW).await;
+        // Even a conflicting stored snapshot must not leak into an adaptive DTO.
+        sqlx::query("update live_setups set fixed_recommendation=$1 where id=$2")
+            .bind(&fixed).bind(adaptive as i32).execute(&pool).await.unwrap();
+        let (app, market, task, _) = app(pool).await;
+        let (status, page) = request(&app, "GET", "/v1/setups", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["total"], 3);
+        for row in page["setups"].as_array().unwrap() {
+            let symbol = row["symbol"].as_str().unwrap();
+            let (status, search) = request(&app, "GET", &format!("/v1/live/setups?q={symbol}"), json!({})).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(search["setups"], json!([row]));
+            let (status, detail) = request(&app, "GET", &format!("/v1/setups/{}/details", row["id"]), json!({})).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(&detail["setup"], row);
+            if row["id"] == adaptive {
+                assert_eq!(row.get("fixedRecommendation"), Some(&Value::Null));
+                assert_eq!(row["adaptiveSlotId"], slot);
+                assert_eq!(row["recommendation"]["studyId"], 40);
+                continue;
+            }
+            for key in ["recommendation", "adaptiveSlotId", "adaptiveGenerationId"] {
+                assert_eq!(row.get(key), Some(&Value::Null));
+            }
+            let watch = setups_worker::telegram::fixed_watch_text(symbol, row["externalName"].as_str().unwrap(), "bybit", 60).unwrap();
+            let expected = if symbol == "FIXEDUSDT" {
+                assert_eq!(row.get("fixedRecommendation"), Some(&fixed));
+                let text = setups_worker::adaptive::fixed_message(watch, row, "price_volume_spike", 60, "100").unwrap();
+                assert!(text.contains("не выше 100,00 USDT") && text.contains("TP = 30%, SL = 10%"));
+                assert!(text.contains("Saved name") && text.contains("+90 мин"));
+                text
+            } else {
+                assert_eq!(symbol, "WATCHUSDT");
+                assert_eq!(row.get("fixedRecommendation"), Some(&Value::Null));
+                watch
+            };
+            assert_eq!(detail["telegramMessage"], json!({"text":expected,"entities":[]}));
+            assert!(detail["reason"].is_null());
+        }
+        assert_eq!(market.calls.load(Ordering::SeqCst), 0);
+        task.abort();
+    }).await;
+}
+
 fn bar(at: i64, high: &str, low: &str) -> Value {
     json!({"openTimeUnix":at,"open":"100","high":high,"low":low,"close":"100","volume":"1","quoteTurnover":"100"})
 }
