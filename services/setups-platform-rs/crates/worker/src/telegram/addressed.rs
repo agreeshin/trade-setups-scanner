@@ -70,9 +70,13 @@ pub(super) fn triangle(job:&TelegramJob)->Result<TelegramV2Presentation,ClientFa
     let long=job.algorithm_id=="triangles_bullish";
     if raw.close_time_unix!=job.raw_close_unix || (raw.direction==setups_domain::RecommendationDirection::Long)!=long{return Err(bad())}
     let r=&job.payload["recommendation"];
-    let side=if r.is_null(){"WATCH"}else if long{"LONG"}else{"SHORT"};
+    let fixed = r.is_null() && job.slot_id.is_none() && job.fixed_config.is_some();
+    let side=if r.is_null() && !(fixed && job.payload["fixedRecommendation"]["tpPct"].is_number()) {"WATCH"}else if long{"LONG"}else{"SHORT"};
     let mut text=format!("{symbol} · {side} · {}\nЦена: {} USDT\nАлгоритм: {name}\nТаймфрейм: {}",instrument["exchange"].as_str().ok_or_else(bad)?,raw.close_price,raw.figure.timeframe);
-    if !r.is_null(){
+    if fixed {
+        text = crate::adaptive::fixed_message(text, &job.payload, &job.algorithm_id, job.raw_close_unix, &raw.close_price.to_string())
+            .map_err(ClientFailure::before)?;
+    } else if !r.is_null(){
         let saved:setups_domain::AdaptiveRecommendationSnapshot=serde_json::from_value(r.clone()).map_err(|_|bad())?;
         if saved.direction!=raw.direction || r["ownerId"]!=job.owner_id || r["generationId"].as_i64()!=job.generation_id || r["slotId"].as_i64()!=job.slot_id || r["rawSignalAt"]!=job.raw_close_unix {return Err(bad())}
         let time=chrono::DateTime::from_timestamp(r["recommendedEntryAt"].as_i64().ok_or_else(bad)?,0).ok_or_else(bad)?;

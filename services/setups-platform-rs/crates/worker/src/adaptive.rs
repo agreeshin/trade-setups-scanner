@@ -15,7 +15,7 @@ mod runtime;
 mod state;
 pub mod resistance;
 pub use state::{AdaptiveRuntime, AdaptiveRuntimeLimits};
-pub(crate) use runtime::{adaptive_live_loop, recommendation_message};
+pub(crate) use runtime::{adaptive_live_loop, fixed_message, recommendation_message};
 pub use runtime::{AdaptiveLiveBootstrap, AdaptiveLiveRuntime, PgAdaptiveStore, adaptive_live_tick};
 pub use runtime::{AdaptiveTelegramCaption, recommendation_telegram_caption,recommendation_current_telegram_caption};
 pub use runtime::{AdaptiveExpectancySnapshot, ExpectancyOverlayKey};

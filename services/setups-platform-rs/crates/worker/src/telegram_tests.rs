@@ -376,6 +376,30 @@ fn fixed_job(now: i64) -> TelegramJob {
     }
 }
 
+#[test]
+fn fixed_message_uses_frozen_terms_and_preserves_planless_watch() {
+    let mut job = fixed_job(86_340);
+    let original = render_message(&job, 86_340).unwrap();
+    job.payload["fixedRecommendation"] = serde_json::json!({"direction":"short","tpPct":null,
+        "slPct":null,"timeShiftMinutes":15,"priceChangePct":0});
+    assert_eq!(render_message(&job, 86_340).unwrap(), original);
+    for (side, gate, expected) in [("short", Some(-1), "не ниже 99,00"), ("long", Some(-1), "не выше 101,00"),
+        ("long", Some(1), "не выше 99,00"), ("short", Some(0), "не ниже 100,00"), ("long", None, "")] {
+        job.payload["fixedRecommendation"] = serde_json::json!({"direction":side,"tpPct":20,"slPct":4,
+            "timeShiftMinutes":15,"priceChangePct":gate});
+        let body = render_message(&job, 86_340).unwrap();
+        let text = protocol::RelayMessage::parse(&body, 86_340).unwrap().text;
+        assert!(text.starts_with(&format!("{} TESTUSDT · Captured name", side.to_uppercase())));
+        assert!(text.contains("1970-01-02 00:14:00 UTC (+15 мин)"));
+        assert!(text.contains("TP = 20%, SL = 4% (от фактической цены входа)"));
+        assert_eq!(text.contains("Заходить в сделку"), gate.is_some());
+        assert!(text.contains(expected), "{text}");
+        assert!(!["Исследование", "матожидание", "Прогноз", "WATCH"].iter().any(|s| text.contains(s)));
+    }
+    job.payload["fixedRecommendation"]["slPct"] = serde_json::Value::Null;
+    assert!(render_message(&job, 86_340).is_err());
+}
+
 fn png_fixture() -> Vec<u8> {
     fn hex(value: &str) -> Vec<u8> {
         value

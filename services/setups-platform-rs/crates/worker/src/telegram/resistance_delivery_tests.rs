@@ -141,6 +141,18 @@ fn fixture_admitted(
 }
 
 #[test]
+fn fixed_message_native_preserves_exact_zero_gate() {
+    let (mut job, _) = fixture(false);
+    job.payload["fixedRecommendation"] = json!({"direction":"short","tpPct":10,"slPct":2,
+        "timeShiftMinutes":0,"priceChangePct":0});
+    let body = render_message(&job, job.raw_close_unix).unwrap();
+    let text = protocol::RelayMessage::parse(&body, job.raw_close_unix).unwrap().text;
+    assert!(text.contains("не ниже 9007199254740993,00000001 USDT"), "{text}");
+    assert!(text.contains("Captured <literal> name"));
+    assert!(!text.contains("Исследование"));
+}
+
+#[test]
 fn native_delivery_fixed_is_short_exact_price_and_score_without_watch_coercion() {
     let (job, _) = fixture(false);
     let body = render_message(&job, job.raw_close_unix).unwrap();

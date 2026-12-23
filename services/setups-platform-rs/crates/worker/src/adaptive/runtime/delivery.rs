@@ -93,8 +93,8 @@ fn payload(job: &NotificationJob) -> Result<Vec<u8>, WorkerError> {
         if fence["algorithmVersion"]!=raw.algorithm_version || fence["params"]!=serde_json::to_value(&raw.params)? {
             return Err(invalid("fixed delivery config differs from raw setup"));
         }
-        format!("WATCH {} · {}\n{} · {}",instrument.symbol,external,instrument.exchange,
-            chrono::DateTime::from_timestamp(raw.close_time_unix,0).ok_or_else(||invalid("invalid raw close"))?.format("%Y-%m-%d %H:%M:%S UTC"))
+        let watch = crate::telegram::fixed_watch_text(&instrument.symbol, external, &instrument.exchange, raw.close_time_unix).map_err(invalid)?;
+        super::fixed_message(watch, &job.payload, &raw.algorithm_id, raw.close_time_unix, &raw.close_price).map_err(invalid)?
     } else if job.slot_id.is_some() && job.generation_id.is_some() && job.config_revision.is_some()
         && job.fixed_config.is_none() && recommendation["externalName"]==job.payload["externalName"] {
         recommendation_message(&instrument,&raw,recommendation)?
@@ -241,6 +241,21 @@ mod tests {
         assert!(value["message"].as_str().unwrap().starts_with("WATCH BTCUSDT"));
         assert!(value["message"].as_str().unwrap().contains("1970-01-02 00:00:00 UTC"));
         assert!(value["recommendation"].is_null());assert!(value["slotId"].is_null());assert_eq!(value["expiresAt"],86460000);
+    }
+    #[test]
+    fn fixed_message_push_keeps_adaptive_metadata_empty() {
+        let mut job = fixed();
+        job.payload["fixedRecommendation"] = json!({"direction":"long","tpPct":30,"slPct":10,
+            "timeShiftMinutes":90,"priceChangePct":1});
+        let value: Value = serde_json::from_slice(&payload(&job).unwrap()).unwrap();
+        let text = value["message"].as_str().unwrap();
+        assert!(text.starts_with("LONG BTCUSDT · Saved fixed name"));
+        assert!(text.contains("не выше 99,00 USDT"));
+        assert!(value["recommendation"].is_null() && value["slotId"].is_null());
+        let mut adaptive = adaptive();
+        let before = payload(&adaptive).unwrap();
+        adaptive.payload["fixedRecommendation"] = job.payload["fixedRecommendation"].clone();
+        assert_eq!(payload(&adaptive).unwrap(), before);
     }
     #[test]
     fn adaptive_job_uses_immutable_saved_recommendation_and_seconds() {

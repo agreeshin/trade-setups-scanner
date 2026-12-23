@@ -1384,13 +1384,15 @@ fn render_message(job: &TelegramJob, now: i64) -> Result<Vec<u8>, ClientFailure>
         {
             return Err(ClientFailure::before("invalid_saved_payload"));
         }
-        fixed_watch_text(
+        let watch = fixed_watch_text(
             &instrument.symbol,
             name,
             &instrument.exchange,
             raw.close_time_unix,
         )
-        .map_err(ClientFailure::before)?
+        .map_err(ClientFailure::before)?;
+        crate::adaptive::fixed_message(watch, &job.payload, &raw.algorithm_id, raw.close_time_unix, &raw.close_price)
+            .map_err(ClientFailure::before)?
     } else if job.slot_id.is_some()
         && job.generation_id.is_some()
         && job.config_revision.is_some()
@@ -1461,6 +1463,7 @@ pub(crate) fn resistance_delivery_text(
     match (slot,generation,revision,fixed_config,&scope) {
         (None,None,None,Some(config),Scope::Fixed { .. }) if recommendation.is_null() => {
             setups_db::telegram::resistance_fixed_fence(owner,raw_close,payload,config).ok_or("native_fixed_fence_missing")?;
+            text = crate::adaptive::fixed_message(text, payload, &raw.algorithm_id, raw_close, &raw.close_price.to_string())?;
         }
         (Some(slot),Some(generation),Some(revision),None,Scope::Adaptive { profile_id,generation_id })
             if slot > 0 && generation > 0 && revision > 0 && *profile_id == slot && *generation_id == generation => {

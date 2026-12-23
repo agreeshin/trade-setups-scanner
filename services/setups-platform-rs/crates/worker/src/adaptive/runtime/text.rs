@@ -1,6 +1,37 @@
 use super::*;
 use setups_domain::decimal::Decimal;
 
+/// Keep the carrier's original informational text for legacy and planless signals.
+pub(crate) fn fixed_message(
+    mut text: String, payload: &Value, algorithm: &str, close: i64, price: &str,
+) -> Result<String, &'static str> {
+    let bad = "invalid_saved_payload";
+    let Some(raw) = payload.get("fixedRecommendation").filter(|v| !v.is_null()) else {
+        return Ok(text);
+    };
+    if raw["tpPct"].is_null() && raw["slPct"].is_null() { return Ok(text); }
+    let saved = setups_domain::parameter_metadata::fixed_analytics(algorithm, Some(raw)).map_err(|_| bad)?;
+    let (direction, side, condition) = match raw["direction"].as_str() {
+        Some("long") => (RecommendationDirection::Long, "LONG", "не выше"),
+        Some("short") => (RecommendationDirection::Short, "SHORT", "не ниже"),
+        _ => return Err(bad),
+    };
+    let tp = saved["tpPct"].as_f64().ok_or(bad)?;
+    let sl = saved["slPct"].as_f64().ok_or(bad)?;
+    let shift = saved["timeShiftMinutes"].as_i64().ok_or(bad)?;
+    let entry = chrono::DateTime::from_timestamp(close.checked_add(shift * 60).ok_or(bad)?, 0).ok_or(bad)?;
+    if let Some(header) = text.strip_prefix("WATCH ") {
+        text = format!("{side} {header}");
+    }
+    text.push_str(&format!("\n\nУсловия сделки ({side}):\nРекомендуемое время входа: {} (+{shift} мин)\nTP = {tp}%, SL = {sl}% (от фактической цены входа)",
+        entry.format("%Y-%m-%d %H:%M:%S UTC")));
+    if let Some(pct) = saved["priceChangePct"].as_f64() {
+        let threshold = price_threshold(price, pct, direction).map_err(|_| bad)?;
+        text.push_str(&format!("\nЗаходить в сделку, если цена {condition} {threshold} USDT на момент входа"));
+    }
+    Ok(text)
+}
+
 /// Plain-text projection for Web Push and legacy relay v1. New Telegram v2
 /// uses the same text with UTF-16 entities, both with and without a PNG.
 /// Never insert markup here: names remain literal in every delivery path.
