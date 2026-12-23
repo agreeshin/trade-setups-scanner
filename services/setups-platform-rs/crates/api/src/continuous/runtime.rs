@@ -863,6 +863,14 @@ pub async fn start_continuous_runtime(pool:PgPool,market_url:String,market_key:S
                 // A permit owns the entire snapshot/CPU lifecycle, through the final join.
                 // Extra pollers cannot multiply resident snapshots or CPU kernels.
                 let permit=tokio::select!{_=stop.cancelled()=>break,result=resident.clone().acquire_owned()=>match result {Ok(permit)=>permit,Err(_)=>break}};
+                // A live triangle boundary pass owns the short CPU/IO window.
+                // Do not admit a new research chain until it finishes; running
+                // chains keep their state and are not cancelled.
+                if setups_domain::live_priority::active() {
+                    tokio::select!{_=stop.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(250))=>{}}
+                    drop(permit);
+                    continue;
+                }
                 let claim_started=LeaseInstant::now();
                 match db::claim_owner(&pool,&worker).await {
                     Ok(Some(lease))=>{
