@@ -4,30 +4,32 @@
 //! evaluation window. Research/actual workers check it before claiming new
 //! work; already running work is not cancelled. This is a coordination hint,
 //! not a resource accounting primitive.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_active(value: bool) {
-    ACTIVE.store(value, Ordering::SeqCst);
+    // Kept for callers that need a hard reset; a live pass uses the counted
+    // guard below so two concurrent sides cannot clear each other's priority.
+    ACTIVE.store(usize::from(value), Ordering::SeqCst);
 }
 
 pub fn active() -> bool {
-    ACTIVE.load(Ordering::SeqCst)
+    ACTIVE.load(Ordering::SeqCst) > 0
 }
 
 pub struct Guard;
 
 impl Guard {
     pub fn acquire() -> Self {
-        set_active(true);
+        ACTIVE.fetch_add(1, Ordering::SeqCst);
         Self
     }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        set_active(false);
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -42,6 +44,18 @@ mod tests {
             let _guard = Guard::acquire();
             assert!(active());
         }
+        assert!(!active());
+    }
+
+    #[test]
+    fn nested_guards_keep_the_flag_until_the_last_drop() {
+        assert!(!active());
+        let first = Guard::acquire();
+        let second = Guard::acquire();
+        assert!(active());
+        drop(first);
+        assert!(active());
+        drop(second);
         assert!(!active());
     }
 }
