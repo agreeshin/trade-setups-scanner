@@ -228,6 +228,65 @@ async fn request(app: &Router, method: &str, uri: &str, body: Value) -> (StatusC
     )
 }
 
+#[tokio::test]
+#[ignore = "requires isolated local PostgreSQL with CREATEDB"]
+async fn fixed_analytics_round_trip_all_algorithms() {
+    use setups_api::controls::{ControlsState, controls_router};
+
+    async fn card(app: &Router, id: &str) -> Value {
+        let (status, body) = request(app, "GET", "/v1/algorithms", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {body}");
+        body["algorithms"].as_array().unwrap().iter()
+            .find(|item| item["id"] == id).unwrap_or_else(|| panic!("missing {id}")).clone()
+    }
+
+    isolated(|pool| async move {
+        let app = controls_router(Arc::new(ControlsState {
+            pool,
+            auth: Arc::new(SessionAuth::new(&["fixture-key".into()])),
+            market_url: "http://127.0.0.1:1".into(),
+            market_key: "unused".into(),
+        }));
+        for (id, default, direction) in [
+            ("price_volume_spike", "short", "long"),
+            ("price_drop_volume_spike", "long", "short"),
+            ("resistance_short", "short", "short"),
+            ("triangles_bullish", "long", "long"),
+            ("triangles_bearish", "short", "short"),
+        ] {
+            let path = format!("/v1/algorithms/{id}");
+            let initial = card(&app, id).await;
+            assert_eq!(initial["fixedAnalytics"], json!({"direction":default,"tpPct":null,
+                "slPct":null,"timeShiftMinutes":0,"priceChangePct":null}), "{id}");
+            let saved = json!({"direction":direction,"tpPct":20.0,"slPct":4.0,
+                "timeShiftMinutes":15,"priceChangePct":0.0});
+            let cleared = json!({"direction":direction,"tpPct":null,"slPct":null,
+                "timeShiftMinutes":15,"priceChangePct":null});
+            let mut invalid = saved.clone();
+            invalid["slPct"] = Value::Null;
+            for (patch, expected_status, expected) in [
+                (json!({"fixedAnalytics":saved}), StatusCode::OK, &saved),
+                (json!({"externalName":"Renamed"}), StatusCode::OK, &saved),
+                (json!({"fixedAnalytics":invalid}), StatusCode::BAD_REQUEST, &saved),
+                (json!({"fixedAnalytics":cleared}), StatusCode::OK, &cleared),
+            ] {
+                let rename = patch.get("externalName").is_some();
+                let (status, response) = request(&app, "PUT", &path, patch).await;
+                assert_eq!(status, expected_status, "{id}: {response}");
+                if status == StatusCode::OK {
+                    assert_eq!(&response["fixedAnalytics"], expected, "PUT {id}");
+                }
+                let current = card(&app, id).await;
+                assert_eq!(&current["fixedAnalytics"], expected, "GET {id}");
+                if rename { assert_eq!(current["externalName"], "Renamed"); }
+                for key in ["enabled", "params", "fixedVersion", "fixedParams"] {
+                    assert_eq!(current[key], initial[key], "{id}: {key}");
+                }
+            }
+        }
+    }).await;
+}
+
 fn bar(at: i64, high: &str, low: &str) -> Value {
     json!({"openTimeUnix":at,"open":"100","high":high,"low":low,"close":"100","volume":"1","quoteTurnover":"100"})
 }
