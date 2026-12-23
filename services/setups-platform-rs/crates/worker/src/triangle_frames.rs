@@ -6,13 +6,20 @@ use setups_detector::triangles::{TriangleFrameDetector, TriangleSetup};
 use setups_domain::triangles::VersionedTrianglesParams;
 use setups_indicators::{Fixed, TriangleBar, TriangleParams, TriangleWarmupFrame};
 use setups_mdclient::{
-    AggregateChartQuery, CandlesQuery, MarketDataClient, TailBatchQuery, TailReadGuardQuery,
-    TailReadToken,
+    AggregateChartQuery, CandlesQuery, MarketDataClient, MdClientError, TailBatchQuery,
+    TailReadGuardQuery, TailReadToken,
 };
 use std::collections::BTreeMap;
 use std::mem::size_of;
+use std::time::Duration;
 
 const PAGE_BARS: u32 = 1000;
+const AGGREGATE_SNAPSHOT_RESTARTS: usize = 3;
+
+fn aggregate_snapshot_changed(error: &MdClientError) -> bool {
+    matches!(error, MdClientError::Http { status: 409, body }
+        if body.contains("aggregate_snapshot_changed"))
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,9 +187,10 @@ async fn read_complete_frame(
     let mut rows = BTreeMap::new();
     let mut after = None;
     let mut snapshot = None;
+    let mut snapshot_restarts = AGGREGATE_SNAPSHOT_RESTARTS;
     loop {
         page_permit()?;
-        let page = market
+        let page = match market
             .chart_aggregate_page(&AggregateChartQuery {
                 instrument_id,
                 timeframe,
@@ -195,7 +203,18 @@ async fn read_complete_frame(
                 include_partial: false,
             })
             .await
-            .map_err(|error| source(error.to_string()))?;
+        {
+            Ok(page) => page,
+            Err(error) if snapshot_restarts > 0 && aggregate_snapshot_changed(&error) => {
+                snapshot_restarts -= 1;
+                rows.clear();
+                after = None;
+                snapshot = None;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            Err(error) => return Err(source(error.to_string())),
+        };
         page.snapshot
             .validate()
             .map_err(|e| source(e.to_string()))?;
@@ -735,4 +754,135 @@ pub fn observe_frame_quality(
         tracker.observe_interval(cursor, end, QualityReason::Evaluated);
     }
     tracker.finish();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Json, Router, extract::Query, http::StatusCode, response::IntoResponse, routing::get,
+    };
+    use serde_json::json;
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (url, server)
+    }
+
+    fn aggregate_page(revision: &str) -> serde_json::Value {
+        json!({
+            "candles": [{
+                "instrumentId": 7, "timeframe": "2m", "openTimeUnix": 0, "endTimeUnix": 120,
+                "candle": {"open": "2", "high": "3", "low": "1", "close": "2", "volume": "2",
+                    "quoteTurnover": "4"},
+                "highTimeUnix": 0, "lowTimeUnix": 60, "timeClosed": true,
+                "realComplete": true, "current": false, "quality": {}
+            }],
+            "heads": [],
+            "snapshot": {"epoch": "fixture", "revision": revision},
+            "nextCursorUnix": null,
+            "checkedAt": "2026-12-23T00:00:00Z"
+        })
+    }
+
+    #[tokio::test]
+    async fn aggregate_snapshot_conflict_restarts_pagination_from_the_first_page() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_route = calls.clone();
+        let router = Router::new().route(
+            "/v1/aggregates/candles",
+            get(
+                move |Query(query): Query<HashMap<String, String>>| async move {
+                    let call = calls_for_route.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({"error": "aggregate_snapshot_changed"})),
+                        )
+                            .into_response();
+                    }
+                    assert!(query.get("afterUnix").is_none());
+                    Json(aggregate_page("42")).into_response()
+                },
+            ),
+        );
+        let (url, server) = serve(router).await;
+        let client = MarketDataClient::new(url, "fixture");
+        let mut permit = || Ok(());
+        let (events, snapshot, retained) =
+            read_complete_frame(&client, 7, "2m", 0, 120, &mut permit)
+                .await
+                .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].close_at, 120);
+        assert_eq!(snapshot.epoch, "fixture");
+        assert_eq!(snapshot.revision, "42");
+        assert!(retained > 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn other_409_errors_are_not_retried_as_snapshot_changes() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_route = calls.clone();
+        let router = Router::new().route(
+            "/v1/aggregates/candles",
+            get(move || async move {
+                calls_for_route.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": "cutoff_requires_raw_snapshot"})),
+                )
+                    .into_response()
+            }),
+        );
+        let (url, server) = serve(router).await;
+        let client = MarketDataClient::new(url, "fixture");
+        let mut permit = || Ok(());
+        let error = read_complete_frame(&client, 7, "2m", 0, 120, &mut permit)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("cutoff_requires_raw_snapshot"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn snapshot_conflict_restarts_are_bounded() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_route = calls.clone();
+        let router = Router::new().route(
+            "/v1/aggregates/candles",
+            get(move || async move {
+                calls_for_route.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": "aggregate_snapshot_changed"})),
+                )
+                    .into_response()
+            }),
+        );
+        let (url, server) = serve(router).await;
+        let client = MarketDataClient::new(url, "fixture");
+        let mut permit = || Ok(());
+        let error = read_complete_frame(&client, 7, "2m", 0, 120, &mut permit)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("aggregate_snapshot_changed"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            AGGREGATE_SNAPSHOT_RESTARTS + 1
+        );
+        server.abort();
+    }
 }

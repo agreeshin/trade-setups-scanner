@@ -68,6 +68,80 @@ pub(crate) enum DirectionalPreflight {
     },
 }
 
+const DIRECTIONAL_SOURCE_ATTEMPTS: usize = 3;
+
+fn directional_source_error(error: setups_worker::WorkerError) -> JobError {
+    let message = error.to_string();
+    let snapshot_changed = message.contains("triangle aggregate snapshot changed")
+        || (message.contains("market data api 409")
+            && message.contains("aggregate_snapshot_changed"));
+    let code = if snapshot_changed
+    {
+        "replay_source_snapshot_changed"
+    } else {
+        "market_data_unavailable"
+    };
+    JobError::new(code, message)
+}
+
+async fn load_directional_snapshot(
+    client: &MarketDataClient,
+    instrument_id: i64,
+    replay: &TriangleReplay,
+    from: i64,
+    to: i64,
+) -> Result<triangle_frames::TriangleFrameSnapshot, setups_worker::WorkerError> {
+    match replay {
+        TriangleReplay::Long(value) => {
+            triangle_frames::load_versioned_frames(
+                client,
+                instrument_id,
+                &VersionedTrianglesParams::V1(value.clone()),
+                from,
+                to,
+                true,
+            )
+            .await
+        }
+        TriangleReplay::Short(value) => {
+            triangle_frames::load_versioned_frames(
+                client,
+                instrument_id,
+                &VersionedTrianglesParams::V1(value.clone()),
+                from,
+                to,
+                true,
+            )
+            .await
+        }
+        TriangleReplay::Bull(value) => {
+            triangle_frames::load_versioned_frames(
+                client,
+                instrument_id,
+                &VersionedTrianglesParams::V2(value.clone()),
+                from,
+                to,
+                true,
+            )
+            .await
+        }
+        TriangleReplay::Bear(value) => {
+            triangle_frames::load_versioned_frames(
+                client,
+                instrument_id,
+                &VersionedTrianglesParams::V2(value.clone()),
+                from,
+                to,
+                true,
+            )
+            .await
+        }
+        TriangleReplay::Legacy(_) => Err(setups_worker::WorkerError::Source(
+            "legacy triangles use minute preflight".into(),
+        )),
+    }
+}
+
 fn merge_intervals(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     intervals.sort_unstable();
     let mut merged = Vec::<(i64, i64)>::new();
@@ -161,45 +235,72 @@ impl ExactSnapshot {
         let catalog = client.instruments().await
             .map_err(|_| JobError::new("market_data_unavailable", "Cannot resolve market catalog"))?;
         let check = async move |index: usize, hit: Option<setups_db::runs::PreflightCacheEntry>| {
-            if let Some(hit) = hit { return Ok(DirectionalPreflight::Cached(hit)); }
-            let instrument = catalog.iter().find(|item|
-                item.exchange == instruments[index].exchange
-               && item.category == instruments[index].category
-               && item.symbol == instruments[index].symbol)
-               .ok_or_else(|| JobError::new("instrument_not_found", "Missing triangle instrument"))?;
-           let id = instrument.id;
-           if cancel.is_cancelled() { return Err(JobError::new("cancelled", "Replay preflight cancelled")); }
-           let snapshot = match &replay {
-               TriangleReplay::Long(value) => triangle_frames::load_versioned_frames(&client, id,
-                   &VersionedTrianglesParams::V1(value.clone()), from, to, true).await,
-               TriangleReplay::Short(value) => triangle_frames::load_versioned_frames(&client, id,
-                   &VersionedTrianglesParams::V1(value.clone()), from, to, true).await,
-               TriangleReplay::Bull(value) => triangle_frames::load_versioned_frames(&client, id,
-                   &VersionedTrianglesParams::V2(value.clone()), from, to, true).await,
-               TriangleReplay::Bear(value) => triangle_frames::load_versioned_frames(&client, id,
-                   &VersionedTrianglesParams::V2(value.clone()), from, to, true).await,
-               TriangleReplay::Legacy(_) => Err(setups_worker::WorkerError::Source("legacy triangles use minute preflight".into())),
-           }.map_err(|error| JobError::new("market_data_unavailable", error.to_string()))?;
-           if cancel.is_cancelled() { return Err(JobError::new("cancelled", "Replay preflight cancelled")); }
-           triangle_frames::validate_indicator_frames(&client, id, replay.indicator(), &snapshot)
-               .await.map_err(|error| JobError::new("market_data_unavailable", error.to_string()))?;
-           if cancel.is_cancelled() { return Err(JobError::new("cancelled", "Replay preflight cancelled")); }
-           let usable = snapshot.events.iter().any(|event|
-               event.bar.is_some() && event.close_at > from && event.close_at <= to);
-           if !usable { return Ok(DirectionalPreflight::NoUsableData); }
-           let start = snapshot.warmup.iter().map(|frame| frame.start_unix).min().unwrap_or(from);
-           let warmup = (from - start).max(0) / 60;
-           let work = ((to - start).max(0) / 60).min(i32::MAX as i64);
-           Ok(DirectionalPreflight::Ready {
-               canonical_start: start,
-               warmup_minutes: warmup,
-               work_minutes: work,
-               coverage: frame_coverage(&snapshot, from, to),
-           })
-       };
-       let checks: Vec<_> = cached.into_iter().enumerate().map(|(i, hit)| check(i, hit)).collect();
-       Ok(stream::iter(checks).buffered(4).collect().await)
-   }
+            if let Some(hit) = hit {
+                return Ok(DirectionalPreflight::Cached(hit));
+            }
+            let instrument = catalog
+                .iter()
+                .find(|item| {
+                    item.exchange == instruments[index].exchange
+                        && item.category == instruments[index].category
+                        && item.symbol == instruments[index].symbol
+                })
+                .ok_or_else(|| JobError::new("instrument_not_found", "Missing triangle instrument"))?;
+            let id = instrument.id;
+            if cancel.is_cancelled() {
+                return Err(JobError::new("cancelled", "Replay preflight cancelled"));
+            }
+            for attempt in 1..=DIRECTIONAL_SOURCE_ATTEMPTS {
+                let snapshot = load_directional_snapshot(&client, id, &replay, from, to)
+                    .await
+                    .map_err(directional_source_error)?;
+                if cancel.is_cancelled() {
+                    return Err(JobError::new("cancelled", "Replay preflight cancelled"));
+                }
+                if let Err(error) =
+                    triangle_frames::validate_indicator_frames(&client, id, replay.indicator(), &snapshot).await
+                {
+                    let error = directional_source_error(error);
+                    if attempt < DIRECTIONAL_SOURCE_ATTEMPTS
+                        && error.code == "replay_source_snapshot_changed"
+                    {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if cancel.is_cancelled() {
+                    return Err(JobError::new("cancelled", "Replay preflight cancelled"));
+                }
+                let usable = snapshot.events.iter().any(|event| {
+                    event.bar.is_some() && event.close_at > from && event.close_at <= to
+                });
+                if !usable {
+                    return Ok(DirectionalPreflight::NoUsableData);
+                }
+                let start = snapshot
+                    .warmup
+                    .iter()
+                    .map(|frame| frame.start_unix)
+                    .min()
+                    .unwrap_or(from);
+                let warmup = (from - start).max(0) / 60;
+                let work = ((to - start).max(0) / 60).min(i32::MAX as i64);
+                return Ok(DirectionalPreflight::Ready {
+                    canonical_start: start,
+                    warmup_minutes: warmup,
+                    work_minutes: work,
+                    coverage: frame_coverage(&snapshot, from, to),
+                });
+            }
+            unreachable!("directional source attempts are nonzero")
+        };
+        let checks: Vec<_> = cached
+            .into_iter()
+            .enumerate()
+            .map(|(i, hit)| check(i, hit))
+            .collect();
+        Ok(stream::iter(checks).buffered(4).collect().await)
+    }
 
     /// One claimed manual miss. Capture the cache generation before any source I/O.
     pub(crate) async fn acquire_and_execute_triangle_replay(
@@ -1136,6 +1237,22 @@ pub(crate) mod evaluation_tests {
             {"id":43,"exchange":"test","category":"linear","symbol":"DEF","status":"delisted"}
         ]}))
         .unwrap()
+    }
+
+    #[test]
+    fn directional_source_error_distinguishes_snapshot_conflict_from_outage() {
+        let conflict = directional_source_error(setups_worker::WorkerError::Source(
+            "market data api 409: {\"error\":\"aggregate_snapshot_changed\"}".into(),
+        ));
+        assert_eq!(conflict.code, "replay_source_snapshot_changed");
+        let internal_conflict = directional_source_error(setups_worker::WorkerError::Source(
+            "triangle aggregate snapshot changed".into(),
+        ));
+        assert_eq!(internal_conflict.code, "replay_source_snapshot_changed");
+        let outage = directional_source_error(setups_worker::WorkerError::Source(
+            "market data api 503: unavailable".into(),
+        ));
+        assert_eq!(outage.code, "market_data_unavailable");
     }
 
     fn single(

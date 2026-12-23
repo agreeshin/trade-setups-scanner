@@ -444,7 +444,7 @@ async fn create_replay_runs(
                 let status = match code.as_str() {
                     "invalid_directional_confirmation" | "invalid_request" => StatusCode::BAD_REQUEST,
                     "instrument_not_found" | "no_usable_data" | "replay_cache_changed_repeat_preflight"
-                        | "source_changed_or_unproven" => StatusCode::CONFLICT,
+                        | "replay_source_snapshot_changed" | "source_changed_or_unproven" => StatusCode::CONFLICT,
                     "cache_unavailable" => return internal_error(),
                     _ => return error_response(StatusCode::BAD_GATEWAY, "market_data_unavailable"),
                 };
