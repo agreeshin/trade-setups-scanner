@@ -2015,6 +2015,11 @@ async fn prepare_actual(pool: &sqlx::PgPool, job: &Job, source: &Source, days: &
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../db/tests/resistance_manifest_support/mod.rs"]
+mod isolated_pg;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     pub(crate) fn source() -> Source {
@@ -2049,6 +2054,98 @@ pub(crate) mod tests {
         let limits = ResistanceReplayLimits { max_minutes:7, source_page_bars:3, ..Default::default() };
         let input = bars(90, 0..0);
         assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, limits).await.unwrap(), expected);
+        let (url, server, reads) = resistance_http().await;
+        check_resistance_http(&mut job, &url, &cancel, &expected, reads).await;
+        server.abort();
+        let missing = bars(60, 44..60);
+        let partial = job.resistance_setups(0, &missing, 3600, 60, &cancel, limits).await.unwrap();
+        assert_eq!(partial, job.resistance_setups(0, &missing, 3600, 60, &cancel, Default::default()).await.unwrap());
+        assert_eq!(partial.gaps, [setups_replay::ResistanceReplayGap { from_open_unix: 2640, to_open_unix: 3600 }]);
+        assert_eq!(partial.readiness.first().unwrap().from_open_unix, 0);
+        assert_eq!(partial.readiness.last().unwrap().to_open_unix, 3600);
+        assert!(partial.setups.is_empty());
+        assert_eq!((partial.evaluated_export_minutes, partial.unavailable_export_minutes), (0, 16));
+        assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, ResistanceReplayLimits { max_output_bytes:0, ..limits }).await.unwrap_err(), "study_actual_output_budget_exceeded");
+        cancel.cancel();
+        assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, limits).await.unwrap_err(), "study_actual_cancelled");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated resistance manifest PG socket"]
+    async fn resistance_compute_publishes_actual_and_rejects_stale_fence() {
+        isolated_pg::isolated(|pool| async move {
+            use setups_db::{study_display::{ManualArchive, OriginalMinute}, study_presentation as presentation};
+            let (mut spec, mut result, archive) = super::super::model::native_original::tests::saved();
+            let mut s = source();
+            spec["toUnix"] = json!(2700);
+            spec["instruments"] = json!(s.instruments);
+            for recipe in [&mut spec, &mut result["best"]] {
+                recipe["trendBendDays"] = json!("linear");
+                recipe["trendBlendLambda"] = json!(0.5);
+            }
+            result["best"]["observationCutoff"] = json!(2700);
+            result["best"]["provenance"]["capturedAt"] = json!("1970-01-01T00:45:00Z");
+            let params: setups_domain::ResistanceShortParams = serde_json::from_value(json!({"approachDistancePct":3,"minScore":2,"cooldownMinutes":5,
+                "requireDivergence":false,"pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},
+                "imbalance":{"timeframes":["15m"],"minWidthPercent":10000}})).unwrap();
+            result["best"]["params"] = json!(params);
+            let study:i64 = sqlx::query_scalar("insert into optimization_studies(algorithm_id,status,spec,progress,owner_id,execution_started_at,manual_execution_reserved) values('resistance_short','running',$1,'{}','admin',to_timestamp(2700),true) returning id")
+                .bind(&spec).fetch_one(&pool).await.unwrap();
+            let ledger = ManualArchive { observation_cutoff:2700, tp_pct:8., sl_pct:4., kernel:archive["kernel"].as_str().unwrap().into(),
+                model_daily:Some(serde_json::from_value(archive["modelDaily"].clone()).unwrap()),
+                minutes:vec![OriginalMinute { signal_close_unix:60, sum_r:3., closed_count:3, tp_count:2, sl_count:1 }] };
+            setups_db::optimization::finish_with_original_archive(&pool, study, "completed", &json!({}), Some(&result), None, &json!([]), Some(&ledger)).await.unwrap();
+            let original = super::super::model::native_original::load(&pool, study, "admin").await.unwrap();
+            assert!(original.artifact.is_some(), "{:?}", original.model_unavailable);
+            s.algorithm_id = original.algorithm_id;
+            s.algorithm_version = original.algorithm_version;
+            s.native_params = original.native_params;
+            s.params = Value::Null;
+            s.continuous = false;
+            s.analytics = original.analytics;
+            s.direction = original.direction;
+            s.tp_pct = original.tp_pct;
+            s.sl_pct = original.sl_pct;
+            s.objective = original.objective;
+            s.original_endpoint = original.original_endpoint;
+            s.artifact = original.artifact;
+            s.source_identity = original.source_identity;
+            s.execution_started_at = original.execution_started_at;
+            s.start_unix = original.start_unix;
+            s.research_period_end_unix = original.research_period_end_unix;
+            s.selection_from_open_unix = 2640;
+            let (url, server, reads) = resistance_http().await;
+            let (s, work) = super::super::prepare_canonical_source(s, 3600, &url, "fixture").await.unwrap();
+            let state = ReplayState { pool:pool.clone(), auth:Arc::new(crate::SessionAuth::new(&["fixture-key".into()])),
+                market_url:url, market_key:"fixture".into(), limits:Default::default() };
+            assert!(matches!(db::admit(&pool, db::Request { owner:"admin", study, job:"native-actual-test", start:s.execution_started_at,
+                cutoff:3600, source:&json!(s), identity:&s.source_identity, work, limits:&Default::default() }).await.unwrap(), db::Admission::Created(_)));
+            let mut job = db::claim(&pool, 1).await.unwrap().unwrap();
+            let cancel = setups_replay::CancelToken::new();
+            job.token += 1;
+            assert_eq!(compute(&state, &job, &cancel, &ActualReplay::Legacy).await, Err("study_actual_fence_lost"));
+            job.token -= 1;
+            compute(&state, &job, &cancel, &ActualReplay::Legacy).await.unwrap();
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let head = db::get(&pool,"admin",study).await.unwrap().unwrap();
+            assert_eq!(head["status"], "completed");
+            assert_eq!(head["totals"]["meanR"], 2.0);
+            assert!(head["totals"]["closed"].as_u64().unwrap() > 0);
+            assert_eq!(head["report"]["actual"]["daily"][0]["closedCount"], head["totals"]["closed"]);
+            let saved = presentation::summary(&pool,"admin",study).await.unwrap();
+            let snap = &saved["snapshot"];
+            assert_eq!(snap["source"], "actual", "{saved}");
+            assert_eq!(snap["sourceRevision"], job.revision);
+            assert_eq!(snap["observationCutoff"], 3600);
+            assert!(matches!(presentation::png(&pool,"admin",study,snap["revision"].as_i64().unwrap()).await.unwrap(), presentation::Png::Available(bytes) if bytes.starts_with(b"\x89PNG")));
+            assert!(!db::finish(&pool,&job,&json!({}),&json!({})).await.unwrap());
+            assert_eq!(db::get(&pool,"admin",study).await.unwrap().unwrap(), head);
+            assert_eq!(presentation::summary(&pool,"admin",study).await.unwrap(), saved);
+            server.abort();
+        }).await;
+    }
+
+    async fn resistance_http() -> (String, tokio::task::JoinHandle<()>, Arc<std::sync::atomic::AtomicUsize>) {
         use axum::{Json, Router, extract::Query, routing::{get, post}};
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls = reads.clone();
@@ -2074,12 +2171,16 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, server, reads)
+    }
+
+    async fn check_resistance_http(job: &mut Source, url: &str, cancel: &setups_replay::CancelToken, expected: &ResistanceSetups, reads: Arc<std::sync::atomic::AtomicUsize>) {
         let stop = CancellationToken::new();
         job.tp_pct = 10.0;
         job.sl_pct = 5.0;
         job.analytics.time_shift_minutes = 2;
         let (actual, trades) = job.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap();
-        assert_eq!(actual, expected);
+        assert_eq!(&actual, expected);
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
         let (signal, outcome) = &trades[0];
         assert_eq!(outcome.entry_time_unix, Some(signal.close_time_unix + 120));
@@ -2096,7 +2197,7 @@ pub(crate) mod tests {
         let state = ReplayState {
             pool: sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused@127.0.0.1:1/unused_test").unwrap(),
             auth: Arc::new(crate::SessionAuth::new(&["fixture-key".into()])),
-            market_url: url.clone(), market_key: "fixture".into(), limits: Default::default(),
+            market_url: url.to_owned(), market_key: "fixture".into(), limits: Default::default(),
         };
         let request = Job { work_minutes:60, owner:"admin".into(), study:1, revision:1, token:1,
             source:json!(job), identity:job.source_identity.clone(), cutoff:3600, job_id:"fixture".into() };
@@ -2120,18 +2221,6 @@ pub(crate) mod tests {
         let mut changed = job.clone();
         changed.canonical_inputs[0].0 = 43;
         assert_eq!(changed.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap_err(), "study_actual_source_changed");
-        server.abort();
-        let missing = bars(60, 44..60);
-        let partial = job.resistance_setups(0, &missing, 3600, 60, &cancel, limits).await.unwrap();
-        assert_eq!(partial, job.resistance_setups(0, &missing, 3600, 60, &cancel, Default::default()).await.unwrap());
-        assert_eq!(partial.gaps, [setups_replay::ResistanceReplayGap { from_open_unix: 2640, to_open_unix: 3600 }]);
-        assert_eq!(partial.readiness.first().unwrap().from_open_unix, 0);
-        assert_eq!(partial.readiness.last().unwrap().to_open_unix, 3600);
-        assert!(partial.setups.is_empty());
-        assert_eq!((partial.evaluated_export_minutes, partial.unavailable_export_minutes), (0, 16));
-        assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, ResistanceReplayLimits { max_output_bytes:0, ..limits }).await.unwrap_err(), "study_actual_output_budget_exceeded");
-        cancel.cancel();
-        assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, limits).await.unwrap_err(), "study_actual_cancelled");
     }
 
     #[test]

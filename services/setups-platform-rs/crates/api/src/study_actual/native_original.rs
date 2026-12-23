@@ -435,11 +435,11 @@ impl NativeOriginal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Synthetic decoder inputs only, not a reconstruction of actual PG science.
-    fn saved() -> (Value, Value, Value) {
+    pub(crate) fn saved() -> (Value, Value, Value) {
         let spec = json!({"algorithmId":"resistance_short","algorithmVersion":"1.0.0","direction":"short",
             "fromUnix":0,"toUnix":120,"horizonMinutes":1,"seed":7,"trendMode":"mean"});
         let cell = |tp, mean, tp_count, sl_count| {
