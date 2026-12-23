@@ -152,6 +152,10 @@ async fn main() {
     setups_api::initialize_active_presentations(&continuous_pool).await.unwrap_or_else(|error|{
         eprintln!("current study presentation startup failed: {error}");std::process::exit(1)
     });
+    let market_data_pool = match config.market_data_database_url.as_deref() {
+        Some(url) => Some(connect_lane(url, 4, "market-data-read").await),
+        None => None,
+    };
     let live_runtime = setups_worker::live::start_live_runtime(
         live_data_pool,
         live_control_pool,
@@ -160,6 +164,7 @@ async fn main() {
         setups_api::resources::ComputeBudget::process().fresh_pressure().clone(),
         |wanted, scratch| setups_api::resources::ComputeBudget::process().try_live_extra(wanted, scratch),
         setups_api::resources::ComputeBudget::process().fixed_reserve(),
+        market_data_pool,
     );
     let optimization_runtime = match setups_api::optimization::start_optimization_runtime(
         manual_pool.clone(),

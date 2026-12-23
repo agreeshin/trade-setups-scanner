@@ -2861,6 +2861,7 @@ dependencies = [
  "chrono",
  "futures",
  "rand 0.9.5",
+ "rayon",
  "reqwest",
  "serde",
  "serde_json",

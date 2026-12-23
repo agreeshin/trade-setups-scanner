@@ -33,6 +33,7 @@ pub(crate) mod resistance;
 #[allow(dead_code)]
 pub(crate) mod triangles;
 pub(crate) mod triangle_frames;
+pub(crate) mod triangle_window;
 
 fn invalid(message: impl Into<String>) -> WorkerError {
     WorkerError::Source(message.into())
@@ -1028,8 +1029,9 @@ pub(super) async fn run(
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
     fixed_reserve: super::FixedReserve,
+    market_data: Option<PgPool>,
 ) {
-    run_with(pool, client, stopped, notify, fixed_reserve,
+    run_with(pool, client, stopped, notify, fixed_reserve, market_data,
         || chrono::Utc::now().timestamp_millis(), |item, pass| {
             for (side, lane) in [("long", pass.long), ("short", pass.short)] {
                 if let Err(error) = lane { report_directional_error(side, Some(item.id), &error); }
@@ -1039,7 +1041,7 @@ pub(super) async fn run(
 
 async fn run_with(
     pool: PgPool, client: MarketDataClient, stopped: Arc<AtomicBool>, notify: Arc<Notify>,
-    fixed_reserve: super::FixedReserve, _now_ms: impl FnMut() -> i64,
+    fixed_reserve: super::FixedReserve, market_data: Option<PgPool>, _now_ms: impl FnMut() -> i64,
     _report: impl FnMut(&CatalogInstrument, triangles::Pass),
 ) {
     let client = Arc::new(client);
@@ -1050,6 +1052,7 @@ async fn run_with(
         fixed_reserve,
         stopped.clone(),
         notify.clone(),
+        market_data,
     );
     tokio::join!(fixed, directional);
 }

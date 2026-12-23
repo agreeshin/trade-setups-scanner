@@ -726,7 +726,22 @@ export class AggregationWorker {
           real_minutes:eb.ref("excluded.real_minutes"),expected_minutes:eb.ref("excluded.expected_minutes"),data_through_unix:eb.ref("excluded.data_through_unix"),
           max_minute_unix:eb.ref("excluded.max_minute_unix"),quality:eb.ref("excluded.quality"),provenance:eb.ref("excluded.provenance"),
           revision:sql`nextval('aggregation_generation_seq')`,computed_at:new Date(),
-        }))).execute();
+        })).where((eb)=>eb.or([
+          sql<boolean>`aggregated_candles.end_time_unix <> excluded.end_time_unix`,
+          sql<boolean>`aggregated_candles.real_minutes <> excluded.real_minutes`,
+          sql<boolean>`aggregated_candles.expected_minutes <> excluded.expected_minutes`,
+          sql<boolean>`aggregated_candles.data_through_unix is distinct from excluded.data_through_unix`,
+          sql<boolean>`aggregated_candles.max_minute_unix is distinct from excluded.max_minute_unix`,
+          sql<boolean>`aggregated_candles.quality is distinct from excluded.quality`,
+          sql<boolean>`aggregated_candles.open is distinct from excluded.open`,
+          sql<boolean>`aggregated_candles.high is distinct from excluded.high`,
+          sql<boolean>`aggregated_candles.low is distinct from excluded.low`,
+          sql<boolean>`aggregated_candles.close is distinct from excluded.close`,
+          sql<boolean>`aggregated_candles.volume is distinct from excluded.volume`,
+          sql<boolean>`aggregated_candles.quote_turnover is distinct from excluded.quote_turnover`,
+          sql<boolean>`coalesce((aggregated_candles.provenance->>'highTimeUnix')::bigint,0) <> coalesce((excluded.provenance->>'highTimeUnix')::bigint,0)`,
+          sql<boolean>`coalesce((aggregated_candles.provenance->>'lowTimeUnix')::bigint,0) <> coalesce((excluded.provenance->>'lowTimeUnix')::bigint,0)`,
+        ]))).execute();
       for(const row of rows.filter((r)=>Number(r.end_time_unix)>now)) {
           const enabled=await tx.selectFrom("aggregation_targets").select("enabled").where("instrument_id","=",job.instrument_id).where("timeframe","=",row.timeframe).executeTakeFirst();
           if(enabled?.enabled||job.kind==="history")await tx.insertInto("aggregation_heads").values(row).onConflict((oc)=>oc.columns(["instrument_id","timeframe"])

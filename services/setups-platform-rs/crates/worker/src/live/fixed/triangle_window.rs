@@ -1,0 +1,1997 @@
+//! Batched HTF live for directional triangles over saved closed frames.
+//!
+//! One in-memory window per instrument/timeframe replaces the per-instrument
+//! HTTP fan-out. Saved HTF aggregates are read in bulk; the just-closed frame
+//! is taken from `aggregation_heads` until it is archived into
+//! `aggregated_candles`. The historical replay detector and parameters stay
+//! unchanged; only the live input path is batched.
+use crate::WorkerError;
+use crate::triangle_frames::TriangleFrameEvent;
+use serde_json::Value;
+use setups_detector::triangles::{TriangleFrameDetector, TriangleSetup};
+use setups_domain::triangles::{DirectionalTrianglesParams, VersionedTrianglesParams};
+use setups_indicators::{Fixed, TriangleBar, TriangleWarmupFrame};
+use setups_mdclient::{CatalogInstrument, MarketDataClient};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+const STATUS_POLL: Duration = Duration::from_secs(2);
+const CATALOG_TTL: Duration = Duration::from_secs(30);
+const READINESS_POLL: Duration = Duration::from_secs(1);
+const READINESS_MAX: Duration = Duration::from_secs(30);
+const REPAIR_LOOKBACK: i64 = 8;
+const WINDOW_FORMAT: &str = "triangle-window-v1";
+const LATE_DEDUP_SECONDS: i64 = 24 * 60 * 60;
+const MAX_RECENT: usize = 4096;
+
+fn invalid(message: impl Into<String>) -> WorkerError {
+    WorkerError::Source(message.into())
+}
+
+fn detector_error(error: impl std::fmt::Display) -> WorkerError {
+    invalid(error.to_string())
+}
+
+#[derive(Debug, Clone)]
+struct FrameRow {
+    instrument_id: i64,
+    timeframe: String,
+    open_time_unix: i64,
+    end_time_unix: i64,
+    open: String,
+    high: String,
+    low: String,
+    close: String,
+    volume: String,
+    real_minutes: i32,
+    expected_minutes: i32,
+    high_time_unix: Option<i64>,
+    low_time_unix: Option<i64>,
+}
+
+impl FrameRow {
+    fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self, WorkerError> {
+        Ok(Self {
+            // `aggregated_candles.instrument_id` is int4; sqlx does not
+            // widen it to i64 automatically.
+            instrument_id: i64::from(
+                row.try_get::<i32, _>("instrument_id")
+                    .map_err(|e| invalid(e.to_string()))?,
+            ),
+            timeframe: row
+                .try_get("timeframe")
+                .map_err(|e| invalid(e.to_string()))?,
+            open_time_unix: row
+                .try_get("open_time_unix")
+                .map_err(|e| invalid(e.to_string()))?,
+            end_time_unix: row
+                .try_get("end_time_unix")
+                .map_err(|e| invalid(e.to_string()))?,
+            open: row.try_get("open").map_err(|e| invalid(e.to_string()))?,
+            high: row.try_get("high").map_err(|e| invalid(e.to_string()))?,
+            low: row.try_get("low").map_err(|e| invalid(e.to_string()))?,
+            close: row.try_get("close").map_err(|e| invalid(e.to_string()))?,
+            volume: row.try_get("volume").map_err(|e| invalid(e.to_string()))?,
+            real_minutes: row
+                .try_get("real_minutes")
+                .map_err(|e| invalid(e.to_string()))?,
+            expected_minutes: row
+                .try_get("expected_minutes")
+                .map_err(|e| invalid(e.to_string()))?,
+            high_time_unix: row
+                .try_get("high_time_unix")
+                .map_err(|e| invalid(e.to_string()))?,
+            low_time_unix: row
+                .try_get("low_time_unix")
+                .map_err(|e| invalid(e.to_string()))?,
+        })
+    }
+
+    fn complete(&self) -> bool {
+        self.real_minutes == self.expected_minutes && self.real_minutes > 0
+    }
+
+    fn event(
+        &self,
+        frame_index: usize,
+        require_extrema: bool,
+    ) -> Result<TriangleFrameEvent, WorkerError> {
+        let extrema = self.high_time_unix.zip(self.low_time_unix);
+        let bar = Some(TriangleBar {
+            open_at: self.open_time_unix,
+            open: self
+                .open
+                .parse::<Fixed>()
+                .map_err(|e| invalid(e.to_string()))?,
+            high: self
+                .high
+                .parse::<Fixed>()
+                .map_err(|e| invalid(e.to_string()))?,
+            low: self
+                .low
+                .parse::<Fixed>()
+                .map_err(|e| invalid(e.to_string()))?,
+            close: self
+                .close
+                .parse::<Fixed>()
+                .map_err(|e| invalid(e.to_string()))?,
+            volume: self
+                .volume
+                .parse::<Fixed>()
+                .map_err(|e| invalid(e.to_string()))?,
+        })
+        .filter(|_| extrema.is_some() || !require_extrema);
+        Ok(TriangleFrameEvent {
+            frame_index,
+            timeframe: self.timeframe.clone(),
+            close_at: self.end_time_unix,
+            open_at: self.open_time_unix,
+            bar,
+            extrema,
+        })
+    }
+}
+
+const FRAME_COLUMNS: &str = "instrument_id,timeframe,open_time_unix,end_time_unix,open::text as open,high::text as high,low::text as low,close::text as close,volume::text as volume,real_minutes,expected_minutes,(provenance->>'highTimeUnix')::bigint as high_time_unix,(provenance->>'lowTimeUnix')::bigint as low_time_unix";
+
+async fn saved_frames(
+    market: &PgPool,
+    instrument_ids: &[i64],
+    timeframe: &str,
+    from_open: i64,
+    to_open: i64,
+) -> Result<Vec<FrameRow>, WorkerError> {
+    if instrument_ids.is_empty() || to_open <= from_open {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(&format!(
+        "select {FRAME_COLUMNS} from aggregated_candles \
+         where timeframe=$1 and instrument_id=any($2) and open_time_unix >= $3 and open_time_unix < $4 \
+         and real_minutes=expected_minutes and real_minutes>0 \
+         order by instrument_id,open_time_unix"
+    ))
+    .bind(timeframe)
+    .bind(instrument_ids)
+    .bind(from_open)
+    .bind(to_open)
+    .fetch_all(market)
+    .await
+    .map_err(|e| invalid(e.to_string()))?;
+    rows.iter().map(FrameRow::from_row).collect()
+}
+
+async fn head_frames(
+    market: &PgPool,
+    instrument_ids: &[i64],
+    timeframe: &str,
+    end_time: i64,
+) -> Result<Vec<FrameRow>, WorkerError> {
+    if instrument_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(&format!(
+        "select {FRAME_COLUMNS} from aggregation_heads \
+         where timeframe=$1 and instrument_id=any($2) and end_time_unix=$3 \
+         order by instrument_id"
+    ))
+    .bind(timeframe)
+    .bind(instrument_ids)
+    .bind(end_time)
+    .fetch_all(market)
+    .await
+    .map_err(|e| invalid(e.to_string()))?;
+    rows.iter().map(FrameRow::from_row).collect()
+}
+
+async fn saved_by_open(
+    market: &PgPool,
+    instrument_ids: &[i64],
+    timeframe: &str,
+    opens: &[i64],
+) -> Result<Vec<FrameRow>, WorkerError> {
+    if instrument_ids.is_empty() || opens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(&format!(
+        "select {FRAME_COLUMNS} from aggregated_candles \
+         where timeframe=$1 and instrument_id=any($2) and open_time_unix=any($3) \
+         and real_minutes=expected_minutes and real_minutes>0 \
+         order by instrument_id,open_time_unix"
+    ))
+    .bind(timeframe)
+    .bind(instrument_ids)
+    .bind(opens)
+    .fetch_all(market)
+    .await
+    .map_err(|e| invalid(e.to_string()))?;
+    rows.iter().map(FrameRow::from_row).collect()
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecentSetup {
+    fingerprint: String,
+    expires_at: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WindowState {
+    format: String,
+    config_hash: String,
+    emit_from: i64,
+    last_close: Vec<i64>,
+    recent: Vec<RecentSetup>,
+}
+
+#[derive(Debug, Clone)]
+struct InstrumentState {
+    generation: i64,
+    config_hash: String,
+    emit_from: i64,
+    last_close: Vec<i64>,
+    recent: Vec<RecentSetup>,
+    windows: Vec<VecDeque<TriangleFrameEvent>>,
+    warmup_done: bool,
+}
+
+impl InstrumentState {
+    fn new(timeframes: usize, emit_from: i64, config_hash: String) -> Self {
+        Self {
+            generation: 0,
+            config_hash,
+            emit_from,
+            last_close: vec![0; timeframes],
+            recent: Vec::new(),
+            windows: vec![VecDeque::new(); timeframes],
+            warmup_done: false,
+        }
+    }
+
+    fn state(&self) -> WindowState {
+        WindowState {
+            format: WINDOW_FORMAT.into(),
+            config_hash: self.config_hash.clone(),
+            emit_from: self.emit_from,
+            last_close: self.last_close.clone(),
+            recent: self.recent.clone(),
+        }
+    }
+}
+
+fn params_hash<const B: bool>(params: &VersionedTrianglesParams<B>) -> String {
+    serde_json::to_vec(params)
+        .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+        .unwrap_or_default()
+}
+
+fn timeframe_seconds(name: &str) -> Result<i64, WorkerError> {
+    match name {
+        "1m" => Ok(60),
+        "2m" => Ok(120),
+        "5m" => Ok(300),
+        "10m" => Ok(600),
+        "15m" => Ok(900),
+        "30m" => Ok(1800),
+        "1h" => Ok(3600),
+        "2h" => Ok(7200),
+        "4h" => Ok(14400),
+        "1d" => Ok(86400),
+        "1w" => Ok(604800),
+        _ => Err(invalid("unsupported live triangle timeframe")),
+    }
+}
+
+/// The batched window assumes a fixed number of seconds per timeframe. A
+/// calendar timeframe such as `1M` has no such constant; the caller must use
+/// the per-instrument HTTP path instead of failing every boundary.
+pub(crate) fn stored_timeframes_supported(stored: &Value) -> bool {
+    stored
+        .get("params")
+        .and_then(|value| value.get("timeframes"))
+        .and_then(Value::as_array)
+        .is_none_or(|values| {
+            values.iter().all(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|tf| timeframe_seconds(tf).is_ok())
+            })
+        })
+}
+
+fn require_extrema<const B: bool>(params: &VersionedTrianglesParams<B>) -> bool {
+    matches!(params, VersionedTrianglesParams::V2(_))
+}
+
+fn fingerprint<const B: bool>(
+    params: &VersionedTrianglesParams<B>,
+    setup: &TriangleSetup,
+) -> Result<String, WorkerError> {
+    let bytes = serde_json::to_vec(&serde_json::json!([
+        params.identity().algorithm_id,
+        params.identity().version,
+        setup.open_time_unix,
+        setup.figure.id
+    ]))
+    .map_err(|e| WorkerError::Json(e.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn missing_event(
+    frame_index: usize,
+    timeframe: &str,
+    open_at: i64,
+    close_at: i64,
+) -> TriangleFrameEvent {
+    TriangleFrameEvent {
+        frame_index,
+        timeframe: timeframe.to_owned(),
+        close_at,
+        open_at,
+        bar: None,
+        extrema: None,
+    }
+}
+
+fn build_window(
+    frame: &TriangleWarmupFrame,
+    frame_index: usize,
+    boundary: i64,
+    saved: &HashMap<i64, FrameRow>,
+    head: Option<&FrameRow>,
+    require_extrema: bool,
+) -> Result<VecDeque<TriangleFrameEvent>, WorkerError> {
+    let seconds = timeframe_seconds(&frame.timeframe)?;
+    let closes = frame.boundaries_until(boundary).map_err(detector_error)?;
+    let mut window = VecDeque::with_capacity(frame.bars as usize);
+    for close in closes {
+        let row = if close == boundary {
+            saved.get(&close).or(head)
+        } else {
+            saved.get(&close)
+        };
+        let event = match row {
+            Some(row) if row.complete() => row.event(frame_index, require_extrema)?,
+            _ => missing_event(frame_index, &frame.timeframe, close - seconds, close),
+        };
+        window.push_back(event);
+        if window.len() > frame.bars as usize {
+            window.pop_front();
+        }
+    }
+    Ok(window)
+}
+
+fn append_event(
+    window: &mut VecDeque<TriangleFrameEvent>,
+    frame: &TriangleWarmupFrame,
+    frame_index: usize,
+    boundary: i64,
+    head: Option<&FrameRow>,
+    require_extrema: bool,
+) -> Result<(), WorkerError> {
+    let seconds = timeframe_seconds(&frame.timeframe)?;
+    // Idempotent boundary append: a repeated pass in the same minute or a
+    // warmup that already loaded this frame must not duplicate the last bar.
+    // A missing placeholder is replaced once the closed row becomes visible.
+    if window
+        .back()
+        .is_some_and(|event| event.close_at == boundary && event.bar.is_some())
+    {
+        return Ok(());
+    }
+    if window
+        .back()
+        .is_some_and(|event| event.close_at == boundary)
+    {
+        window.pop_back();
+    }
+    let event = match head {
+        Some(row) if row.complete() => row.event(frame_index, require_extrema)?,
+        _ => missing_event(frame_index, &frame.timeframe, boundary - seconds, boundary),
+    };
+    window.push_back(event);
+    if window.len() > frame.bars as usize {
+        window.pop_front();
+    }
+    Ok(())
+}
+
+fn evaluate_instrument<const B: bool>(
+    params: &VersionedTrianglesParams<B>,
+    windows: &[VecDeque<TriangleFrameEvent>],
+    target_closes: &HashSet<i64>,
+    emit_from: i64,
+) -> Result<Vec<TriangleSetup>, WorkerError> {
+    let timeframes = &params.indicator_params().timeframes;
+    let mut detector = TriangleFrameDetector::new_versioned(params).map_err(detector_error)?;
+    let mut closes = BTreeSet::new();
+    for window in windows {
+        for event in window {
+            closes.insert(event.close_at);
+        }
+    }
+    let mut cursors = vec![0usize; windows.len()];
+    let mut setups = Vec::new();
+    for close in closes {
+        let mut bars = Vec::with_capacity(windows.len());
+        for (index, window) in windows.iter().enumerate() {
+            let cursor = &mut cursors[index];
+            while *cursor < window.len() && window[*cursor].close_at < close {
+                *cursor += 1;
+            }
+            if *cursor < window.len() && window[*cursor].close_at == close {
+                let event = &window[*cursor];
+                bars.push((timeframes[index].as_str(), event.bar, event.extrema));
+            }
+        }
+        if bars.is_empty() {
+            continue;
+        }
+        for setup in detector.step_group(close, &bars).map_err(detector_error)? {
+            if target_closes.contains(&setup.close_time_unix) && setup.open_time_unix >= emit_from {
+                setups.push(setup);
+            }
+        }
+    }
+    Ok(setups)
+}
+
+fn missing_opens(
+    state: &InstrumentState,
+    frames: &[TriangleWarmupFrame],
+    boundary: i64,
+) -> Vec<(usize, i64)> {
+    let mut result = Vec::new();
+    for (index, window) in state.windows.iter().enumerate() {
+        let Some(frame) = frames.get(index) else {
+            continue;
+        };
+        let Ok(seconds) = timeframe_seconds(&frame.timeframe) else {
+            continue;
+        };
+        for event in window {
+            if event.bar.is_none()
+                && event.close_at < boundary
+                && event.close_at >= boundary - seconds * REPAIR_LOOKBACK
+            {
+                result.push((index, event.close_at - seconds));
+            }
+        }
+    }
+    result
+}
+
+fn replace_missing(
+    state: &mut InstrumentState,
+    frames: &[TriangleWarmupFrame],
+    boundary: i64,
+    rows: &[FrameRow],
+    require_extrema: bool,
+) -> Result<BTreeSet<i64>, WorkerError> {
+    let mut repaired = BTreeSet::new();
+    for row in rows {
+        let Some(index) = frames
+            .iter()
+            .position(|frame| frame.timeframe == row.timeframe)
+        else {
+            continue;
+        };
+        if !row.complete() {
+            continue;
+        }
+        let Some(window) = state.windows.get_mut(index) else {
+            continue;
+        };
+        for event in window.iter_mut() {
+            if event.bar.is_none()
+                && event.close_at == row.end_time_unix
+                && event.close_at <= boundary
+            {
+                *event = row.event(index, require_extrema)?;
+                repaired.insert(row.end_time_unix);
+            }
+        }
+    }
+    Ok(repaired)
+}
+
+struct BatchOutcome {
+    setups: Vec<(i64, TriangleSetup)>,
+    late: usize,
+    skipped: usize,
+}
+
+fn settings_status(
+    version: &str,
+    target: i64,
+    selected: usize,
+    ready: usize,
+    waiting: usize,
+    errors: usize,
+    boundary_ms: u128,
+    archive_lag_ms: u128,
+    requests: usize,
+    late: usize,
+    skipped: usize,
+    last_error: Option<&str>,
+) -> serde_json::Value {
+    let state = if errors > 0 {
+        if ready == 0 && waiting == 0 {
+            "error"
+        } else {
+            "warming"
+        }
+    } else if waiting > 0 {
+        "warming"
+    } else {
+        "ready"
+    };
+    serde_json::json!({
+        "state": state,
+        "running": true,
+        "algorithmVersion": version,
+        "total": selected,
+        "ready": ready,
+        "waiting": waiting,
+        "deferred": waiting,
+        "errors": errors,
+        "targetUnix": target,
+        "boundaryMs": boundary_ms as u64,
+        "archiveLagMs": archive_lag_ms as u64,
+        "requests": requests,
+        "lateSetups": late,
+        "skippedLate": skipped,
+        "lastError": last_error,
+        "lastScanAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    })
+}
+
+/// One statement for every instrument of the boundary. `checkpoints` is bound
+/// as `bytea[]`; the SQL was kept separate so a real database test can prove
+/// the array binding and the conflict target without running the whole engine.
+#[allow(clippy::too_many_arguments)]
+async fn upsert_checkpoints(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    algorithm_id: &str,
+    version: &str,
+    venues: Vec<String>,
+    instruments: Vec<String>,
+    generations: Vec<i64>,
+    next_opens: Vec<i64>,
+    checkpoints: Vec<Vec<u8>>,
+    emit_froms: Vec<i64>,
+) -> Result<(), WorkerError> {
+    sqlx::query(
+        "insert into triangle_fixed_checkpoints(algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open) \
+         select $1,$2,v.venue,v.instrument,v.generation,v.next_open,v.checkpoint,v.emit_from \
+         from unnest($3::text[],$4::text[],$5::bigint[],$6::bigint[],$7::bytea[],$8::bigint[]) as v(venue,instrument,generation,next_open,checkpoint,emit_from) \
+         on conflict (algorithm_id,algorithm_version,venue,instrument) do update set \
+         generation=excluded.generation,next_open=excluded.next_open,checkpoint=excluded.checkpoint,emit_from_open=excluded.emit_from_open",
+    )
+    .bind(algorithm_id)
+    .bind(version)
+    .bind(&venues)
+    .bind(&instruments)
+    .bind(&generations)
+    .bind(&next_opens)
+    .bind(&checkpoints)
+    .bind(&emit_froms)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+struct Engine<const B: bool> {
+    pool: PgPool,
+    market: PgPool,
+    params: VersionedTrianglesParams<B>,
+    algorithm_id: &'static str,
+    version: String,
+    config_hash: String,
+    catalog: Option<(Instant, Vec<CatalogInstrument>)>,
+    states: HashMap<i64, InstrumentState>,
+    /// The last boundary whose full pass (including the checkpoint write) has
+    /// completed. Without it the loop would repeat the whole pass on every
+    /// status poll during the boundary minute and rewrite every checkpoint.
+    last_processed: i64,
+}
+
+impl<const B: bool> Engine<B> {
+    fn new(
+        pool: PgPool,
+        market: PgPool,
+        params: VersionedTrianglesParams<B>,
+        algorithm_id: &'static str,
+        version: String,
+    ) -> Self {
+        Self {
+            pool,
+            market,
+            config_hash: params_hash(&params),
+            params,
+            algorithm_id,
+            version,
+            catalog: None,
+            states: HashMap::new(),
+            last_processed: 0,
+        }
+    }
+
+    fn frames(&self, target: i64) -> Result<Vec<TriangleWarmupFrame>, WorkerError> {
+        self.params
+            .indicator_params()
+            .warmup_frames(target)
+            .map_err(detector_error)
+    }
+
+    fn boundary(&self, target: i64) -> Result<bool, WorkerError> {
+        let frames = self.frames(target)?;
+        Ok(frames.iter().any(|frame| {
+            frame
+                .boundaries_until(target)
+                .map(|values| values.last() == Some(&target))
+                .unwrap_or(false)
+        }))
+    }
+
+    async fn catalog(
+        &mut self,
+        market: &MarketDataClient,
+    ) -> Result<Vec<CatalogInstrument>, WorkerError> {
+        if self
+            .catalog
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= CATALOG_TTL)
+        {
+            let items = tokio::time::timeout(Duration::from_secs(15), market.chart_instruments())
+                .await
+                .map_err(|_| invalid("triangle window catalog timeout"))?
+                .map_err(detector_error)?;
+            self.catalog = Some((Instant::now(), items));
+        }
+        Ok(self.catalog.as_ref().expect("validated catalog").1.clone())
+    }
+
+    async fn select(
+        &self,
+        pool: &PgPool,
+        catalog: &[CatalogInstrument],
+    ) -> Result<Vec<CatalogInstrument>, WorkerError> {
+        let configured = setups_db::settings_get(pool, "instrument-list:live")
+            .await?
+            .is_some_and(|value| value["configured"] == serde_json::json!(true));
+        if !configured {
+            return Ok(catalog
+                .iter()
+                .filter(|item| item.status == "active")
+                .cloned()
+                .collect());
+        }
+        let rows = setups_db::controls::instrument_list_by_kind(pool, "live").await?;
+        let selected: HashSet<_> = rows
+            .iter()
+            .map(|row| (&row.exchange_code, &row.category, &row.symbol))
+            .collect();
+        Ok(catalog
+            .iter()
+            .filter(|item| {
+                item.status == "active"
+                    && selected.contains(&(&item.exchange, &item.category, &item.symbol))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn load_states(
+        &mut self,
+        selected: &[CatalogInstrument],
+        frames: &[TriangleWarmupFrame],
+        boundary: i64,
+    ) -> Result<(), WorkerError> {
+        let keys: Vec<String> = selected
+            .iter()
+            .map(|item| format!("{}:{}", item.category, item.symbol))
+            .collect();
+        let rows = sqlx::query("select venue,instrument,generation,next_open,checkpoint,emit_from_open from triangle_fixed_checkpoints where algorithm_id=$1 and algorithm_version=$2 and instrument=any($3)")
+            .bind(self.algorithm_id)
+            .bind(&self.version)
+            .bind(&keys)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| invalid(e.to_string()))?;
+        let mut by_key = HashMap::new();
+        for row in rows {
+            let venue: String = row.try_get("venue").map_err(|e| invalid(e.to_string()))?;
+            let instrument: String = row
+                .try_get("instrument")
+                .map_err(|e| invalid(e.to_string()))?;
+            let generation: i64 = row
+                .try_get("generation")
+                .map_err(|e| invalid(e.to_string()))?;
+            let next_open: i64 = row
+                .try_get("next_open")
+                .map_err(|e| invalid(e.to_string()))?;
+            let bytes: Vec<u8> = row
+                .try_get("checkpoint")
+                .map_err(|e| invalid(e.to_string()))?;
+            let emit_from: i64 = row
+                .try_get("emit_from_open")
+                .map_err(|e| invalid(e.to_string()))?;
+            by_key.insert(
+                (venue, instrument),
+                (generation, next_open, bytes, emit_from),
+            );
+        }
+        for item in selected {
+            let key = (
+                item.exchange.clone(),
+                format!("{}:{}", item.category, item.symbol),
+            );
+            if self.states.contains_key(&item.id) {
+                continue;
+            }
+            let state = if let Some((generation, next_open, bytes, emit_from)) = by_key.get(&key) {
+                if let Ok(saved) = serde_json::from_slice::<WindowState>(bytes) {
+                    if saved.format == WINDOW_FORMAT
+                        && saved.config_hash == self.config_hash
+                        && saved.last_close.len() == frames.len()
+                    {
+                        InstrumentState {
+                            generation: *generation,
+                            config_hash: self.config_hash.clone(),
+                            emit_from: saved.emit_from,
+                            last_close: saved.last_close,
+                            recent: saved.recent,
+                            windows: vec![VecDeque::new(); frames.len()],
+                            warmup_done: false,
+                        }
+                    } else {
+                        InstrumentState {
+                            generation: *generation,
+                            config_hash: self.config_hash.clone(),
+                            emit_from: *emit_from,
+                            last_close: vec![*next_open; frames.len()],
+                            recent: Vec::new(),
+                            windows: vec![VecDeque::new(); frames.len()],
+                            warmup_done: false,
+                        }
+                    }
+                } else {
+                    InstrumentState {
+                        generation: *generation,
+                        config_hash: self.config_hash.clone(),
+                        emit_from: *emit_from,
+                        last_close: vec![*next_open; frames.len()],
+                        recent: Vec::new(),
+                        windows: vec![VecDeque::new(); frames.len()],
+                        warmup_done: false,
+                    }
+                }
+            } else {
+                InstrumentState::new(frames.len(), boundary, self.config_hash.clone())
+            };
+            self.states.insert(item.id, state);
+        }
+        Ok(())
+    }
+
+    async fn warmup(
+        &mut self,
+        selected: &[CatalogInstrument],
+        frames: &[TriangleWarmupFrame],
+        boundary: i64,
+    ) -> Result<(), WorkerError> {
+        let ids: Vec<i64> = selected.iter().map(|item| item.id).collect();
+        for chunk in ids.chunks(200) {
+            for (index, frame) in frames.iter().enumerate() {
+                let saved = saved_frames(
+                    &self.market,
+                    chunk,
+                    &frame.timeframe,
+                    frame.start_unix,
+                    boundary,
+                )
+                .await?;
+                let mut by_instrument: HashMap<i64, HashMap<i64, FrameRow>> = HashMap::new();
+                for row in saved {
+                    by_instrument
+                        .entry(row.instrument_id)
+                        .or_default()
+                        .insert(row.end_time_unix, row);
+                }
+                let heads = head_frames(&self.market, chunk, &frame.timeframe, boundary).await?;
+                let mut heads_by_instrument: HashMap<i64, FrameRow> = HashMap::new();
+                for row in heads {
+                    if row.complete() {
+                        heads_by_instrument.insert(row.instrument_id, row);
+                    }
+                }
+                for id in chunk {
+                    let Some(state) = self.states.get_mut(id) else {
+                        continue;
+                    };
+                    let saved = by_instrument.remove(id).unwrap_or_default();
+                    let head = heads_by_instrument.get(id);
+                    let window = build_window(
+                        frame,
+                        index,
+                        boundary,
+                        &saved,
+                        head,
+                        require_extrema(&self.params),
+                    )?;
+                    state.last_close[index] =
+                        window.back().map(|event| event.close_at).unwrap_or(0);
+                    state.windows[index] = window;
+                }
+            }
+        }
+        for state in self.states.values_mut() {
+            state.warmup_done = true;
+        }
+        Ok(())
+    }
+
+    async fn append_boundary(
+        &mut self,
+        selected: &[CatalogInstrument],
+        frames: &[TriangleWarmupFrame],
+        boundary: i64,
+        rows: &HashMap<(i64, String), FrameRow>,
+    ) -> Result<(), WorkerError> {
+        for item in selected {
+            let Some(state) = self.states.get_mut(&item.id) else {
+                continue;
+            };
+            for (index, frame) in frames.iter().enumerate() {
+                if frame
+                    .boundaries_until(boundary)
+                    .map_err(detector_error)?
+                    .last()
+                    != Some(&boundary)
+                {
+                    continue;
+                }
+                let row = rows.get(&(item.id, frame.timeframe.clone()));
+                append_event(
+                    &mut state.windows[index],
+                    frame,
+                    index,
+                    boundary,
+                    row,
+                    require_extrema(&self.params),
+                )?;
+                state.last_close[index] = boundary;
+            }
+        }
+        Ok(())
+    }
+
+    async fn repair(
+        &mut self,
+        selected: &[CatalogInstrument],
+        frames: &[TriangleWarmupFrame],
+        boundary: i64,
+    ) -> Result<BTreeSet<(i64, i64)>, WorkerError> {
+        let mut repaired = BTreeSet::new();
+        let mut missing: Vec<(i64, usize, i64)> = Vec::new();
+        for item in selected {
+            if let Some(state) = self.states.get(&item.id) {
+                for (index, open) in missing_opens(state, frames, boundary) {
+                    missing.push((item.id, index, open));
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(repaired);
+        }
+        for (index, frame) in frames.iter().enumerate() {
+            let entries: Vec<(i64, i64)> = missing
+                .iter()
+                .filter(|(_, i, _)| *i == index)
+                .map(|(id, _, open)| (*id, *open))
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            let mut ids: Vec<i64> = entries.iter().map(|(id, _)| *id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            for chunk in ids.chunks(200) {
+                let opens: Vec<i64> = entries
+                    .iter()
+                    .filter(|(id, _)| chunk.contains(id))
+                    .map(|(_, open)| *open)
+                    .collect();
+                let rows = saved_by_open(&self.market, chunk, &frame.timeframe, &opens).await?;
+                for row in &rows {
+                    if let Some(state) = self.states.get_mut(&row.instrument_id) {
+                        let closes = replace_missing(
+                            state,
+                            frames,
+                            boundary,
+                            std::slice::from_ref(row),
+                            require_extrema(&self.params),
+                        )?;
+                        for close in closes {
+                            repaired.insert((row.instrument_id, close));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(repaired)
+    }
+
+    async fn readiness(
+        &mut self,
+        selected: &[CatalogInstrument],
+        frames: &[TriangleWarmupFrame],
+        boundary: i64,
+    ) -> Result<(usize, usize, u128, usize, HashMap<(i64, String), FrameRow>), WorkerError> {
+        let started = Instant::now();
+        let mut requests = 0usize;
+        let deadline = Instant::now() + READINESS_MAX;
+        let closing: Vec<usize> = frames
+            .iter()
+            .enumerate()
+            .filter_map(|(index, frame)| {
+                frame
+                    .boundaries_until(boundary)
+                    .ok()
+                    .and_then(|values| (values.last() == Some(&boundary)).then_some(index))
+            })
+            .collect();
+        // Only instruments with a full saved window can emit on this frame.
+        // Newly listed or gapped symbols must not hold the whole boundary at
+        // the readiness gate: they are reported as not ready and repaired by
+        // the next warmup, but they cannot produce a setup yet.
+        let required = self
+            .params
+            .indicator_params()
+            .warmup_frames(0)
+            .map(|values| values.first().map(|frame| frame.bars).unwrap_or(0))
+            .unwrap_or(0);
+        let eligible_per_frame: Vec<HashSet<i64>> = closing
+            .iter()
+            .map(|&index| {
+                selected
+                    .iter()
+                    .filter(|item| {
+                        self.states.get(&item.id).is_some_and(|state| {
+                            state.windows.get(index).is_some_and(|window| {
+                                window.iter().filter(|event| event.bar.is_some()).count() as u32
+                                    >= required
+                            })
+                        })
+                    })
+                    .map(|item| item.id)
+                    .collect()
+            })
+            .collect();
+        let totals: Vec<usize> = eligible_per_frame
+            .iter()
+            .map(|set| set.len().max(1))
+            .collect();
+        let mut eligible_all: HashSet<i64> =
+            eligible_per_frame.first().cloned().unwrap_or_default();
+        for set in eligible_per_frame.iter().skip(1) {
+            eligible_all.retain(|id| set.contains(id));
+        }
+        let ids: Vec<i64> = selected.iter().map(|item| item.id).collect();
+        loop {
+            let mut ready_per_frame: Vec<HashSet<i64>> = Vec::with_capacity(closing.len());
+            let mut rows: HashMap<(i64, String), FrameRow> = HashMap::new();
+            for (position, &index) in closing.iter().enumerate() {
+                let frame = &frames[index];
+                let seconds = timeframe_seconds(&frame.timeframe)?;
+                let mut ready_ids = HashSet::new();
+                for chunk in ids.chunks(200) {
+                    let saved = saved_frames(
+                        &self.market,
+                        chunk,
+                        &frame.timeframe,
+                        boundary - seconds,
+                        boundary,
+                    )
+                    .await?;
+                    let heads =
+                        head_frames(&self.market, chunk, &frame.timeframe, boundary).await?;
+                    requests += 2;
+                    for row in saved {
+                        if row.complete() && row.end_time_unix == boundary {
+                            ready_ids.insert(row.instrument_id);
+                            rows.entry((row.instrument_id, row.timeframe.clone()))
+                                .or_insert(row);
+                        }
+                    }
+                    for row in heads {
+                        if row.complete() && row.end_time_unix == boundary {
+                            ready_ids.insert(row.instrument_id);
+                            rows.entry((row.instrument_id, row.timeframe.clone()))
+                                .or_insert(row);
+                        }
+                    }
+                }
+                ready_ids.retain(|id| eligible_per_frame[position].contains(id));
+                ready_per_frame.push(ready_ids);
+            }
+            let mut ready = if ready_per_frame.is_empty() {
+                HashSet::new()
+            } else {
+                ready_per_frame[0].clone()
+            };
+            for set in ready_per_frame.iter().skip(1) {
+                ready.retain(|id| set.contains(id));
+            }
+            let all_frames_ready = ready_per_frame
+                .iter()
+                .zip(&totals)
+                .all(|(set, total)| set.len().saturating_mul(10) >= *total * 9);
+            let elapsed = started.elapsed();
+            if all_frames_ready || elapsed >= READINESS_MAX {
+                return Ok((
+                    ready.len(),
+                    eligible_all.len().saturating_sub(ready.len()),
+                    elapsed.as_millis(),
+                    requests,
+                    rows,
+                ));
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(READINESS_POLL) => {},
+                _ = tokio::time::sleep_until(deadline.into()) => {},
+            }
+        }
+    }
+
+    async fn persist(
+        &mut self,
+        selected: &[CatalogInstrument],
+        boundary: i64,
+        outcome: &BatchOutcome,
+    ) -> Result<(), WorkerError> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(reason) = super::live_rejection(&mut tx, &selected[0]).await? {
+            return Err(invalid(reason));
+        }
+        // `live_rejection` lowers the statement timeout for its own short
+        // reads; restore the batch budget before the 848-row checkpoint write.
+        sqlx::query("set local statement_timeout='30s'")
+            .execute(&mut *tx)
+            .await?;
+        let current: Option<serde_json::Value> =
+            sqlx::query_scalar("select value from settings where key=$1 for share")
+                .bind(format!("algorithm:{}", self.algorithm_id))
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(current) = current else {
+            return Err(invalid("triangle settings disappeared"));
+        };
+        if current.get("enabled") != Some(&serde_json::Value::Bool(true)) {
+            return Err(invalid("triangle disabled before commit"));
+        }
+        if crate::live::fixed::triangle_frames::decode_params::<B>(&current)?.as_ref()
+            != Some(&self.params)
+        {
+            return Err(invalid("triangle params changed before commit"));
+        }
+        let params_value =
+            serde_json::to_value(&self.params).map_err(|e| WorkerError::Json(e.to_string()))?;
+        for (instrument_id, setup) in &outcome.setups {
+            let Some(item) = selected.iter().find(|item| item.id == *instrument_id) else {
+                continue;
+            };
+            let details =
+                serde_json::to_value(setup).map_err(|e| WorkerError::Json(e.to_string()))?;
+            let id: Option<i32> = sqlx::query_scalar(
+                "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details) \
+                 values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) \
+                 on conflict (exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,coalesce(details#>>'{figure,id}','')) \
+                 where adaptive_slot_id is null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id"
+            )
+            .bind(&item.exchange).bind(&item.category).bind(&item.symbol)
+            .bind(self.algorithm_id).bind(&self.version).bind(&params_value)
+            .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix, 0).ok_or_else(|| invalid("invalid triangle open time"))?)
+            .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix, 0).ok_or_else(|| invalid("invalid triangle close time"))?)
+            .bind(setup.close_price.to_string()).bind(&details)
+            .fetch_optional(&mut *tx).await?;
+            let Some(id) = id else { continue };
+            setups_db::telegram::fixed_triangle(
+                &mut tx,
+                id,
+                self.algorithm_id,
+                &params_value,
+                setup.close_time_unix,
+                details.clone(),
+            )
+            .await?;
+        }
+        let mut venues = Vec::new();
+        let mut instruments = Vec::new();
+        let mut generations = Vec::new();
+        let mut next_opens = Vec::new();
+        let mut checkpoints = Vec::new();
+        let mut emit_froms = Vec::new();
+        for item in selected {
+            let Some(state) = self.states.get_mut(&item.id) else {
+                continue;
+            };
+            state.generation = state.generation.saturating_add(1);
+            let max_close = state.last_close.iter().copied().max().unwrap_or(boundary);
+            let bytes =
+                serde_json::to_vec(&state.state()).map_err(|e| WorkerError::Json(e.to_string()))?;
+            venues.push(item.exchange.clone());
+            instruments.push(format!("{}:{}", item.category, item.symbol));
+            generations.push(state.generation);
+            next_opens.push(max_close);
+            checkpoints.push(bytes);
+            emit_froms.push(state.emit_from);
+        }
+        upsert_checkpoints(
+            &mut tx,
+            self.algorithm_id,
+            &self.version,
+            venues,
+            instruments,
+            generations,
+            next_opens,
+            checkpoints,
+            emit_froms,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn run(
+        &mut self,
+        market: Arc<MarketDataClient>,
+        stopped: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+    ) -> Result<(), WorkerError> {
+        let status_key = format!("live-directional-status:{}", self.algorithm_id);
+        let mut plan = String::new();
+        loop {
+            if stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            let now = chrono::Utc::now().timestamp();
+            let target = now.div_euclid(60) * 60;
+            let enabled = setups_db::settings_get(&self.pool, "live")
+                .await?
+                .is_some_and(|value| value["enabled"] == serde_json::json!(true));
+            let stored =
+                setups_db::settings_get(&self.pool, &format!("algorithm:{}", self.algorithm_id))
+                    .await?;
+            let Some(stored) = stored else {
+                // The algorithm was deleted; let the outer loop wait for a new
+                // configuration instead of publishing with stale parameters.
+                return Ok(());
+            };
+            if stored.get("enabled").and_then(Value::as_bool) != Some(true) {
+                let _ = setups_db::settings_set(
+                    &self.pool,
+                    &status_key,
+                    &serde_json::json!({
+                        "state":"disabled","running":false,"algorithmVersion":self.version,
+                        "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
+                    }),
+                )
+                .await;
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
+            match crate::live::fixed::triangle_frames::decode_params::<B>(&stored) {
+                Ok(Some(current)) => {
+                    let current_value = serde_json::to_value(&current)
+                        .map_err(|e| WorkerError::Json(e.to_string()))?;
+                    let self_value = serde_json::to_value(&self.params)
+                        .map_err(|e| WorkerError::Json(e.to_string()))?;
+                    if current_value != self_value {
+                        return Ok(());
+                    }
+                }
+                Ok(None) | Err(_) => return Ok(()),
+            }
+            let next_plan = serde_json::json!([enabled, stored]).to_string();
+            let changed = next_plan != plan;
+            plan = next_plan;
+            if !enabled {
+                let _ = setups_db::settings_set(&self.pool, &status_key, &serde_json::json!({
+                    "state":"disabled","running":false,"algorithmVersion":self.version,
+                    "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
+                })).await;
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
+            let boundary = self.boundary(target)?;
+            if !boundary {
+                // Mid-boundary ticks must not run a full pass: there is no
+                // closed frame to append and no setup to emit. A changed plan
+                // still refreshes the published status so the UI leaves the
+                // disabled state without waiting for the next boundary.
+                if changed {
+                    let _ = setups_db::settings_set(
+                        &self.pool,
+                        &status_key,
+                        &settings_status(&self.version, target, 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
+                    )
+                    .await;
+                }
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
+            if target <= self.last_processed && !changed {
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
+            let started = Instant::now();
+            let _priority = setups_domain::live_priority::Guard::acquire();
+            let catalog = match self.catalog(&market).await {
+                Ok(items) => items,
+                Err(error) => {
+                    let _ = setups_db::settings_set(
+                        &self.pool,
+                        &status_key,
+                        &settings_status(
+                            &self.version,
+                            target,
+                            0,
+                            0,
+                            0,
+                            1,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(&error.to_string()),
+                        ),
+                    )
+                    .await;
+                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                    continue;
+                }
+            };
+            let selected = match self.select(&self.pool, &catalog).await {
+                Ok(items) => items,
+                Err(error) => {
+                    let _ = setups_db::settings_set(
+                        &self.pool,
+                        &status_key,
+                        &settings_status(
+                            &self.version,
+                            target,
+                            0,
+                            0,
+                            0,
+                            1,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(&error.to_string()),
+                        ),
+                    )
+                    .await;
+                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                    continue;
+                }
+            };
+            if selected.is_empty() {
+                let _ = setups_db::settings_set(
+                    &self.pool,
+                    &status_key,
+                    &settings_status(&self.version, target, 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
+                )
+                .await;
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
+            let frames = match self.frames(target) {
+                Ok(frames) => frames,
+                Err(error) => {
+                    let _ = setups_db::settings_set(
+                        &self.pool,
+                        &status_key,
+                        &settings_status(
+                            &self.version,
+                            target,
+                            selected.len(),
+                            0,
+                            0,
+                            1,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(&error.to_string()),
+                        ),
+                    )
+                    .await;
+                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                    continue;
+                }
+            };
+            if selected
+                .iter()
+                .any(|item| !self.states.contains_key(&item.id))
+            {
+                if let Err(error) = self.load_states(&selected, &frames, target).await {
+                    let _ = setups_db::settings_set(
+                        &self.pool,
+                        &status_key,
+                        &settings_status(
+                            &self.version,
+                            target,
+                            selected.len(),
+                            0,
+                            0,
+                            1,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(&error.to_string()),
+                        ),
+                    )
+                    .await;
+                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                    continue;
+                }
+            }
+            let needs_warmup = self.states.values().any(|state| !state.warmup_done)
+                || self.states.values().any(|state| {
+                    state
+                        .last_close
+                        .iter()
+                        .zip(frames.iter())
+                        .any(|(last, frame)| {
+                            *last < target - timeframe_seconds(&frame.timeframe).unwrap_or(i64::MAX)
+                        })
+                });
+            if needs_warmup {
+                if let Err(error) = self.warmup(&selected, &frames, target).await {
+                    let _ = setups_db::settings_set(
+                        &self.pool,
+                        &status_key,
+                        &settings_status(
+                            &self.version,
+                            target,
+                            selected.len(),
+                            0,
+                            0,
+                            1,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(&error.to_string()),
+                        ),
+                    )
+                    .await;
+                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                    continue;
+                }
+            }
+            // The just-closed frame may have been absent during the warmup
+            // bulk read and appear only now. Wait for the archive/head gate,
+            // then run the idempotent append for every closing timeframe.
+            let (ready, waiting, archive_lag, requests, boundary_rows) = match self
+                .readiness(&selected, &frames, target)
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = setups_db::settings_set(
+                        &self.pool,
+                        &status_key,
+                        &settings_status(
+                            &self.version,
+                            target,
+                            selected.len(),
+                            0,
+                            0,
+                            1,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(&error.to_string()),
+                        ),
+                    )
+                    .await;
+                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                    continue;
+                }
+            };
+            if let Err(error) = self
+                .append_boundary(&selected, &frames, target, &boundary_rows)
+                .await
+            {
+                let _ = setups_db::settings_set(
+                    &self.pool,
+                    &status_key,
+                    &settings_status(
+                        &self.version,
+                        target,
+                        selected.len(),
+                        ready,
+                        waiting,
+                        1,
+                        started.elapsed().as_millis(),
+                        archive_lag,
+                        requests,
+                        0,
+                        0,
+                        Some(&error.to_string()),
+                    ),
+                )
+                .await;
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
+            let repaired = match self.repair(&selected, &frames, target).await {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = setups_db::settings_set(
+                        &self.pool,
+                        &status_key,
+                        &settings_status(
+                            &self.version,
+                            target,
+                            selected.len(),
+                            ready,
+                            waiting,
+                            1,
+                            started.elapsed().as_millis(),
+                            archive_lag,
+                            requests,
+                            0,
+                            0,
+                            Some(&error.to_string()),
+                        ),
+                    )
+                    .await;
+                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                    continue;
+                }
+            };
+            let mut target_closes: HashMap<i64, HashSet<i64>> = HashMap::new();
+            for item in &selected {
+                target_closes.entry(item.id).or_default().insert(target);
+            }
+            for (id, close) in &repaired {
+                target_closes.entry(*id).or_default().insert(*close);
+            }
+            let (evaluated, evaluation_errors): (Vec<(i64, Vec<TriangleSetup>)>, usize) = {
+                let states = &self.states;
+                let params = &self.params;
+                use rayon::prelude::*;
+                selected
+                    .par_iter()
+                    .fold(
+                        || (Vec::new(), 0usize),
+                        |(mut out, mut errors), item| {
+                            let Some(state) = states.get(&item.id) else {
+                                return (out, errors);
+                            };
+                            let Some(targets) = target_closes.get(&item.id) else {
+                                return (out, errors);
+                            };
+                            match evaluate_instrument::<B>(
+                                params,
+                                &state.windows,
+                                targets,
+                                state.emit_from,
+                            ) {
+                                Ok(setups) => out.push((item.id, setups)),
+                                Err(_) => errors += 1,
+                            }
+                            (out, errors)
+                        },
+                    )
+                    .reduce(
+                        || (Vec::new(), 0usize),
+                        |(mut left, left_errors), (right, right_errors)| {
+                            left.extend(right);
+                            (left, left_errors + right_errors)
+                        },
+                    )
+            };
+            let mut outcome = BatchOutcome {
+                setups: Vec::new(),
+                late: 0,
+                skipped: 0,
+            };
+            for (id, setups) in evaluated {
+                let Some(state) = self.states.get_mut(&id) else {
+                    continue;
+                };
+                let now = chrono::Utc::now().timestamp();
+                state.recent.retain(|entry| entry.expires_at >= now);
+                let mut known: HashSet<String> = state
+                    .recent
+                    .iter()
+                    .map(|entry| entry.fingerprint.clone())
+                    .collect();
+                for setup in setups {
+                    if setup.close_time_unix < now - LATE_DEDUP_SECONDS {
+                        outcome.skipped += 1;
+                        continue;
+                    }
+                    let fingerprint = match fingerprint::<B>(&self.params, &setup) {
+                        Ok(value) => value,
+                        Err(_) => continue,
+                    };
+                    if !known.insert(fingerprint.clone()) {
+                        continue;
+                    }
+                    if setup.close_time_unix < target {
+                        outcome.late += 1;
+                    }
+                    state.recent.push(RecentSetup {
+                        fingerprint,
+                        expires_at: setup.close_time_unix.max(now) + LATE_DEDUP_SECONDS,
+                    });
+                    outcome.setups.push((id, setup));
+                }
+                if state.recent.len() > MAX_RECENT {
+                    let excess = state.recent.len() - MAX_RECENT;
+                    state.recent.drain(..excess);
+                }
+            }
+            if let Err(error) = self.persist(&selected, target, &outcome).await {
+                let _ = setups_db::settings_set(
+                    &self.pool,
+                    &status_key,
+                    &settings_status(
+                        &self.version,
+                        target,
+                        selected.len(),
+                        ready,
+                        waiting,
+                        1,
+                        started.elapsed().as_millis(),
+                        archive_lag,
+                        requests,
+                        outcome.late,
+                        outcome.skipped,
+                        Some(&error.to_string()),
+                    ),
+                )
+                .await;
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
+            self.last_processed = target;
+            let evaluation_error = (evaluation_errors > 0)
+                .then(|| format!("triangle detector failed for {evaluation_errors} instruments"));
+            let _ = setups_db::settings_set(
+                &self.pool,
+                &status_key,
+                &settings_status(
+                    &self.version,
+                    target,
+                    selected.len(),
+                    ready,
+                    waiting,
+                    evaluation_errors,
+                    started.elapsed().as_millis(),
+                    archive_lag,
+                    requests,
+                    outcome.late,
+                    outcome.skipped,
+                    evaluation_error.as_deref(),
+                ),
+            )
+            .await;
+            tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn run_side_batched<const B: bool>(
+    pool: PgPool,
+    market_data: PgPool,
+    market: Arc<MarketDataClient>,
+    stopped: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+) -> Result<(), WorkerError> {
+    let algorithm_id = DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+    loop {
+        if stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let stored = match setups_db::settings_get(&pool, &format!("algorithm:{algorithm_id}"))
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("triangle batched live {algorithm_id} settings read failed: {error}");
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
+        };
+        let Some(stored) = stored else {
+            // The algorithm may be configured later; keep the runtime alive.
+            let _ = setups_db::settings_set(
+                &pool,
+                &format!("live-directional-status:{algorithm_id}"),
+                &serde_json::json!({
+                    "state":"disabled","running":false,
+                    "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
+                }),
+            )
+            .await;
+            tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+            continue;
+        };
+        let Some(params) = crate::live::fixed::triangle_frames::decode_params::<B>(&stored)
+            .ok()
+            .flatten()
+        else {
+            let _ = setups_db::settings_set(
+                &pool,
+                &format!("live-directional-status:{algorithm_id}"),
+                &serde_json::json!({
+                    "state":"disabled","running":false,
+                    "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
+                }),
+            )
+            .await;
+            tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+            continue;
+        };
+        let version = crate::live::fixed::triangle_frames::fixed_version(&stored)
+            .ok()
+            .unwrap_or("1")
+            .to_owned();
+        let mut engine = Engine::new(
+            pool.clone(),
+            market_data.clone(),
+            params,
+            algorithm_id,
+            version,
+        );
+        if let Err(error) = engine
+            .run(market.clone(), stopped.clone(), notify.clone())
+            .await
+        {
+            eprintln!("triangle batched live {algorithm_id} pass failed: {error}");
+            tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(instrument_id: i64, timeframe: &str, open: i64, close: i64) -> FrameRow {
+        FrameRow {
+            instrument_id,
+            timeframe: timeframe.into(),
+            open_time_unix: open,
+            end_time_unix: close,
+            open: "1.00000000".into(),
+            high: "1.10000000".into(),
+            low: "0.90000000".into(),
+            close: "1.05000000".into(),
+            volume: "10.00000000".into(),
+            real_minutes: 15,
+            expected_minutes: 15,
+            high_time_unix: Some(open),
+            low_time_unix: Some(open),
+        }
+    }
+
+    #[test]
+    fn timeframe_seconds_known_values() {
+        assert_eq!(timeframe_seconds("15m").unwrap(), 900);
+        assert_eq!(timeframe_seconds("30m").unwrap(), 1800);
+        assert_eq!(timeframe_seconds("1h").unwrap(), 3600);
+        assert!(timeframe_seconds("1M").is_err());
+    }
+
+    #[test]
+    fn build_window_keeps_last_bars_and_marks_missing() {
+        let boundary = 1_800_000;
+        let frame = TriangleWarmupFrame {
+            timeframe: "15m".into(),
+            bars: 3,
+            start_unix: boundary - 3 * 900,
+        };
+        let saved = HashMap::from([(
+            boundary - 900,
+            row(7, "15m", boundary - 1800, boundary - 900),
+        )]);
+        let head = row(7, "15m", boundary - 900, boundary);
+        let window = build_window(&frame, 0, boundary, &saved, Some(&head), false).unwrap();
+        assert_eq!(window.len(), 3);
+        assert!(window[0].bar.is_none());
+        assert!(window[1].bar.is_some());
+        assert!(window[2].bar.is_some());
+        assert_eq!(window[2].close_at, boundary);
+    }
+
+    #[test]
+    fn append_event_is_idempotent_and_replaces_a_missing_boundary() {
+        let boundary = 1_800_000;
+        let frame = TriangleWarmupFrame {
+            timeframe: "15m".into(),
+            bars: 3,
+            start_unix: boundary - 3 * 900,
+        };
+        let closed = row(7, "15m", boundary - 900, boundary);
+        let mut window = VecDeque::new();
+        window.push_back(
+            row(7, "15m", boundary - 1800, boundary - 900)
+                .event(0, false)
+                .unwrap(),
+        );
+        append_event(&mut window, &frame, 0, boundary, Some(&closed), false).unwrap();
+        assert_eq!(window.len(), 2);
+        assert_eq!(window.back().unwrap().close_at, boundary);
+        assert!(window.back().unwrap().bar.is_some());
+
+        let mut missing = VecDeque::new();
+        missing.push_back(missing_event(0, "15m", boundary - 900, boundary));
+        append_event(&mut missing, &frame, 0, boundary, Some(&closed), false).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].bar.is_some());
+        append_event(&mut missing, &frame, 0, boundary, Some(&closed), false).unwrap();
+        assert_eq!(missing.len(), 1);
+    }
+
+    #[test]
+    fn missing_opens_and_replace_missing_repair_a_late_frame() {
+        let boundary = 1_800_000;
+        let frame = TriangleWarmupFrame {
+            timeframe: "15m".into(),
+            bars: 2,
+            start_unix: boundary - 2 * 900,
+        };
+        let mut state = InstrumentState::new(1, 0, "test".into());
+        state.windows[0].push_back(missing_event(0, "15m", boundary - 1800, boundary - 900));
+        state.windows[0].push_back(
+            row(7, "15m", boundary - 900, boundary)
+                .event(0, false)
+                .unwrap(),
+        );
+        let missing = missing_opens(&state, std::slice::from_ref(&frame), boundary);
+        assert_eq!(missing, vec![(0, boundary - 1800)]);
+        let repaired = replace_missing(
+            &mut state,
+            std::slice::from_ref(&frame),
+            boundary,
+            &[row(7, "15m", boundary - 1800, boundary - 900)],
+            false,
+        )
+        .unwrap();
+        assert_eq!(repaired, BTreeSet::from([boundary - 900]));
+        assert!(state.windows[0][0].bar.is_some());
+    }
+
+    #[test]
+    fn evaluate_instrument_handles_a_flat_window() {
+        let params = VersionedTrianglesParams::V1(DirectionalTrianglesParams::<true>::default());
+        let boundary = 1_800_000_000;
+        let timeframes = params.indicator_params().timeframes.clone();
+        let mut windows = Vec::new();
+        for (index, timeframe) in timeframes.iter().enumerate() {
+            let seconds = timeframe_seconds(timeframe).unwrap();
+            let mut window = VecDeque::new();
+            for offset in (0..192).rev() {
+                let close = boundary - offset * seconds;
+                let bar = TriangleBar {
+                    open_at: close - seconds,
+                    open: Fixed::from_units(100_000_000).unwrap(),
+                    high: Fixed::from_units(101_000_000).unwrap(),
+                    low: Fixed::from_units(99_000_000).unwrap(),
+                    close: Fixed::from_units(100_000_000).unwrap(),
+                    volume: Fixed::from_units(1_000_000).unwrap(),
+                };
+                window.push_back(TriangleFrameEvent {
+                    frame_index: index,
+                    timeframe: timeframe.clone(),
+                    close_at: close,
+                    open_at: close - seconds,
+                    bar: Some(bar),
+                    extrema: Some((close - seconds, close - seconds)),
+                });
+            }
+            windows.push(window);
+        }
+        let targets = HashSet::from([boundary]);
+        let setups = evaluate_instrument::<true>(&params, &windows, &targets, 0).unwrap();
+        assert!(setups.is_empty());
+    }
+    #[test]
+    fn parity_with_replay_on_flat_window() {
+        let params = VersionedTrianglesParams::V1(DirectionalTrianglesParams::<true>::default());
+        let boundary = 1_800_000_000;
+        let timeframes = params.indicator_params().timeframes.clone();
+        let mut windows = Vec::new();
+        let mut events = Vec::new();
+        for (index, timeframe) in timeframes.iter().enumerate() {
+            let seconds = timeframe_seconds(timeframe).unwrap();
+            let mut window = VecDeque::new();
+            for offset in (0..192).rev() {
+                let close = boundary - offset * seconds;
+                let bar = TriangleBar {
+                    open_at: close - seconds,
+                    open: Fixed::from_units(100_000_000).unwrap(),
+                    high: Fixed::from_units(101_000_000).unwrap(),
+                    low: Fixed::from_units(99_000_000).unwrap(),
+                    close: Fixed::from_units(100_000_000).unwrap(),
+                    volume: Fixed::from_units(1_000_000).unwrap(),
+                };
+                let event = TriangleFrameEvent {
+                    frame_index: index,
+                    timeframe: timeframe.clone(),
+                    close_at: close,
+                    open_at: close - seconds,
+                    bar: Some(bar),
+                    extrema: Some((close - seconds, close - seconds)),
+                };
+                window.push_back(event.clone());
+                events.push(event);
+            }
+            windows.push(window);
+        }
+        events.sort_by_key(|event| event.close_at);
+        let snapshot = crate::triangle_frames::TriangleFrameSnapshot {
+            instrument_id: 7,
+            target_unix: boundary,
+            warmup_target_unix: boundary,
+            warmup: params.indicator_params().warmup_frames(boundary).unwrap(),
+            readiness: Vec::new(),
+            events,
+            snapshot_tokens: Vec::new(),
+            ranges: Vec::new(),
+            retained_bytes: 0,
+        };
+        let replay = crate::triangle_frames::replay_versioned_frames::<true>(
+            &snapshot,
+            &params,
+            0,
+            boundary,
+            100,
+            || false,
+        )
+        .unwrap();
+        let live =
+            evaluate_instrument::<true>(&params, &windows, &HashSet::from([boundary]), 0).unwrap();
+        assert_eq!(live.len(), replay.len());
+        assert!(live.is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual boundary benchmark; run with --release"]
+    fn benchmark_boundary_evaluation_848() {
+        let params = VersionedTrianglesParams::V1(DirectionalTrianglesParams::<true>::default());
+        let boundary = 1_800_000_000;
+        let timeframes = params.indicator_params().timeframes.clone();
+        let states: Vec<Vec<VecDeque<TriangleFrameEvent>>> = (0..848)
+            .map(|_| {
+                timeframes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, timeframe)| {
+                        let seconds = timeframe_seconds(timeframe).unwrap();
+                        let mut window = VecDeque::new();
+                        for offset in (0..192).rev() {
+                            let close = boundary - offset * seconds;
+                            window.push_back(TriangleFrameEvent {
+                                frame_index: index,
+                                timeframe: timeframe.clone(),
+                                close_at: close,
+                                open_at: close - seconds,
+                                bar: Some(TriangleBar {
+                                    open_at: close - seconds,
+                                    open: Fixed::from_units(100_000_000).unwrap(),
+                                    high: Fixed::from_units(101_000_000).unwrap(),
+                                    low: Fixed::from_units(99_000_000).unwrap(),
+                                    close: Fixed::from_units(100_000_000).unwrap(),
+                                    volume: Fixed::from_units(1_000_000).unwrap(),
+                                }),
+                                extrema: Some((close - seconds, close - seconds)),
+                            });
+                        }
+                        window
+                    })
+                    .collect()
+            })
+            .collect();
+        let targets = HashSet::from([boundary]);
+        let started = Instant::now();
+        use rayon::prelude::*;
+        let setups: usize = states
+            .par_iter()
+            .map(|windows| {
+                evaluate_instrument::<true>(&params, windows, &targets, 0)
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        eprintln!(
+            "848 instruments x {} timeframes x 192 bars evaluated in {:?} (setups={setups})",
+            timeframes.len(),
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_checkpoint_upsert_binds_bytea_array() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL absent; batch checkpoint binding test skipped");
+            return;
+        };
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        let db = super::super::tests::Database::create(options).await;
+        let first = vec![b'x'; 48];
+        let mut tx = db.pool.begin().await.unwrap();
+        upsert_checkpoints(
+            &mut tx,
+            "triangles_bullish",
+            "1",
+            vec!["bybit".into()],
+            vec!["linear:T1".into()],
+            vec![1],
+            vec![60],
+            vec![first.clone()],
+            vec![0],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let row: (i64, i64, Vec<u8>) = sqlx::query_as(
+            "select generation,next_open,checkpoint from triangle_fixed_checkpoints \
+             where algorithm_id='triangles_bullish' and venue='bybit' and instrument='linear:T1'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (1, 60, first));
+
+        let second = vec![b'y'; 48];
+        let mut tx = db.pool.begin().await.unwrap();
+        upsert_checkpoints(
+            &mut tx,
+            "triangles_bullish",
+            "1",
+            vec!["bybit".into()],
+            vec!["linear:T1".into()],
+            vec![2],
+            vec![120],
+            vec![second.clone()],
+            vec![0],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let row: (i64, i64, Vec<u8>) = sqlx::query_as(
+            "select generation,next_open,checkpoint from triangle_fixed_checkpoints \
+             where algorithm_id='triangles_bullish' and venue='bybit' and instrument='linear:T1'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (2, 120, second));
+        db.close().await;
+    }
+}
