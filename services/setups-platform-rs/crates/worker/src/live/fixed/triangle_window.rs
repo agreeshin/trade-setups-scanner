@@ -56,9 +56,12 @@ struct FrameRow {
 impl FrameRow {
     fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self, WorkerError> {
         Ok(Self {
-            instrument_id: row
-                .try_get("instrument_id")
-                .map_err(|e| invalid(e.to_string()))?,
+            // `aggregated_candles.instrument_id` is int4; sqlx does not
+            // widen it to i64 automatically.
+            instrument_id: i64::from(
+                row.try_get::<i32, _>("instrument_id")
+                    .map_err(|e| invalid(e.to_string()))?,
+            ),
             timeframe: row
                 .try_get("timeframe")
                 .map_err(|e| invalid(e.to_string()))?,
