@@ -134,7 +134,7 @@ pub(crate) async fn enrich(
         setups_db::study_actual::LAST_SETUP_CLOSE_UNIX_SQL,
         r#") end head
         from optimization_studies s
-        left join continuous_generations g on g.id=s.continuous_generation_id and g.owner_id=s.owner_id
+        left join continuous_generations g on g.id=s.continuous_generation_id and g.owner_id=s.owner_id and g.study_id=s.id
         left join study_actualizations a on a.study_id=s.id and a.owner_id=s.owner_id and s.owner_id=$2
         where s.id=any($1)
     "#].concat()).bind(&ids).bind(owner).fetch_all(pool).await?;

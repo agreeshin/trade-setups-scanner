@@ -453,6 +453,11 @@ async fn bulk_idle_eligibility_requires_proven_start_winner_owner_and_supported_
             assert_eq!(summary["status"], "not_calculated");
         }
         assert_eq!(same_as_get(&app, &cookie, legacy, "not_calculated").await["eligibility"]["eligible"], true);
+        assert_eq!(same_as_get(&app, &cookie, continuous, "not_calculated").await["eligibility"],
+            json!({"eligible":false,"reason":"execution_start_unavailable"}),
+            "a one-way generation link does not prove the study start");
+        sqlx::query("update continuous_generations set study_id=$1 where id=$2")
+            .bind(continuous).bind(generation).execute(&pool).await.unwrap();
         assert_eq!(same_as_get(&app, &cookie, continuous, "not_calculated").await["eligibility"]["eligible"], true,
             "continuous generation start must work without a manual start or started event");
         assert_eq!(http(&app, &cookie, "GET", &format!("/v1/optimization-studies/{foreign}/actual")).await.0, StatusCode::NOT_FOUND);
