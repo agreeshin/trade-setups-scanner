@@ -1475,6 +1475,58 @@ pub(super) fn validate_resistance_source(source: &Source, cutoff: i64) -> Result
     Ok(())
 }
 
+impl Source {
+    /// The caller supplies frozen, exhaustive OHLC for the indexed canonical instrument.
+    pub(crate) async fn resistance_setups<S: setups_replay::OhlcSource>(
+        &self, index: usize, input: &S, cutoff: i64, work: i64,
+        cancel: &setups_replay::CancelToken, limits: setups_replay::ResistanceReplayLimits,
+    ) -> Result<Vec<setups_detector::ResistanceShortSetup>, &'static str> {
+        use setups_detector::{ResistanceBootstrap, ResistanceDetectorIdentity};
+        use setups_replay::{ResistanceReplayOptions, ResistanceReplayStop, resistance_replay_page};
+        if self.algorithm_id != setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+            return Err("study_actual_source_invalid");
+        }
+        validate_resistance_job(self, cutoff, work)?;
+        let instrument = self.instruments.get(index).ok_or("study_actual_source_invalid")?;
+        let (id, canonical_start) = self.canonical_inputs[index];
+        let identity = ResistanceDetectorIdentity {
+            source: setups_indicators::Identity {
+                venue: instrument.exchange.clone(), instrument: instrument.symbol.clone(),
+                source: format!("{}:{id}", instrument.category), snapshot: self.source_identity.clone(),
+                timeframe: setups_indicators::Timeframe::MINUTE, canonical_start,
+            },
+            consumer: "study_actual".into(),
+        };
+        let params = self.native_params.as_ref().ok_or("study_actual_source_invalid")?;
+        // Selection is in candle opens; the replay exports signal closes in [from, to).
+        let from = self.selection_from_open_unix.max(canonical_start) + 60;
+        let mut checkpoint = None;
+        let mut setups = Vec::new();
+        let mut remaining = MAX_INSTRUMENT_OUTPUT;
+        loop {
+            if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
+            let page = resistance_replay_page(ResistanceReplayOptions {
+                source: input, identity: &identity, params: params.clone(),
+                bootstrap: ResistanceBootstrap::IndependentReplay { emission_floor: from },
+                from_unix: from, to_unix: cutoff + 1, observation_cutoff: cutoff,
+                detector_limits: Default::default(), checkpoint: checkpoint.as_ref(), cancel: Some(cancel),
+            }, setups_replay::ResistanceReplayLimits {
+                max_output_bytes: limits.max_output_bytes.min(remaining),
+                max_setups: limits.max_setups.min(50_000 - setups.len()), ..limits
+            }).await.map_err(|_| "study_actual_replay_failed")?;
+            if cancel.is_cancelled() || page.stop == ResistanceReplayStop::Cancelled {
+                return Err("study_actual_cancelled");
+            }
+            remaining = remaining.checked_sub(page.setup_bytes).ok_or("study_actual_output_budget_exceeded")?;
+            setups.extend(page.setups);
+            if page.stop == ResistanceReplayStop::Complete { return Ok(setups); }
+            if page.processed_minutes == 0 { return Err("study_actual_output_budget_exceeded"); }
+            checkpoint = Some(page.checkpoint);
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 fn validate_resistance_job(source: &Source, cutoff: i64, work: i64) -> Result<(), &'static str> {
     validate_resistance_source(source, cutoff)?;
     // Charge the full detector prefix, not the numeric baseline window.
@@ -1816,6 +1868,35 @@ pub(crate) mod tests {
             "tpPct":10.0,"slPct":10.0,"continuous":true,"objective":{"version":1,"trendMode":"mean","trendBendDays":"linear","trendBlendLambda":0.5},
             "originalEndpoint":{},"sourceArtifactId":null,"artifact":null,"sourceIdentity":"fixture"})).unwrap()
     }
+    #[tokio::test]
+    async fn resistance_actual_pages_match_single_pass_and_stop_at_cutoff() {
+        use setups_replay::{ArrayOhlcSource, OhlcBarDto, ResistanceReplayLimits};
+        let mut job = source();
+        job.algorithm_id = setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID.into();
+        job.algorithm_version = setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION.into();
+        job.params = Value::Null;
+        job.native_params = Some(serde_json::from_value(json!({"approachDistancePct":3,"minScore":2,"cooldownMinutes":5,
+            "requireDivergence":false,"pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},
+            "imbalance":{"timeframes":["15m"],"minWidthPercent":10000}})).unwrap());
+        job.canonical_inputs = vec![(42, 0)];
+        job.selection_from_open_unix = 2640;
+        job.research_period_end_unix = Some(2700);
+        let bars = |n| ArrayOhlcSource::new((0..n).map(|i| {
+            let (h,l,c) = match i { 0 => (80,70,75), 1 => (100,1,80), _ => (99,50,if i%2==0 {99} else {98}) };
+            OhlcBarDto { open_time_unix:i*60, close_time_unix:(i+1)*60,
+                high:h.to_string().parse().unwrap(), low:l.to_string().parse().unwrap(), close:c.to_string().parse().unwrap() }
+        }).collect());
+        let cancel = setups_replay::CancelToken::new();
+        let expected = job.resistance_setups(0, &bars(60), 3600, 60, &cancel, Default::default()).await.unwrap();
+        assert!(!expected.is_empty());
+        let limits = ResistanceReplayLimits { max_minutes:7, source_page_bars:3, ..Default::default() };
+        let input = bars(90);
+        assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, limits).await.unwrap(), expected);
+        assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, ResistanceReplayLimits { max_output_bytes:0, ..limits }).await.unwrap_err(), "study_actual_output_budget_exceeded");
+        cancel.cancel();
+        assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, limits).await.unwrap_err(), "study_actual_cancelled");
+    }
+
     #[test]
     fn resistance_job_requires_exact_short_and_full_prefix_budget() {
         use setups_domain::resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION};
