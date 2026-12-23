@@ -156,7 +156,7 @@ export interface OptimizationStudy {
   error: { code: string; message: string } | null;
   /** Read-only server projection; absent on old APIs, null without saved forecast data. */
   forecastBest?: OptimizationForecastBestPair | null;
-  /** Detail-only frozen selectedCell/adaptive handoff; never a fresh winner selection. */
+  /** Original study choice, independent of the maximum forecast. */
   recommendedPair?: OptimizationRecommendedPair | null;
   /** Joined compact post-study job state; absent only on older servers. */
   actual?: StudyActualSummary | null;
@@ -167,7 +167,7 @@ export interface OptimizationStudy {
   events: { at: string; kind: string; message: string }[];
 }
 
-export type OptimizationStudySummary = Omit<OptimizationStudy, "result" | "events" | "recommendedPair"> & { bestScore: number | null };
+export type OptimizationStudySummary = Omit<OptimizationStudy, "result" | "events"> & { bestScore: number | null };
 export interface OptimizationStudyPage {
   studies: OptimizationStudySummary[];
   total: number;
@@ -217,6 +217,7 @@ export function summarizeOptimizationStudy(study: OptimizationStudy): Optimizati
     createdAt: study.createdAt, updatedAt: study.updatedAt,
     bestScore: (isResistanceContinuousResult(study.result) ? study.result.best?.objective_score : study.result?.best?.score) ?? optimizationProgress(study).bestScore ?? null,
     forecastBest: study.forecastBest ?? null,
+    recommendedPair: study.recommendedPair ?? null,
     ...(study.currentPresentation !== undefined ? { currentPresentation: study.currentPresentation === null ? null : parseCurrentStudyPresentation(study.currentPresentation) } : {}),
     ...(study.actual !== undefined ? { actual: study.actual === null ? null : parseStudyActualSummary(study.actual, study.id) } : {}) };
 }

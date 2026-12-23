@@ -88,16 +88,17 @@ it("uses content-sized columns, bounded header lines and an unpadded controls-wi
   expect(tableRow()).not.toHaveClass("h-13");
 });
 
-it("shows the exact saved TP/SL levels from the same forecastBest cell as its forecast, independently of score and current search axes", async () => {
-  rows[0] = { ...row(49), forecastBest: { forecastR: 0.87654, meanR: 1.9, tpPct: 14.125, slPct: 0.625 } };
-  rows[1] = { ...row(48), forecastBest: { forecastR: -0.126, meanR: 2.7, tpPct: 8.25, slPct: 2.5 } };
+it("shows the study choice even without a forecast or when the maximum forecast belongs to another pair", async () => {
+  const recommendedPair = { tpPct: 30, slPct: 10, meanR: 0.5, decisionR: 0.5, forecastR: null, adaptiveAccepted: null };
+  rows[0] = { ...row(49), origin: "manual", spec: { ...row(49).spec, direction: "long" }, forecastBest: null, recommendedPair };
+  rows[1] = { ...row(48), recommendedPair: { ...recommendedPair, tpPct: 14.125, slPct: 0.625 }, forecastBest: { forecastR: -0.126, meanR: 2.7, tpPct: 8.25, slPct: 2.5 } };
   surface(); await settle();
   const first = within(tableRow()).getAllByRole("cell");
   expect(first).toHaveLength(12);
-  expect(first[6]).toHaveTextContent(/^TP 14.125% \/ SL 0.625%$/);
-  expect(first[7]).toHaveTextContent(/^0.50 R$/); expect(first[8]).toHaveTextContent(/^0.88 R$/);
+  expect(first[6]).toHaveTextContent(/^LONG · TP 30% \/ SL 10%$/);
+  expect(first[7]).toHaveTextContent(/^0.50 R$/); expect(first[8]).toHaveTextContent(/^—$/);
   const second = within(tableRow(48)).getAllByRole("cell");
-  expect(second[6]).toHaveTextContent(/^TP 8.25% \/ SL 2.5%$/); expect(second[8]).toHaveTextContent(/^-0.13 R$/);
+  expect(second[6]).toHaveTextContent(/^SHORT · TP 14.125% \/ SL 0.625%$/); expect(second[8]).toHaveTextContent(/^-0.13 R$/);
   expect(screen.queryByText("TP 4% / SL 4%")).not.toBeInTheDocument();
   expect(requests).toHaveLength(1); expect(posts()).toHaveLength(0);
 });
@@ -109,8 +110,7 @@ it.each([
   { label: "non-finite SL", forecastBest: { forecastR: 0.7, meanR: 0.1, tpPct: 4, slPct: Number.POSITIVE_INFINITY } },
 ])("shows a dash for a $label saved pair without inferring levels from the spec", async ({ forecastBest }) => {
   const saved = row(49);
-  if (forecastBest === undefined) delete saved.forecastBest;
-  else saved.forecastBest = forecastBest;
+  if (forecastBest !== undefined) saved.recommendedPair = forecastBest && { ...forecastBest, decisionR: null, adaptiveAccepted: null };
   rows[0] = saved;
   // Exercise non-finite in-memory data too; JSON serialization would replace it with null.
   const response = json({});
@@ -119,7 +119,7 @@ it.each([
   surface(); await settle();
   const cells = within(tableRow()).getAllByRole("cell");
   expect(cells[6]).toHaveTextContent(/^—$/);
-  expect(cells[8]).toHaveTextContent(forecastBest == null ? /^—$/ : /^0.70 R$/);
+  expect(cells[8]).toHaveTextContent(/^0.70 R$/);
   expect(requests).toHaveLength(1); expect(posts()).toHaveLength(0);
 });
 

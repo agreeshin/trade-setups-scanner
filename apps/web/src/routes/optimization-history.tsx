@@ -57,6 +57,7 @@ function OptimizationHistoryRow({ study, latest, controller, busy, instanceId, o
   const deleteReasonId = `${instanceId}-study-${study.id}-delete-reason`;
   const presentationId = `${instanceId}-study-${study.id}-png`;
   const presentation = study.currentPresentation;
+  const pair = study.recommendedPair;
   const unavailableReason = presentation?.status === "unavailable" ? presentation.reason : "сохранённый снимок отсутствует";
   return <TableRow>
     <TableCell><div className="grid justify-items-start gap-1"><Button id={`${instanceId}-study-${study.id}`} type="button" variant="outline" size="sm" aria-label={`Результат исследования ${study.id}`} onClick={() => onSelect(study.id, `${instanceId}-study-${study.id}`, isContinuousStudy(study))}>#{study.id}</Button><StudyStatusBadge study={actionStudy} /></div></TableCell>
@@ -65,8 +66,8 @@ function OptimizationHistoryRow({ study, latest, controller, busy, instanceId, o
     <TableCell className="whitespace-nowrap">{formatElapsedDuration(optimizationProgress(study).elapsedSeconds)}</TableCell>
     <TableCell>{study.spec.minSetupsPerDay ?? "Гейт не применялся"}</TableCell>
     <TableCell><OptimizationExpectationSummary spec={study.spec} /></TableCell>
-    <TableCell className="whitespace-nowrap">{study.forecastBest == null || !Number.isFinite(study.forecastBest.tpPct) || !Number.isFinite(study.forecastBest.slPct)
-      ? "—" : `TP ${study.forecastBest.tpPct}% / SL ${study.forecastBest.slPct}%`}</TableCell>
+    <TableCell className="whitespace-nowrap" title="Рекомендация исследования, не максимум прогноза">{pair && Number.isFinite(pair.tpPct) && Number.isFinite(pair.slPct) && pair.tpPct > 0 && pair.slPct > 0
+      ? `${study.spec.direction.toUpperCase()} · TP ${pair.tpPct}% / SL ${pair.slPct}%` : "—"}</TableCell>
     <TableCell>{study.bestScore === null || !Number.isFinite(study.bestScore) ? "—" : `${scoreFormatter.format(study.bestScore)} R`}</TableCell>
     <TableCell>{study.forecastBest == null || !Number.isFinite(study.forecastBest.forecastR) ? "—" : `${scoreFormatter.format(study.forecastBest.forecastR)} R`}</TableCell>
     <TableCell><StudyActualFact action={actual} /></TableCell>

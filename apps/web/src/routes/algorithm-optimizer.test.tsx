@@ -1372,7 +1372,8 @@ it("shows the full inline history in server pages of twenty, preserving summary 
   studies = Array.from({ length: 25 }, (_, index) => ({ ...record("completed"), id: 50 - index,
     progress: { ...progress, elapsedSeconds: index === 1 ? 90061 : 12, bestScore: index === 0 ? 0 : index === 1 ? null : index === 3 ? -0.126 : index === 4 ? 1e21 : 0.25 },
     spec: { ...spec, ...(index === 0 ? { minSetupsPerDay: 0 } : index > 1 ? { minSetupsPerDay: 4 } : {}) },
-    ...(index !== 1 ? { forecastBest: { forecastR: index === 0 ? 0 : index === 3 ? -0.126 : 0.876, meanR: -0.7, tpPct: 6, slPct: 4 } } : {}),
+    ...(index !== 1 ? { forecastBest: { forecastR: index === 0 ? 0 : index === 3 ? -0.126 : 0.876, meanR: -0.7, tpPct: 6, slPct: 4 },
+      recommendedPair: { tpPct: 20, slPct: 4, meanR: 0.5, forecastR: null, decisionR: 0.5, adaptiveAccepted: null } } : {}),
   }));
   render(<AlgorithmsPage />);
   const element = await screen.findByRole("table", { name: "Исследования · Новый алгоритм" });
@@ -1382,7 +1383,7 @@ it("shows the full inline history in server pages of twenty, preserving summary 
   expect(table.getAllByRole("columnheader").map((header) => header.getAttribute("aria-label"))).toEqual(["ID", "Происхождение", "Диапазон дат", "Время исследования", "Минимум сетапов в день", "Оптимизация матожидания", "Лучшая ячейка TP/SL", "Лучший Score матрицы", "Лучший прогноз для ячейки", "Матожидание факт", "График PNG", "Действия"]);
   expect(table.getAllByRole("row")).toHaveLength(21);
   const first = within(table.getAllByRole("row")[1]!);
-  expect(first.getAllByRole("cell").map((cell) => cell.textContent)).toEqual(["#50Завершено", "Ручное", `${formatUnix(spec.fromUnix)} -${formatUnix(spec.toUnix)}`, "Менее 1 мин", "0", "Среднее", "TP 6% / SL 4%", "0.00 R", "0.00 R", "Не рассчитано—", "Недоступенсохранённый снимок отсутствует", ""]);
+  expect(first.getAllByRole("cell").map((cell) => cell.textContent)).toEqual(["#50Завершено", "Ручное", `${formatUnix(spec.fromUnix)} -${formatUnix(spec.toUnix)}`, "Менее 1 мин", "0", "Среднее", "SHORT · TP 20% / SL 4%", "0.00 R", "0.00 R", "Не рассчитано—", "Недоступенсохранённый снимок отсутствует", ""]);
   expect(table.getAllByRole("row")[2]).toHaveTextContent("Гейт не применялся");
   expect(table.getAllByRole("row")[2]).toHaveTextContent("—");
   expect(table.getAllByRole("row")[2]).toHaveTextContent("1 дн 1 ч 1 мин");

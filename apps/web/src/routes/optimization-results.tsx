@@ -126,7 +126,7 @@ function SavedRecommendedPair({ study }: { study: OptimizationStudy }) {
   const recommended = study.recommendedPair;
   const risk = (value: number | null | undefined) => value != null && Number.isFinite(value) ? `${expectancyFormatter.format(value)} R` : "—";
   return <section aria-label="Рекомендованная пара" className="grid gap-2">
-    <div className="flex flex-wrap items-center gap-2"><h4 className="font-medium">Рекомендованная пара</h4><InfoNote label="О рекомендованной паре">Сохранённый selectedCell исходного исследования, не текущий профиль и не максимум forecast. После допуска именно эти TP/SL передаются в Telegram, а среднее этой пары — в заголовок PNG. Decision R — значение выбранного objective, не robust rank и не score всей матрицы.</InfoNote></div>
+    <div className="flex flex-wrap items-center gap-2"><h4 className="font-medium">Рекомендованная пара</h4><Badge>{study.spec.direction.toUpperCase()}</Badge><InfoNote label="О рекомендованной паре">Устойчивая ячейка исходного исследования. Она может отличаться от ячейки с максимальным прогнозом. Decision R показывает значение выбранной метрики для этой пары, а не оценку устойчивости или всей матрицы.</InfoNote></div>
     {recommended == null ? <p className="text-sm text-muted-foreground">Сохранённая рекомендованная пара недоступна. История не пересчитывается, лучшая forecast-пара не подставляется.</p> : <>
       <dl className="grid gap-2 text-sm sm:grid-cols-2">
         <div><dt className="text-muted-foreground">TP / SL</dt><dd>{recommended.tpPct}% / {recommended.slPct}%</dd></div>
@@ -134,7 +134,7 @@ function SavedRecommendedPair({ study }: { study: OptimizationStudy }) {
         <div><dt className="text-muted-foreground">Чистый прогноз МО пары</dt><dd>{risk(recommended.forecastR)}</dd></div>
         <div><dt className="text-muted-foreground">Decision R выбранного objective</dt><dd>{risk(recommended.decisionR)}</dd></div>
       </dl>
-      <p className="text-xs text-muted-foreground">Источник: selectedCell исследования #{study.id}{study.continuousGenerationId != null ? ` · исходное поколение #${study.continuousGenerationId}` : ""}. Отсутствующие сохранённые метрики — «—».</p>
+      <p className="text-xs text-muted-foreground">Источник: результат исследования #{study.id}{study.continuousGenerationId != null ? ` · исходное поколение #${study.continuousGenerationId}` : ""}. Отсутствующие сохранённые метрики — «—».</p>
       <p className="text-xs text-muted-foreground">{recommended.adaptiveAccepted === true ? "Принята для adaptive handoff исходного поколения. Это не статус текущего профиля." : recommended.adaptiveAccepted === false ? "Не принята для adaptive handoff: выбранная пара не означает применение в live." : "Допуск в adaptive handoff не подтверждён сохранёнными данными."}</p>
     </>}
   </section>;

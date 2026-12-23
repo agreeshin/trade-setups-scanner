@@ -27,7 +27,7 @@ it("keeps native Manual terminal metadata, nullable recipe and measured counts w
   expect(summary.progress).toEqual(resistanceManualStudy.progress);
   expect(summary).not.toHaveProperty("result");
   expect(summary).not.toHaveProperty("events");
-  expect(summary).not.toHaveProperty("recommendedPair");
+  expect(summary.recommendedPair).toEqual(saved.recommendedPair ?? null);
   expect(JSON.stringify(saved)).toBe(original);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
@@ -46,7 +46,7 @@ it("keeps native scientific DTO fields unchanged while projecting only committed
   expect(summary.forecastBest).toBeNull();
   expect(summary).not.toHaveProperty("result");
   expect(summary).not.toHaveProperty("events");
-  expect(summary).not.toHaveProperty("recommendedPair");
+  expect(summary.recommendedPair).toEqual(saved.recommendedPair ?? null);
   expect(saved.result?.best).not.toHaveProperty("provenance");
   expect(saved.result?.best).not.toHaveProperty("conclusions");
   expect(JSON.stringify(saved)).toBe(original);
