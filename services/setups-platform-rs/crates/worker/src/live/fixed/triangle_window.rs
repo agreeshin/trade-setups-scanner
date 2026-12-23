@@ -790,10 +790,8 @@ impl<const B: bool> Engine<B> {
                         head,
                         require_extrema(&self.params),
                     )?;
-                    state.last_close[index] = window
-                        .back()
-                        .map(|event| event.close_at)
-                        .unwrap_or(0);
+                    state.last_close[index] =
+                        window.back().map(|event| event.close_at).unwrap_or(0);
                     state.windows[index] = window;
                 }
             }
@@ -968,13 +966,15 @@ impl<const B: bool> Engine<B> {
                     for row in saved {
                         if row.complete() && row.end_time_unix == boundary {
                             ready_ids.insert(row.instrument_id);
-                            rows.entry((row.instrument_id, row.timeframe.clone())).or_insert(row);
+                            rows.entry((row.instrument_id, row.timeframe.clone()))
+                                .or_insert(row);
                         }
                     }
                     for row in heads {
                         if row.complete() && row.end_time_unix == boundary {
                             ready_ids.insert(row.instrument_id);
-                            rows.entry((row.instrument_id, row.timeframe.clone())).or_insert(row);
+                            rows.entry((row.instrument_id, row.timeframe.clone()))
+                                .or_insert(row);
                         }
                     }
                 }
@@ -1129,10 +1129,13 @@ impl<const B: bool> Engine<B> {
             let stored =
                 setups_db::settings_get(&self.pool, &format!("algorithm:{}", self.algorithm_id))
                     .await?;
-            if let Some(stored) = stored.as_ref() {
-                if let Some(current) =
-                    crate::live::fixed::triangle_frames::decode_params::<B>(stored)?
-                {
+            let Some(stored) = stored else {
+                // The algorithm was deleted; let the outer loop wait for a new
+                // configuration instead of publishing with stale parameters.
+                return Ok(());
+            };
+            match crate::live::fixed::triangle_frames::decode_params::<B>(&stored) {
+                Ok(Some(current)) => {
                     let current_value = serde_json::to_value(&current)
                         .map_err(|e| WorkerError::Json(e.to_string()))?;
                     let self_value = serde_json::to_value(&self.params)
@@ -1141,6 +1144,7 @@ impl<const B: bool> Engine<B> {
                         return Ok(());
                     }
                 }
+                Ok(None) | Err(_) => return Ok(()),
             }
             let next_plan = serde_json::json!([enabled, stored]).to_string();
             let changed = next_plan != plan;
@@ -1163,20 +1167,7 @@ impl<const B: bool> Engine<B> {
                     let _ = setups_db::settings_set(
                         &self.pool,
                         &status_key,
-                        &settings_status(
-                            &self.version,
-                            target,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            None,
-                        ),
+                        &settings_status(&self.version, target, 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
                     )
                     .await;
                 }
@@ -1554,7 +1545,9 @@ pub(crate) async fn run_side_batched<const B: bool>(
         if stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let stored = match setups_db::settings_get(&pool, &format!("algorithm:{algorithm_id}")).await {
+        let stored = match setups_db::settings_get(&pool, &format!("algorithm:{algorithm_id}"))
+            .await
+        {
             Ok(value) => value,
             Err(error) => {
                 eprintln!("triangle batched live {algorithm_id} settings read failed: {error}");
@@ -1567,7 +1560,10 @@ pub(crate) async fn run_side_batched<const B: bool>(
             tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
             continue;
         };
-        let Some(params) = crate::live::fixed::triangle_frames::decode_params::<B>(&stored).ok().flatten() else {
+        let Some(params) = crate::live::fixed::triangle_frames::decode_params::<B>(&stored)
+            .ok()
+            .flatten()
+        else {
             tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
             continue;
         };
@@ -1653,7 +1649,11 @@ mod tests {
         };
         let closed = row(7, "15m", boundary - 900, boundary);
         let mut window = VecDeque::new();
-        window.push_back(row(7, "15m", boundary - 1800, boundary - 900).event(0, false).unwrap());
+        window.push_back(
+            row(7, "15m", boundary - 1800, boundary - 900)
+                .event(0, false)
+                .unwrap(),
+        );
         append_event(&mut window, &frame, 0, boundary, Some(&closed), false).unwrap();
         assert_eq!(window.len(), 2);
         assert_eq!(window.back().unwrap().close_at, boundary);
@@ -1785,7 +1785,8 @@ mod tests {
             || false,
         )
         .unwrap();
-        let live = evaluate_instrument::<true>(&params, &windows, &HashSet::from([boundary]), 0).unwrap();
+        let live =
+            evaluate_instrument::<true>(&params, &windows, &HashSet::from([boundary]), 0).unwrap();
         assert_eq!(live.len(), replay.len());
         assert!(live.is_empty());
     }
@@ -1904,5 +1905,4 @@ mod tests {
         assert_eq!(row, (2, 120, second));
         db.close().await;
     }
-
 }
