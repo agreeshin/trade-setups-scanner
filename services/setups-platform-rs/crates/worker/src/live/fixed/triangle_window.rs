@@ -1550,13 +1550,13 @@ mod tests {
     #[test]
     fn evaluate_instrument_handles_a_flat_window() {
         let params = VersionedTrianglesParams::V1(DirectionalTrianglesParams::<true>::default());
-        let boundary = 1_800_000;
+        let boundary = 1_800_000_000;
         let timeframes = params.indicator_params().timeframes.clone();
         let mut windows = Vec::new();
         for (index, timeframe) in timeframes.iter().enumerate() {
             let seconds = timeframe_seconds(timeframe).unwrap();
             let mut window = VecDeque::new();
-            for offset in 0..192 {
+            for offset in (0..192).rev() {
                 let close = boundary - offset * seconds;
                 let bar = TriangleBar {
                     open_at: close - seconds,
@@ -1581,4 +1581,63 @@ mod tests {
         let setups = evaluate_instrument::<true>(&params, &windows, &targets, 0).unwrap();
         assert!(setups.is_empty());
     }
+    #[test]
+    fn parity_with_replay_on_flat_window() {
+        let params = VersionedTrianglesParams::V1(DirectionalTrianglesParams::<true>::default());
+        let boundary = 1_800_000_000;
+        let timeframes = params.indicator_params().timeframes.clone();
+        let mut windows = Vec::new();
+        let mut events = Vec::new();
+        for (index, timeframe) in timeframes.iter().enumerate() {
+            let seconds = timeframe_seconds(timeframe).unwrap();
+            let mut window = VecDeque::new();
+            for offset in (0..192).rev() {
+                let close = boundary - offset * seconds;
+                let bar = TriangleBar {
+                    open_at: close - seconds,
+                    open: Fixed::from_units(100_000_000).unwrap(),
+                    high: Fixed::from_units(101_000_000).unwrap(),
+                    low: Fixed::from_units(99_000_000).unwrap(),
+                    close: Fixed::from_units(100_000_000).unwrap(),
+                    volume: Fixed::from_units(1_000_000).unwrap(),
+                };
+                let event = TriangleFrameEvent {
+                    frame_index: index,
+                    timeframe: timeframe.clone(),
+                    close_at: close,
+                    open_at: close - seconds,
+                    bar: Some(bar),
+                    extrema: Some((close - seconds, close - seconds)),
+                };
+                window.push_back(event.clone());
+                events.push(event);
+            }
+            windows.push(window);
+        }
+        events.sort_by_key(|event| event.close_at);
+        let snapshot = crate::triangle_frames::TriangleFrameSnapshot {
+            instrument_id: 7,
+            target_unix: boundary,
+            warmup_target_unix: boundary,
+            warmup: params.indicator_params().warmup_frames(boundary).unwrap(),
+            readiness: Vec::new(),
+            events,
+            snapshot_tokens: Vec::new(),
+            ranges: Vec::new(),
+            retained_bytes: 0,
+        };
+        let replay = crate::triangle_frames::replay_versioned_frames::<true>(
+            &snapshot,
+            &params,
+            0,
+            boundary,
+            100,
+            || false,
+        )
+        .unwrap();
+        let live = evaluate_instrument::<true>(&params, &windows, &HashSet::from([boundary]), 0).unwrap();
+        assert_eq!(live.len(), replay.len());
+        assert!(live.is_empty());
+    }
+
 }

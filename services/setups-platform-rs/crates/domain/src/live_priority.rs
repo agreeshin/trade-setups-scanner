@@ -30,3 +30,18 @@ impl Drop for Guard {
         set_active(false);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_sets_and_clears_the_flag() {
+        assert!(!active());
+        {
+            let _guard = Guard::acquire();
+            assert!(active());
+        }
+        assert!(!active());
+    }
+}
