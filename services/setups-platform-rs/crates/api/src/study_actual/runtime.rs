@@ -1460,6 +1460,25 @@ async fn evaluate_selected(
     Ok(rows)
 }
 
+fn validate_resistance_job(source: &Source, cutoff: i64, work: i64) -> Result<(), &'static str> {
+    use setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION;
+    if source.algorithm_version != RESISTANCE_SHORT_ALGORITHM_VERSION {
+        return Err("study_actual_algorithm_version_unavailable");
+    }
+    let params = source.native_params.as_ref().ok_or("study_actual_source_invalid")?;
+    if !source.params.is_null() || !matches!(source.direction, setups_analytics::TradeDirection::Short)
+        || params.validate().is_err() || source.instruments.is_empty()
+        || cutoff < source.replay_start()?.timestamp()
+    {
+        return Err("study_actual_source_invalid");
+    }
+    // Charge the full detector prefix, not the numeric baseline window.
+    if source.canonical_work(cutoff)? != work {
+        return Err("study_actual_source_invalid");
+    }
+    Ok(())
+}
+
 async fn compute(
     state: &ReplayState,
     job: &Job,
@@ -1470,6 +1489,14 @@ async fn compute(
         serde_json::from_value(job.source.clone()).map_err(|_| "study_actual_source_invalid")?;
     if source.source_identity != job.identity {
         return Err("study_actual_source_identity_invalid");
+    }
+    if source.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+        validate_resistance_job(&source, job.cutoff, job.work_minutes)?;
+        // Native OHLC bootstrap and bounded replay are not prepared by actual admission yet.
+        return Err("study_actual_native_refresh_unsupported");
+    }
+    if source.native_params.is_some() {
+        return Err("study_actual_source_invalid");
     }
     let first_open = first_signal_open(source.replay_start()?);
     #[cfg(feature = "replay-test-support")]
@@ -1784,6 +1811,31 @@ pub(crate) mod tests {
             "tpPct":10.0,"slPct":10.0,"continuous":true,"objective":{"version":1,"trendMode":"mean","trendBendDays":"linear","trendBlendLambda":0.5},
             "originalEndpoint":{},"sourceArtifactId":null,"artifact":null,"sourceIdentity":"fixture"})).unwrap()
     }
+    #[test]
+    fn resistance_job_requires_exact_short_and_full_prefix_budget() {
+        use setups_domain::resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION};
+        let mut job = source();
+        job.algorithm_id = RESISTANCE_SHORT_ALGORITHM_ID.into();
+        job.algorithm_version = RESISTANCE_SHORT_ALGORITHM_VERSION.into();
+        job.params = Value::Null;
+        job.native_params = Some(Default::default());
+        job.research_period_end_unix = Some(600);
+        job.canonical_inputs = vec![(42, 0)];
+        let invalid = Err("study_actual_source_invalid");
+        assert_eq!(validate_resistance_job(&job, 1200, 20), Ok(()));
+        assert_eq!(validate_resistance_job(&job, 1200, 10), invalid);
+        assert_eq!(validate_resistance_job(&job, 540, 9), invalid);
+        assert_eq!(validate_resistance_job(&job, 1201, 20), invalid);
+        let mut wrong = job.clone();
+        wrong.algorithm_version.push_str("-other");
+        assert_eq!(validate_resistance_job(&wrong, 1200, 20), Err("study_actual_algorithm_version_unavailable"));
+        wrong = job.clone();
+        wrong.direction = setups_analytics::TradeDirection::Long;
+        assert_eq!(validate_resistance_job(&wrong, 1200, 20), invalid);
+        job.native_params = None;
+        assert_eq!(validate_resistance_job(&job, 1200, 20), invalid);
+    }
+
     #[test]
     fn directional_canonical_work_counts_full_prefix_and_rejects_invalid_bounds() {
         let mut saved = source();
