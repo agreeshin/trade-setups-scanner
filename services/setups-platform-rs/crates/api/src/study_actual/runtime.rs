@@ -36,6 +36,8 @@ type FixtureReplay = dyn for<'a> Fn(
 
 #[derive(Clone, Default)]
 enum ActualReplay {
+    #[cfg(test)]
+    Inspect(tokio::sync::mpsc::Sender<(Value, Value)>),
     #[default]
     Legacy,
     #[cfg(test)]
@@ -1644,12 +1646,10 @@ async fn compute(
     if source.source_identity != job.identity {
         return Err("study_actual_source_identity_invalid");
     }
-    if source.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+    let native = source.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID;
+    if native {
         validate_resistance_job(&source, job.cutoff, job.work_minutes)?;
-        // Native OHLC bootstrap and bounded replay are not prepared by actual admission yet.
-        return Err("study_actual_native_refresh_unsupported");
-    }
-    if source.native_params.is_some() {
+    } else if source.native_params.is_some() {
         return Err("study_actual_source_invalid");
     }
     let first_open = first_signal_open(source.replay_start()?);
@@ -1668,7 +1668,7 @@ async fn compute(
         #[cfg(not(feature = "replay-test-support"))]
         { None }
     };
-    let (params, warmup_minutes) = if let Some(minutes) = fixture_minutes {
+    let (params, warmup_minutes) = if native { (None, 0) } else if let Some(minutes) = fixture_minutes {
         source.refresh_eligibility(job.cutoff, minutes, true)?;
         (None, minutes)
     } else {
@@ -1683,13 +1683,17 @@ async fn compute(
     let budget = crate::resources::ComputeBudget::process();
     let client = MarketDataClient::new(&state.market_url, &state.market_key)
         .with_fresh_pressure(budget.fresh_pressure().clone());
-    let catalog = observe_stage(job, 0, "catalog", market_request(|| client.instruments(), None))
+    let catalog = if native { Vec::new() } else { observe_stage(job, 0, "catalog", market_request(|| client.instruments(), None))
         .await
-        .0?;
-    let batch = db::create_batch(&state.pool, job)
+        .0? };
+    #[cfg(test)]
+    let inspect = native && matches!(replay, ActualReplay::Inspect(_));
+    #[cfg(not(test))]
+    let inspect = false;
+    let batch = if inspect { None } else { Some(db::create_batch(&state.pool, job)
         .await
         .map_err(|_| "study_actual_storage_unavailable")?
-        .ok_or("study_actual_fence_lost")?;
+        .ok_or("study_actual_fence_lost")?) };
     let mut aggregate = Aggregate::default();
     let mut days: BTreeMap<i64, Aggregate> = BTreeMap::new();
     let mut manifest = Vec::new();
@@ -1700,6 +1704,57 @@ async fn compute(
     let mut group = Vec::new().into_iter();
     let mut width = 1usize;
     for (index, instrument) in source.instruments.iter().enumerate() {
+        if native {
+            if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
+            let stop = CancellationToken::new();
+            let _guard = stop.clone().drop_guard();
+            let (signals, trades) = source.resistance_market_setups(index, job.cutoff, job.work_minutes,
+                &state.market_url, &state.market_key, &stop).await?;
+            let minutes = |from: i64, to: i64| ((to.min(job.cutoff) - from.max(first_open)).max(0) / 60) as u64;
+            let evaluated: u64 = signals.readiness.iter().filter(|r| r.score == setups_indicators::ResistanceReadiness::Ready
+                && r.divergence_gate != setups_indicators::ResistanceGate::Unavailable)
+                .map(|r| minutes(r.from_open_unix, r.to_open_unix)).sum();
+            let gaps: u64 = signals.gaps.iter().map(|g| minutes(g.from_open_unix, g.to_open_unix)).sum();
+            let expected = minutes(first_open, job.cutoff);
+            present_minutes += evaluated;
+            let quality = json!({"evaluatedMinutes":evaluated,"unavailableMinutes":expected-evaluated,"gapMinutes":gaps});
+            let times: BTreeSet<_> = trades.iter().map(|(s,_)| s.close_time_unix).collect();
+            let raw = signals.setups.iter().filter(|s| s.open_time_unix >= first_open).count();
+            let excluded = raw.checked_sub(trades.len()).ok_or("study_actual_selection_counts_invalid")?;
+            let emitted = json!(signals.setups.iter().filter(|s| times.contains(&s.close_time_unix)).collect::<Vec<_>>());
+            let mut rows = Vec::with_capacity(trades.len());
+            for (signal, outcome) in trades {
+                aggregate.observe_signal(&mut days, signal.close_time_unix, &outcome)?;
+                let mut row = json!(outcome);
+                row["symbol"] = json!(instrument.symbol);
+                row["exchange"] = json!(instrument.exchange);
+                row["category"] = json!(instrument.category);
+                row["studyId"] = json!(job.study);
+                row["slotId"] = Value::Null;
+                row["direction"] = json!(source.direction);
+                row["setupTimeUnix"] = json!(signal.close_time_unix);
+                rows.push(row);
+            }
+            if serde_json::to_vec(&(&emitted,&rows)).map_err(|_| "study_actual_output_invalid")?.len() > MAX_INSTRUMENT_OUTPUT {
+                return Err("study_actual_output_budget_exceeded");
+            }
+            if let Some(batch) = batch {
+                if !db::append(&state.pool, job, batch, db::InstrumentOutput { exchange:&instrument.exchange,
+                    category:&instrument.category, symbol:&instrument.symbol, emitted:&emitted, rows:&rows, quality:&quality })
+                    .await.map_err(|_| "study_actual_storage_or_output_budget")? { return Err("study_actual_fence_lost"); }
+            }
+            let (id, start) = source.canonical_inputs[index];
+            let item = json!({"instrumentId":id,"exchange":instrument.exchange,"category":instrument.category,"symbol":instrument.symbol,
+                "readFromUnix":start,"observedThroughUnix":job.cutoff,"quality":quality,"rawDetectedCount":raw,
+                "clusterExcludedCount":excluded,"artifactSetupCount":rows.len()});
+            manifest_bytes += serde_json::to_vec(&item).map_err(|_| "study_actual_manifest_invalid")?.len();
+            if manifest_bytes > 1024*1024 { return Err("study_actual_manifest_budget_exceeded"); }
+            manifest.push(item);
+            raw_total += raw as u64;
+            excluded_total += excluded as u64;
+            continue;
+        }
+        let batch = batch.ok_or("study_actual_fence_lost")?;
         let context_open = source.selection_from_open_unix;
         let progress = json!({"instrumentsTotal":source.instruments.len(),"instrumentsDone":index,"rawDetectedCount":raw_total,"clusterExcludedCount":excluded_total,"evaluatedSetups":aggregate.total});
         let (progress_result, progress_ms) = observe_stage(
@@ -1911,8 +1966,7 @@ async fn compute(
     );
     let actual_counts=aggregate.value();
     let original_source=super::model::OriginalSource::from(&source);
-    let presentation=prepare_actual(&state.pool,job,&source,&days,&actual_counts).await?;
-    let daily=days.into_iter().map(|(day,a)|json!({"dayUnix":day,"plotAtUnix":(day as f64).max(source.start_unix).min(job.cutoff as f64),"meanR":a.value()["meanR"],"closedCount":a.tp+a.sl,"tpCount":a.tp,"slCount":a.sl})).collect();
+    let daily=days.iter().map(|(&day,a)|json!({"dayUnix":day,"plotAtUnix":(day as f64).max(source.start_unix).min(job.cutoff as f64),"meanR":a.value()["meanR"],"closedCount":a.tp+a.sl,"tpCount":a.tp,"slCount":a.sl})).collect();
     let mut report = chart(&original_source, job.cutoff, daily);
     let expected_minutes = ((job.cutoff - first_open).max(0)
         / 60) as u64
@@ -1922,6 +1976,11 @@ async fn compute(
     let mut totals = aggregate.value();
     totals["rawDetectedCount"] = json!(raw_total);
     totals["clusterExcludedCount"] = json!(excluded_total);
+    #[cfg(test)]
+    if let ActualReplay::Inspect(tx) = replay {
+        return tx.try_send((report, totals)).map_err(|_| "study_actual_output_invalid");
+    }
+    let presentation=prepare_actual(&state.pool,job,&source,&days,&actual_counts).await?;
     if !db::progress(&state.pool,job,"publishing",&json!({"instrumentsTotal":source.instruments.len(),"instrumentsDone":source.instruments.len(),"rawDetectedCount":raw_total,"clusterExcludedCount":excluded_total,"evaluatedSetups":aggregate.total})).await.map_err(|_|"study_actual_storage_unavailable")? {return Err("study_actual_fence_lost");}
     if !db::finish_with_presentation(&state.pool, job, &report, &totals,presentation.as_ref())
         .await
@@ -2002,10 +2061,10 @@ pub(crate) mod tests {
                     "earliestStoredOpenTimeUnix":0,"readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
             }))
             .route("/v1/candles", get(move |Query(q): Query<std::collections::HashMap<String,i64>>| {
-                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let pass = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async move {
                 assert_eq!((q["instrumentId"], q["fromUnix"], q["toUnix"]), (42,0,3600));
-                let candles: Vec<_> = (0..60).map(|i| {
+                let candles: Vec<_> = (0..if pass == 3 { 44 } else { 60 }).map(|i| {
                     let (h,l,c) = match i { 0 => (80,70,75), 1 => (100,1,80), _ => (99,50,if i%2==0 {99} else {98}) };
                     json!({"instrumentId":42,"openTimeUnix":i*60,"open":c.to_string(),"high":h.to_string(),"low":l.to_string(),
                         "close":c.to_string(),"volume":"1","quoteTurnover":"1"})
@@ -2032,6 +2091,32 @@ pub(crate) mod tests {
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(gated[0].1.status, "gate_failed");
         assert_eq!(gated[0].1.risk_return, None);
+        job.analytics.price_change_pct = None;
+        job.start_unix = 2700.0;
+        let state = ReplayState {
+            pool: sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused@127.0.0.1:1/unused_test").unwrap(),
+            auth: Arc::new(crate::SessionAuth::new(&["fixture-key".into()])),
+            market_url: url.clone(), market_key: "fixture".into(), limits: Default::default(),
+        };
+        let request = Job { work_minutes:60, owner:"admin".into(), study:1, revision:1, token:1,
+            source:json!(job), identity:job.source_identity.clone(), cutoff:3600, job_id:"fixture".into() };
+        for pass in [3, 4] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            compute(&state, &request, &cancel, &ActualReplay::Inspect(tx)).await.unwrap();
+            let (report, totals) = rx.try_recv().unwrap();
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), pass);
+            assert_eq!(report["coverage"]["expectedMinutes"], 16);
+            if pass == 3 {
+                assert_eq!(totals["total"], trades.len());
+                assert_eq!(totals["meanR"], 2.0);
+                assert_eq!(report["actual"]["daily"][0]["closedCount"], totals["closed"]);
+                assert_eq!(report["coverage"]["presentMinutes"], expected.evaluated_export_minutes);
+            } else {
+                assert_eq!(totals["total"], 0);
+                assert_eq!(report["coverage"]["status"], "empty");
+                assert_eq!(report["provenance"]["manifest"][0]["quality"]["gapMinutes"], 16);
+            }
+        }
         let mut changed = job.clone();
         changed.canonical_inputs[0].0 = 43;
         assert_eq!(changed.resistance_market_setups(0, 3600, 60, &url, "fixture", &stop).await.unwrap_err(), "study_actual_source_changed");
