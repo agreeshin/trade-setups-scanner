@@ -306,6 +306,19 @@ async fn fixed_snapshot_matches_unfiltered_feed_search_and_details() {
         let (status, page) = request(&app, "GET", "/v1/setups", json!({})).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert_eq!(page["total"], 3);
+        for (query, symbols) in [
+            ("studies=40", vec!["TESTUSDT", "FIXEDUSDT", "WATCHUSDT"]),
+            ("studies=41", vec!["FIXEDUSDT", "WATCHUSDT"]),
+            ("studies=", vec![]),
+            ("studies=41&q=FIXED&fromUnix=60&toUnix=61", vec!["FIXEDUSDT"]),
+            ("studies=41&fromUnix=0&toUnix=60", vec![]),
+        ] {
+            let (status, filtered) = request(&app, "GET", &format!("/v1/setups?{query}"), json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{filtered}");
+            assert_eq!(filtered["total"], symbols.len(), "{query}");
+            assert_eq!(filtered["setups"].as_array().unwrap().iter()
+                .map(|s| s["symbol"].as_str().unwrap()).collect::<Vec<_>>(), symbols, "{query}");
+        }
         for row in page["setups"].as_array().unwrap() {
             let symbol = row["symbol"].as_str().unwrap();
             let (status, search) = request(&app, "GET", &format!("/v1/live/setups?q={symbol}"), json!({})).await;
@@ -600,7 +613,7 @@ async fn postgres_unified_history_and_study_options_remain_accessible_beyond_mat
         let (status,page) = request(&app,"GET",&format!("/v1/setups?{query}&offset=20000&limit=25"),json!({})).await;
         assert_eq!(status,StatusCode::OK,"{page}"); assert_eq!(page["total"],20003); assert_eq!(page["setups"].as_array().unwrap().len(),3);
         let (status,subset) = request(&app,"GET",&format!("/v1/setups?{query}&studies=40&limit=25"),json!({})).await;
-        assert_eq!(status,StatusCode::OK); assert_eq!(subset["total"],20002,"an explicit subset matches actual saved recommendation study, not WATCH attribution");
+        assert_eq!(status,StatusCode::OK); assert_eq!(subset["total"],20003,"matching profile rows plus the independent WATCH");
         let (status,detail) = request(&app,"GET",&format!("/v1/setups/{id}/details"),json!({})).await;
         assert_eq!(status,StatusCode::OK); assert_eq!(detail["setup"]["id"],id);
         assert_eq!(market.calls.load(Ordering::SeqCst),0);

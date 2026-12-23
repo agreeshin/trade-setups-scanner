@@ -904,10 +904,16 @@ pub fn push_live_setup_filters(query: &mut sqlx::QueryBuilder<'_, sqlx::Postgres
         query.push(" and close_time < to_timestamp(").push_bind(to as f64).push(")");
     }
     if let Some(studies) = &filter.studies {
+        // Only a nonempty selection preserves signals without profile provenance.
+        if !studies.is_empty() {
+            query.push(" and ((adaptive_slot_id is null and adaptive_generation_id is null and adaptive_generation_archive is null and recommendation is null) or ");
+        } else {
+            query.push(" and (");
+        }
         // CASE avoids casts of malformed legacy values; numeric also safely
         // handles a 19-digit value outside bigint without losing valid IDs.
-        query.push(" and (case when (recommendation->>'studyId') ~ '^[0-9]{1,19}$' then (recommendation->>'studyId')::numeric end) = any(")
-            .push_bind(studies.clone()).push("::bigint[])");
+        query.push("(case when (recommendation->>'studyId') ~ '^[0-9]{1,19}$' then (recommendation->>'studyId')::numeric end) = any(")
+            .push_bind(studies.clone()).push("::bigint[]))");
     }
 }
 
