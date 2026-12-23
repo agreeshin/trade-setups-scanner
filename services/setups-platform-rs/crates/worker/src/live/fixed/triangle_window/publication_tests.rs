@@ -255,6 +255,77 @@ async fn recognition<const B: bool>(pool: &PgPool) {
         (end - 60, end)
     );
     assert!(evaluate(2).is_empty());
+    let mut late = windows[0].clone();
+    let last = late.pop_back().unwrap();
+    late.push_back(missing_event(0, "5m", end - 300, end));
+    engine.states.get_mut(&1).unwrap().windows = vec![late];
+    assert_eq!(
+        engine.pending_frames(&selected, end),
+        BTreeSet::from([(1, 0, end)])
+    );
+    let b = last.bar.unwrap();
+    let row = FrameRow {
+        instrument_id: 1,
+        timeframe: "5m".into(),
+        open_time_unix: end - 300,
+        end_time_unix: end,
+        open: b.open.to_string(),
+        high: b.high.to_string(),
+        low: b.low.to_string(),
+        close: b.close.to_string(),
+        volume: b.volume.to_string(),
+        real_minutes: 5,
+        expected_minutes: 5,
+        high_time_unix: Some(end - 300),
+        low_time_unix: Some(end - 300),
+    };
+    let rows = HashMap::from([((1, "5m".to_string()), row)]);
+    setups_db::settings_set(pool, "live", &json!({"enabled":true}))
+        .await
+        .unwrap();
+    setups_db::settings_set(pool, &format!("algorithm:{id}"), &stored)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        engine
+            .append_boundary(&selected[..1], &frames, end, &rows)
+            .await
+            .unwrap();
+        assert!(engine.pending_frames(&selected[..1], end).is_empty());
+        let state = &engine.states[&1];
+        let signals = evaluate_instrument(
+            &engine.params,
+            &state.windows,
+            &HashSet::from([end]),
+            state.emit_from,
+        )
+        .unwrap();
+        assert_eq!(signals, first);
+        let mut batch = BatchOutcome {
+            setups: vec![(1, signals[0].clone())],
+            recent: HashMap::new(),
+            late: 0,
+            skipped: 0,
+        };
+        engine
+            .persist(
+                &selected[..1],
+                end,
+                &mut batch,
+                &stored,
+                &AtomicBool::new(false),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from live_setups where algorithm_id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        1
+    );
     engine.select(&catalog[1..], end + 60).await.unwrap();
     engine.select(&catalog, end + 120).await.unwrap();
     assert_eq!(engine.admitted[&1], end + 120);
@@ -262,4 +333,66 @@ async fn recognition<const B: bool>(pool: &PgPool) {
     engine.admit(&[], end + 180);
     engine.select(&catalog, end + 240).await.unwrap();
     assert_eq!(engine.admitted[&2], end + 240);
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn partial_boundary_retries_each_frame() {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let pool = &db.pool;
+    sqlx::raw_sql("create table aggregated_candles(instrument_id int,timeframe text,open_time_unix bigint,end_time_unix bigint,open numeric,high numeric,low numeric,close numeric,volume numeric,real_minutes int,expected_minutes int,provenance jsonb);
+        create table aggregation_heads(like aggregated_candles);
+        insert into aggregated_candles select i,'5m',1799999700,1800000000,1,2,1,2,1,5,5,'{}' from generate_series(1,8) i;
+        insert into aggregation_heads select i,'15m',1799999100,1800000000,1,2,1,2,1,15,15,'{}' from generate_series(1,9) i").execute(pool).await.unwrap();
+    let params = VersionedTrianglesParams::<true>::V1(
+        serde_json::from_value(json!({"timeframes":["5m","15m"]})).unwrap(),
+    );
+    let mut engine = Engine::new(
+        pool.clone(),
+        pool.clone(),
+        params,
+        "triangles_bullish",
+        "1".into(),
+    );
+    let items: Vec<_> = (1..=10)
+        .map(|id| CatalogInstrument {
+            id,
+            exchange: "fixture".into(),
+            category: "linear".into(),
+            symbol: format!("T{id}"),
+            status: "active".into(),
+        })
+        .collect();
+    let end = 1_800_000_000;
+    let frames = engine.frames(end).unwrap();
+    engine.admit(&items, end - 60);
+    engine.load_states(&items, &frames).await.unwrap();
+    for (count, remaining) in [(17, 3), (1, 2), (2, 0), (0, 0)] {
+        let (_, _, rows) = tokio::time::timeout(
+            Duration::from_secs(2),
+            engine.readiness(&items, &frames, end),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(rows.len(), count);
+        engine
+            .append_boundary(&items, &frames, end, &rows)
+            .await
+            .unwrap();
+        let missing = engine.pending_frames(&items, end);
+        assert_eq!(missing.len(), remaining);
+        if remaining == 3 {
+            assert_eq!(
+                missing,
+                BTreeSet::from([(9, 0, end), (10, 0, end), (10, 1, end)])
+            );
+            sqlx::query("insert into aggregation_heads values(9,'5m',1799999700,1800000000,1,2,1,2,1,5,5,'{}')").execute(pool).await.unwrap();
+        } else if remaining == 2 {
+            assert_eq!(missing, BTreeSet::from([(10, 0, end), (10, 1, end)]));
+            sqlx::query("insert into aggregated_candles select 10,timeframe,open_time_unix,end_time_unix,open,high,low,close,volume,real_minutes,expected_minutes,provenance from aggregation_heads where instrument_id=9").execute(pool).await.unwrap();
+        }
+    }
+    db.close().await;
 }

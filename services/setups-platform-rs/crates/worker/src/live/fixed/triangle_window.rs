@@ -496,7 +496,9 @@ fn replace_missing(
                 && event.close_at <= boundary
             {
                 *event = row.event(index, require_extrema)?;
-                repaired.insert(row.end_time_unix);
+                if event.bar.is_some() {
+                    repaired.insert(row.end_time_unix);
+                }
             }
         }
     }
@@ -869,8 +871,10 @@ impl<const B: bool> Engine<B> {
                 }
             }
         }
-        for state in self.states.values_mut() {
-            state.warmup_done = true;
+        for item in selected {
+            if let Some(state) = self.states.get_mut(&item.id) {
+                state.warmup_done = true;
+            }
         }
         Ok(())
     }
@@ -966,15 +970,34 @@ impl<const B: bool> Engine<B> {
         Ok(())
     }
 
+    fn pending_frames(
+        &self,
+        selected: &[CatalogInstrument],
+        boundary: i64,
+    ) -> BTreeSet<(i64, usize, i64)> {
+        let mut missing = BTreeSet::new();
+        for item in selected {
+            let state = &self.states[&item.id];
+            for (index, window) in state.windows.iter().enumerate() {
+                if window
+                    .back()
+                    .is_some_and(|event| event.close_at == boundary && event.bar.is_none())
+                {
+                    missing.insert((item.id, index, boundary));
+                }
+            }
+        }
+        missing
+    }
+
     async fn readiness(
-        &mut self,
+        &self,
         selected: &[CatalogInstrument],
         frames: &[TriangleWarmupFrame],
         boundary: i64,
-    ) -> Result<(usize, usize, u128, usize, HashMap<(i64, String), FrameRow>), WorkerError> {
+    ) -> Result<(u128, usize, HashMap<(i64, String), FrameRow>), WorkerError> {
         let started = Instant::now();
         let mut requests = 0usize;
-        let deadline = Instant::now() + READINESS_MAX;
         let closing: Vec<usize> = frames
             .iter()
             .enumerate()
@@ -985,107 +1008,39 @@ impl<const B: bool> Engine<B> {
                     .and_then(|values| (values.last() == Some(&boundary)).then_some(index))
             })
             .collect();
-        // Only instruments with a full saved window can emit on this frame.
-        // Newly listed or gapped symbols must not hold the whole boundary at
-        // the readiness gate: they are reported as not ready and repaired by
-        // the next warmup, but they cannot produce a setup yet.
-        let required = self
-            .params
-            .indicator_params()
-            .warmup_frames(0)
-            .map(|values| values.first().map(|frame| frame.bars).unwrap_or(0))
-            .unwrap_or(0);
-        let eligible_per_frame: Vec<HashSet<i64>> = closing
-            .iter()
-            .map(|&index| {
-                selected
-                    .iter()
-                    .filter(|item| {
-                        self.states.get(&item.id).is_some_and(|state| {
-                            state.windows.get(index).is_some_and(|window| {
-                                window.iter().filter(|event| event.bar.is_some()).count() as u32
-                                    >= required
-                            })
-                        })
-                    })
-                    .map(|item| item.id)
-                    .collect()
-            })
-            .collect();
-        let totals: Vec<usize> = eligible_per_frame
-            .iter()
-            .map(|set| set.len().max(1))
-            .collect();
-        let mut eligible_all: HashSet<i64> =
-            eligible_per_frame.first().cloned().unwrap_or_default();
-        for set in eligible_per_frame.iter().skip(1) {
-            eligible_all.retain(|id| set.contains(id));
-        }
-        let ids: Vec<i64> = selected.iter().map(|item| item.id).collect();
-        loop {
-            let mut ready_per_frame: Vec<HashSet<i64>> = Vec::with_capacity(closing.len());
-            let mut rows: HashMap<(i64, String), FrameRow> = HashMap::new();
-            for (position, &index) in closing.iter().enumerate() {
-                let frame = &frames[index];
-                let seconds = timeframe_seconds(&frame.timeframe)?;
-                let mut ready_ids = HashSet::new();
-                for chunk in ids.chunks(200) {
-                    let saved = saved_frames(
-                        &self.market,
-                        chunk,
-                        &frame.timeframe,
-                        boundary - seconds,
-                        boundary,
-                    )
-                    .await?;
-                    let heads =
-                        head_frames(&self.market, chunk, &frame.timeframe, boundary).await?;
-                    requests += 2;
-                    for row in saved {
-                        if row.complete() && row.end_time_unix == boundary {
-                            ready_ids.insert(row.instrument_id);
-                            rows.entry((row.instrument_id, row.timeframe.clone()))
-                                .or_insert(row);
-                        }
-                    }
-                    for row in heads {
-                        if row.complete() && row.end_time_unix == boundary {
-                            ready_ids.insert(row.instrument_id);
-                            rows.entry((row.instrument_id, row.timeframe.clone()))
-                                .or_insert(row);
-                        }
+        let mut rows: HashMap<(i64, String), FrameRow> = HashMap::new();
+        for index in closing {
+            let frame = &frames[index];
+            let seconds = timeframe_seconds(&frame.timeframe)?;
+            let ids: Vec<_> = selected
+                .iter()
+                .map(|item| item.id)
+                .filter(|id| {
+                    !self.states[id].windows[index]
+                        .back()
+                        .is_some_and(|bar| bar.close_at == boundary && bar.bar.is_some())
+                })
+                .collect();
+            for chunk in ids.chunks(200) {
+                let saved = saved_frames(
+                    &self.market,
+                    chunk,
+                    &frame.timeframe,
+                    boundary - seconds,
+                    boundary,
+                )
+                .await?;
+                let heads = head_frames(&self.market, chunk, &frame.timeframe, boundary).await?;
+                requests += 2;
+                for row in saved.into_iter().chain(heads) {
+                    if row.complete() && row.end_time_unix == boundary {
+                        rows.entry((row.instrument_id, row.timeframe.clone()))
+                            .or_insert(row);
                     }
                 }
-                ready_ids.retain(|id| eligible_per_frame[position].contains(id));
-                ready_per_frame.push(ready_ids);
-            }
-            let mut ready = if ready_per_frame.is_empty() {
-                HashSet::new()
-            } else {
-                ready_per_frame[0].clone()
-            };
-            for set in ready_per_frame.iter().skip(1) {
-                ready.retain(|id| set.contains(id));
-            }
-            let all_frames_ready = ready_per_frame
-                .iter()
-                .zip(&totals)
-                .all(|(set, total)| set.len().saturating_mul(10) >= *total * 9);
-            let elapsed = started.elapsed();
-            if all_frames_ready || elapsed >= READINESS_MAX {
-                return Ok((
-                    ready.len(),
-                    eligible_all.len().saturating_sub(ready.len()),
-                    elapsed.as_millis(),
-                    requests,
-                    rows,
-                ));
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(READINESS_POLL) => {},
-                _ = tokio::time::sleep_until(deadline.into()) => {},
             }
         }
+        Ok((started.elapsed().as_millis(), requests, rows))
     }
 
     async fn persist(
@@ -1277,6 +1232,8 @@ impl<const B: bool> Engine<B> {
         let mut plan = String::new();
         // A repaired bar is no longer missing on retry, even if persistence failed.
         let mut repaired = BTreeSet::new();
+        let mut missing = BTreeSet::<(i64, usize, i64)>::new();
+        let mut polling: Option<(i64, Instant)> = None;
         let mut retry_target = None;
         loop {
             if stopped.load(Ordering::SeqCst) {
@@ -1284,7 +1241,16 @@ impl<const B: bool> Engine<B> {
             }
             let now = chrono::Utc::now().timestamp();
             let minute = now.div_euclid(60) * 60;
-            let target = retry_target.unwrap_or(minute);
+            if polling.is_some_and(|(at, deadline)| Instant::now() >= deadline || at < minute) {
+                polling = None;
+                retry_target = None;
+            }
+            if retry_target.is_some_and(|at| at < minute) && self.boundary(minute)? {
+                retry_target = None;
+            }
+            let target = retry_target
+                .or_else(|| polling.map(|(at, _)| at))
+                .unwrap_or(minute);
             let enabled = setups_db::settings_get(&self.pool, "live")
                 .await?
                 .is_some_and(|value| value["enabled"] == serde_json::json!(true));
@@ -1302,6 +1268,8 @@ impl<const B: bool> Engine<B> {
             if !enabled {
                 self.admit(&[], minute);
                 repaired.clear();
+                missing.clear();
+                polling = None;
                 retry_target = None;
                 plan.clear();
                 self.catalog = None;
@@ -1386,7 +1354,9 @@ impl<const B: bool> Engine<B> {
                 }
             };
             repaired.retain(|(id, _)| self.admitted.contains_key(id));
+            missing.retain(|(id, _, _)| self.admitted.contains_key(id));
             if selected.is_empty() {
+                polling = None;
                 retry_target = None;
                 let _ = setups_db::settings_set(
                     &self.pool,
@@ -1398,7 +1368,10 @@ impl<const B: bool> Engine<B> {
                 continue;
             }
             if !self.boundary(target)?
-                || (target <= self.last_processed && !changed && retry_target.is_none())
+                || (target <= self.last_processed
+                    && !changed
+                    && retry_target.is_none()
+                    && polling.is_none())
             {
                 if changed {
                     let _ = setups_db::settings_set(
@@ -1473,8 +1446,27 @@ impl<const B: bool> Engine<B> {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
-            let needs_warmup = self.states.values().any(|state| !state.warmup_done)
-                || self.states.values().any(|state| {
+            let total = selected.len();
+            let monitored: Vec<_> = selected.iter().map(|item| item.id).collect();
+            if polling.is_some() {
+                let retry_ids: HashSet<_> = missing
+                    .iter()
+                    .filter(|(_, _, at)| *at == target)
+                    .map(|(id, _, _)| *id)
+                    .chain(repaired.iter().map(|(id, _)| *id))
+                    .collect();
+                selected.retain(|item| retry_ids.contains(&item.id));
+                if selected.is_empty() {
+                    polling = None;
+                    retry_target = None;
+                    continue;
+                }
+            }
+            let needs_warmup = selected
+                .iter()
+                .any(|item| !self.states[&item.id].warmup_done)
+                || selected.iter().any(|item| {
+                    let state = &self.states[&item.id];
                     state
                         .last_close
                         .iter()
@@ -1508,10 +1500,8 @@ impl<const B: bool> Engine<B> {
                     continue;
                 }
             }
-            // The just-closed frame may have been absent during the warmup
-            // bulk read and appear only now. Wait for the archive/head gate,
-            // then run the idempotent append for every closing timeframe.
-            let (ready, waiting, archive_lag, requests, boundary_rows) = match self
+            // Read once. Never hold a ready frame behind a percentage gate.
+            let (archive_lag, requests, boundary_rows) = match self
                 .readiness(&selected, &frames, target)
                 .await
             {
@@ -1551,8 +1541,8 @@ impl<const B: bool> Engine<B> {
                         &self.version,
                         target,
                         selected.len(),
-                        ready,
-                        waiting,
+                        0,
+                        selected.len(),
                         1,
                         started.elapsed().as_millis(),
                         archive_lag,
@@ -1567,6 +1557,18 @@ impl<const B: bool> Engine<B> {
                 continue;
             }
             retry_target = Some(target);
+            let gaps = self.pending_frames(&selected, target);
+            if polling.is_none() {
+                for item in &selected {
+                    if self.states[&item.id].windows.iter().any(|w| {
+                        w.back()
+                            .is_some_and(|e| e.close_at == target && e.bar.is_some())
+                    }) {
+                        repaired.insert((item.id, target));
+                    }
+                }
+            }
+            missing.extend(gaps);
             match self.repair(&selected, &frames, target, &mut repaired).await {
                 Ok(()) => (),
                 Err(error) => {
@@ -1576,9 +1578,9 @@ impl<const B: bool> Engine<B> {
                         &settings_status(
                             &self.version,
                             target,
-                            selected.len(),
-                            ready,
-                            waiting,
+                            total,
+                            0,
+                            total,
                             1,
                             started.elapsed().as_millis(),
                             archive_lag,
@@ -1593,6 +1595,33 @@ impl<const B: bool> Engine<B> {
                     continue;
                 }
             };
+            // Readiness describes warmup, not publication eligibility or delivery lag.
+            let mut by_frame = serde_json::Map::new();
+            let mut warming = HashSet::new();
+            for (index, frame) in frames.iter().enumerate() {
+                let mut count = 0;
+                for &id in &monitored {
+                    let window = &self.states[&id].windows[index];
+                    if window.iter().filter(|e| e.bar.is_some()).count() < frame.bars as usize {
+                        warming.insert(id);
+                        count += 1;
+                    }
+                }
+                by_frame.insert(frame.timeframe.clone(), serde_json::json!(count));
+            }
+            let waiting = warming.len();
+            let ready = total - waiting;
+            // A warmup or append can fill a hole without going through replace_missing.
+            // Keep the obligation until the corresponding write commits.
+            for &(id, index, close) in &missing {
+                if self.states.get(&id).is_some_and(|s| {
+                    s.windows[index]
+                        .iter()
+                        .any(|e| e.close_at == close && e.bar.is_some())
+                }) {
+                    repaired.insert((id, close));
+                }
+            }
             let mut target_closes: HashMap<i64, HashSet<i64>> = HashMap::new();
             for item in &selected {
                 target_closes.entry(item.id).or_default().insert(target);
@@ -1600,6 +1629,13 @@ impl<const B: bool> Engine<B> {
             for (id, close) in &repaired {
                 target_closes.entry(*id).or_default().insert(*close);
             }
+            selected.retain(|item| {
+                let id = item.id;
+                repaired
+                    .range((id, i64::MIN)..=(id, i64::MAX))
+                    .next()
+                    .is_some()
+            });
             let (evaluated, evaluation_errors): (Vec<(i64, Vec<TriangleSetup>)>, usize) = {
                 let states = &self.states;
                 let params = &self.params;
@@ -1676,6 +1712,8 @@ impl<const B: bool> Engine<B> {
                 Err(invalid(format!(
                     "triangle detector failed for {evaluation_errors} instruments"
                 )))
+            } else if selected.is_empty() {
+                Ok(())
             } else {
                 self.persist(&selected, target, &mut outcome, &stored, &stopped)
                     .await
@@ -1703,34 +1741,52 @@ impl<const B: bool> Engine<B> {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
-            repaired.clear();
+            let committed: HashSet<_> = selected.iter().map(|item| item.id).collect();
+            missing.retain(|&(id, index, close)| {
+                let Some(state) = self.states.get(&id) else {
+                    return true;
+                };
+                let window = &state.windows[index];
+                !window.front().is_some_and(|e| e.close_at > close)
+                    && !(committed.contains(&id)
+                        && window
+                            .iter()
+                            .any(|e| e.close_at == close && e.bar.is_some()))
+            });
+            repaired.retain(|(id, _)| !committed.contains(id));
             retry_target = None;
+            let deadline = polling.map_or(started + READINESS_MAX, |(_, deadline)| deadline);
+            polling = (missing.iter().any(|(_, _, at)| *at == target) && Instant::now() < deadline)
+                .then_some((target, deadline));
             self.last_processed = target;
             let evaluation_error = (missing_floor > 0).then(|| {
                 format!(
                     "missing triangle checkpoint emission floor for {missing_floor} instruments"
                 )
             });
-            let _ = setups_db::settings_set(
-                &self.pool,
-                &status_key,
-                &settings_status(
-                    &self.version,
-                    target,
-                    selected.len(),
-                    ready,
-                    waiting,
-                    missing_floor,
-                    started.elapsed().as_millis(),
-                    archive_lag,
-                    requests,
-                    outcome.late,
-                    outcome.skipped,
-                    evaluation_error.as_deref(),
-                ),
-            )
-            .await;
-            tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+            let mut status = settings_status(
+                &self.version,
+                target,
+                total,
+                ready,
+                waiting,
+                missing_floor,
+                started.elapsed().as_millis(),
+                archive_lag,
+                requests,
+                outcome.late,
+                outcome.skipped,
+                evaluation_error.as_deref(),
+            );
+            status["waitingByTimeframe"] = Value::Object(by_frame);
+            status["pendingFrameCloses"] = serde_json::json!(missing.len());
+            let _ = setups_db::settings_set(&self.pool, &status_key, &status).await;
+            let delay = if polling.is_some() {
+                READINESS_POLL
+            } else {
+                STATUS_POLL
+            };
+            tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(delay)=>{} }
         }
         Ok(())
     }
