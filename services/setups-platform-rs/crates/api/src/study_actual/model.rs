@@ -21,6 +21,8 @@ pub struct Source {
     pub algorithm_id: String,
     pub algorithm_version: String,
     pub params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_params: Option<setups_domain::resistance::ResistanceShortParams>,
     pub instruments: Vec<StudyInstrument>,
     pub start_unix: f64,
     pub execution_started_at: DateTime<Utc>,
@@ -81,7 +83,7 @@ impl From<&Source> for OriginalSource {
             source_artifact_id: source.source_artifact_id,
             artifact: source.artifact.clone(),
             source_identity: source.source_identity.clone(),
-            native_params: None,
+            native_params: source.native_params.clone(),
             model_unavailable: None,
             native_archive: None,
         }
@@ -500,6 +502,7 @@ async fn load_source(
         context_open
     };
     let value = Source {
+        native_params: None,
         algorithm_id: original.algorithm_id,
         algorithm_version: original.algorithm_version,
         params,

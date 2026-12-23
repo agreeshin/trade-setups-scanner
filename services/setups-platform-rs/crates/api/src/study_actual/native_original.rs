@@ -460,6 +460,37 @@ mod tests {
     }
 
     #[test]
+    fn native_job_source_round_trips_selected_terms_and_identity() {
+        let (spec, mut result, mut archive) = saved();
+        result["best"]["analytics"]["timeShiftMinutes"] = json!(5);
+        result["best"]["analytics"]["priceChangePct"] = json!(-1.5);
+        archive["analytics"] = result["best"]["analytics"].clone();
+        let native = decode(&spec, &result, &archive).unwrap();
+        let mut job = crate::study_actual::runtime::tests::source();
+        assert!(json!(job).get("nativeParams").is_none());
+        job.algorithm_id = RESISTANCE_SHORT_ALGORITHM_ID.into();
+        job.algorithm_version = RESISTANCE_SHORT_ALGORITHM_VERSION.into();
+        job.params = Value::Null;
+        job.native_params = Some(native.params);
+        job.continuous = false;
+        job.analytics = native.analytics;
+        job.tp_pct = native.selected.tp_pct;
+        job.sl_pct = native.selected.sl_pct;
+        job.source_identity = "a".repeat(32);
+        let wire = json!(job);
+        assert_eq!(wire["nativeParams"], result["best"]["params"]);
+        let restored: super::super::Source = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(json!(restored), wire);
+        let view = super::super::OriginalSource::from(&restored);
+        assert_eq!(view.native_params, job.native_params);
+        assert_eq!(view.source_identity, job.source_identity);
+        assert!(matches!(view.direction, setups_analytics::TradeDirection::Short));
+        assert_eq!((view.tp_pct, view.sl_pct), (8.0, 4.0));
+        assert_eq!(view.analytics.time_shift_minutes, 5);
+        assert_eq!(view.analytics.price_change_pct, Some(-1.5));
+    }
+
+    #[test]
     fn native_original_uses_archive_pair_not_matrix_maximum_and_keeps_native_params() {
         let (spec, result, archive) = saved();
         let source = decode(&spec, &result, &archive).unwrap();
