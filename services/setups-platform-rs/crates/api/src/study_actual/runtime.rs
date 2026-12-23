@@ -1475,12 +1475,23 @@ pub(super) fn validate_resistance_source(source: &Source, cutoff: i64) -> Result
     Ok(())
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct ResistanceSetups {
+    pub setups: Vec<setups_detector::ResistanceShortSetup>,
+    // OPEN-axis intervals include warmup; only the counters exclude it.
+    pub readiness: Vec<setups_replay::ResistanceReplayReadiness>,
+    pub gaps: Vec<setups_replay::ResistanceReplayGap>,
+    pub evaluated_export_minutes: u64,
+    pub unavailable_export_minutes: u64,
+}
+
 impl Source {
     /// The caller supplies frozen, exhaustive OHLC for the indexed canonical instrument.
     pub(crate) async fn resistance_setups<S: setups_replay::OhlcSource>(
         &self, index: usize, input: &S, cutoff: i64, work: i64,
         cancel: &setups_replay::CancelToken, limits: setups_replay::ResistanceReplayLimits,
-    ) -> Result<Vec<setups_detector::ResistanceShortSetup>, &'static str> {
+    ) -> Result<ResistanceSetups, &'static str> {
+        const MAX_COVERAGE_INTERVALS: usize = 32_768;
         use setups_detector::{ResistanceBootstrap, ResistanceDetectorIdentity};
         use setups_replay::{ResistanceReplayOptions, ResistanceReplayStop, resistance_replay_page};
         if self.algorithm_id != setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
@@ -1501,7 +1512,7 @@ impl Source {
         // Selection is in candle opens; the replay exports signal closes in [from, to).
         let from = self.selection_from_open_unix.max(canonical_start) + 60;
         let mut checkpoint = None;
-        let mut setups = Vec::new();
+        let mut result = ResistanceSetups::default();
         let mut remaining = MAX_INSTRUMENT_OUTPUT;
         loop {
             if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
@@ -1512,14 +1523,39 @@ impl Source {
                 detector_limits: Default::default(), checkpoint: checkpoint.as_ref(), cancel: Some(cancel),
             }, setups_replay::ResistanceReplayLimits {
                 max_output_bytes: limits.max_output_bytes.min(remaining),
-                max_setups: limits.max_setups.min(50_000 - setups.len()), ..limits
+                max_setups: limits.max_setups.min(50_000 - result.setups.len()), ..limits
             }).await.map_err(|_| "study_actual_replay_failed")?;
             if cancel.is_cancelled() || page.stop == ResistanceReplayStop::Cancelled {
                 return Err("study_actual_cancelled");
             }
             remaining = remaining.checked_sub(page.setup_bytes).ok_or("study_actual_output_budget_exceeded")?;
-            setups.extend(page.setups);
-            if page.stop == ResistanceReplayStop::Complete { return Ok(setups); }
+            result.setups.extend(page.setups);
+            result.evaluated_export_minutes += u64::from(page.evaluated_export_minutes);
+            result.unavailable_export_minutes += u64::from(page.unavailable_export_minutes);
+            for interval in page.readiness {
+                if let Some(last) = result.readiness.last_mut().filter(|last| {
+                    last.to_open_unix == interval.from_open_unix && last.score == interval.score
+                        && last.divergence_gate == interval.divergence_gate
+                }) {
+                    last.to_open_unix = interval.to_open_unix;
+                } else {
+                    if result.readiness.len() + result.gaps.len() >= MAX_COVERAGE_INTERVALS {
+                        return Err("study_actual_output_budget_exceeded");
+                    }
+                    result.readiness.push(interval);
+                }
+            }
+            for gap in page.gaps {
+                if let Some(last) = result.gaps.last_mut().filter(|last| last.to_open_unix == gap.from_open_unix) {
+                    last.to_open_unix = gap.to_open_unix;
+                } else {
+                    if result.readiness.len() + result.gaps.len() >= MAX_COVERAGE_INTERVALS {
+                        return Err("study_actual_output_budget_exceeded");
+                    }
+                    result.gaps.push(gap);
+                }
+            }
+            if page.stop == ResistanceReplayStop::Complete { return Ok(result); }
             if page.processed_minutes == 0 { return Err("study_actual_output_budget_exceeded"); }
             checkpoint = Some(page.checkpoint);
             tokio::task::yield_now().await;
@@ -1881,17 +1917,26 @@ pub(crate) mod tests {
         job.canonical_inputs = vec![(42, 0)];
         job.selection_from_open_unix = 2640;
         job.research_period_end_unix = Some(2700);
-        let bars = |n| ArrayOhlcSource::new((0..n).map(|i| {
+        let bars = |n, gap: std::ops::Range<i64>| ArrayOhlcSource::new((0..n).filter(|i| !gap.contains(i)).map(|i| {
             let (h,l,c) = match i { 0 => (80,70,75), 1 => (100,1,80), _ => (99,50,if i%2==0 {99} else {98}) };
             OhlcBarDto { open_time_unix:i*60, close_time_unix:(i+1)*60,
                 high:h.to_string().parse().unwrap(), low:l.to_string().parse().unwrap(), close:c.to_string().parse().unwrap() }
         }).collect());
         let cancel = setups_replay::CancelToken::new();
-        let expected = job.resistance_setups(0, &bars(60), 3600, 60, &cancel, Default::default()).await.unwrap();
-        assert!(!expected.is_empty());
+        let expected = job.resistance_setups(0, &bars(60, 0..0), 3600, 60, &cancel, Default::default()).await.unwrap();
+        assert!(!expected.setups.is_empty());
+        assert!(expected.gaps.is_empty());
         let limits = ResistanceReplayLimits { max_minutes:7, source_page_bars:3, ..Default::default() };
-        let input = bars(90);
+        let input = bars(90, 0..0);
         assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, limits).await.unwrap(), expected);
+        let missing = bars(60, 44..60);
+        let partial = job.resistance_setups(0, &missing, 3600, 60, &cancel, limits).await.unwrap();
+        assert_eq!(partial, job.resistance_setups(0, &missing, 3600, 60, &cancel, Default::default()).await.unwrap());
+        assert_eq!(partial.gaps, [setups_replay::ResistanceReplayGap { from_open_unix: 2640, to_open_unix: 3600 }]);
+        assert_eq!(partial.readiness.first().unwrap().from_open_unix, 0);
+        assert_eq!(partial.readiness.last().unwrap().to_open_unix, 3600);
+        assert!(partial.setups.is_empty());
+        assert_eq!((partial.evaluated_export_minutes, partial.unavailable_export_minutes), (0, 16));
         assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, ResistanceReplayLimits { max_output_bytes:0, ..limits }).await.unwrap_err(), "study_actual_output_budget_exceeded");
         cancel.cancel();
         assert_eq!(job.resistance_setups(0, &input, 3600, 60, &cancel, limits).await.unwrap_err(), "study_actual_cancelled");
