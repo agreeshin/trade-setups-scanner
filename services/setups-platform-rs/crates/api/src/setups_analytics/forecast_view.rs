@@ -504,7 +504,7 @@ pub(super) async fn handle(
     };
     let rows = match load_setup_rows(
         &state.pool,
-        filter.algorithm_id.as_deref().expect("validated algorithm"),
+        filter.algorithm_id.as_deref(),
         filter.from_unix,
         filter.to_unix,
         filter.studies.as_deref(),

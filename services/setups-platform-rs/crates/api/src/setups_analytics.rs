@@ -206,19 +206,9 @@ fn outcome_read_limit() -> Response {
     )
 }
 
-fn query_i64(params: &HashMap<String, String>, key: &str) -> Result<Option<i64>, Response> {
-    match params.get(key) {
-        None => Ok(None),
-        Some(raw) => raw
-            .parse::<i64>()
-            .map(Some)
-            .map_err(|_| error_response(StatusCode::BAD_REQUEST, "invalid_query")),
-    }
-}
-
 async fn load_setup_rows(
     pool: &sqlx::PgPool,
-    algorithm_id: &str,
+    algorithm_id: Option<&str>,
     from_unix: Option<i64>,
     to_unix: Option<i64>,
     studies: Option<&[i64]>,
@@ -237,7 +227,7 @@ async fn load_setup_rows(
     setups_db::runs::push_live_setup_filters(
         &mut query,
         &setups_db::runs::LiveSetupFilter {
-            algorithm_id: Some(algorithm_id.to_owned()),
+            algorithm_id: algorithm_id.map(str::to_owned),
             from_unix,
             to_unix,
             studies: studies.map(<[i64]>::to_vec),
@@ -345,7 +335,7 @@ pub(crate) async fn verify_directional_setups(pool: &sqlx::PgPool) {
         (DirectionalTrianglesParams::<true>::IDENTITY, "long"),
         (DirectionalTrianglesParams::<false>::IDENTITY, "short"),
     ] {
-        let rows = load_setup_rows(pool, identity.algorithm_id, None, None, None, false, None, None)
+        let rows = load_setup_rows(pool, Some(identity.algorithm_id), None, None, None, false, None, None)
             .await
             .unwrap_or_else(|_| panic!("analytics reader rejected {} setups", identity.algorithm_id));
         assert!(!rows.is_empty(), "analytics reader returned no {} setups", identity.algorithm_id);
@@ -417,19 +407,24 @@ pub(crate) fn parse_studies(raw: Option<&str>) -> Result<Option<Vec<i64>>, Respo
     Ok(Some(studies))
 }
 
+fn analytics_filter(params: &HashMap<String, String>) -> Result<setups_db::runs::LiveSetupFilter, Response> {
+    use setups_domain::parameter_metadata::{algorithm_direction, algorithm_registration};
+    let filter = crate::batches::parse_setup_filter(params)?;
+    if filter.algorithm_id.as_deref().is_some_and(|id| {
+        algorithm_registration(id).is_none() && algorithm_direction(id).is_none()
+    }) {
+        return Err(error_response(StatusCode::BAD_REQUEST, "invalid_query"));
+    }
+    Ok(filter)
+}
+
 fn calculation_filter(
     params: &HashMap<String, String>,
 ) -> Result<setups_db::runs::LiveSetupFilter, Response> {
-    let mut filter = crate::batches::parse_setup_filter(params)?;
-    if filter
-        .algorithm_id
-        .as_ref()
-        .is_none_or(|id| id.trim().is_empty() || id.len() > 200)
-        || !matches!((filter.from_unix, filter.to_unix), (Some(from), Some(to)) if from < to)
-    {
+    let filter = analytics_filter(params)?;
+    if filter.from_unix.is_none() || filter.to_unix.is_none() {
         return Err(error_response(StatusCode::BAD_REQUEST, "invalid_query"));
     }
-    filter.studies = parse_studies(params.get("studies").map(String::as_str))?;
     Ok(filter)
 }
 
@@ -464,7 +459,7 @@ async fn analytics_request(
     };
     let rows = match load_setup_rows(
         &state.pool,
-        filter.algorithm_id.as_deref().expect("validated algorithm"),
+        filter.algorithm_id.as_deref(),
         filter.from_unix,
         filter.to_unix,
         filter.studies.as_deref(),
@@ -906,11 +901,17 @@ impl RefreshCursor {
 async fn refresh_outcomes(
     State(state): State<Arc<AnalyticsState>>,
     headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
     Json(request): Json<RefreshRequest>,
 ) -> Response {
     if let Err(response) = guard_auth(&state.auth, &headers, true) {
         return response;
     }
+    let filter = match analytics_filter(&params) {
+        Ok(filter) => filter,
+        Err(response) => return response,
+    };
+    let algorithm = filter.algorithm_id.as_deref();
     let limit = request.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_body");
@@ -923,9 +924,9 @@ async fn refresh_outcomes(
         },
         None => {
             let snapshot = sqlx::query_scalar::<_, i32>("select coalesce(max(l.id),0) from live_setups l \
-                where l.adaptive_slot_id is not null and l.recommendation is not null \
+                where l.adaptive_slot_id is not null and l.recommendation is not null and ($1::text is null or l.algorithm_id=$1) \
                 and exists(select 1 from adaptive_profiles p where p.id=l.adaptive_slot_id and p.owner_id='admin')")
-                .fetch_one(&state.pool).await;
+                .bind(algorithm).fetch_one(&state.pool).await;
             match snapshot {
                 Ok(snapshot) => RefreshCursor {
                     snapshot: i64::from(snapshot),
@@ -940,10 +941,10 @@ async fn refresh_outcomes(
         extract(epoch from close_time)::bigint close_unix,close_price,adaptive_slot_id::bigint slot_id, \
         coalesce(adaptive_generation_id,(adaptive_generation_archive->>'generationId')::bigint) generation_id, \
         expectancy_artifact_id artifact_id,recommendation,trade_outcome from live_setups l \
-        where id>$1 and id<=$2 and adaptive_slot_id is not null and recommendation is not null \
+        where id>$1 and id<=$2 and adaptive_slot_id is not null and recommendation is not null and ($4::text is null or l.algorithm_id=$4) \
         and exists(select 1 from adaptive_profiles p where p.id=l.adaptive_slot_id and p.owner_id='admin') \
         and (trade_outcome is null or trade_outcome->>'status' in ('unclosed','no_data')) order by id limit $3")
-        .bind(cursor.after as i32).bind(cursor.snapshot as i32).bind((limit + 1) as i64)
+        .bind(cursor.after as i32).bind(cursor.snapshot as i32).bind((limit + 1) as i64).bind(algorithm)
         .fetch_all(&state.pool).await;
     let mut rows = match rows {
         Ok(rows) => rows,
@@ -1091,32 +1092,11 @@ async fn setups_analytics_studies(
     if let Err(response) = guard_auth(&state.auth, &headers, false) {
         return response;
     }
-    let filter = match crate::batches::parse_setup_filter(&params) {
+    let filter = match analytics_filter(&params) {
         Ok(filter) => filter,
         Err(response) => return response,
     };
-    let algorithm_id = match params.get("algorithmId") {
-        Some(value) if !value.trim().is_empty() && value.len() <= 200 => value.clone(),
-        _ => return error_response(StatusCode::BAD_REQUEST, "invalid_query"),
-    };
-    let from_unix = match query_i64(&params, "fromUnix") {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let to_unix = match query_i64(&params, "toUnix") {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    match (from_unix, to_unix) {
-        (Some(from), Some(to)) if from >= to => {
-            return error_response(StatusCode::BAD_REQUEST, "invalid_query");
-        }
-        (Some(_), None) | (None, Some(_)) => {
-            return error_response(StatusCode::BAD_REQUEST, "invalid_query");
-        }
-        _ => {}
-    }
-    // Aggregate in PostgreSQL and return only bounded study metadata. The 5000
+    // Aggregate in PostgreSQL and return only bounded study metadata. The
     // trade cap applies to numerical calculations, not access to history/options.
     let mut query = sqlx::QueryBuilder::new(
         "with matched as (select id, close_time, algorithm_id, recommendation, expectancy_artifact_id, coalesce(adaptive_generation_id,(adaptive_generation_archive->>'generationId')::bigint) as generation_id from live_setups where adaptive_slot_id is not null and recommendation is not null and exists(select 1 from adaptive_profiles p where p.id=adaptive_slot_id and p.owner_id='admin')",
@@ -1124,11 +1104,8 @@ async fn setups_analytics_studies(
     setups_db::runs::push_live_setup_filters(
         &mut query,
         &setups_db::runs::LiveSetupFilter {
-            algorithm_id: Some(algorithm_id),
-            from_unix,
-            to_unix,
-            q: filter.q,
             studies: None,
+            ..filter
         },
     );
     query.push("), resolved as (select *, coalesce((select g.study_id from continuous_generations g where g.id=matched.generation_id), case when (recommendation->>'studyId') ~ '^[0-9]{1,18}$' then (recommendation->>'studyId')::bigint end) as study_id from matched) select distinct on(study_id) study_id, algorithm_id, recommendation->>'externalName' as external_name, count(*) over(partition by study_id)::bigint as setup_count, generation_id, expectancy_artifact_id, jsonb_build_object('tpPct',recommendation->'tpPct','slPct',recommendation->'slPct','rawR',recommendation->'rawR') recommended_cell from resolved where study_id is not null order by study_id, close_time desc, id desc limit ")

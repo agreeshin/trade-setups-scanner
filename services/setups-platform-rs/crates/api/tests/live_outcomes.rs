@@ -455,6 +455,62 @@ async fn postgres_forecast_view_calendar_unavailable_and_user_zone_model_are_rea
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn analytics_all_algorithms_share_filters_owner_and_cap() {
+    isolated(|pool| async move {
+        let slot = profile(&pool, "admin").await;
+        let first = setup(&pool, slot, RAW).await;
+        let second = setup(&pool, slot, RAW + 60).await;
+        let foreign = profile(&pool, "other").await;
+        setup(&pool, foreign, RAW + 120).await;
+        sqlx::query("update live_setups set algorithm_id='price_drop_volume_spike', recommendation=jsonb_set(recommendation,'{studyId}','41'),trade_outcome=$1 where id=$2")
+            .bind(final_outcome(-1.0)).bind(second as i32).execute(&pool).await.unwrap();
+        sqlx::query("update live_setups set trade_outcome=$1 where id=$2")
+            .bind(final_outcome(2.0)).bind(first as i32).execute(&pool).await.unwrap();
+        let (app, market, server, _) = app(pool.clone()).await;
+        let bounds = format!("fromUnix={RAW}&toUnix={}", RAW + 2_000_000);
+        for (extra, count, mean) in [("",2,0.5),("&algorithmId=price_volume_spike",1,2.0),
+            ("&algorithmId=price_drop_volume_spike",1,-1.0),("&q=price_drop",1,-1.0)] {
+            for method in ["GET", "POST"] {
+                let (status, body) = request(&app, method, &format!("/v1/setups/analytics?{bounds}{extra}"), json!({})).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["totals"]["selected"],count);
+                assert_eq!(body["totals"]["meanR"],mean);
+            }
+            let (status, options) = request(&app, "GET", &format!("/v1/setups/analytics/studies?{bounds}{extra}"), json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{options}");
+            assert_eq!(options["studies"].as_array().unwrap().len(),count as usize);
+            assert!(options["studies"].as_array().unwrap().iter().all(|s| s["setupCount"] == 1));
+        }
+        for (studies,count) in [("41",1),("",0)] {
+            let (_, body) = request(&app,"GET",&format!("/v1/setups/analytics?{bounds}&studies={studies}"),json!({})).await;
+            assert_eq!(body["totals"]["selected"],count);
+        }
+        for bad in ["", "%20", "unknown_algorithm", &"x".repeat(201)] {
+            for (method,path) in [("GET","analytics"),("POST","analytics"),("GET","analytics/studies"),("POST","outcomes/refresh")] {
+                let (status, _) = request(&app, method, &format!("/v1/setups/{path}?{bounds}&algorithmId={bad}"), json!({})).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {path}");
+            }
+        }
+        assert_eq!(market.calls.load(Ordering::SeqCst),0);
+        for (query, count) in [("?algorithmId=price_drop_volume_spike",1),("",2)] {
+            sqlx::query("update live_setups set trade_outcome=null where adaptive_slot_id=$1").bind(slot).execute(&pool).await.unwrap();
+            let (status, body) = request(&app,"POST",&format!("/v1/setups/outcomes/refresh{query}"),json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["processed"],count);
+        }
+        sqlx::query("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,adaptive_slot_id,recommendation)
+            select exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time+g*interval '1 minute',close_time+g*interval '1 minute',close_price,adaptive_slot_id,recommendation
+            from live_setups cross join generate_series(1,19999) g where id=$1")
+            .bind(second as i32).execute(&pool).await.unwrap();
+        let (status, body) = request(&app,"GET",&format!("/v1/setups/analytics?{bounds}"),json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"],"setups_analytics_limit_exceeded");
+        server.abort();
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn postgres_unified_literal_filters_match_math_options_history_and_readonly_details() {
     isolated(|pool| async move {
         let slot = profile(&pool,"admin").await;
