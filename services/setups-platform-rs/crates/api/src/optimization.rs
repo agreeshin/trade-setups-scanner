@@ -701,6 +701,10 @@ pub async fn start_optimization_runtime(
                 break;
             }
             healthy.store(true, Ordering::SeqCst);
+            if setups_domain::live_priority::active() {
+                tokio::select! { _=stopped.cancelled()=>{}, _=tokio::time::sleep(Duration::from_millis(200))=>{} }
+                continue;
+            }
             match db::manual::claim(&pool,Some(&json!(config))).await {
                 Ok(Some(record)) => {
                     let execution = manual_runtime::execute(

@@ -455,6 +455,7 @@ async fn coordinator(
                     // Check even when every local slot is occupied. A pool ping
                     // would not establish ownership of this advisory-lock session.
                     if !matches!(tokio::time::timeout(Duration::from_secs(2),db::owns_runtime(&mut owner)).await,Ok(Ok(true))) {break;}
+                    if setups_domain::live_priority::active() {continue;}
                     if tasks.len()<workers.min(2) {
                         // Docker restart policies do not preserve Compose startup
                         // ordering. Do not claim a durable job until market-data
