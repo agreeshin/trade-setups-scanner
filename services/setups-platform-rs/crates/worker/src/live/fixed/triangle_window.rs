@@ -876,12 +876,42 @@ impl<const B: bool> Engine<B> {
                     .and_then(|values| (values.last() == Some(&boundary)).then_some(index))
             })
             .collect();
-        let total = selected.len().max(1);
+        // Only instruments with a full saved window can emit on this frame.
+        // Newly listed or gapped symbols must not hold the whole boundary at
+        // the readiness gate: they are reported as not ready and repaired by
+        // the next warmup, but they cannot produce a setup yet.
+        let required = self
+            .params
+            .indicator_params()
+            .warmup_frames(0)
+            .map(|values| values.first().map(|frame| frame.bars).unwrap_or(0))
+            .unwrap_or(0);
+        let eligible_per_frame: Vec<HashSet<i64>> = closing
+            .iter()
+            .map(|&index| {
+                selected
+                    .iter()
+                    .filter(|item| {
+                        self.states.get(&item.id).is_some_and(|state| {
+                            state.windows.get(index).is_some_and(|window| {
+                                window.iter().filter(|event| event.bar.is_some()).count() as u32
+                                    >= required
+                            })
+                        })
+                    })
+                    .map(|item| item.id)
+                    .collect()
+            })
+            .collect();
+        let totals: Vec<usize> = eligible_per_frame
+            .iter()
+            .map(|set| set.len().max(1))
+            .collect();
         let ids: Vec<i64> = selected.iter().map(|item| item.id).collect();
         loop {
             let mut ready_per_frame: Vec<HashSet<i64>> = Vec::with_capacity(closing.len());
             let mut rows: HashMap<(i64, String), FrameRow> = HashMap::new();
-            for &index in &closing {
+            for (position, &index) in closing.iter().enumerate() {
                 let frame = &frames[index];
                 let seconds = timeframe_seconds(&frame.timeframe)?;
                 let mut ready_ids = HashSet::new();
@@ -910,6 +940,7 @@ impl<const B: bool> Engine<B> {
                         }
                     }
                 }
+                ready_ids.retain(|id| eligible_per_frame[position].contains(id));
                 ready_per_frame.push(ready_ids);
             }
             let mut ready = if ready_per_frame.is_empty() {
@@ -922,7 +953,8 @@ impl<const B: bool> Engine<B> {
             }
             let all_frames_ready = ready_per_frame
                 .iter()
-                .all(|set| set.len().saturating_mul(10) >= total * 9);
+                .zip(&totals)
+                .all(|(set, total)| set.len().saturating_mul(10) >= *total * 9);
             let elapsed = started.elapsed();
             if all_frames_ready || elapsed >= READINESS_MAX {
                 return Ok((
@@ -1697,6 +1729,61 @@ mod tests {
         let live = evaluate_instrument::<true>(&params, &windows, &HashSet::from([boundary]), 0).unwrap();
         assert_eq!(live.len(), replay.len());
         assert!(live.is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual boundary benchmark; run with --release"]
+    fn benchmark_boundary_evaluation_848() {
+        let params = VersionedTrianglesParams::V1(DirectionalTrianglesParams::<true>::default());
+        let boundary = 1_800_000_000;
+        let timeframes = params.indicator_params().timeframes.clone();
+        let states: Vec<Vec<VecDeque<TriangleFrameEvent>>> = (0..848)
+            .map(|_| {
+                timeframes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, timeframe)| {
+                        let seconds = timeframe_seconds(timeframe).unwrap();
+                        let mut window = VecDeque::new();
+                        for offset in (0..192).rev() {
+                            let close = boundary - offset * seconds;
+                            window.push_back(TriangleFrameEvent {
+                                frame_index: index,
+                                timeframe: timeframe.clone(),
+                                close_at: close,
+                                open_at: close - seconds,
+                                bar: Some(TriangleBar {
+                                    open_at: close - seconds,
+                                    open: Fixed::from_units(100_000_000).unwrap(),
+                                    high: Fixed::from_units(101_000_000).unwrap(),
+                                    low: Fixed::from_units(99_000_000).unwrap(),
+                                    close: Fixed::from_units(100_000_000).unwrap(),
+                                    volume: Fixed::from_units(1_000_000).unwrap(),
+                                }),
+                                extrema: Some((close - seconds, close - seconds)),
+                            });
+                        }
+                        window
+                    })
+                    .collect()
+            })
+            .collect();
+        let targets = HashSet::from([boundary]);
+        let started = Instant::now();
+        use rayon::prelude::*;
+        let setups: usize = states
+            .par_iter()
+            .map(|windows| {
+                evaluate_instrument::<true>(&params, windows, &targets, 0)
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        eprintln!(
+            "848 instruments x {} timeframes x 192 bars evaluated in {:?} (setups={setups})",
+            timeframes.len(),
+            started.elapsed()
+        );
     }
 
 }
