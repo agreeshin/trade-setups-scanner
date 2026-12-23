@@ -99,23 +99,27 @@ where
 }
 
 async fn profile(pool: &PgPool, owner: &str) -> i64 {
+    profile_for(pool, owner, "price_volume_spike", "1.1.1").await
+}
+
+async fn profile_for(pool: &PgPool, owner: &str, algorithm: &str, version: &str) -> i64 {
     let config = json!({"adaptiveEnabled":true,"lookbackDays":1,"minSetupsPerDay":[0],"minMeanExpectancy":0.15,
-        "study":{"algorithmId":"price_volume_spike","algorithmVersion":"1.1.1","maxSeconds":3600,"maxTrials":8}});
+        "study":{"algorithmId":algorithm,"algorithmVersion":version,"maxSeconds":3600,"maxTrials":8}});
     assert!(
-        setups_db::continuous::configure(pool, owner, "price_volume_spike", &config, &[0.0])
+        setups_db::continuous::configure(pool, owner, algorithm, &config, &[0.0])
             .await
             .unwrap()
     );
-    let slot: i64 = sqlx::query_scalar("select id from continuous_slots where owner_id=$1")
-        .bind(owner)
+    let slot: i64 = sqlx::query_scalar("select id from continuous_slots where owner_id=$1 and algorithm_id=$2")
+        .bind(owner).bind(algorithm)
         .fetch_one(pool)
         .await
         .unwrap();
     let generation: i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,status,spec,execution_started_at,observation_cutoff,accepted) \
-        values($1,'price_volume_spike',$2,1,0,'completed','{}',clock_timestamp(),0,true) returning id")
-        .bind(owner).bind(slot).fetch_one(pool).await.unwrap();
-    sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) values($1,$2,'price_volume_spike',0,$3)")
-        .bind(slot).bind(owner).bind(generation).execute(pool).await.unwrap();
+        values($1,$3,$2,1,0,'completed','{}',clock_timestamp(),0,true) returning id")
+        .bind(owner).bind(slot).bind(algorithm).fetch_one(pool).await.unwrap();
+    sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) values($1,$2,$4,0,$3)")
+        .bind(slot).bind(owner).bind(generation).bind(algorithm).execute(pool).await.unwrap();
     slot
 }
 
@@ -779,6 +783,41 @@ async fn outcome_http_under_compute_pressure() {
             let _ = server.await;
         }).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn postgres_refresh_adaptive_triangles_v1_signed_gate_and_shared_mean() {
+    isolated(|pool| async move {
+        let raw = ENTRY - 180;
+        for (algorithm, side) in [("triangles_bullish", "long"), ("triangles_bearish", "short")] {
+            let slot = profile_for(&pool, "admin", algorithm, "1").await;
+            let terms = json!({"direction":side,"tpPct":10,"slPct":5,"meanR":0.32,"timeShiftMinutes":3,
+                "priceChangePct":-0.25,"studyId":slot,"rawSignalAt":raw,"recommendedEntryAt":ENTRY});
+            sqlx::query("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,adaptive_slot_id,adaptive_generation_id,recommendation)
+                select 'bybit','linear','TESTUSDT',$1,'1','{}',to_timestamp($2-60),to_timestamp($2),'100',id,accepted_generation_id,$3 from adaptive_profiles where id=$4")
+                .bind(algorithm).bind(raw as f64).bind(terms).bind(slot).execute(&pool).await.unwrap();
+        }
+        let (app, market, server, _) = app(pool.clone()).await;
+        *market.candles.lock().unwrap() = vec![bar(ENTRY, "101", "99"), bar(ENTRY+60, "111", "99")];
+        let (status, page) = request(&app, "POST", "/v1/setups/outcomes/refresh", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["updated"], 2, "{page}");
+        for (algorithm, outcome, threshold, r) in [("triangles_bullish", "tp", 100.25, 2.0), ("triangles_bearish", "sl", 99.75, -1.0)] {
+            let saved: Value = sqlx::query_scalar("select trade_outcome from live_setups where algorithm_id=$1 and algorithm_version='1'")
+                .bind(algorithm).fetch_one(&pool).await.unwrap();
+            assert_eq!(saved["status"], outcome, "{saved}");
+            assert_eq!(saved["gateThreshold"], threshold);
+            assert_eq!(saved["entryTimeUnix"], ENTRY);
+            assert_eq!(saved["closeTimeUnix"], ENTRY+60);
+            assert_eq!(saved["riskReturn"], r);
+        }
+        let uri = format!("/v1/setups/analytics?fromUnix={raw}&toUnix={}", ENTRY+120);
+        let (status, data) = request(&app, "GET", &uri, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{data}");
+        assert_eq!(data["totals"], json!({"selected":2,"gatePassed":2,"closed":2,"meanR":0.5}));
+        server.abort();
+    }).await;
 }
 
 #[tokio::test]
