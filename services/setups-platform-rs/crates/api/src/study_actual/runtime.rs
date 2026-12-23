@@ -2325,15 +2325,33 @@ pub(crate) mod tests {
     #[test]
     fn directional_outcomes_respect_shift_cutoff_horizon_and_signed_gate() {
         use setups_analytics::TradeDirection::{Long, Short};
+        use setups_domain::triangles::{DirectionalTrianglesParams, GeometryTrianglesParams};
         use setups_optimizer::ExactOhlcv;
         let cancel = CancellationToken::new();
-        for (direction, price, high, low) in [(Long, "101", "112", "100"), (Short, "99", "100", "89")] {
-            let mut recipe = source();
-            recipe.direction = direction;
-            recipe.tp_pct = 10.0;
-            recipe.sl_pct = 5.0;
-            recipe.analytics.time_shift_minutes = -1;
-            recipe.analytics.horizon_minutes = 2;
+        for (id, version, direction, mut winner) in [
+            ("triangles_bullish", "1", Long, json!(DirectionalTrianglesParams::<true>::default())),
+            ("triangles_bearish", "1", Short, json!(DirectionalTrianglesParams::<false>::default())),
+            ("triangles_bullish", "2", Long, json!(GeometryTrianglesParams::<true>::default())),
+            ("triangles_bearish", "2", Short, json!(GeometryTrianglesParams::<false>::default())),
+        ] {
+            let (price, high, low, threshold) = match direction {
+                Long => ("101", "112", "100", 102.0), Short => ("99", "100", "89", 98.0),
+            };
+            winner["atrPeriod"] = json!(17);
+            let mut saved = json!(source());
+            saved["continuous"] = json!(false);
+            saved["algorithmId"] = json!(id);
+            saved["algorithmVersion"] = json!(version);
+            saved["direction"] = json!(direction);
+            saved["params"] = winner.clone();
+            saved["tpPct"] = json!(10.0);
+            saved["slPct"] = json!(5.0);
+            saved["analytics"]["timeShiftMinutes"] = json!(-1);
+            saved["analytics"]["horizonMinutes"] = json!(2);
+            saved["analytics"]["priceChangePct"] = json!(-2.0);
+            let mut recipe: Source = serde_json::from_value(saved).unwrap();
+            let prepared = ExactSnapshot::directional_params((&recipe.algorithm_id, &recipe.algorithm_version, recipe.direction), &recipe.params).unwrap();
+            assert_eq!(json!(prepared), winner);
             let entry = price.parse().unwrap();
             let flat = ExactOhlcv { open: entry, high: entry, low: entry, close: entry, volume: "1".parse().unwrap() };
             let hit = ExactOhlcv { high: high.parse().unwrap(), low: low.parse().unwrap(), ..flat };
@@ -2343,6 +2361,7 @@ pub(crate) mod tests {
             assert_eq!(early.status, "unclosed");
             assert_eq!((early.entry_time_unix, early.close_time_unix, early.risk_return), (Some(120), None, None));
             let closed = run(&recipe, 240);
+            assert_eq!(closed.gate_threshold, Some(threshold));
             assert_eq!(closed.status, "tp");
             assert_eq!((closed.close_time_unix, closed.risk_return), (Some(180), Some(2.0)));
             recipe.analytics.horizon_minutes = 1;
@@ -2352,8 +2371,10 @@ pub(crate) mod tests {
             let gated = run(&recipe, 240);
             assert_eq!(gated.status, "gate_failed");
             assert_eq!((gated.gate_threshold, gated.close_time_unix, gated.risk_return), (Some(100.0), None, None));
-            recipe.analytics.price_change_pct = Some(-2.0);
-            assert_eq!(run(&recipe, 240).status, "tp");
+            recipe.analytics.price_change_pct = Some(2.0);
+            let blocked = run(&recipe, 240);
+            assert_eq!(blocked.gate_threshold, Some(200.0 - threshold));
+            assert_eq!(blocked.status, "gate_failed");
         }
     }
 
