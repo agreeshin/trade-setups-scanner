@@ -531,6 +531,32 @@ async fn restart_pair<const B: bool>(
     .unwrap();
     assert_eq!(rows, vec![json!(signal)]);
     let one = &items[..1];
+    let mut priority = make();
+    let mut fresh = one.to_vec();
+    fresh[0].symbol = "PRIORITY".into();
+    priority.admit(&fresh, end - 180);
+    priority.admit_durable(&fresh, end - 180, stored, &stop).await.unwrap();
+    let denied: crate::live::FixedMemory = Box::new(|| None);
+    assert!(compute_batch(&denied, &fresh, |_| unreachable!()).unwrap().is_none());
+    assert_eq!(priority.live_target(end + 60, Some(end), Some(end)).unwrap(), end);
+    let next_close = priority.live_target(end + 300, Some(end), Some(end)).unwrap();
+    assert_eq!(next_close, end + 300);
+    assert_eq!(priority.live_target(next_close, None, Some(end)).unwrap(), next_close);
+    sqlx::query("insert into aggregated_candles select instrument_id,timeframe,$1,$1+300,open,high,low,close,volume,real_minutes,expected_minutes,jsonb_build_object('highTimeUnix',$1::bigint,'lowTimeUnix',$1::bigint),5 from aggregated_candles where end_time_unix=$1").bind(end).execute(pool).await.unwrap();
+    priority.warmup(&fresh, &priority.frames(next_close).unwrap(), next_close).await.unwrap();
+    priority.persist(&fresh, next_close, &mut BatchOutcome::default(), stored, &stop).await.unwrap();
+    assert_eq!(priority.states[&201].committed_open, next_close);
+    assert_eq!(priority.states[&201].pending, [(end, next_close - 60)]);
+    let mut cursor = (0, 0);
+    for _ in 0..2 {
+        priority.recover(&fresh, next_close, stored, &stop, &mut cursor).await.unwrap();
+        assert!(priority.states[&201].pending.is_empty());
+        assert_eq!(priority.states[&201].committed_open, next_close);
+    }
+    let published = sqlx::query_scalar::<_, Value>("select details from live_setups where algorithm_id=$1 and symbol='PRIORITY'")
+        .bind(id).fetch_all(pool).await.unwrap();
+    assert_eq!(published, vec![json!(signal)]);
+    sqlx::query("delete from aggregated_candles where open_time_unix=$1").bind(end).execute(pool).await.unwrap();
     let mut cached = make();
     cached.admit(one, end);
     let frames = cached.frames(end).unwrap();

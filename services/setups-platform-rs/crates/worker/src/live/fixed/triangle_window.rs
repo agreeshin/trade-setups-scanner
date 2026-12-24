@@ -1293,6 +1293,14 @@ impl<const B: bool> Engine<B> {
         }
     }
 
+    fn live_target(&self, minute: i64, cpu: Option<i64>, retry: Option<i64>) -> Result<i64, WorkerError> {
+        match cpu.or(retry) {
+            Some(at) if at < minute && self.boundary(minute)? => Ok(minute),
+            Some(at) => Ok(at),
+            None => Ok(minute),
+        }
+    }
+
     async fn run(
         &mut self,
         market: Arc<MarketDataClient>,
@@ -1323,13 +1331,15 @@ impl<const B: bool> Engine<B> {
                 polling = None;
                 retry_target = None;
             }
-            if retry_target.is_some_and(|at| at < minute) && self.boundary(minute)? {
+            let retry = retry_target.or_else(|| polling.map(|(at, _)| at));
+            let target = self.live_target(minute, cpu_target, retry)?;
+            if cpu_target.or(retry).is_some_and(|at| at < target) {
+                // A fresh commit defers skipped closes from the durable cursor.
+                // Keep repairs at/before that cursor; they may already be pending.
+                repaired.retain(|(id, at)| self.states.get(id).is_some_and(|s| *at <= s.committed_open));
+                cpu_target = None;
                 retry_target = None;
             }
-            // Readiness retries expire at the next boundary; uncomputed closes do not.
-            let target = cpu_target.or(retry_target)
-                .or_else(|| polling.map(|(at, _)| at))
-                .unwrap_or(minute);
             let enabled = setups_db::settings_get(&self.pool, "live")
                 .await?
                 .is_some_and(|value| value["enabled"] == serde_json::json!(true));
