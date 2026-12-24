@@ -750,6 +750,7 @@ async fn run_side<const B: bool>(
     reserve: Reserve,
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    market_data: Option<PgPool>,
 ) {
     let algorithm_id =
         setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
@@ -784,6 +785,25 @@ async fn run_side<const B: bool>(
             .flatten()
             .flatten();
         let next_plan = json!([enabled, stored]).to_string();
+        // One owner per direction: never poll HTTP while its window engine runs.
+        if let (Some(md), Some(current)) = (&market_data, &params)
+            && enabled && stored.as_ref().is_some_and(super::triangle_window::stored_timeframes_supported)
+        {
+            let bytes = 2048usize.saturating_mul(3).saturating_mul(192)
+                .saturating_mul(std::mem::size_of::<crate::triangle_frames::TriangleFrameEvent>())
+                .saturating_add(1 << 20) as u64;
+            if let Some(memory) = reserve(bytes) && let Some(_cpu) = memory() {
+                plan.clear();
+                catalog = None;
+                if let Err(error) = super::triangle_window::run_side_batched(
+                    pool.clone(),md.clone(),market.clone(),stopped.clone(),notify.clone(),current.clone(),
+                ).await {
+                    eprintln!("triangle batched live {algorithm_id} failed: {error}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                continue;
+            }
+        }
         let changed = next_plan != plan;
         if changed {
             retry.clear();
@@ -1026,91 +1046,87 @@ pub(crate) async fn run(
     market_data: Option<PgPool>,
 ) {
     let market = Arc::new(market);
-    if let Some(market_data) = market_data {
-        let mut supported = true;
-        for algorithm_id in ["triangles_bullish", "triangles_bearish"] {
-            if let Ok(Some(stored)) =
-                settings_get(&pool, &format!("algorithm:{algorithm_id}")).await
-                && stored.get("enabled").and_then(Value::as_bool) == Some(true)
-                && !super::triangle_window::stored_timeframes_supported(&stored)
-            {
-                supported = false;
-            }
-        }
-        if !supported {
-            eprintln!(
-                "triangle batch window has a calendar timeframe; falling back to per-instrument live"
-            );
-            tokio::join!(
-                run_side::<true>(
-                    pool.clone(),
-                    market.clone(),
-                    reserve.clone(),
-                    stopped.clone(),
-                    notify.clone()
-                ),
-                run_side::<false>(pool, market, reserve, stopped, notify)
-            );
-            return;
-        }
-        let bytes = 2048usize
-            .saturating_mul(3)
-            .saturating_mul(192)
-            .saturating_mul(std::mem::size_of::<
-                crate::triangle_frames::TriangleFrameEvent,
-            >())
-            .saturating_add(1 << 20) as u64;
-        let batched = match (reserve(bytes), reserve(bytes)) {
-            (Some(memory_long), Some(memory_short)) => match (memory_long(), memory_short()) {
-                (Some(cpu_long), Some(cpu_short)) => {
-                    Some((market_data, memory_long, cpu_long, memory_short, cpu_short))
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some((market_data, _memory_long, _cpu_long, _memory_short, _cpu_short)) = batched {
-            let (long, short) = tokio::join!(
-                super::triangle_window::run_side_batched::<true>(
-                    pool.clone(),
-                    market_data.clone(),
-                    market.clone(),
-                    stopped.clone(),
-                    notify.clone(),
-                ),
-                super::triangle_window::run_side_batched::<false>(
-                    pool,
-                    market_data,
-                    market,
-                    stopped,
-                    notify,
-                ),
-            );
-            if let Err(error) = long {
-                eprintln!("triangle batched live bullish failed: {error}");
-            }
-            if let Err(error) = short {
-                eprintln!("triangle batched live bearish failed: {error}");
-            }
-            return;
-        }
-        eprintln!("triangle batch window memory unavailable; falling back to per-instrument live");
-    }
     tokio::join!(
         run_side::<true>(
             pool.clone(),
             market.clone(),
             reserve.clone(),
             stopped.clone(),
-            notify.clone()
+            notify.clone(),
+            market_data.clone()
         ),
-        run_side::<false>(pool, market, reserve, stopped, notify)
+        run_side::<false>(pool, market, reserve, stopped, notify,market_data)
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "isolated PostgreSQL 16 and loopback catalog"]
+    async fn route_switches_without_restart() {
+        use axum::{Json, Router, routing::get};
+        let url = std::env::var("TEST_DATABASE_URL").unwrap();
+        let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+        settings_set(&db.pool, "live", &json!({"enabled":true})).await.unwrap();
+        let app = Router::new().route("/v1/instruments", get(|| async { Json(json!({"instruments":[]})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let market = Arc::new(MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::join!(switch::<true>(&db.pool, market.clone()), switch::<false>(&db.pool, market));
+        server.abort();
+        db.close().await;
+    }
+
+    async fn switch<const B: bool>(pool: &PgPool, market: Arc<MarketDataClient>) {
+        use tokio::sync::mpsc;
+        struct Lease(mpsc::UnboundedSender<&'static str>, &'static str);
+        impl Drop for Lease {
+            fn drop(&mut self) { let _ = self.0.send(self.1); }
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let reserve: Reserve = Arc::new(move |_| {
+            let memory = Lease(tx.clone(), "memory released");
+            Some(Box::new(move || {
+                memory.0.send("acquired").unwrap();
+                Some(Box::new(Lease(memory.0.clone(), "cpu released")))
+            }))
+        });
+        let key = format!("algorithm:{}", setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let task = tokio::spawn(run_side::<B>(pool.clone(), market, reserve, stopped.clone(), notify.clone(), Some(pool.clone())));
+        let mut active = false;
+        for (version, tf, enabled, batch) in [
+            ("1", "5m", true, true), ("2", "5m", true, true),
+            ("2", if B { "1m" } else { "1M" }, true, false),
+            ("1", "5m", true, true), ("1", if B { "1M" } else { "1m" }, true, false),
+            ("2", "5m", true, true), ("2", "5m", false, false), ("1", "5m", true, true),
+        ] {
+            let mut params=json!({"timeframes":[tf]});
+            if version=="2" {
+                params=json!({"timeframes":[tf],"signalMode":"recognition","multiScale":true,"useWicks":true,"minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0});
+            }
+            settings_set(pool, &key, &json!({"enabled":enabled,"algorithmVersion":version,"params":params})).await.unwrap();
+            notify.notify_one();
+            if active {
+                for event in ["cpu released", "memory released"] {
+                    assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Some(event));
+                }
+            }
+            if batch {
+                assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Some("acquired"));
+            }
+            active = batch;
+        }
+        stopped.store(true, Ordering::SeqCst);
+        notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert_eq!(rx.recv().await, Some("cpu released"));
+        assert_eq!(rx.recv().await, Some("memory released"));
+        assert_eq!(rx.recv().await, None);
+    }
 
     fn late_fixture() -> (
         VersionedTrianglesParams<true>,

@@ -9,7 +9,9 @@ use crate::WorkerError;
 use crate::triangle_frames::TriangleFrameEvent;
 use serde_json::Value;
 use setups_detector::triangles::{TriangleFrameDetector, TriangleSetup};
-use setups_domain::triangles::{DirectionalTrianglesParams, VersionedTrianglesParams};
+use setups_domain::triangles::VersionedTrianglesParams;
+#[cfg(test)]
+use setups_domain::triangles::DirectionalTrianglesParams;
 use setups_indicators::{Fixed, TriangleBar, TriangleWarmupFrame};
 use setups_mdclient::{CatalogInstrument, MarketDataClient};
 use sha2::{Digest, Sha256};
@@ -240,9 +242,7 @@ fn timeframe_seconds(name: &str) -> Result<i64, WorkerError> {
     }
 }
 
-/// The batched window assumes a fixed number of seconds per timeframe. A
-/// calendar timeframe such as `1M` has no such constant; the caller must use
-/// the per-instrument HTTP path instead of failing every boundary.
+/// HTTP owns raw minutes and calendar buckets for the entire direction.
 pub(crate) fn stored_timeframes_supported(stored: &Value) -> bool {
     stored
         .get("params")
@@ -252,7 +252,7 @@ pub(crate) fn stored_timeframes_supported(stored: &Value) -> bool {
             values.iter().all(|value| {
                 value
                     .as_str()
-                    .is_some_and(|tf| timeframe_seconds(tf).is_ok())
+                    .is_some_and(|tf| tf != "1m" && timeframe_seconds(tf).is_ok())
             })
         })
 }
@@ -1206,42 +1206,12 @@ impl<const B: bool> Engine<B> {
                 // configuration instead of publishing with stale parameters.
                 return Ok(());
             };
-            if stored.get("enabled").and_then(Value::as_bool) != Some(true) {
+            if !enabled || !stored_timeframes_supported(&stored) {
                 return Ok(());
             }
-            if !enabled {
-                self.admit(&[], minute);
-                repaired.clear();
-                missing.clear();
-                after = (0, 0);
-                self.recovery_resume = None;
-                polling = None;
-                retry_target = None;
-                plan.clear();
-                self.catalog = None;
-                let _ = setups_db::settings_set(
-                    &self.pool,
-                    &status_key,
-                    &serde_json::json!({
-                        "state":"disabled","running":false,"algorithmVersion":self.version,
-                        "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
-                    }),
-                )
-                .await;
-                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-                continue;
-            }
             match crate::live::fixed::triangle_frames::decode_params::<B>(&stored) {
-                Ok(Some(current)) => {
-                    let current_value = serde_json::to_value(&current)
-                        .map_err(|e| WorkerError::Json(e.to_string()))?;
-                    let self_value = serde_json::to_value(&self.params)
-                        .map_err(|e| WorkerError::Json(e.to_string()))?;
-                    if current_value != self_value {
-                        return Ok(());
-                    }
-                }
-                Ok(None) | Err(_) => return Ok(()),
+                Ok(Some(current)) if current == self.params => {}
+                _ => return Ok(()),
             }
             let next_plan = serde_json::json!([enabled, stored]).to_string();
             let changed = next_plan != plan;
@@ -1671,71 +1641,10 @@ pub(crate) async fn run_side_batched<const B: bool>(
     market: Arc<MarketDataClient>,
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    params: VersionedTrianglesParams<B>,
 ) -> Result<(), WorkerError> {
-    let algorithm_id = DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
-    loop {
-        if stopped.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let stored = match setups_db::settings_get(&pool, &format!("algorithm:{algorithm_id}"))
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                eprintln!("triangle batched live {algorithm_id} settings read failed: {error}");
-                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-                continue;
-            }
-        };
-        let Some(stored) = stored else {
-            // The algorithm may be configured later; keep the runtime alive.
-            let _ = setups_db::settings_set(
-                &pool,
-                &format!("live-directional-status:{algorithm_id}"),
-                &serde_json::json!({
-                    "state":"disabled","running":false,
-                    "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
-                }),
-            )
-            .await;
-            tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-            continue;
-        };
-        let Some(params) = crate::live::fixed::triangle_frames::decode_params::<B>(&stored)
-            .ok()
-            .flatten()
-        else {
-            let _ = setups_db::settings_set(
-                &pool,
-                &format!("live-directional-status:{algorithm_id}"),
-                &serde_json::json!({
-                    "state":"disabled","running":false,
-                    "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
-                }),
-            )
-            .await;
-            tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-            continue;
-        };
-        let version = crate::live::fixed::triangle_frames::fixed_version(&stored)
-            .ok()
-            .unwrap_or("1")
-            .to_owned();
-        let mut engine = Engine::new(
-            pool.clone(),
-            market_data.clone(),
-            params,
-            algorithm_id,
-            version,
-        );
-        if let Err(error) = engine
-            .run(market.clone(), stopped.clone(), notify.clone())
-            .await
-        {
-            eprintln!("triangle batched live {algorithm_id} pass failed: {error}");
-            tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-        }
-    }
+    let id = params.identity();
+    Engine::new(pool,market_data,params,id.algorithm_id,id.version.into()).run(market,stopped,notify).await
 }
 
 #[cfg(test)]
@@ -1744,6 +1653,39 @@ mod publication_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_changes_per_direction_and_version() {
+        fn check<const B: bool>() {
+            for version in ["1", "2"] {
+                for (frames, batch) in [
+                    (vec!["5m"], true),
+                    (vec!["5m", "1m"], false),
+                    (vec!["15m"], true),
+                    (vec!["1M", "5m"], false),
+                    (vec!["5m"], true),
+                ] {
+                    let mut stored = serde_json::json!({"enabled":true,"algorithmVersion":version,"params":{"timeframes":frames}});
+                    if version=="2" {
+                        stored["params"]=serde_json::json!({"timeframes":frames,"signalMode":"recognition","multiScale":true,"useWicks":true,"minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0});
+                    }
+                    let params=super::super::triangle_frames::decode_params::<B>(&stored).unwrap().unwrap();
+                    assert_eq!(stored_timeframes_supported(&stored),batch);
+                    if frames[0]=="1M" {
+                        let feb=1_706_745_600;
+                        let march=feb+29*86400;
+                        let warm=params.indicator_params().warmup_frames(march).unwrap();
+                        let closes=warm[0].boundaries_until(march).unwrap();
+                        assert!(closes.ends_with(&[feb,march]));
+                    }
+                    stored["enabled"]=Value::Bool(false);
+                    assert!(super::super::triangle_frames::decode_params::<B>(&stored).unwrap().is_none());
+                }
+            }
+        }
+        check::<true>();
+        check::<false>();
+    }
 
     fn row(instrument_id: i64, timeframe: &str, open: i64, close: i64) -> FrameRow {
         FrameRow {
