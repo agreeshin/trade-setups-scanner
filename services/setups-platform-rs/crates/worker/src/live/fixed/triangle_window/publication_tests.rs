@@ -356,6 +356,114 @@ impl Market848 {
 }
 
 #[tokio::test]
+#[ignore = "isolated PostgreSQL 16 and loopback catalog, 848 instruments"]
+async fn shared_market_848_batch_live() {
+    use axum::{Json, Router, routing::get};
+    use std::sync::atomic::AtomicUsize;
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let input = Market848::new();
+    input.load(&db.pool).await;
+    setups_db::settings_set(&db.pool, "live", &json!({"enabled":true})).await.unwrap();
+    let catalog = json!({"instruments":input.items});
+    let hits = Arc::new(AtomicUsize::new(0));
+    let requests = hits.clone();
+    let app = Router::new().route("/v1/instruments", get(move || {
+        requests.fetch_add(1, Ordering::Relaxed);
+        let body = catalog.clone();
+        async move { Json(body) }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Arc::new(MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture"));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    batch_side::<true>(&db.pool, &input, client.clone(), &hits).await;
+    batch_side::<false>(&db.pool, &input, client, &hits).await;
+    server.abort();
+    db.close().await;
+}
+
+async fn batch_side<const B: bool>(pool: &PgPool, input: &Market848, client: Arc<MarketDataClient>,
+                                   hits: &std::sync::atomic::AtomicUsize) {
+    use super::super::triangle_frames::{ROUTE_TIME, decode_params};
+    let params = decode_params::<B>(&input.stored).unwrap().unwrap();
+    let id = params.identity().algorithm_id;
+    let end = input.end;
+    let floor = end - 60;
+    setups_db::settings_set(pool, &format!("algorithm:{id}"), &input.stored).await.unwrap();
+    let key = format!("live-directional-status:{id}");
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(floor));
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(Notify::new());
+    let bytes = window_bytes(&params, floor, input.items.len()).unwrap();
+    eprintln!("{id} window_bytes={bytes}");
+    let reserve = setups_api::resources::ComputeBudget::new(1, 0, bytes * 2).fixed_reserve();
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into());
+    let run = ROUTE_TIME.scope(clock.clone(), engine.run(client, stop.clone(), wake.clone(), &reserve));
+    let start = Instant::now();
+    let observe = async {
+        for at in [floor, end] {
+            let started = if at == floor { start } else {
+                let now = Instant::now();
+                clock.store(end, Ordering::SeqCst);
+                wake.notify_one();
+                now
+            };
+            let status = loop {
+                if let Some(s) = setups_db::settings_get(pool, &key).await.unwrap()
+                    && s["targetUnix"] == at { break s; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let elapsed = started.elapsed();
+            let http = hits.swap(0, Ordering::Relaxed);
+            eprintln!("{id} at={at} elapsed={elapsed:?} boundaryMs={} sql={} http={} catalog={http}",
+                status["boundaryMs"], status["sqlRequests"], status["httpRequests"]);
+            assert_eq!(status["errors"], 0, "{status}");
+            assert_eq!(status["total"], 848);
+            assert_ne!(status["waitingReason"], "memory", "{status}");
+            assert_eq!(status["httpRequests"], http);
+            assert_eq!(status["sqlRequests"], if at == floor { 0 } else { 2 * input.items.len().div_ceil(READ_BATCH) });
+            if at == end {
+                assert_eq!(status["ready"], 848, "{status}");
+                stop.store(true, Ordering::SeqCst);
+                wake.notify_one();
+            }
+            let committed: i64 = sqlx::query_scalar("select count(*) from triangle_fixed_checkpoints
+                where algorithm_id=$1 and algorithm_version='2' and emit_from_open=$2 and next_open=$3")
+                .bind(id).bind(floor).bind(at).fetch_one(pool).await.unwrap();
+            assert_eq!(committed, 848);
+            if at == floor {
+                assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups where algorithm_id=$1")
+                    .bind(id).fetch_one(pool).await.unwrap(), 0);
+            }
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(120), async { tokio::join!(run, observe) }).await.unwrap();
+    assert!(!result.unwrap());
+
+    let rows = sqlx::query_as::<_, (String, i64, Value)>("select symbol,extract(epoch from close_time)::bigint,details
+        from live_setups where algorithm_id=$1").bind(id).fetch_all(pool).await.unwrap();
+    assert_eq!(rows.len(), 212);
+    let mut published = HashMap::new();
+    for (symbol, at, details) in rows {
+        assert_eq!(at, end);
+        assert!(published.insert(symbol, details).is_none());
+    }
+    let warmup = params.indicator_params().warmup_frames(end).unwrap();
+    for (index, item) in input.items.iter().enumerate() {
+        let snapshot = crate::triangle_frames::TriangleFrameSnapshot {
+            instrument_id: item.id, target_unix: end, warmup_target_unix: end, warmup: warmup.clone(),
+            readiness: vec![], events: input.groups[index % 4].iter().cloned().collect(),
+            snapshot_tokens: vec![], ranges: vec![], retained_bytes: 0,
+        };
+        let replay = crate::triangle_frames::replay_versioned_frames(&snapshot, &params, floor, end, 100, || false).unwrap();
+        assert_eq!(replay.len(), usize::from(index % 4 == usize::from(!B)));
+        assert_eq!(published.remove(&item.symbol), replay.first().map(|s| json!(s)), "{id} {}", item.symbol);
+    }
+    assert!(published.is_empty());
+    eprintln!("{id} checkpoints=848 signals=212 replay=848");
+}
+
+#[tokio::test]
 #[ignore = "isolated PostgreSQL 16, shared cold batch input"]
 async fn shared_market_848_batch_replay() {
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
