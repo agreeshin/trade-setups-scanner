@@ -310,7 +310,11 @@ impl Market848 {
 
     async fn load(&self, pool: &PgPool) {
         empty_aggregates(pool).await;
-        for (group, events) in self.groups.iter().enumerate() {
+        self.insert_groups(pool, &self.groups).await;
+    }
+
+    async fn insert_groups(&self, pool: &PgPool, groups: &[VecDeque<TriangleFrameEvent>; 4]) {
+        for (group, events) in groups.iter().enumerate() {
             let rows: Vec<_> = events.iter().map(|event| {
                 let b = event.bar.unwrap();
                 json!({"t":event.open_at,"o":b.open.to_string(),"h":b.high.to_string(),
@@ -358,6 +362,16 @@ impl Market848 {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16 and loopback catalog, 848 instruments"]
 async fn shared_market_848_batch_live() {
+    batch_market(0).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16, 20 consecutive warm boundaries per direction"]
+async fn shared_market_848_batch_warm() {
+    batch_market(20).await;
+}
+
+async fn batch_market(steps: usize) {
     use axum::{Json, Router, routing::get};
     use std::sync::atomic::AtomicUsize;
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
@@ -376,14 +390,15 @@ async fn shared_market_848_batch_live() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = Arc::new(MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture"));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    batch_side::<true>(&db.pool, &input, client.clone(), &hits).await;
-    batch_side::<false>(&db.pool, &input, client, &hits).await;
+    batch_side::<true>(&db.pool, &input, client.clone(), &hits, steps).await;
+    if steps > 0 { input.load(&db.pool).await; }
+    batch_side::<false>(&db.pool, &input, client, &hits, steps).await;
     server.abort();
     db.close().await;
 }
 
 async fn batch_side<const B: bool>(pool: &PgPool, input: &Market848, client: Arc<MarketDataClient>,
-                                   hits: &std::sync::atomic::AtomicUsize) {
+                                   hits: &std::sync::atomic::AtomicUsize, steps: usize) {
     use super::super::triangle_frames::{ROUTE_TIME, decode_params};
     let params = decode_params::<B>(&input.stored).unwrap().unwrap();
     let id = params.identity().algorithm_id;
@@ -399,12 +414,27 @@ async fn batch_side<const B: bool>(pool: &PgPool, input: &Market848, client: Arc
     let reserve = setups_api::resources::ComputeBudget::new(1, 0, bytes * 2).fixed_reserve();
     let mut engine = Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into());
     let run = ROUTE_TIME.scope(clock.clone(), engine.run(client, stop.clone(), wake.clone(), &reserve));
+    let mut groups = input.groups.clone();
+    let mut times = Vec::with_capacity(steps);
+    let mut verified = 0i64;
+    let last = end + steps as i64 * 300;
     let start = Instant::now();
     let observe = async {
-        for at in [floor, end] {
+        for at in std::iter::once(floor).chain((end..=last).step_by(300)) {
+            if at > end {
+                // Continue each template at its next bar; only this close is visible in PG.
+                let n = (at - end) / 300;
+                let next = [figure_window::<true>(at, 12+n, 1), figure_window::<false>(at, 12+n, 1),
+                            figure_window::<true>(at, n, 1), figure_window::<false>(at, n, 1)];
+                input.insert_groups(pool, &next).await;
+                for (window, bar) in groups.iter_mut().zip(next) {
+                    window.pop_front();
+                    window.extend(bar);
+                }
+            }
             let started = if at == floor { start } else {
                 let now = Instant::now();
-                clock.store(end, Ordering::SeqCst);
+                clock.store(at, Ordering::SeqCst);
                 wake.notify_one();
                 now
             };
@@ -422,8 +452,10 @@ async fn batch_side<const B: bool>(pool: &PgPool, input: &Market848, client: Arc
             assert_ne!(status["waitingReason"], "memory", "{status}");
             assert_eq!(status["httpRequests"], http);
             assert_eq!(status["sqlRequests"], if at == floor { 0 } else { 2 * input.items.len().div_ceil(READ_BATCH) });
-            if at == end {
+            if at >= end {
                 assert_eq!(status["ready"], 848, "{status}");
+            }
+            if at == last {
                 stop.store(true, Ordering::SeqCst);
                 wake.notify_one();
             }
@@ -434,11 +466,51 @@ async fn batch_side<const B: bool>(pool: &PgPool, input: &Market848, client: Arc
             if at == floor {
                 assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups where algorithm_id=$1")
                     .bind(id).fetch_one(pool).await.unwrap(), 0);
+            } else if steps > 0 {
+                if at > end { times.push(elapsed); }
+                let warmup = params.indicator_params().warmup_frames(at).unwrap();
+                let mut expected = Vec::new();
+                for events in &groups {
+                    assert_eq!(events[0].open_at, warmup[0].start_unix);
+                    assert_eq!(events.back().unwrap().close_at, at);
+                    let snapshot = crate::triangle_frames::TriangleFrameSnapshot {
+                        instrument_id: input.items[expected.len()].id, target_unix: at, warmup_target_unix: at,
+                        warmup: warmup.clone(), readiness: vec![], events: events.iter().cloned().collect(),
+                        snapshot_tokens: vec![], ranges: vec![], retained_bytes: 0,
+                    };
+                    let replay = crate::triangle_frames::replay_versioned_frames(&snapshot, &params, at-60, at, 100, || false).unwrap();
+                    assert!(replay.len() <= 1);
+                    expected.push(replay.first().map(|s| json!(s)));
+                }
+                let rows = sqlx::query_as::<_, (String, Value)>("select symbol,details from live_setups
+                    where algorithm_id=$1 and close_time=to_timestamp($2)")
+                    .bind(id).bind(at as f64).fetch_all(pool).await.unwrap();
+                eprintln!("{id} at={at} signals={}", rows.len());
+                if at == end { assert_eq!(rows.len(), 212); }
+                verified += rows.len() as i64;
+                let mut published = HashMap::new();
+                for (symbol, details) in rows { assert!(published.insert(symbol, details).is_none()); }
+                for (index, item) in input.items.iter().enumerate() {
+                    assert_eq!(published.remove(&item.symbol).as_ref(), expected[index%4].as_ref(), "{id} {} {at}", item.symbol);
+                }
+                assert!(published.is_empty());
             }
         }
     };
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(120), async { tokio::join!(run, observe) }).await.unwrap();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(120 + steps as u64 * 30), async { tokio::join!(run, observe) }).await.unwrap();
     assert!(!result.unwrap());
+
+    if steps > 0 {
+        assert_eq!(times.len(), steps);
+        times.sort_unstable();
+        let rank = |p: usize| times[(p * steps).div_ceil(100) - 1];
+        let total: i64 = sqlx::query_scalar("select count(*) from live_setups where algorithm_id=$1")
+            .bind(id).fetch_one(pool).await.unwrap();
+        eprintln!("{id} warm={steps} p50={:?} p95={:?} p99={:?} total_signals={total}", rank(50), rank(95), rank(99));
+        assert_eq!(total, verified);
+        assert!(total > 212);
+        return;
+    }
 
     let rows = sqlx::query_as::<_, (String, i64, Value)>("select symbol,extract(epoch from close_time)::bigint,details
         from live_setups where algorithm_id=$1").bind(id).fetch_all(pool).await.unwrap();
