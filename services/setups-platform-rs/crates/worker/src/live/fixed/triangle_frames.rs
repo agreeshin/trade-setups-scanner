@@ -1117,8 +1117,8 @@ mod tests {
         let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         for bullish in [true, false] {
-            if bullish { http_side::<true>(&db.pool, &market, &input).await; }
-            else { http_side::<false>(&db.pool, &market, &input).await; }
+            if bullish { http_side::<true>(&db.pool, &market, &input, &counts).await; }
+            else { http_side::<false>(&db.pool, &market, &input, &counts).await; }
             let [reads, proofs] = counts.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
             eprintln!("bullish={bullish} reads={reads} proofs={proofs} total={}", reads + proofs);
             assert_eq!([reads, proofs], [2 * input.items.len(); 2]);
@@ -1127,7 +1127,8 @@ mod tests {
         db.close().await;
     }
 
-    async fn http_side<const B: bool>(pool: &PgPool, market: &MarketDataClient, input: &Market848) {
+    async fn http_side<const B: bool>(pool: &PgPool, market: &MarketDataClient, input: &Market848,
+                                      counts: &[std::sync::atomic::AtomicUsize; 2]) {
         let params = decode_params::<B>(&input.stored).unwrap().unwrap();
         let id = params.identity().algorithm_id;
         settings_set(pool, &format!("algorithm:{id}"), &input.stored).await.unwrap();
@@ -1138,13 +1139,31 @@ mod tests {
         let stop = AtomicBool::new(false);
         let jobs = Arc::new(Semaphore::new(1));
         let warmup = params.indicator_params().warmup_frames(end).unwrap();
-        let mut expected = Vec::new();
-        for (index, item) in input.items.iter().enumerate() {
-            for at in [floor, end] {
-                let result = process_item(pool, market, item, &params, &hash, at, 120, &reserve, &stop, false, &jobs).await.unwrap();
+        for at in [floor, end] {
+            let mut outcomes = Vec::with_capacity(input.items.len());
+            let before = counts.each_ref().map(|n| n.load(Ordering::Relaxed));
+            let started = Instant::now();
+            for item in &input.items {
+                outcomes.push(process_item(pool, market, item, &params, &hash, at, 120, &reserve, &stop, false, &jobs).await.unwrap());
+            }
+            let elapsed = started.elapsed();
+            let [reads, proofs] = std::array::from_fn(|i| counts[i].load(Ordering::Relaxed) - before[i]);
+            eprintln!("{id} at={at} elapsed={elapsed:?} reads={reads} proofs={proofs}");
+            assert_eq!([reads, proofs], [input.items.len(); 2]);
+            for (item, result) in input.items.iter().zip(outcomes) {
                 assert!(result.ready && result.waiting_frames.is_empty(), "{id} {} at {at}", item.symbol);
                 assert_eq!(result.ready_frames, ["5m"]);
             }
+            if at == floor {
+                assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups where algorithm_id=$1")
+                    .bind(id).fetch_one(pool).await.unwrap(), 0);
+                assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from triangle_fixed_checkpoints where algorithm_id=$1
+                    and algorithm_version='2' and emit_from_open=$2 and next_open=$2")
+                    .bind(id).bind(floor).fetch_one(pool).await.unwrap(), 848);
+            }
+        }
+        let mut expected = Vec::new();
+        for (index, item) in input.items.iter().enumerate() {
             let snapshot = TriangleFrameSnapshot {
                 instrument_id: item.id, target_unix: end, warmup_target_unix: end, warmup: warmup.clone(),
                 readiness: vec![], events: input.groups[index % 4].iter().cloned().collect(),
