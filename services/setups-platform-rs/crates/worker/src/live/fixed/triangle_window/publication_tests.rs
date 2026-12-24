@@ -513,6 +513,7 @@ async fn restart_pair<const B: bool>(
         let b = event.bar.unwrap();
         sqlx::query("insert into aggregated_candles values(201,'5m',$1,$2,$3::text::numeric,$4::text::numeric,$5::text::numeric,$6::text::numeric,1,5,5,jsonb_build_object('highTimeUnix',$1::bigint,'lowTimeUnix',$1::bigint))").bind(event.open_at).bind(event.close_at).bind(b.open.to_string()).bind(b.high.to_string()).bind(b.low.to_string()).bind(b.close.to_string()).execute(pool).await.unwrap();
     }
+    delayed_closes(make(), stored, signal).await;
     let mut engine = make();
     engine.admit(&items, end + 60);
     engine
@@ -757,6 +758,59 @@ async fn restart_pair<const B: bool>(
     }
     let rows=sqlx::query_as::<_,(Value,String)>("select details,telegram_delivery_status from live_setups where algorithm_id=$1 and symbol='GAP'").bind(id).fetch_all(pool).await.unwrap();
     assert_eq!(rows, vec![(json!(signal), "expired".into())]);
+}
+
+async fn delayed_closes<const B: bool>(mut engine: Engine<B>, stored: &Value, signal: &TriangleSetup) {
+    let pool = engine.pool.clone();
+    let end = signal.close_time_unix;
+    let stop = AtomicBool::new(false);
+    let frames = engine.frames(end).unwrap();
+    let items = [5, 15, 30, 60].map(|delay| CatalogInstrument {
+        id: 300 + delay, exchange: "fixture".into(), category: "linear".into(),
+        symbol: format!("DELAY{delay}"), status: "active".into(),
+    });
+    engine.admit(&items, end - 180);
+    engine.admit_durable(&items, end - 180, stored, &stop).await.unwrap();
+    sqlx::query("insert into aggregated_candles select i,timeframe,open_time_unix,end_time_unix,
+        open,high,low,close,volume,real_minutes,expected_minutes,provenance,revision
+        from aggregated_candles cross join unnest(array[305,315,330,360]) i
+        where instrument_id=201 and end_time_unix<$1").bind(end).execute(&pool).await.unwrap();
+    let mut cursor = (0, 0);
+    for elapsed in [0, 5, 15, 30, 31, 60, 65] {
+        if let Some(item) = items.iter().find(|i| i.id == 300 + elapsed) {
+            sqlx::query("insert into aggregated_candles select $1,timeframe,open_time_unix,end_time_unix,
+                open,high,low,close,volume,real_minutes,expected_minutes,provenance,revision,to_timestamp($3)
+                from aggregated_candles where instrument_id=201 and end_time_unix=$2")
+                .bind(item.id as i32).bind(end).bind((end + elapsed) as f64).execute(&pool).await.unwrap();
+        }
+        let minute = (end + elapsed).div_euclid(60) * 60;
+        if minute == end {
+            engine.refresh(&items, &frames, end, &mut BTreeSet::new()).await.unwrap();
+            for item in &items {
+                let state = &engine.states[&item.id];
+                let hits = evaluate_instrument(&engine.params, &state.windows, &HashSet::from([end]), state.emit_from).unwrap();
+                if item.id > 300 + elapsed {
+                    assert!(hits.is_empty());
+                    continue;
+                }
+                assert_eq!(hits.as_slice(), std::slice::from_ref(signal));
+                let mut batch = BatchOutcome::default();
+                batch.setups.push((item.id, hits.into_iter().next().unwrap()));
+                engine.persist(std::slice::from_ref(item), end, &mut batch, stored, &stop).await.unwrap();
+            }
+        } else {
+            engine.recover(&items, minute, stored, &stop, &mut cursor).await.unwrap();
+            if elapsed == 60 { assert_eq!(cursor, (end, 360)); }
+        }
+        let rows = sqlx::query_as::<_, (String, i64, Value)>("select symbol,extract(epoch from close_time)::bigint,details
+            from live_setups where algorithm_id=$1 and symbol like 'DELAY%' order by symbol")
+            .bind(engine.algorithm_id).fetch_all(&pool).await.unwrap();
+        let mut expected: Vec<_> = items.iter().filter(|i| i.id <= 300 + elapsed)
+            .map(|i| (i.symbol.clone(), end, json!(signal))).collect();
+        expected.sort_by(|a,b| a.0.cmp(&b.0));
+        assert_eq!(rows, expected, "{} +{elapsed}s", engine.algorithm_id);
+    }
+    sqlx::query("delete from aggregated_candles where instrument_id>300").execute(&pool).await.unwrap();
 }
 
 async fn empty_aggregates(pool: &PgPool) {
