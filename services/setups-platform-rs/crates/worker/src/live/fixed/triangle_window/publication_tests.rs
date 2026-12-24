@@ -510,8 +510,7 @@ async fn restart_pair<const B: bool>(
         .unwrap();
     drop(engine);
     for event in window {
-        let b = event.bar.unwrap();
-        sqlx::query("insert into aggregated_candles values(201,'5m',$1,$2,$3::text::numeric,$4::text::numeric,$5::text::numeric,$6::text::numeric,1,5,5,jsonb_build_object('highTimeUnix',$1::bigint,'lowTimeUnix',$1::bigint))").bind(event.open_at).bind(event.close_at).bind(b.open.to_string()).bind(b.high.to_string()).bind(b.low.to_string()).bind(b.close.to_string()).execute(pool).await.unwrap();
+        insert_event(pool, event).await;
     }
     delayed_closes(make(), stored, signal).await;
     let mut engine = make();
@@ -758,6 +757,86 @@ async fn restart_pair<const B: bool>(
     }
     let rows=sqlx::query_as::<_,(Value,String)>("select details,telegram_delivery_status from live_setups where algorithm_id=$1 and symbol='GAP'").bind(id).fetch_all(pool).await.unwrap();
     assert_eq!(rows, vec![(json!(signal), "expired".into())]);
+}
+
+async fn insert_event(pool: &PgPool, event: &TriangleFrameEvent) {
+    let b = event.bar.unwrap();
+    sqlx::query("insert into aggregated_candles values(201,'5m',$1,$2,$3::text::numeric,$4::text::numeric,$5::text::numeric,$6::text::numeric,1,5,5,jsonb_build_object('highTimeUnix',$1::bigint,'lowTimeUnix',$1::bigint))").bind(event.open_at).bind(event.close_at).bind(b.open.to_string()).bind(b.high.to_string()).bind(b.low.to_string()).bind(b.close.to_string()).execute(pool).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16, physical 30s readiness window"]
+async fn physical_polling_then_recovery() {
+    use axum::{Json, Router, routing::get};
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let pool = &db.pool;
+    empty_aggregates(pool).await;
+    let stored = figure_settings("2", "recognition");
+    let params = super::super::triangle_frames::decode_params::<true>(&stored).unwrap().unwrap();
+    let id = params.identity().algorithm_id;
+    setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+    setups_db::settings_set(pool, &format!("algorithm:{id}"), &stored).await.unwrap();
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
+    let end = chrono::Utc::now().timestamp().div_euclid(300) * 300;
+    let mut window = figure_window::<true>(end, 12, engine.frames(end).unwrap()[0].bars.into());
+    let expected = evaluate_instrument(&engine.params, std::slice::from_ref(&window), &HashSet::from([end]), end-60).unwrap();
+    assert_eq!(expected.len(), 1);
+    let last = window.pop_back().unwrap();
+    for event in &window { insert_event(pool, event).await; }
+    let item = CatalogInstrument { id:201, exchange:"fixture".into(), category:"linear".into(), symbol:"POLL".into(), status:"active".into() };
+    let stop = Arc::new(AtomicBool::new(false));
+    engine.admit(std::slice::from_ref(&item), end-60);
+    engine.admit_durable(&[item.clone()], end-60, &stored, &stop).await.unwrap();
+    let app = Router::new().route("/v1/instruments", get(move || {
+        let body = json!({"instruments":[item]});
+        async move { Json(body) }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let market = Arc::new(MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture"));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let notify = Arc::new(Notify::new());
+    let reserve: crate::live::FixedReserve = Arc::new(|_| Some(Box::new(|| Some(Box::new(())))));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let start = Instant::now();
+    engine.timed_scan = Some((end, start, tx));
+    let run = engine.run(market, stop.clone(), notify.clone(), &reserve);
+    let observe = async {
+        let mut times = Vec::new();
+        tokio::time::sleep(READINESS_MAX).await;
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 0);
+        insert_event(pool, &last).await;
+        loop {
+            let (elapsed, recovery, status) = rx.recv().await.unwrap();
+            assert_eq!(status["errors"], 0, "{status}");
+            assert_eq!(status["targetUnix"], end);
+            if let Some(at) = recovery {
+                assert_eq!(at, end);
+                assert_eq!(status["lateSetups"], 1);
+                assert_eq!(status["sqlRequests"], 2);
+                eprintln!("live polls={} last={:?} recovery={elapsed:?}", times.len(), times.last());
+                break;
+            }
+            assert_eq!(status["pendingFrameCloses"], 1);
+            assert_eq!(status["sqlRequests"], if times.is_empty() { 2 } else { 1 });
+            times.push(elapsed);
+        }
+        assert!(times.len() >= 20);
+        assert!(times.windows(2).all(|p| (READINESS_POLL..Duration::from_secs(3)).contains(&(p[1]-p[0]))));
+        tokio::time::sleep(STATUS_POLL + Duration::from_millis(500)).await;
+        stop.store(true, Ordering::SeqCst);
+        notify.notify_one();
+        Instant::now()
+    };
+    let (result, stopping) = tokio::time::timeout(Duration::from_secs(50), async { tokio::join!(run, observe) }).await.unwrap();
+    assert!(!result.unwrap());
+    assert!(stopping.elapsed() < STATUS_POLL);
+    server.abort();
+    let rows = sqlx::query_as::<_, (i64, Value)>("select extract(epoch from close_time)::bigint,details from live_setups").fetch_all(pool).await.unwrap();
+    assert_eq!(rows, vec![(end, json!(expected[0]))]);
+    assert_eq!(engine.states[&201].committed_open, end);
+    assert!(engine.states[&201].pending.is_empty());
+    db.close().await;
 }
 
 async fn delayed_closes<const B: bool>(mut engine: Engine<B>, stored: &Value, signal: &TriangleSetup) {

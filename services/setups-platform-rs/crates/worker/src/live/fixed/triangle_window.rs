@@ -598,6 +598,8 @@ struct Engine<const B: bool> {
     lease: Option<(crate::live::FixedMemory, u64)>,
     #[cfg(test)]
     observed: Option<tokio::sync::mpsc::Sender<(Vec<i64>, Vec<(i64, i64)>)>>,
+    #[cfg(test)]
+    timed_scan: Option<(i64, Instant, tokio::sync::mpsc::Sender<(Duration, Option<i64>, Value)>)>,
 }
 
 impl<const B: bool> Engine<B> {
@@ -624,6 +626,8 @@ impl<const B: bool> Engine<B> {
             lease: None,
             #[cfg(test)]
             observed: None,
+            #[cfg(test)]
+            timed_scan: None,
         }
     }
 
@@ -1289,6 +1293,10 @@ impl<const B: bool> Engine<B> {
         if let Err(e) = setups_db::settings_set(&self.pool, &key, &value).await {
             eprintln!("triangle status {} failed: {e}", self.algorithm_id);
         } else {
+            #[cfg(test)]
+            if let Some((_, start, tx)) = &self.timed_scan {
+                tx.try_send((start.elapsed(), self.scan.recovery, value)).unwrap();
+            }
             self.scan = Scan::default();
         }
     }
@@ -1321,6 +1329,8 @@ impl<const B: bool> Engine<B> {
                 break;
             }
             let now = chrono::Utc::now().timestamp();
+            #[cfg(test)]
+            let now = self.timed_scan.as_ref().map_or(now, |(at, start, _)| at + start.elapsed().as_secs() as i64);
             let minute = now.div_euclid(60) * 60;
             let started = Instant::now();
             self.scan.pass = Some((minute, started));
