@@ -1310,6 +1310,26 @@ impl<const B: bool> Engine<B> {
         }
     }
 
+    fn live_minute(&self) -> i64 {
+        let now = chrono::Utc::now().timestamp();
+        #[cfg(test)]
+        let now = super::triangle_frames::ROUTE_TIME.try_with(|t| t.load(Ordering::SeqCst)).unwrap_or(now);
+        #[cfg(test)]
+        let now = self.timed_scan.as_ref().map_or(now, |(at, start, _)| at + start.elapsed().as_secs() as i64);
+        now.div_euclid(60) * 60
+    }
+
+    async fn retry_cpu(&self, minute: i64, stopped: &AtomicBool, notify: &Notify) -> bool {
+        // A sibling batch may release its grants shortly. Invalidate the snapshot on any wake.
+        tokio::select! {
+            biased;
+            _ = notify.notified() => false,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                !stopped.load(Ordering::SeqCst) && self.live_minute() == minute
+            }
+        }
+    }
+
     fn live_target(&self, minute: i64, cpu: Option<i64>, retry: Option<i64>) -> Result<i64, WorkerError> {
         match cpu.or(retry) {
             Some(at) if at < minute && self.boundary(minute)? => Ok(minute),
@@ -1337,12 +1357,7 @@ impl<const B: bool> Engine<B> {
             if stopped.load(Ordering::SeqCst) {
                 break;
             }
-            let now = chrono::Utc::now().timestamp();
-            #[cfg(test)]
-            let now = super::triangle_frames::ROUTE_TIME.try_with(|t| t.load(Ordering::SeqCst)).unwrap_or(now);
-            #[cfg(test)]
-            let now = self.timed_scan.as_ref().map_or(now, |(at, start, _)| at + start.elapsed().as_secs() as i64);
-            let minute = now.div_euclid(60) * 60;
+            let minute = self.live_minute();
             let started = Instant::now();
             self.scan.pass = Some((minute, started));
             self.scan.blocked = None;
@@ -1555,11 +1570,19 @@ impl<const B: bool> Engine<B> {
             let (memory, _) = self.lease.as_ref().expect("admitted window");
             let states = &self.states;
             let params = &self.params;
-            let Some(evaluated) = compute_batch(memory, &selected, |item| {
+            let evaluate = || compute_batch(memory, &selected, |item| {
                 let state = &states[&item.id];
                 evaluate_instrument(params, &state.windows, &target_closes[&item.id], state.emit_from)
-            })? else {
+            });
+            let mut evaluated = evaluate()?;
+            if evaluated.is_none() {
                 cpu_target = Some(target);
+                if !self.retry_cpu(minute, &stopped, &notify).await {
+                    continue;
+                }
+                evaluated = evaluate()?;
+            }
+            let Some(evaluated) = evaluated else {
                 self.scan.blocked = Some("cpu");
                 self.report(target, started, None).await;
                 polling = None;
@@ -1718,6 +1741,31 @@ mod tests {
         }
         drop(memory);
         assert_eq!(Arc::strong_count(&slots), 1);
+    }
+
+    #[tokio::test]
+    async fn cpu_retry_requires_unchanged_minute_and_no_wake() {
+        let params = VersionedTrianglesParams::V1(serde_json::from_value::<DirectionalTrianglesParams<true>>(
+            serde_json::json!({"timeframes":["5m"]})
+        ).unwrap());
+        let pool = PgPool::connect_lazy("postgres:///unused").unwrap();
+        let engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into());
+        let stop = AtomicBool::new(false);
+        let wake = Notify::new();
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(300));
+        super::super::triangle_frames::ROUTE_TIME.scope(clock.clone(), async {
+            assert!(engine.retry_cpu(300, &stop, &wake).await);
+            wake.notify_one();
+            assert!(!engine.retry_cpu(300, &stop, &wake).await);
+            let (retry, ()) = tokio::join!(engine.retry_cpu(300, &stop, &wake), async {
+                tokio::task::yield_now().await;
+                clock.store(600, Ordering::SeqCst);
+            });
+            assert!(!retry);
+            assert_eq!(engine.live_target(600, Some(300), None).unwrap(), 600);
+            stop.store(true, Ordering::SeqCst);
+            assert!(!engine.retry_cpu(600, &stop, &wake).await);
+        }).await;
     }
 
     #[tokio::test]
