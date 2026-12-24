@@ -244,13 +244,79 @@ async fn first_admitted_close() {
     db.close().await;
 }
 
-async fn recognition<const B: bool>(pool: &PgPool) {
-    let stored = json!({"enabled":true,"algorithmVersion":"2","params":{
-        "signalMode":"recognition","timeframes":["5m"],"atrPeriod":2,
+fn figure_settings(version: &str, mode: &str) -> Value {
+    let mut stored = json!({"enabled":true,"algorithmVersion":version,"params":{
+        "signalMode":mode,"timeframes":["5m"],"atrPeriod":2,
         "leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
-        "breakoutAtr":0.0,"minCompressionPct":20.0,"multiScale":true,"useWicks":true,
-        "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0
+        "breakoutAtr":0.0,"minCompressionPct":20.0
     }});
+    if version == "2" {
+        let geometry = json!({"multiScale":true,"useWicks":true,"minAmplitudePct":60,
+            "minWaveTransitions":2,"minQuality":0});
+        stored["params"].as_object_mut().unwrap().extend(geometry.as_object().unwrap().clone());
+    }
+    stored
+}
+
+fn figure_window<const B: bool>(end: i64, stop: i64, bars: i64) -> VecDeque<TriangleFrameEvent> {
+    let price = |n: i128| Fixed::from_units(n * Fixed::SCALE).unwrap();
+    (stop - bars..stop).map(|i| {
+        let (h, l, c) = match i {
+            ..=0 => (72, 68, 70),
+            2 | 6 | 10 => (120, 98, 100),
+            4 => (102, 80, 100),
+            8 => (102, 88, 100),
+            12 => (145, 98, 100),
+            13 => (145, 98, 140),
+            14 => (145, 139, 140),
+            15 => (145, 90, 135),
+            _ => (102, 98, 100),
+        };
+        let (h, l, c) = if B { (h, l, c) } else { (200 - l, 200 - h, 200 - c) };
+        let at = end + (i - stop) * 300;
+        TriangleFrameEvent {
+            frame_index: 0, timeframe: "5m".into(), open_at: at, close_at: at + 300,
+            extrema: Some((at, at)),
+            bar: Some(TriangleBar {
+                open_at: at, open: price(c), high: price(h), low: price(l),
+                close: price(c), volume: price(1),
+            }),
+        }
+    }).collect()
+}
+
+#[test]
+fn nonempty_parity_with_replay() {
+    fn check<const B: bool>() {
+        for version in ["1", "2"] {
+            for (mode, stop) in [("recognition", 12), ("breakout", 14), ("retest", 16)] {
+                let stored = figure_settings(version, mode);
+                let params = super::super::triangle_frames::decode_params::<B>(&stored).unwrap().unwrap();
+                let end = 1_800_000_000 + stop * 300;
+                let warmup = params.indicator_params().warmup_frames(end).unwrap();
+                let window = figure_window::<B>(end, stop, (end - warmup[0].start_unix) / 300);
+                assert_eq!(window.back().unwrap().close_at, end);
+                let snapshot = crate::triangle_frames::TriangleFrameSnapshot {
+                    instrument_id: 7, target_unix: end, warmup_target_unix: end, warmup,
+                    readiness: vec![], events: window.iter().cloned().collect(),
+                    snapshot_tokens: vec![], ranges: vec![], retained_bytes: 0,
+                };
+                let replay = crate::triangle_frames::replay_versioned_frames(
+                    &snapshot, &params, end - 60, end, 100, || false,
+                ).unwrap();
+                let live = evaluate_instrument(&params, &[window], &HashSet::from([end]), end - 60).unwrap();
+                assert_eq!(replay.len(), 1, "v{version} bullish={B} {mode}");
+                assert_eq!(replay[0].close_time_unix, end);
+                assert_eq!(live, replay, "v{version} bullish={B} {mode}");
+            }
+        }
+    }
+    check::<true>();
+    check::<false>();
+}
+
+async fn recognition<const B: bool>(pool: &PgPool) {
+    let stored = figure_settings("2", "recognition");
     assert!(stored_timeframes_supported(&stored));
     let params = super::super::triangle_frames::decode_params::<B>(&stored)
         .unwrap()
@@ -274,39 +340,7 @@ async fn recognition<const B: bool>(pool: &PgPool) {
     engine.load_states(&selected, &frames).await.unwrap();
     assert_eq!(engine.states[&1].emit_from, end - 180);
     assert_eq!(engine.states[&2].emit_from, end);
-    let price = |n: i128| Fixed::from_units(n * Fixed::SCALE).unwrap();
-    let window = (12 - i64::from(frames[0].bars)..12)
-        .map(|i| {
-            let (h, l, c) = match i {
-                ..=0 => (72, 68, 70),
-                2 | 6 | 10 => (120, 98, 100),
-                4 => (102, 80, 100),
-                8 => (102, 88, 100),
-                _ => (102, 98, 100),
-            };
-            let (h, l, c) = if B {
-                (h, l, c)
-            } else {
-                (200 - l, 200 - h, 200 - c)
-            };
-            let at = end + (i - 12) * 300;
-            TriangleFrameEvent {
-                frame_index: 0,
-                timeframe: "5m".into(),
-                open_at: at,
-                close_at: at + 300,
-                extrema: Some((at, at)),
-                bar: Some(TriangleBar {
-                    open_at: at,
-                    open: price(c),
-                    high: price(h),
-                    low: price(l),
-                    close: price(c),
-                    volume: price(1),
-                }),
-            }
-        })
-        .collect();
+    let window = figure_window::<B>(end, 12, frames[0].bars.into());
     let windows = [window];
     let evaluate = |id: i64| {
         evaluate_instrument(
