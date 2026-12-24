@@ -701,6 +701,7 @@ async fn restart_pair<const B: bool>(
 
 async fn empty_aggregates(pool: &PgPool) {
     sqlx::raw_sql("create table if not exists aggregated_candles(instrument_id int,timeframe text,open_time_unix bigint,end_time_unix bigint,open numeric,high numeric,low numeric,close numeric,volume numeric,real_minutes int,expected_minutes int,provenance jsonb,revision bigint default 1);create table if not exists aggregation_heads(like aggregated_candles);truncate aggregated_candles,aggregation_heads").execute(pool).await.unwrap();
+    sqlx::raw_sql("alter table aggregated_candles add column if not exists computed_at timestamptz; alter table aggregation_heads add column if not exists computed_at timestamptz").execute(pool).await.unwrap();
 }
 
 #[tokio::test]
@@ -732,13 +733,15 @@ async fn partial_boundary_retries_each_frame() {
             status: "active".into(),
         })
         .collect();
+    sqlx::raw_sql("alter table aggregated_candles add column computed_at timestamptz; update aggregated_candles set computed_at=to_timestamp(end_time_unix)+interval '1250 milliseconds'").execute(pool).await.unwrap();
     let end = 1_800_000_000;
     let frames = engine.frames(end).unwrap();
     engine.admit(&items, end - 60);
     engine.load_states(&items, &frames).await.unwrap();
     for (count, remaining) in [(17, 3), (1, 2), (2, 0), (0, 0)] {
         let mut repaired = BTreeSet::new();
-        let (_, fetched) = tokio::time::timeout(
+        engine.scan = Scan::default();
+        let (requests, fetched) = tokio::time::timeout(
             Duration::from_secs(2),
             engine.refresh(&items, &frames, end, &mut repaired),
         )
@@ -746,6 +749,15 @@ async fn partial_boundary_retries_each_frame() {
         .unwrap()
         .unwrap();
         assert_eq!(fetched, count);
+        let expected = match count { 17 | 2 => 4, 1 => 3, _ => 2 };
+        assert_eq!(requests, expected);
+        let status = engine.status(end, Instant::now(), None);
+        assert_eq!(status["requests"], expected);
+        assert_eq!(status["archiveLagMs"], 1250);
+        assert_eq!(status["pendingFrameCloses"], remaining);
+        assert_eq!(status["waitingFrames"]["5m"], 10);
+        assert_eq!(status["waitingFrames"], status["waitingByTimeframe"]);
+        assert_ne!(status["state"], "ready");
         let missing = engine.pending_frames(&items, end);
         assert_eq!(missing.len(), remaining);
         if remaining == 3 {
@@ -804,6 +816,11 @@ async fn partial_boundary_retries_each_frame() {
             assert_eq!(after, (0, 0));
             assert_eq!(other.states[&9].pending, before.pending);
             assert_eq!(other.states[&9].generation, before.generation);
+            let status = other.status(end + 600, Instant::now(), None);
+            assert_eq!(status["waitingReason"], "cpu");
+            assert_eq!(status["state"], "lagging");
+            assert_eq!(status["targetUnix"], end);
+            assert!(status["sqlRequests"].as_u64().unwrap() >= 4);
             assert_eq!(other.states[&9].committed_open, before.committed_open);
             slots.add_permits(1);
             sqlx::query("alter table triangle_fixed_checkpoints add constraint reject_retry check(false) not valid").execute(pool).await.unwrap();
@@ -836,5 +853,28 @@ async fn partial_boundary_retries_each_frame() {
             sqlx::query("insert into aggregated_candles select 10,timeframe,open_time_unix,end_time_unix,open,high,low,close,volume,real_minutes,expected_minutes,provenance from aggregation_heads where instrument_id=9").execute(pool).await.unwrap();
         }
     }
+    engine.scan = Scan::default();
+    sqlx::query("update aggregated_candles set computed_at=to_timestamp(end_time_unix)").execute(pool).await.unwrap();
+    engine.refresh(&items, &frames, end, &mut BTreeSet::new()).await.unwrap();
+    assert_eq!(engine.status(end, Instant::now(), None)["archiveLagMs"], 0);
+    engine.scan = Scan::default();
+    let market = MarketDataClient::new("http://127.0.0.1:0", "fixture");
+    assert!(engine.catalog(&market).await.is_err());
+    let failure = engine.status(end, Instant::now(), Some("catalog"));
+    assert_eq!(failure["httpRequests"], 1);
+    assert_eq!(failure["lastError"], "catalog");
+    engine.catalog = Some((Instant::now(), items.clone()));
+    engine.catalog(&market).await.unwrap();
+    assert_eq!(engine.scan.http, 1);
+    engine.scan = Scan::default();
+    sqlx::query("alter table aggregated_candles rename to unavailable").execute(pool).await.unwrap();
+    engine.refresh(&items, &frames, end, &mut BTreeSet::new()).await.unwrap_err();
+    engine.report(end, Instant::now(), Some("market_data_read")).await;
+    let status = setups_db::settings_get(pool, "live-directional-status:triangles_bullish").await.unwrap().unwrap();
+    assert_eq!(status["state"], "error");
+    assert_eq!(status["requests"], 1);
+    assert_eq!(status["ready"], 0);
+    assert!(status["archiveLagMs"].is_null());
+    assert_eq!(engine.scan.sql, 0);
     db.close().await;
 }

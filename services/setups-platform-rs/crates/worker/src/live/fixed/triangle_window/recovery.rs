@@ -153,7 +153,11 @@ impl<const B: bool> Engine<B> {
                 ),
             );
         }
-        history.warmup(&batch, &frames, at).await?;
+        self.scan.recovery = Some(at);
+        let read = history.warmup(&batch, &frames, at).await;
+        self.scan.sql += history.scan.sql;
+        self.scan.archive_lag = history.scan.archive_lag;
+        read?;
         let incomplete: HashSet<_> = batch
             .iter()
             .filter(|item| history.states[&item.id].needs_replay(at))
@@ -168,6 +172,7 @@ impl<const B: bool> Engine<B> {
             let state = &states[&item.id];
             evaluate_instrument(params, &state.windows, &targets, state.emit_from)
         })? else {
+            self.scan.blocked = Some("cpu");
             return Ok(());
         };
         let now = chrono::Utc::now().timestamp();
@@ -202,6 +207,7 @@ impl<const B: bool> Engine<B> {
         if !changed.is_empty() {
             self.persist(&changed, at, &mut outcome, stored, stop)
                 .await?;
+            self.scan.late = outcome.setups.len();
         }
         *after = (at, last);
         Ok(())

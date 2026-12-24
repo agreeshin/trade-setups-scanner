@@ -500,49 +500,16 @@ struct BatchOutcome {
     skipped: usize,
 }
 
-fn settings_status(
-    version: &str,
-    target: i64,
-    selected: usize,
-    ready: usize,
-    waiting: usize,
-    errors: usize,
-    boundary_ms: u128,
-    archive_lag_ms: u128,
-    requests: usize,
+#[derive(Default)]
+struct Scan {
+    pass: Option<(i64, Instant)>,
+    http: usize,
+    sql: usize,
+    archive_lag: Option<i64>,
+    recovery: Option<i64>,
+    blocked: Option<&'static str>,
     late: usize,
     skipped: usize,
-    last_error: Option<&str>,
-) -> serde_json::Value {
-    let state = if errors > 0 {
-        if ready == 0 && waiting == 0 {
-            "error"
-        } else {
-            "warming"
-        }
-    } else if waiting > 0 {
-        "warming"
-    } else {
-        "ready"
-    };
-    serde_json::json!({
-        "state": state,
-        "running": true,
-        "algorithmVersion": version,
-        "total": selected,
-        "ready": ready,
-        "waiting": waiting,
-        "deferred": waiting,
-        "errors": errors,
-        "targetUnix": target,
-        "boundaryMs": boundary_ms as u64,
-        "archiveLagMs": archive_lag_ms as u64,
-        "requests": requests,
-        "lateSetups": late,
-        "skippedLate": skipped,
-        "lastError": last_error,
-        "lastScanAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    })
 }
 
 /// One statement for every instrument of the boundary. `checkpoints` is bound
@@ -612,6 +579,7 @@ fn compute_batch<T: Send>(
 }
 
 struct Engine<const B: bool> {
+    scan: Scan,
     pool: PgPool,
     market: PgPool,
     params: VersionedTrianglesParams<B>,
@@ -644,6 +612,7 @@ impl<const B: bool> Engine<B> {
             pool,
             market,
             config_hash: params_hash(&params),
+            scan: Scan::default(),
             params,
             algorithm_id,
             version,
@@ -684,6 +653,7 @@ impl<const B: bool> Engine<B> {
             .as_ref()
             .is_none_or(|(at, _)| at.elapsed() >= CATALOG_TTL)
         {
+            self.scan.http += 1;
             let items = tokio::time::timeout(Duration::from_secs(15), market.chart_instruments())
                 .await
                 .map_err(|_| invalid("triangle window catalog timeout"))?
@@ -869,26 +839,29 @@ impl<const B: bool> Engine<B> {
         sqlx::query("set transaction isolation level repeatable read, read only")
             .execute(&mut *tx)
             .await?;
-        let mut requests = 0;
+        let before = self.scan.sql;
         let ids: Vec<i64> = selected.iter().map(|item| item.id).collect();
         for group in ids.chunks(READ_BATCH) {
             for (index, frame) in frames.iter().enumerate() {
                 // Sequence allocation is not commit order. Include every row and
                 // its source, so a late correction below max(revision) is visible.
                 let mut versions = HashMap::<i64, BTreeMap<_, _>>::new();
-                let stamps=sqlx::query_as::<_,(i64,i64,i64,i64,bool)>(
-                    "select instrument_id::bigint,end_time_unix,revision,xmin::text::bigint,false from aggregated_candles
+                self.scan.sql += 1;
+                let stamps=sqlx::query_as::<_,(i64,i64,i64,i64,bool,Option<i64>)>(
+                    "select instrument_id::bigint,end_time_unix,revision,xmin::text::bigint,false,
+                        case when end_time_unix=$4 and computed_at >= to_timestamp(end_time_unix) then
+                        floor((extract(epoch from computed_at)-end_time_unix)*1000)::bigint end from aggregated_candles
                         where instrument_id=any($1) and timeframe=$2 and open_time_unix >= $3 and open_time_unix < $4 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0
-                        union all select instrument_id::bigint,end_time_unix,revision,xmin::text::bigint,true from aggregation_heads
+                        union all select instrument_id::bigint,end_time_unix,revision,xmin::text::bigint,true,null from aggregation_heads
                         where instrument_id=any($1) and timeframe=$2 and open_time_unix >= $3 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0")
                     .bind(group).bind(&frame.timeframe).bind(frame.start_unix).bind(boundary).fetch_all(&mut *tx).await?;
-                for (id, close, rev, xid, head) in stamps {
+                for (id, close, rev, xid, head, lag) in stamps {
+                    self.scan.archive_lag = self.scan.archive_lag.max(lag);
                     let map = versions.entry(id).or_default();
                     if !head || !map.contains_key(&close) {
                         map.insert(close, (rev, xid, head));
                     }
                 }
-                requests += 1;
                 let seconds = timeframe_seconds(&frame.timeframe)?;
                 let mut changes = HashMap::new();
                 for (table, head) in [("aggregated_candles", false), ("aggregation_heads", true)] {
@@ -907,9 +880,9 @@ impl<const B: bool> Engine<B> {
                     if keys.is_empty() {
                         continue;
                     }
+                    self.scan.sql += 1;
                     let rows=sqlx::query(&format!("select {FRAME_COLUMNS} from {table} join unnest($1::bigint[],$2::bigint[]) k(id,at_open) on instrument_id=k.id and open_time_unix=k.at_open where timeframe=$3"))
                         .bind(&keys).bind(&opens).bind(&frame.timeframe).fetch_all(&mut *tx).await?;
-                    requests += 1;
                     fetched += rows.len();
                     if rows.len() != keys.len() {
                         return Err(invalid("triangle source key mismatch"));
@@ -968,7 +941,7 @@ impl<const B: bool> Engine<B> {
                 state.warmup_done = true;
             }
         }
-        Ok((requests, fetched))
+        Ok((self.scan.sql - before, fetched))
     }
 
     #[cfg(test)]
@@ -1256,6 +1229,70 @@ impl<const B: bool> Engine<B> {
             .bind(WINDOW_FORMAT.as_bytes()).fetch_one(&self.pool).await?)
     }
 
+    fn status(&self, target: i64, started: Instant, error: Option<&str>) -> Value {
+        let total = self.admitted.len();
+        let mut waiting_frames = BTreeMap::new();
+        let mut ready_frames = BTreeMap::new();
+        let mut waiting = HashSet::new();
+        let mut gaps = 0;
+        let mut pending = 0;
+        let mut absent = 0;
+        let frames = self.frames(target);
+        let error = error.or_else(|| frames.is_err().then_some("frames"));
+        for id in self.admitted.keys() {
+            let Some(s) = self.states.get(id) else {
+                absent += 1;
+                waiting.insert(id);
+                continue;
+            };
+            if !s.pending.is_empty() {
+                pending += 1;
+                waiting.insert(id);
+            }
+            let Ok(frames) = &frames else { continue };
+            for (f, w) in frames.iter().zip(&s.windows) {
+                let gap = w.back().is_some_and(|e| e.bar.is_none());
+                gaps += usize::from(gap);
+                let internal = w.iter().skip_while(|e| e.bar.is_none()).any(|e| e.bar.is_none());
+                let counts = if gap || internal || w.iter().filter(|e| e.bar.is_some()).count() < f.bars as usize {
+                    waiting.insert(id);
+                    &mut waiting_frames
+                } else { &mut ready_frames };
+                *counts.entry(&f.timeframe).or_insert(0usize) += 1;
+            }
+        }
+        let error = error.or_else(|| (absent > 0 && self.scan.blocked.is_none()).then_some("missing checkpoint state"));
+        let blocked = self.scan.blocked;
+        let ready = if error.is_some() || blocked.is_some() { 0 } else { total - waiting.len() };
+        let state = if error.is_some() { "error" } else if blocked.is_some() || pending + gaps > 0 {
+            "lagging"
+        } else if ready < total || total == 0 { "warming" } else { "ready" };
+        serde_json::json!({
+            "state":state,"running":true,"algorithmVersion":self.version,"total":total,
+            "ready":ready,"waiting":total-ready,"deferred":total-ready,"errors":usize::from(error.is_some()),
+            "waitingFrames":waiting_frames,"waitingByTimeframe":waiting_frames,"readyFrames":ready_frames,
+            "pendingFrameCloses":gaps,"pendingInstruments":pending,"waitingReason":blocked.or_else(|| {
+                if gaps > 0 { Some("missing_frame") } else if pending > 0 { Some("recovery") }
+                else if !waiting.is_empty() && error.is_none() { Some("warmup") } else { None }
+            }),
+            "targetUnix":self.scan.recovery.unwrap_or(target),"boundaryMs":started.elapsed().as_millis() as u64,
+            "archiveLagMs":self.scan.archive_lag,"requests":self.scan.http+self.scan.sql,
+            "httpRequests":self.scan.http,"sqlRequests":self.scan.sql,
+            "lateSetups":self.scan.late,"skippedLate":self.scan.skipped,"lastError":error,
+            "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
+        })
+    }
+
+    async fn report(&mut self, target: i64, started: Instant, error: Option<&str>) {
+        let value = self.status(target, started, error);
+        let key = format!("live-directional-status:{}", self.algorithm_id);
+        if let Err(e) = setups_db::settings_set(&self.pool, &key, &value).await {
+            eprintln!("triangle status {} failed: {e}", self.algorithm_id);
+        } else {
+            self.scan = Scan::default();
+        }
+    }
+
     async fn run(
         &mut self,
         market: Arc<MarketDataClient>,
@@ -1263,7 +1300,6 @@ impl<const B: bool> Engine<B> {
         notify: Arc<Notify>,
         reserve: &crate::live::FixedReserve,
     ) -> Result<bool, WorkerError> {
-        let status_key = format!("live-directional-status:{}", self.algorithm_id);
         let mut plan = String::new();
         // A repaired bar is no longer missing on retry, even if persistence failed.
         let mut repaired = BTreeSet::new();
@@ -1278,6 +1314,11 @@ impl<const B: bool> Engine<B> {
             }
             let now = chrono::Utc::now().timestamp();
             let minute = now.div_euclid(60) * 60;
+            let started = Instant::now();
+            self.scan.pass = Some((minute, started));
+            self.scan.blocked = None;
+            self.scan.recovery = None;
+            self.scan.archive_lag = None;
             if polling.is_some_and(|(at, deadline)| Instant::now() >= deadline || at < minute) {
                 polling = None;
                 retry_target = None;
@@ -1310,55 +1351,20 @@ impl<const B: bool> Engine<B> {
             let next_plan = serde_json::json!([enabled, stored]).to_string();
             let changed = next_plan != plan;
             plan = next_plan;
-            let started = Instant::now();
+            self.scan.pass = Some((target, started));
             let catalog = match self.catalog(&market).await {
                 Ok(items) => items,
-                Err(error) => {
-                    let _ = setups_db::settings_set(
-                        &self.pool,
-                        &status_key,
-                        &settings_status(
-                            &self.version,
-                            target,
-                            0,
-                            0,
-                            0,
-                            1,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            Some(&error.to_string()),
-                        ),
-                    )
-                    .await;
+                Err(_) => {
+                    self.report(target, started, Some("catalog")).await;
                     tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                     continue;
                 }
             };
+            let previous_count = self.admitted.len();
             let mut selected = match self.select(&catalog, minute).await {
                 Ok(items) => items,
-                Err(error) => {
-                    let _ = setups_db::settings_set(
-                        &self.pool,
-                        &status_key,
-                        &settings_status(
-                            &self.version,
-                            target,
-                            0,
-                            0,
-                            0,
-                            1,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            Some(&error.to_string()),
-                        ),
-                    )
-                    .await;
+                Err(_) => {
+                    self.report(target, started, Some("selection")).await;
                     tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                     continue;
                 }
@@ -1371,6 +1377,8 @@ impl<const B: bool> Engine<B> {
                 polling = None;
                 retry_target = None;
                 if !self.resize(bytes, reserve) {
+                    self.scan.blocked = Some("memory");
+                    self.report(target, started, None).await;
                     if !self.has_window_checkpoint(&selected).await? {
                         return Ok(true);
                     }
@@ -1384,20 +1392,18 @@ impl<const B: bool> Engine<B> {
                 cpu_target = None;
                 polling = None;
                 retry_target = None;
-                let _ = setups_db::settings_set(
-                    &self.pool,
-                    &status_key,
-                    &settings_status(&self.version, target, 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
-                )
-                .await;
+                self.report(target, started, None).await;
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
+            let new_selection = previous_count != selected.len()
+                || selected.iter().any(|item| !self.states.contains_key(&item.id));
             if let Err(error) = self
                 .admit_durable(&selected, minute, &stored, &stopped)
                 .await
             {
                 eprintln!("triangle admission {} failed: {error}", self.algorithm_id);
+                self.report(target, started, Some("admission")).await;
                 tokio::time::sleep(STATUS_POLL).await;
                 continue;
             }
@@ -1414,19 +1420,14 @@ impl<const B: bool> Engine<B> {
                     && retry_target.is_none()
                     && polling.is_none())
             {
-                if let Err(error) = self
+                let result = self
                     .recover(&selected, minute, &stored, &stopped, &mut after)
-                    .await
-                {
-                    eprintln!("triangle recovery {} failed: {error}", self.algorithm_id);
-                }
-                if changed {
-                    let _ = setups_db::settings_set(
-                        &self.pool,
-                        &status_key,
-                        &settings_status(&self.version, target, 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
-                    )
                     .await;
+                if let Err(error) = result {
+                    eprintln!("triangle recovery {} failed: {error}", self.algorithm_id);
+                    self.report(target, started, Some("recovery")).await;
+                } else if changed || new_selection || self.scan.recovery.is_some() || self.scan.http > 0 {
+                    self.report(target, started, None).await;
                 }
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
@@ -1434,26 +1435,8 @@ impl<const B: bool> Engine<B> {
             let _priority = setups_domain::live_priority::Guard::acquire();
             let frames = match self.frames(target) {
                 Ok(frames) => frames,
-                Err(error) => {
-                    let _ = setups_db::settings_set(
-                        &self.pool,
-                        &status_key,
-                        &settings_status(
-                            &self.version,
-                            target,
-                            selected.len(),
-                            0,
-                            0,
-                            1,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            Some(&error.to_string()),
-                        ),
-                    )
-                    .await;
+                Err(_) => {
+                    self.report(target, started, Some("frames")).await;
                     tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                     continue;
                 }
@@ -1462,26 +1445,8 @@ impl<const B: bool> Engine<B> {
                 .iter()
                 .any(|item| !self.states.contains_key(&item.id))
             {
-                if let Err(error) = self.load_states(&selected, &frames).await {
-                    let _ = setups_db::settings_set(
-                        &self.pool,
-                        &status_key,
-                        &settings_status(
-                            &self.version,
-                            target,
-                            selected.len(),
-                            0,
-                            0,
-                            1,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            Some(&error.to_string()),
-                        ),
-                    )
-                    .await;
+                if self.load_states(&selected, &frames).await.is_err() {
+                    self.report(target, started, Some("checkpoint")).await;
                     tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                     continue;
                 }
@@ -1490,11 +1455,10 @@ impl<const B: bool> Engine<B> {
             selected.retain(|item| self.states.contains_key(&item.id));
             let missing_floor = before - selected.len();
             if selected.is_empty() {
+                self.report(target, started, Some("missing checkpoint emission floor")).await;
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
-            let total = selected.len();
-            let monitored: Vec<_> = selected.iter().map(|item| item.id).collect();
             if polling.is_some() {
                 let retry_ids: HashSet<_> = missing
                     .iter()
@@ -1510,37 +1474,14 @@ impl<const B: bool> Engine<B> {
                 }
             }
             // Read once. Never hold a ready frame behind a percentage gate.
-            let read_started = Instant::now();
-            let (requests, _) = match self
+            if self
                 .refresh(&selected, &frames, target, &mut repaired)
-                .await
+                .await.is_err()
             {
-                Ok(value) => value,
-                Err(error) => {
-                    let _ = setups_db::settings_set(
-                        &self.pool,
-                        &status_key,
-                        &settings_status(
-                            &self.version,
-                            target,
-                            selected.len(),
-                            0,
-                            0,
-                            1,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            Some(&error.to_string()),
-                        ),
-                    )
-                    .await;
-                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-                    continue;
-                }
-            };
-            let archive_lag = read_started.elapsed().as_millis();
+                self.report(target, started, Some("market_data_read")).await;
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
+            }
             retry_target = Some(target);
             let gaps = self.pending_frames(&selected, target);
             if polling.is_none() {
@@ -1554,22 +1495,6 @@ impl<const B: bool> Engine<B> {
                 }
             }
             missing.extend(gaps);
-            // Readiness describes warmup, not publication eligibility or delivery lag.
-            let mut by_frame = serde_json::Map::new();
-            let mut warming = HashSet::new();
-            for (index, frame) in frames.iter().enumerate() {
-                let mut count = 0;
-                for &id in &monitored {
-                    let window = &self.states[&id].windows[index];
-                    if window.iter().filter(|e| e.bar.is_some()).count() < frame.bars as usize {
-                        warming.insert(id);
-                        count += 1;
-                    }
-                }
-                by_frame.insert(frame.timeframe.clone(), serde_json::json!(count));
-            }
-            let waiting = warming.len();
-            let ready = total - waiting;
             // A warmup or append can fill a hole without going through replace_missing.
             // Keep the obligation until the corresponding write commits.
             for &(id, index, close) in &missing {
@@ -1603,6 +1528,8 @@ impl<const B: bool> Engine<B> {
                 evaluate_instrument(params, &state.windows, &target_closes[&item.id], state.emit_from)
             })? else {
                 cpu_target = Some(target);
+                self.scan.blocked = Some("cpu");
+                self.report(target, started, None).await;
                 polling = None;
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
@@ -1661,26 +1588,8 @@ impl<const B: bool> Engine<B> {
                 self.persist(&selected, target, &mut outcome, &stored, &stopped)
                     .await
             };
-            if let Err(error) = result {
-                let _ = setups_db::settings_set(
-                    &self.pool,
-                    &status_key,
-                    &settings_status(
-                        &self.version,
-                        target,
-                        selected.len(),
-                        ready,
-                        waiting,
-                        1,
-                        started.elapsed().as_millis(),
-                        archive_lag,
-                        requests,
-                        0,
-                        outcome.skipped,
-                        Some(&error.to_string()),
-                    ),
-                )
-                .await;
+            if result.is_err() {
+                self.report(target, started, Some(if evaluation_errors > 0 { "evaluation" } else { "publication" })).await;
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
@@ -1708,23 +1617,9 @@ impl<const B: bool> Engine<B> {
                     "missing triangle checkpoint emission floor for {missing_floor} instruments"
                 )
             });
-            let mut status = settings_status(
-                &self.version,
-                target,
-                total,
-                ready,
-                waiting,
-                missing_floor,
-                started.elapsed().as_millis(),
-                archive_lag,
-                requests,
-                outcome.late,
-                outcome.skipped,
-                evaluation_error.as_deref(),
-            );
-            status["waitingByTimeframe"] = Value::Object(by_frame);
-            status["pendingFrameCloses"] = serde_json::json!(missing.len());
-            let _ = setups_db::settings_set(&self.pool, &status_key, &status).await;
+            self.scan.late = outcome.late;
+            self.scan.skipped = outcome.skipped;
+            self.report(target, started, evaluation_error.as_deref()).await;
             let delay = if polling.is_some() {
                 READINESS_POLL
             } else {
@@ -1746,7 +1641,12 @@ pub(crate) async fn run_side_batched<const B: bool>(
     reserve: &crate::live::FixedReserve,
 ) -> Result<bool, WorkerError> {
     let id = params.identity();
-    Engine::new(pool,market_data,params,id.algorithm_id,id.version.into()).run(market,stopped,notify,reserve).await
+    let mut engine = Engine::new(pool,market_data,params,id.algorithm_id,id.version.into());
+    let result = engine.run(market,stopped,notify,reserve).await;
+    if result.is_err() && let Some((target, started)) = engine.scan.pass {
+        engine.report(target, started, Some("batch")).await;
+    }
+    result
 }
 
 #[cfg(test)]
