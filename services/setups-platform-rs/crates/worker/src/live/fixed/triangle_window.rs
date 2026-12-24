@@ -628,6 +628,8 @@ struct Engine<const B: bool> {
     recovery_resume: Option<Instant>,
     // Drop after states. CPU grants never cross an await.
     lease: Option<(crate::live::FixedMemory, u64)>,
+    #[cfg(test)]
+    observed: Option<tokio::sync::mpsc::Sender<(Vec<i64>, Vec<(i64, i64)>)>>,
 }
 
 impl<const B: bool> Engine<B> {
@@ -651,6 +653,8 @@ impl<const B: bool> Engine<B> {
             last_processed: 0,
             recovery_resume: None,
             lease: None,
+            #[cfg(test)]
+            observed: None,
         }
     }
 
@@ -1396,6 +1400,12 @@ impl<const B: bool> Engine<B> {
                 eprintln!("triangle admission {} failed: {error}", self.algorithm_id);
                 tokio::time::sleep(STATUS_POLL).await;
                 continue;
+            }
+            #[cfg(test)]
+            if let Some(tx) = &self.observed {
+                tx.send((self.admitted.keys().copied().collect(),
+                    self.states.iter().map(|(&id, s)| (id, s.generation)).collect()))
+                    .await.unwrap();
             }
             if !self.boundary(target)?
                 || (target <= self.last_processed

@@ -164,6 +164,74 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         .execute(pool)
         .await
         .unwrap();
+    if B {
+        tokio::time::timeout(Duration::from_secs(12), selection_cleanup(engine, selected, stored))
+            .await.unwrap();
+    }
+}
+
+async fn selection_cleanup<const B: bool>(mut engine: Engine<B>, mut catalog: [CatalogInstrument; 2], stored: Value) {
+    let pool = engine.pool.clone();
+    empty_aggregates(&pool).await;
+    let id = engine.algorithm_id;
+    let key = format!("algorithm:{id}");
+    let minute = chrono::Utc::now().timestamp().div_euclid(60) * 60;
+    catalog[1].symbol = "NEW".into();
+    engine.catalog = Some((Instant::now(), catalog.to_vec()));
+    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let available = permits.clone();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts = calls.clone();
+    let reserve: crate::live::FixedReserve = Arc::new(move |_| {
+        attempts.fetch_add(1, Ordering::SeqCst);
+        let held = available.clone().try_acquire_owned().ok()?;
+        Some(Box::new(move || { let _ = &held; Some(Box::new(())) }))
+    });
+    assert!(engine.resize(window_bytes(&engine.params, minute, 1).unwrap(), &reserve));
+    let selected = engine.select(&catalog, minute).await.unwrap();
+    assert_eq!(selected, catalog[..1]);
+    engine.load_states(&selected, &engine.frames(minute).unwrap()).await.unwrap();
+    engine.states.get_mut(&1).unwrap().windows[0].push_back(missing_event(0, "5m", minute - 300, minute));
+    let notify = Arc::new(Notify::new());
+    let (tx, mut observed) = tokio::sync::mpsc::channel(4);
+    engine.observed = Some(tx);
+    let wake = notify.clone();
+    let run = async move {
+        let market = Arc::new(MarketDataClient::new("http://127.0.0.1:0", "fixture"));
+        assert!(!engine.run(market, Arc::new(AtomicBool::new(false)), notify, &reserve).await.unwrap());
+        assert_eq!(engine.states.keys().copied().collect::<Vec<_>>(), [2]);
+        assert_eq!(engine.admitted.keys().copied().collect::<Vec<_>>(), [2]);
+    };
+    let change = async {
+        assert_eq!(observed.recv().await.unwrap(), (vec![1], vec![(1, 2)]));
+        for expected_calls in 1..=2 {
+            if expected_calls == 1 {
+                sqlx::query("update instrument_lists set symbol='NEW' where symbol='ONE'").execute(&pool).await.unwrap();
+            } else {
+                sqlx::query("delete from instrument_lists where symbol='NEW'").execute(&pool).await.unwrap();
+                wake.notify_one();
+                drop(permits.acquire().await.unwrap());
+                sqlx::query("insert into instrument_lists(list_type,exchange_code,category,symbol) values('live','fixture','linear','NEW')").execute(&pool).await.unwrap();
+            }
+            wake.notify_one();
+            let (admitted, states) = observed.recv().await.unwrap();
+            assert_eq!(admitted, [2]);
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0].0, 2);
+            assert!(states[0].1 > 0);
+            assert_eq!(permits.available_permits(), 0);
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        }
+        let mut disabled = stored;
+        disabled["enabled"] = json!(false);
+        setups_db::settings_set(&pool, &key, &disabled).await.unwrap();
+        wake.notify_one();
+    };
+    tokio::join!(run, change);
+    assert_eq!(permits.available_permits(), 1);
+    assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from triangle_fixed_checkpoints where algorithm_id=$1").bind(id).fetch_one(&pool).await.unwrap(), 3);
+    assert_eq!(sqlx::query_scalar::<_, String>("select symbol from live_setups where algorithm_id=$1").bind(id).fetch_all(&pool).await.unwrap(), ["TWO"]);
+    sqlx::query("update instrument_lists set symbol='ONE' where symbol='NEW'").execute(&pool).await.unwrap();
 }
 
 #[tokio::test]
@@ -399,7 +467,7 @@ async fn restart_pair<const B: bool>(
     setups_db::settings_set(pool, &format!("algorithm:{id}"), stored)
         .await
         .unwrap();
-    sqlx::raw_sql("create table if not exists aggregated_candles(instrument_id int,timeframe text,open_time_unix bigint,end_time_unix bigint,open numeric,high numeric,low numeric,close numeric,volume numeric,real_minutes int,expected_minutes int,provenance jsonb,revision bigint default 1);create table if not exists aggregation_heads(like aggregated_candles);truncate aggregated_candles,aggregation_heads").execute(pool).await.unwrap();
+    empty_aggregates(pool).await;
     let mut engine = make();
     engine.admit(&items, end - 180);
     engine
@@ -629,6 +697,10 @@ async fn restart_pair<const B: bool>(
     }
     let rows=sqlx::query_as::<_,(Value,String)>("select details,telegram_delivery_status from live_setups where algorithm_id=$1 and symbol='GAP'").bind(id).fetch_all(pool).await.unwrap();
     assert_eq!(rows, vec![(json!(signal), "expired".into())]);
+}
+
+async fn empty_aggregates(pool: &PgPool) {
+    sqlx::raw_sql("create table if not exists aggregated_candles(instrument_id int,timeframe text,open_time_unix bigint,end_time_unix bigint,open numeric,high numeric,low numeric,close numeric,volume numeric,real_minutes int,expected_minutes int,provenance jsonb,revision bigint default 1);create table if not exists aggregation_heads(like aggregated_candles);truncate aggregated_candles,aggregation_heads").execute(pool).await.unwrap();
 }
 
 #[tokio::test]
