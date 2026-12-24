@@ -285,6 +285,99 @@ fn figure_window<const B: bool>(end: i64, stop: i64, bars: i64) -> VecDeque<Tria
     }).collect()
 }
 
+struct Market848 {
+    end: i64,
+    stored: Value,
+    items: Vec<CatalogInstrument>,
+    groups: [VecDeque<TriangleFrameEvent>; 4],
+}
+
+impl Market848 {
+    fn new() -> Self {
+        let end = 1_800_000_000;
+        let stored = figure_settings("2", "recognition");
+        let params = super::super::triangle_frames::decode_params::<true>(&stored).unwrap().unwrap();
+        let frames = params.indicator_params().warmup_frames(end).unwrap();
+        let n = (end - frames[0].start_unix) / 300;
+        let groups = [figure_window::<true>(end, 12, n), figure_window::<false>(end, 12, n),
+                      figure_window::<true>(end, 0, n), figure_window::<false>(end, 0, n)];
+        let items = (1..=848).map(|id| CatalogInstrument {
+            id, exchange: "fixture".into(), category: "linear".into(),
+            symbol: format!("AB{id}"), status: "active".into(),
+        }).collect();
+        Self { end, stored, items, groups }
+    }
+
+    async fn load(&self, pool: &PgPool) {
+        empty_aggregates(pool).await;
+        for (group, events) in self.groups.iter().enumerate() {
+            let rows: Vec<_> = events.iter().map(|event| {
+                let b = event.bar.unwrap();
+                json!({"t":event.open_at,"o":b.open.to_string(),"h":b.high.to_string(),
+                       "l":b.low.to_string(),"c":b.close.to_string(),"v":b.volume.to_string()})
+            }).collect();
+            let ids: Vec<_> = self.items.iter().skip(group).step_by(self.groups.len()).map(|i| i.id).collect();
+            let inserted = sqlx::query("insert into aggregated_candles
+                select id,'5m',t,t+300,o,h,l,c,v,5,5,jsonb_build_object('highTimeUnix',t,'lowTimeUnix',t)
+                from unnest($1::bigint[]) id cross join jsonb_to_recordset($2)
+                as bars(t bigint,o numeric,h numeric,l numeric,c numeric,v numeric)")
+                .bind(&ids).bind(json!(rows)).execute(pool).await.unwrap();
+            assert_eq!(inserted.rows_affected(), (ids.len() * events.len()) as u64);
+        }
+    }
+
+    fn check<const B: bool>(&self, engine: &Engine<true>) {
+        let params = super::super::triangle_frames::decode_params::<B>(&self.stored).unwrap().unwrap();
+        let end = self.end;
+        let warmup = params.indicator_params().warmup_frames(end).unwrap();
+        assert_eq!(warmup.len(), 1);
+        assert_eq!(warmup[0].start_unix, self.groups[0][0].open_at);
+        let mut counts = [0usize; 4];
+        for (index, item) in self.items.iter().enumerate() {
+            let group = index % self.groups.len();
+            let snapshot = crate::triangle_frames::TriangleFrameSnapshot {
+                instrument_id: item.id, target_unix: end, warmup_target_unix: end, warmup: warmup.clone(),
+                readiness: vec![], events: self.groups[group].iter().cloned().collect(),
+                snapshot_tokens: vec![], ranges: vec![], retained_bytes: 0,
+            };
+            let replay = crate::triangle_frames::replay_versioned_frames(
+                &snapshot, &params, end - 60, end, 100, || false,
+            ).unwrap();
+            let windows = &engine.states[&item.id].windows;
+            assert_eq!(windows[0].len(), snapshot.events.len());
+            let live = evaluate_instrument(&params, windows, &HashSet::from([end]), end - 60).unwrap();
+            assert_eq!(live, replay, "bullish={B} instrument={}", item.id);
+            assert!(live.iter().all(|s| s.close_time_unix == end));
+            counts[group] += live.len();
+        }
+        eprintln!("bullish={B} signals by group={counts:?}");
+        assert_eq!(counts, if B { [212,0,0,0] } else { [0,212,0,0] });
+    }
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16, shared cold batch input"]
+async fn shared_market_848_batch_replay() {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let market = Market848::new();
+    market.load(&db.pool).await;
+    let params = super::super::triangle_frames::decode_params::<true>(&market.stored).unwrap().unwrap();
+    let id = params.identity().algorithm_id;
+    let mut engine = Engine::new(db.pool.clone(), db.pool.clone(), params, id, "2".into());
+    let frames = engine.frames(market.end).unwrap();
+    engine.admit(&market.items, market.end - 60);
+    engine.load_states(&market.items, &frames).await.unwrap();
+    let (sql, rows) = engine.refresh(&market.items, &frames, market.end, &mut BTreeSet::new()).await.unwrap();
+    eprintln!("bars={} start={} end={} full={} sql={sql} rows={rows}", frames[0].bars,
+              frames[0].start_unix, market.end, market.groups[0].len());
+    assert_eq!(sql, 2 * market.items.len().div_ceil(READ_BATCH));
+    assert_eq!(rows, market.items.len() * market.groups[0].len());
+    market.check::<true>(&engine);
+    market.check::<false>(&engine);
+    db.close().await;
+}
+
 #[test]
 fn nonempty_parity_with_replay() {
     fn check<const B: bool>() {
