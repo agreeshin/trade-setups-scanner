@@ -317,14 +317,14 @@ impl Market848 {
         for (group, events) in groups.iter().enumerate() {
             let rows: Vec<_> = events.iter().map(|event| {
                 let b = event.bar.unwrap();
-                json!({"t":event.open_at,"o":b.open.to_string(),"h":b.high.to_string(),
+                json!({"tf":event.timeframe,"t":event.open_at,"e":event.close_at,"o":b.open.to_string(),"h":b.high.to_string(),
                        "l":b.low.to_string(),"c":b.close.to_string(),"v":b.volume.to_string()})
             }).collect();
             let ids: Vec<_> = self.items.iter().skip(group).step_by(self.groups.len()).map(|i| i.id).collect();
             let inserted = sqlx::query("insert into aggregated_candles
-                select id,'5m',t,t+300,o,h,l,c,v,5,5,jsonb_build_object('highTimeUnix',t,'lowTimeUnix',t)
+                select id,tf,t,e,o,h,l,c,v,(e-t)/60,(e-t)/60,jsonb_build_object('highTimeUnix',t,'lowTimeUnix',t)
                 from unnest($1::bigint[]) id cross join jsonb_to_recordset($2)
-                as bars(t bigint,o numeric,h numeric,l numeric,c numeric,v numeric)")
+                as bars(tf text,t bigint,e bigint,o numeric,h numeric,l numeric,c numeric,v numeric)")
                 .bind(&ids).bind(json!(rows)).execute(pool).await.unwrap();
             assert_eq!(inserted.rows_affected(), (ids.len() * events.len()) as u64);
         }
@@ -362,27 +362,68 @@ impl Market848 {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16 and loopback catalog, 848 instruments"]
 async fn shared_market_848_batch_live() {
-    batch_market(0, false).await;
+    batch_market(0, false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16, 20 consecutive warm boundaries per direction"]
 async fn shared_market_848_batch_warm() {
-    batch_market(20, false).await;
+    batch_market(20, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "isolated PostgreSQL 16, concurrent LONG/SHORT on one budget"]
 async fn shared_market_848_batch_joint() {
-    batch_market(20, true).await;
+    batch_market(20, true, false).await;
 }
 
-async fn batch_market(steps: usize, joint: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "isolated PostgreSQL 16, joint 15m/30m/1h"]
+async fn shared_market_848_batch_joint_htf() {
+    batch_market(20, true, true).await;
+}
+
+fn htf_groups(frames: &[TriangleWarmupFrame], end: i64, at: i64) -> [VecDeque<TriangleFrameEvent>; 4] {
+    std::array::from_fn(|group| {
+        let mut events = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let step = timeframe_seconds(&frame.timeframe).unwrap();
+            let closes = frame.boundaries_until(at).unwrap();
+            // Stagger the synthetic recognitions so each resolution exercises publication.
+            let base = match step { 900 if group < 2 => 12, 900 => -1, 1800 => 11, 3600 => 10, _ => unreachable!() };
+            let stop = base + (at-end)/step;
+            let n = closes.len() as i64;
+            let bars = if group % 2 == 0 { figure_window::<true>(at,stop,n) } else { figure_window::<false>(at,stop,n) };
+            for (mut event, close) in bars.into_iter().zip(closes) {
+                let open = close-step;
+                event.frame_index = index;
+                event.timeframe = frame.timeframe.clone();
+                event.open_at = open;
+                event.close_at = close;
+                event.extrema = Some((open,open));
+                event.bar.as_mut().unwrap().open_at = open;
+                events.push(event);
+            }
+        }
+        events.sort_by_key(|e| (e.close_at, e.frame_index));
+        events.into()
+    })
+}
+
+async fn batch_market(steps: usize, joint: bool, htf: bool) {
     use axum::{Json, Router, routing::get};
     use std::sync::atomic::AtomicUsize;
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
-    let input = Market848::new();
+    let mut input = Market848::new();
+    if htf {
+        input.stored["params"]["timeframes"] = json!(["15m","30m","1h"]);
+        let params = super::super::triangle_frames::decode_params::<true>(&input.stored).unwrap().unwrap();
+        let frames = params.indicator_params().warmup_frames(input.end).unwrap();
+        assert_eq!(frames.len(), 3);
+        input.groups = htf_groups(&frames, input.end, input.end);
+        eprintln!("htf cold rows per instrument={}", input.groups[0].len());
+    }
     input.load(&db.pool).await;
     setups_db::settings_set(&db.pool, "live", &json!({"enabled":true})).await.unwrap();
     let catalog = json!({"instruments":input.items});
@@ -441,8 +482,15 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
             }
         }))
     });
-    for at in std::iter::once(floor).chain((end..=end+300*steps as i64).step_by(300)) {
-        if at > end { advance_market(pool, input, &mut groups, at).await; }
+    let htf = long.indicator_params().timeframes.len() == 3;
+    let step = if htf { 900 } else { 300 };
+    for at in std::iter::once(floor).chain((end..=end+step*steps as i64).step_by(step as usize)) {
+        if at > end && htf {
+            let frames = long.indicator_params().warmup_frames(at).unwrap();
+            groups = htf_groups(&frames, end, at);
+            let next = std::array::from_fn(|i| groups[i].iter().filter(|e| e.close_at == at).cloned().collect());
+            input.insert_groups(pool, &next).await;
+        } else if at > end { advance_market(pool, input, &mut groups, at).await; }
         let started = if at == floor { start } else {
             let now = Instant::now();
             clock.store(at, Ordering::SeqCst);
@@ -474,6 +522,9 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
             assert_ne!(s["waitingReason"], "memory", "{s}");
             if at >= end {
                 assert_eq!(s["ready"], 848, "{s}");
+                if htf {
+                    for tf in ["15m","30m","1h"] { assert_eq!(s["readyFrames"][tf], 848, "{s}"); }
+                }
                 assert!(sql >= 10);
             }
         }
@@ -606,7 +657,9 @@ async fn verify_market<const B: bool>(pool: &PgPool, input: &Market848, groups: 
                 let warmup = params.indicator_params().warmup_frames(at).unwrap();
                 let mut expected = Vec::new();
                 for events in groups {
-                    assert_eq!(events[0].open_at, warmup[0].start_unix);
+                    for (i,frame) in warmup.iter().enumerate() {
+                        assert_eq!(events.iter().find(|e| e.frame_index == i).unwrap().open_at, frame.start_unix);
+                    }
                     assert_eq!(events.back().unwrap().close_at, at);
                     let snapshot = crate::triangle_frames::TriangleFrameSnapshot {
                         instrument_id: input.items[expected.len()].id, target_unix: at, warmup_target_unix: at,
@@ -621,7 +674,7 @@ async fn verify_market<const B: bool>(pool: &PgPool, input: &Market848, groups: 
                     where algorithm_id=$1 and close_time=to_timestamp($2)")
                     .bind(id).bind(at as f64).fetch_all(pool).await.unwrap();
                 eprintln!("{id} at={at} signals={}", rows.len());
-                if at == end { assert_eq!(rows.len(), 212); }
+                if at == end && warmup.len() == 1 { assert_eq!(rows.len(), 212); }
                 let verified = rows.len() as i64;
                 let mut published = HashMap::new();
                 for (symbol, details) in rows { assert!(published.insert(symbol, details).is_none()); }

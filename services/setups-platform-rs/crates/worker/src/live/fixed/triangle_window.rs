@@ -1221,6 +1221,15 @@ impl<const B: bool> Engine<B> {
         self.lease.is_some()
     }
 
+    async fn reserve_window(&mut self, bytes: u64, reserve: &crate::live::FixedReserve, stopped: &AtomicBool) -> bool {
+        if self.resize(bytes, reserve) {
+            return true;
+        }
+        // A concurrent direction can briefly own the budget admission lock.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        !stopped.load(Ordering::SeqCst) && self.resize(bytes, reserve)
+    }
+
     async fn has_window_checkpoint(&mut self, items: &[CatalogInstrument]) -> Result<bool, WorkerError> {
         // Inspect only the format marker in PostgreSQL, without loading checkpoint blobs.
         Ok(sqlx::query_scalar::<_, bool>(
@@ -1398,7 +1407,8 @@ impl<const B: bool> Engine<B> {
                 after = (0, 0);
                 polling = None;
                 retry_target = None;
-                if !self.resize(bytes, reserve) {
+                if !self.reserve_window(bytes, reserve, &stopped).await {
+                    if stopped.load(Ordering::SeqCst) { return Ok(false); }
                     self.scan.blocked = Some("memory");
                     self.report(target, started, None).await;
                     if !self.has_window_checkpoint(&selected).await? {
@@ -1708,6 +1718,34 @@ mod tests {
         }
         drop(memory);
         assert_eq!(Arc::strong_count(&slots), 1);
+    }
+
+    #[tokio::test]
+    async fn window_reservation_retries_once_before_fallback() {
+        let params = VersionedTrianglesParams::V1(serde_json::from_value::<DirectionalTrianglesParams<true>>(
+            serde_json::json!({"timeframes":["5m"]})
+        ).unwrap());
+        let pool = PgPool::connect_lazy("postgres:///unused").unwrap();
+        let mut engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into());
+        for (grant, stopping) in [(true, false), (false, false), (true, true)] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let attempts = calls.clone();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let stop = stopped.clone();
+            let reserve: crate::live::FixedReserve = Arc::new(move |bytes| {
+                assert_eq!(bytes, 1024);
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    stop.store(stopping, Ordering::SeqCst);
+                    return None;
+                }
+                if !grant { return None; }
+                Some(Box::new(|| Some(Box::new(()))))
+            });
+            assert_eq!(engine.reserve_window(1024, &reserve, &stopped).await, grant && !stopping);
+            assert_eq!(calls.load(Ordering::SeqCst), if stopping { 1 } else { 2 });
+            assert_eq!(engine.lease.is_some(), grant && !stopping);
+            assert!(engine.resize(0, &reserve));
+        }
     }
 
     #[tokio::test]
