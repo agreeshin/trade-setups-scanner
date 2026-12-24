@@ -1330,6 +1330,8 @@ impl<const B: bool> Engine<B> {
             }
             let now = chrono::Utc::now().timestamp();
             #[cfg(test)]
+            let now = super::triangle_frames::ROUTE_TIME.try_with(|t| t.load(Ordering::SeqCst)).unwrap_or(now);
+            #[cfg(test)]
             let now = self.timed_scan.as_ref().map_or(now, |(at, start, _)| at + start.elapsed().as_secs() as i64);
             let minute = now.div_euclid(60) * 60;
             let started = Instant::now();
@@ -1670,7 +1672,7 @@ pub(crate) async fn run_side_batched<const B: bool>(
 }
 
 #[cfg(test)]
-mod publication_tests;
+pub(super) mod publication_tests;
 
 #[cfg(test)]
 mod tests {

@@ -759,6 +759,18 @@ async fn restart_pair<const B: bool>(
     assert_eq!(rows, vec![(json!(signal), "expired".into())]);
 }
 
+pub(in crate::live::fixed) async fn route_figure<const B: bool>(pool: &PgPool, end: i64) -> (Value, Value) {
+    empty_aggregates(pool).await;
+    let stored = figure_settings("2", "recognition");
+    let params = super::super::triangle_frames::decode_params::<B>(&stored).unwrap().unwrap();
+    let bars = params.indicator_params().warmup_frames(end).unwrap()[0].bars;
+    let window = figure_window::<B>(end, 12, bars.into());
+    for event in &window { insert_event(pool, event).await; }
+    let expected = evaluate_instrument(&params, &[window], &HashSet::from([end]), end-60).unwrap();
+    assert_eq!(expected.len(), 1);
+    (stored, json!(expected[0]))
+}
+
 async fn insert_event(pool: &PgPool, event: &TriangleFrameEvent) {
     let b = event.bar.unwrap();
     sqlx::query("insert into aggregated_candles values(201,'5m',$1,$2,$3::text::numeric,$4::text::numeric,$5::text::numeric,$6::text::numeric,1,5,5,jsonb_build_object('highTimeUnix',$1::bigint,'lowTimeUnix',$1::bigint))").bind(event.open_at).bind(event.close_at).bind(b.open.to_string()).bind(b.high.to_string()).bind(b.low.to_string()).bind(b.close.to_string()).execute(pool).await.unwrap();

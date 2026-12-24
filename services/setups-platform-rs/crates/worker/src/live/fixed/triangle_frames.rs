@@ -769,6 +769,8 @@ async fn run_side<const B: bool>(
             break;
         }
         let now = chrono::Utc::now().timestamp();
+        #[cfg(test)]
+        let now = ROUTE_TIME.try_with(|t| t.load(Ordering::SeqCst)).unwrap_or(now);
         let target = now.div_euclid(60) * 60;
         let enabled = settings_get(&pool, "live")
             .await
@@ -1072,6 +1074,9 @@ pub(crate) async fn run(
 }
 
 #[cfg(test)]
+tokio::task_local! { pub(super) static ROUTE_TIME: Arc<std::sync::atomic::AtomicI64>; }
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1082,13 +1087,74 @@ mod tests {
         let url = std::env::var("TEST_DATABASE_URL").unwrap();
         let db = super::super::tests::Database::create(url.parse().unwrap()).await;
         settings_set(&db.pool, "live", &json!({"enabled":true})).await.unwrap();
-        let app = Router::new().route("/v1/instruments", get(|| async { Json(json!({"instruments":[late_fixture().1]})) }));
+        let app = Router::new().route("/v1/instruments", get(|| async {
+            let mut item = late_fixture().1;
+            item.id = 201;
+            Json(json!({"instruments":[item]}))
+        })).route("/v1/candles", get(|axum::extract::Query(q): axum::extract::Query<HashMap<String,i64>>| async move {
+            let rows = (q["fromUnix"]..q["toUnix"]).step_by(60).map(|t| json!({
+                "openTimeUnix":t,"open":"100","high":"101","low":"99","close":"100","volume":"1","quoteTurnover":"100"
+            })).collect::<Vec<_>>();
+            Json(json!({"candles":rows}))
+        })).route("/v1/candles/tail-batch", axum::routing::post(|Json(body):Json<Value>| async move {
+            Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":201,"status":"known","candles":[],
+                "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
+        }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let market = Arc::new(MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture"));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        tokio::join!(switch::<true>(&db.pool, market.clone()), switch::<false>(&db.pool, market));
+        tokio::join!(switch::<true>(&db.pool, market.clone()), switch::<false>(&db.pool, market.clone()));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            signal_after_return::<true>(&db.pool, market.clone()).await;
+            signal_after_return::<false>(&db.pool, market).await;
+        }).await.unwrap();
         server.abort();
         db.close().await;
+    }
+
+    async fn signal_after_return<const B: bool>(pool: &PgPool, market: Arc<MarketDataClient>) {
+        let end = chrono::Utc::now().timestamp().div_euclid(300) * 300 + 600;
+        let (batch, expected) = super::super::triangle_window::publication_tests::route_figure::<B>(pool, end).await;
+        let id = setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+        let key = format!("algorithm:{id}");
+        let status = format!("live-directional-status:{id}");
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(end-180));
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+        let reserve: Reserve = Arc::new(|_| Some(Box::new(|| Some(Box::new(())))));
+        settings_set(pool, &key, &batch).await.unwrap();
+        let task = tokio::spawn(ROUTE_TIME.scope(clock.clone(), run_side::<B>(
+            pool.clone(), market, reserve, stop.clone(), wake.clone(), Some(pool.clone()),
+        )));
+        for (offset, http) in [(180,false), (120,true), (60,false), (0,false), (-60,false)] {
+            let mut config = batch.clone();
+            if http { config["params"]["timeframes"] = json!(["1m"]); }
+            if offset == 120 || offset == 60 { settings_set(pool, &key, &config).await.unwrap(); }
+            clock.store(end-offset, Ordering::SeqCst);
+            wake.notify_one();
+            let started = Instant::now();
+            loop {
+                let current = settings_get(pool, &status).await.unwrap();
+                assert!(started.elapsed() < Duration::from_secs(8), "{id} offset={offset} end={end}: {current:?}");
+                if let Some(s) = current
+                    && s["targetUnix"] == end-offset && s["algorithmVersion"] == "2"
+                    && s.get("sqlRequests").is_none() == http {
+                    assert_eq!(s["errors"], 0, "{id} {offset}: {s}");
+                    assert_eq!(s["total"], 1);
+                    break;
+                }
+                if offset < 0 { tokio::time::sleep(STATUS_POLL + Duration::from_millis(100)).await; break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let rows = sqlx::query_as::<_, (i64, Value)>("select extract(epoch from close_time)::bigint,details from live_setups where algorithm_id=$1")
+                .bind(id).fetch_all(pool).await.unwrap();
+            if offset > 0 { assert!(rows.is_empty()); }
+            else { assert_eq!(rows, vec![(end, expected.clone())]); }
+        }
+        stop.store(true, Ordering::SeqCst);
+        wake.notify_one();
+        task.await.unwrap();
     }
 
     async fn switch<const B: bool>(pool: &PgPool, market: Arc<MarketDataClient>) {
