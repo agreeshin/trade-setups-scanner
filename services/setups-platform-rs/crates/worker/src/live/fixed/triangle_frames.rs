@@ -1079,6 +1079,93 @@ tokio::task_local! { pub(super) static ROUTE_TIME: Arc<std::sync::atomic::Atomic
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::triangle_window::publication_tests::Market848;
+
+    #[tokio::test]
+    #[ignore = "isolated PostgreSQL 16 and loopback HTTP, 848 instruments"]
+    async fn shared_market_848_http_live() {
+        use axum::{Json, Router, extract::Query, routing::get};
+        use std::sync::atomic::AtomicUsize;
+        let url = std::env::var("TEST_DATABASE_URL").unwrap();
+        let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+        settings_set(&db.pool, "live", &json!({"enabled":true})).await.unwrap();
+        let input = Arc::new(Market848::new());
+        let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let data = input.clone();
+        let requests = counts.clone();
+        let app = Router::new().route("/v1/aggregates/candles", get(move |Query(q): Query<HashMap<String,String>>| {
+            let id = q["instrumentId"].parse::<usize>().unwrap();
+            let from = q["fromUnix"].parse::<i64>().unwrap();
+            let to = q["toUnix"].parse::<i64>().unwrap();
+            let limit = q["limit"].parse::<usize>().unwrap();
+            let proof = q.contains_key("snapshotRevision");
+            requests[usize::from(proof)].fetch_add(1, Ordering::Relaxed);
+            assert_eq!(q["timeframe"], "5m");
+            if proof { assert_eq!(q["snapshotRevision"], "1"); }
+            let rows = data.groups[(id-1)%4].iter().filter(|e| e.open_at >= from && e.close_at <= to)
+                .take(limit).map(|e| {
+                    let b = e.bar.unwrap();
+                    json!({"instrumentId":id,"timeframe":"5m","openTimeUnix":e.open_at,"endTimeUnix":e.close_at,
+                        "highTimeUnix":e.open_at,"lowTimeUnix":e.open_at,"timeClosed":true,"realComplete":true,
+                        "current":false,"quality":{},"candle":{"open":b.open.to_string(),"high":b.high.to_string(),
+                        "low":b.low.to_string(),"close":b.close.to_string(),"volume":b.volume.to_string(),"quoteTurnover":"100"}})
+                }).collect::<Vec<_>>();
+            if !proof { assert_eq!(rows.len(), if to == data.end { 1 } else { data.groups[0].len()-1 }); }
+            async move { Json(json!({"candles":rows,"heads":[],"snapshot":{"epoch":"fixture","revision":"1"},"checkedAt":"fixture"})) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for bullish in [true, false] {
+            if bullish { http_side::<true>(&db.pool, &market, &input).await; }
+            else { http_side::<false>(&db.pool, &market, &input).await; }
+            let [reads, proofs] = counts.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+            eprintln!("bullish={bullish} reads={reads} proofs={proofs} total={}", reads + proofs);
+            assert_eq!([reads, proofs], [2 * input.items.len(); 2]);
+        }
+        server.abort();
+        db.close().await;
+    }
+
+    async fn http_side<const B: bool>(pool: &PgPool, market: &MarketDataClient, input: &Market848) {
+        let params = decode_params::<B>(&input.stored).unwrap().unwrap();
+        let id = params.identity().algorithm_id;
+        settings_set(pool, &format!("algorithm:{id}"), &input.stored).await.unwrap();
+        let end = input.end;
+        let floor = end - 60;
+        let hash = config_hash(&params).unwrap();
+        let reserve = setups_api::resources::ComputeBudget::new(1, 0, 1 << 30).fixed_reserve();
+        let stop = AtomicBool::new(false);
+        let jobs = Arc::new(Semaphore::new(1));
+        let warmup = params.indicator_params().warmup_frames(end).unwrap();
+        let mut expected = Vec::new();
+        for (index, item) in input.items.iter().enumerate() {
+            for at in [floor, end] {
+                let result = process_item(pool, market, item, &params, &hash, at, 120, &reserve, &stop, false, &jobs).await.unwrap();
+                assert!(result.ready && result.waiting_frames.is_empty(), "{id} {} at {at}", item.symbol);
+                assert_eq!(result.ready_frames, ["5m"]);
+            }
+            let snapshot = TriangleFrameSnapshot {
+                instrument_id: item.id, target_unix: end, warmup_target_unix: end, warmup: warmup.clone(),
+                readiness: vec![], events: input.groups[index % 4].iter().cloned().collect(),
+                snapshot_tokens: vec![], ranges: vec![], retained_bytes: 0,
+            };
+            let replay = crate::triangle_frames::replay_versioned_frames(&snapshot, &params, floor, end, 100, || false).unwrap();
+            assert_eq!(replay.len(), usize::from(index % 4 == usize::from(!B)));
+            for setup in replay { expected.push((item.symbol.clone(), end, json!(setup))); }
+        }
+        let committed: i64 = sqlx::query_scalar("select count(*) from triangle_fixed_checkpoints where algorithm_id=$1
+            and algorithm_version='2' and emit_from_open=$2 and next_open=$3")
+            .bind(id).bind(floor).bind(end).fetch_one(pool).await.unwrap();
+        assert_eq!(committed, 848);
+        let mut rows = sqlx::query_as::<_, (String,i64,Value)>("select symbol,extract(epoch from close_time)::bigint,details
+            from live_setups where algorithm_id=$1").bind(id).fetch_all(pool).await.unwrap();
+        assert_eq!(rows.len(), 212);
+        rows.sort_by(|a,b| a.0.cmp(&b.0));
+        expected.sort_by(|a,b| a.0.cmp(&b.0));
+        for (row, reference) in rows.iter().zip(&expected) { assert_eq!(row, reference); }
+        eprintln!("{id} committed={committed} signals={}", rows.len());
+    }
 
     #[tokio::test]
     #[ignore = "isolated PostgreSQL 16 and loopback catalog"]

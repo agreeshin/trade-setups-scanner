@@ -285,15 +285,15 @@ fn figure_window<const B: bool>(end: i64, stop: i64, bars: i64) -> VecDeque<Tria
     }).collect()
 }
 
-struct Market848 {
-    end: i64,
-    stored: Value,
-    items: Vec<CatalogInstrument>,
-    groups: [VecDeque<TriangleFrameEvent>; 4],
+pub(in crate::live::fixed) struct Market848 {
+    pub(in crate::live::fixed) end: i64,
+    pub(in crate::live::fixed) stored: Value,
+    pub(in crate::live::fixed) items: Vec<CatalogInstrument>,
+    pub(in crate::live::fixed) groups: [VecDeque<TriangleFrameEvent>; 4],
 }
 
 impl Market848 {
-    fn new() -> Self {
+    pub(in crate::live::fixed) fn new() -> Self {
         let end = 1_800_000_000;
         let stored = figure_settings("2", "recognition");
         let params = super::super::triangle_frames::decode_params::<true>(&stored).unwrap().unwrap();
