@@ -7,7 +7,8 @@ export function createDb(databaseUrl: string, options: { max?: number; statement
     dialect: new PostgresDialect({
       pool: new Pool({ connectionString: databaseUrl, max: options.max ?? 10,
         ...(options.statementTimeoutMs===undefined?{}:{statement_timeout:options.statementTimeoutMs,query_timeout:options.statementTimeoutMs+1000,
-          connectionTimeoutMillis:options.statementTimeoutMs}),
+          // Allow a timed-out statement to roll back and return the sole pool connection.
+          connectionTimeoutMillis:options.statementTimeoutMs+1000}),
         ...(options.applicationName===undefined?{}:{application_name:options.applicationName}) }),
     }),
   });
