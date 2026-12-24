@@ -161,18 +161,22 @@ impl<const B: bool> Engine<B> {
             .collect();
         let mut outcome = BatchOutcome::default();
         let targets = HashSet::from([at]);
+        let (memory, _) = self.lease.as_ref().expect("admitted recovery");
+        let states = &history.states;
+        let params = &self.params;
+        let Some(results) = compute_batch(memory, &batch, |item| {
+            let state = &states[&item.id];
+            evaluate_instrument(params, &state.windows, &targets, state.emit_from)
+        })? else {
+            return Ok(());
+        };
         let now = chrono::Utc::now().timestamp();
         let mut changed = Vec::new();
-        for item in batch {
+        for (item, result) in batch.into_iter().zip(results) {
             let s = &self.states[&item.id];
             let mut recent = s.recent.clone();
             recent.retain(|entry| entry.expires_at >= now);
-            for setup in evaluate_instrument(
-                &self.params,
-                &history.states[&item.id].windows,
-                &targets,
-                s.emit_from,
-            )? {
+            for setup in result? {
                 let fingerprint = fingerprint(&self.params, &setup)?;
                 if recent.iter().any(|entry| entry.fingerprint == fingerprint) {
                     continue;

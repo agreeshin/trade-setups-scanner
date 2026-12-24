@@ -588,6 +588,29 @@ async fn upsert_checkpoints(
     Ok(count as usize == venues.len())
 }
 
+fn compute_batch<T: Send>(
+    memory: &crate::live::FixedMemory,
+    items: &[CatalogInstrument],
+    compute: impl Fn(&CatalogInstrument) -> T + Sync + Send,
+) -> Result<Option<Vec<T>>, WorkerError> {
+    use rayon::prelude::*;
+    if items.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    // Each successful call grants exactly one thread. Never wait holding a partial grant.
+    let grants: Vec<_> = (0..items.len()).map_while(|_| memory()).collect();
+    let results = match grants.len() {
+        0 => return Ok(None),
+        1 => items.iter().map(compute).collect(),
+        threads => rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| invalid(e.to_string()))?
+            .install(|| items.par_iter().map(compute).collect()),
+    };
+    Ok(Some(results))
+}
+
 struct Engine<const B: bool> {
     pool: PgPool,
     market: PgPool,
@@ -603,8 +626,8 @@ struct Engine<const B: bool> {
     /// status poll during the boundary minute and rewrite every checkpoint.
     last_processed: i64,
     recovery_resume: Option<Instant>,
-    // Drop after states, and release CPU before its memory lease.
-    lease: Option<(Box<dyn Send>, crate::live::FixedMemory, u64)>,
+    // Drop after states. CPU grants never cross an await.
+    lease: Option<(crate::live::FixedMemory, u64)>,
 }
 
 impl<const B: bool> Engine<B> {
@@ -1203,7 +1226,7 @@ impl<const B: bool> Engine<B> {
     }
 
     fn resize(&mut self, bytes: u64, reserve: &crate::live::FixedReserve) -> bool {
-        if self.lease.as_ref().map_or(0, |l| l.2) == bytes {
+        if self.lease.as_ref().map_or(0, |l| l.1) == bytes {
             return true;
         }
         self.states = HashMap::new();
@@ -1213,7 +1236,7 @@ impl<const B: bool> Engine<B> {
         if bytes == 0 {
             return true;
         }
-        self.lease = reserve(bytes).and_then(|memory| Some((memory()?, memory, bytes)));
+        self.lease = reserve(bytes).map(|memory| (memory, bytes));
         self.lease.is_some()
     }
 
@@ -1243,6 +1266,7 @@ impl<const B: bool> Engine<B> {
         let mut missing = BTreeSet::<(i64, usize, i64)>::new();
         let mut polling: Option<(i64, Instant)> = None;
         let mut retry_target = None;
+        let mut cpu_target = None;
         let mut after = (0, 0);
         loop {
             if stopped.load(Ordering::SeqCst) {
@@ -1257,7 +1281,8 @@ impl<const B: bool> Engine<B> {
             if retry_target.is_some_and(|at| at < minute) && self.boundary(minute)? {
                 retry_target = None;
             }
-            let target = retry_target
+            // Readiness retries expire at the next boundary; uncomputed closes do not.
+            let target = cpu_target.or(retry_target)
                 .or_else(|| polling.map(|(at, _)| at))
                 .unwrap_or(minute);
             let enabled = setups_db::settings_get(&self.pool, "live")
@@ -1337,7 +1362,7 @@ impl<const B: bool> Engine<B> {
             repaired.retain(|(id, _)| self.admitted.contains_key(id));
             missing.retain(|(id, _, _)| self.admitted.contains_key(id));
             let bytes = window_bytes(&self.params, target, selected.len())?;
-            if self.lease.as_ref().map_or(0, |l| l.2) != bytes {
+            if self.lease.as_ref().map_or(0, |l| l.1) != bytes {
                 after = (0, 0);
                 polling = None;
                 retry_target = None;
@@ -1352,6 +1377,7 @@ impl<const B: bool> Engine<B> {
                 }
             }
             if selected.is_empty() {
+                cpu_target = None;
                 polling = None;
                 retry_target = None;
                 let _ = setups_db::settings_set(
@@ -1374,6 +1400,7 @@ impl<const B: bool> Engine<B> {
             if !self.boundary(target)?
                 || (target <= self.last_processed
                     && !changed
+                    && cpu_target.is_none()
                     && retry_target.is_none()
                     && polling.is_none())
             {
@@ -1558,40 +1585,17 @@ impl<const B: bool> Engine<B> {
                     .next()
                     .is_some()
             });
-            let (evaluated, evaluation_errors): (Vec<(i64, Vec<TriangleSetup>)>, usize) = {
-                let states = &self.states;
-                let params = &self.params;
-                use rayon::prelude::*;
-                selected
-                    .par_iter()
-                    .fold(
-                        || (Vec::new(), 0usize),
-                        |(mut out, mut errors), item| {
-                            let Some(state) = states.get(&item.id) else {
-                                return (out, errors);
-                            };
-                            let Some(targets) = target_closes.get(&item.id) else {
-                                return (out, errors);
-                            };
-                            match evaluate_instrument::<B>(
-                                params,
-                                &state.windows,
-                                targets,
-                                state.emit_from,
-                            ) {
-                                Ok(setups) => out.push((item.id, setups)),
-                                Err(_) => errors += 1,
-                            }
-                            (out, errors)
-                        },
-                    )
-                    .reduce(
-                        || (Vec::new(), 0usize),
-                        |(mut left, left_errors), (right, right_errors)| {
-                            left.extend(right);
-                            (left, left_errors + right_errors)
-                        },
-                    )
+            let (memory, _) = self.lease.as_ref().expect("admitted window");
+            let states = &self.states;
+            let params = &self.params;
+            let Some(evaluated) = compute_batch(memory, &selected, |item| {
+                let state = &states[&item.id];
+                evaluate_instrument(params, &state.windows, &target_closes[&item.id], state.emit_from)
+            })? else {
+                cpu_target = Some(target);
+                polling = None;
+                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                continue;
             };
             let mut outcome = BatchOutcome {
                 recovered: None,
@@ -1600,7 +1604,13 @@ impl<const B: bool> Engine<B> {
                 late: 0,
                 skipped: 0,
             };
-            for (id, setups) in evaluated {
+            let mut evaluation_errors = 0;
+            for (item, result) in selected.iter().zip(evaluated) {
+                let Ok(setups) = result else {
+                    evaluation_errors += 1;
+                    continue;
+                };
+                let id = item.id;
                 let Some(state) = self.states.get(&id) else {
                     continue;
                 };
@@ -1664,6 +1674,7 @@ impl<const B: bool> Engine<B> {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
+            cpu_target = None;
             let committed: HashSet<_> = selected.iter().map(|item| item.id).collect();
             missing.retain(|&(id, index, close)| {
                 let Some(state) = self.states.get(&id) else {
@@ -1735,6 +1746,38 @@ mod publication_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn cpu_grants_bound_ordered_batch_and_return_before_memory() {
+        let items: Vec<_> = (1..=4).rev().map(|id| CatalogInstrument {
+            id, exchange: "test".into(), category: "linear".into(),
+            symbol: id.to_string(), status: "active".into(),
+        }).collect();
+        let slots = Arc::new(tokio::sync::Semaphore::new(0));
+        let cpu = slots.clone();
+        let memory: crate::live::FixedMemory = Box::new(move || {
+            Some(Box::new(cpu.clone().try_acquire_owned().ok()?))
+        });
+        assert!(compute_batch(&memory, &items, |_| unreachable!()).unwrap().is_none());
+        let caller = std::thread::current().id();
+        for n in [1, 2, 6] {
+            slots.add_permits(n - slots.available_permits());
+            let result = compute_batch(&memory, &items, |item| {
+                assert_eq!(slots.available_permits(), n.saturating_sub(items.len()));
+                if n == 1 {
+                    assert_eq!(std::thread::current().id(), caller);
+                } else {
+                    assert_eq!(rayon::current_num_threads(), n.min(items.len()));
+                }
+                item.id
+            }).unwrap().unwrap();
+            assert_eq!(result, [4, 3, 2, 1]);
+            assert_eq!(slots.available_permits(), n);
+            assert_eq!(Arc::strong_count(&slots), 2);
+        }
+        drop(memory);
+        assert_eq!(Arc::strong_count(&slots), 1);
+    }
+
     #[tokio::test]
     async fn window_budget_tracks_selection_not_minute() {
         let p = VersionedTrianglesParams::V1(serde_json::from_value::<DirectionalTrianglesParams<true>>(
@@ -1759,7 +1802,7 @@ mod tests {
         });
         for n in [1, 200, 200, 2, 0, 3] {
             assert!(engine.resize(bytes(n), &reserve));
-            assert_eq!(Arc::strong_count(&guard), if n == 0 { 2 } else { 4 });
+            assert_eq!(Arc::strong_count(&guard), if n == 0 { 2 } else { 3 });
         }
         let deny: crate::live::FixedReserve = Arc::new(|_| None);
         assert!(!engine.resize(bytes(4), &deny));

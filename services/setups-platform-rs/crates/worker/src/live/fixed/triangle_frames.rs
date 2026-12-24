@@ -674,6 +674,7 @@ async fn process_item<const B: bool>(
         warmup && !rebuild && retry_bootstrap.is_none(),
         warmup,
     )?;
+    drop(_cpu);
     let published = publish(pool, instrument, params, &claim, &evaluated, stopped).await?;
     let ready_frames = ready_frames::<B>(params, &evaluated.waiting_frames);
     Ok(ProcessOutcome {
@@ -1098,10 +1099,11 @@ mod tests {
         }
         let (tx, mut rx) = mpsc::unbounded_channel();
         let reserve: Reserve = Arc::new(move |_| {
+            tx.send("acquired").unwrap();
             let memory = Lease(tx.clone(), "memory released");
             Some(Box::new(move || {
-                memory.0.send("acquired").unwrap();
-                Some(Box::new(Lease(memory.0.clone(), "cpu released")))
+                let _ = &memory;
+                Some(Box::new(()))
             }))
         });
         let key = format!("algorithm:{}", setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id);
@@ -1122,9 +1124,7 @@ mod tests {
             settings_set(pool, &key, &json!({"enabled":enabled,"algorithmVersion":version,"params":params})).await.unwrap();
             notify.notify_one();
             if active {
-                for event in ["cpu released", "memory released"] {
-                    assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Some(event));
-                }
+                assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Some("memory released"));
             }
             if batch {
                 assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Some("acquired"));
@@ -1134,7 +1134,6 @@ mod tests {
         stopped.store(true, Ordering::SeqCst);
         notify.notify_one();
         tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
-        assert_eq!(rx.recv().await, Some("cpu released"));
         assert_eq!(rx.recv().await, Some("memory released"));
         assert_eq!(rx.recv().await, None);
     }

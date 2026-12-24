@@ -315,6 +315,22 @@ async fn recognition<const B: bool>(pool: &PgPool) {
         )
         .unwrap();
         assert_eq!(signals, first);
+        for n in [1, 2] {
+            let slots = Arc::new(tokio::sync::Semaphore::new(n));
+            let cpu = slots.clone();
+            let memory: crate::live::FixedMemory = Box::new(move || {
+                Some(Box::new(cpu.clone().try_acquire_owned().ok()?))
+            });
+            let params = &engine.params;
+            let outputs = compute_batch(&memory, &catalog, |_| {
+                evaluate_instrument(params, &state.windows, &HashSet::from([end]), state.emit_from)
+            }).unwrap().unwrap();
+            assert_eq!(outputs.len(), 2);
+            for output in outputs {
+                assert_eq!(output.unwrap(), first);
+            }
+            assert_eq!(slots.available_permits(), n);
+        }
         let mut batch = BatchOutcome {
             recovered: None,
             setups: vec![(1, signals[0].clone())],
@@ -361,7 +377,12 @@ async fn restart_pair<const B: bool>(
     let end = signal.close_time_unix;
     let id = params.identity().algorithm_id;
     let stop = AtomicBool::new(false);
-    let make = || Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into());
+    let make = || {
+        let mut engine = Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into());
+        let slots = Arc::new(tokio::sync::Semaphore::new(2));
+        engine.lease = Some((Box::new(move || Some(Box::new(slots.clone().try_acquire_owned().ok()?))), 1));
+        engine
+    };
     let items: Vec<_> = (1..=201)
         .rev()
         .map(|id| CatalogInstrument {
@@ -703,6 +724,16 @@ async fn partial_boundary_retries_each_frame() {
             );
             sqlx::query("insert into aggregation_heads values(9,'5m',1799999700,1800000000,1,2,1,2,1,5,5,'{}')").execute(pool).await.unwrap();
             let mut after = (0, 0);
+            let slots = Arc::new(tokio::sync::Semaphore::new(0));
+            let cpu = slots.clone();
+            other.lease = Some((Box::new(move || Some(Box::new(cpu.clone().try_acquire_owned().ok()?))), 1));
+            let before = other.states[&9].clone();
+            other.recover(one, end + 600, &stored, &stop, &mut after).await.unwrap();
+            assert_eq!(after, (0, 0));
+            assert_eq!(other.states[&9].pending, before.pending);
+            assert_eq!(other.states[&9].generation, before.generation);
+            assert_eq!(other.states[&9].committed_open, before.committed_open);
+            slots.add_permits(1);
             sqlx::query("alter table triangle_fixed_checkpoints add constraint reject_retry check(false) not valid").execute(pool).await.unwrap();
             let err = other
                 .recover(one, end + 600, &stored, &stop, &mut after)
@@ -725,6 +756,7 @@ async fn partial_boundary_retries_each_frame() {
                 .await
                 .unwrap();
             assert_eq!(after, (end, 9));
+            assert_eq!(slots.available_permits(), 1);
             assert_eq!(other.states[&9].committed_open, end + 600);
             assert_eq!(other.states[&9].pending[0].0, end + 300);
         } else if remaining == 2 {
