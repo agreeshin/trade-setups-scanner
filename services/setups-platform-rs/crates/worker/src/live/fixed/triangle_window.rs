@@ -32,6 +32,40 @@ const REPAIR_LOOKBACK: i64 = 8;
 const WINDOW_FORMAT: &str = "triangle-window-v1";
 const LATE_DEDUP_SECONDS: i64 = 24 * 60 * 60;
 const MAX_RECENT: usize = 4096;
+const MAX_PENDING: usize = 256;
+const READ_BATCH: usize = 200;
+
+fn window_bytes<const B: bool>(params: &VersionedTrianglesParams<B>, target: i64, count: usize) -> Result<u64, WorkerError> {
+    use std::mem::size_of;
+    if count == 0 {
+        return Ok(0);
+    }
+    let p = params.indicator_params();
+    let frames = p.warmup_frames(target).map_err(detector_error)?;
+    let gap = (u128::from(p.gap_left_minutes) + u128::from(p.gap_right_minutes)) * 60;
+    let mut rows = 0u128;
+    let mut largest = 0;
+    for frame in &frames {
+        // Stable across live and historical alignments, including a partial gap bucket.
+        let step = timeframe_seconds(&frame.timeframe)? as u128;
+        let n = u128::from(frame.bars) + gap.div_ceil(step) + 1;
+        rows += n;
+        largest = largest.max(n);
+    }
+    let selected = count as u128;
+    let batch = count.min(READ_BATCH) as u128;
+    // VecDeque slack, timeframe allocation, BTreeMap stamp and node overhead.
+    let row = 2 * size_of::<TriangleFrameEvent>() + 16 + 2 * size_of::<(i64,i64,i64,bool)>() + 32;
+    let windows = rows * row as u128 + frames.len() as u128 * 512 + 4096;
+    // Live and staged recent/pending, serialized checkpoint and SQL bind copy.
+    let checkpoints = MAX_RECENT * (2 * (size_of::<RecentSetup>() + 64) + 2 * 128)
+        + MAX_PENDING * (2 * size_of::<(i64,i64)>() + 2 * 48);
+    // Historical Engine coexists with live. Refresh fetches one group/frame
+    // at a time: PgRow payload, stamps, bind keys and decoded change map.
+    let read = largest * batch * (1024 + row as u128);
+    let peak = (selected + batch) * windows + selected * checkpoints as u128 + read;
+    u64::try_from(peak).map_err(|_| invalid("triangle window budget overflow"))
+}
 
 fn invalid(message: impl Into<String>) -> WorkerError {
     WorkerError::Source(message.into())
@@ -569,6 +603,8 @@ struct Engine<const B: bool> {
     /// status poll during the boundary minute and rewrite every checkpoint.
     last_processed: i64,
     recovery_resume: Option<Instant>,
+    // Drop after states, and release CPU before its memory lease.
+    lease: Option<(Box<dyn Send>, crate::live::FixedMemory, u64)>,
 }
 
 impl<const B: bool> Engine<B> {
@@ -591,6 +627,7 @@ impl<const B: bool> Engine<B> {
             admitted: HashMap::new(),
             last_processed: 0,
             recovery_resume: None,
+            lease: None,
         }
     }
 
@@ -605,8 +642,8 @@ impl<const B: bool> Engine<B> {
         let frames = self.frames(target)?;
         Ok(frames.iter().any(|frame| {
             frame
-                .boundaries_until(target)
-                .map(|values| values.last() == Some(&target))
+                .boundary_count_until(target)
+                .map(|n| n > 0 && timeframe_seconds(&frame.timeframe).is_ok_and(|step| (target - frame.start_unix) % step == 0))
                 .unwrap_or(false)
         }))
     }
@@ -807,7 +844,7 @@ impl<const B: bool> Engine<B> {
             .await?;
         let mut requests = 0;
         let ids: Vec<i64> = selected.iter().map(|item| item.id).collect();
-        for group in ids.chunks(200) {
+        for group in ids.chunks(READ_BATCH) {
             for (index, frame) in frames.iter().enumerate() {
                 // Sequence allocation is not commit order. Include every row and
                 // its source, so a late correction below max(revision) is visible.
@@ -1165,12 +1202,40 @@ impl<const B: bool> Engine<B> {
         Ok(next_opens.into_iter().zip(pending).collect())
     }
 
+    fn resize(&mut self, bytes: u64, reserve: &crate::live::FixedReserve) -> bool {
+        if self.lease.as_ref().map_or(0, |l| l.2) == bytes {
+            return true;
+        }
+        self.states = HashMap::new();
+        self.lease = None;
+        self.last_processed = 0;
+        self.recovery_resume = None;
+        if bytes == 0 {
+            return true;
+        }
+        self.lease = reserve(bytes).and_then(|memory| Some((memory()?, memory, bytes)));
+        self.lease.is_some()
+    }
+
+    async fn has_window_checkpoint(&mut self, items: &[CatalogInstrument]) -> Result<bool, WorkerError> {
+        // Inspect only the format marker in PostgreSQL, without loading checkpoint blobs.
+        Ok(sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from triangle_fixed_checkpoints c
+             join unnest($3::text[], $4::text[]) k(venue,instrument) using(venue,instrument)
+             where c.algorithm_id=$1 and c.algorithm_version=$2 and position($5::bytea in c.checkpoint)>0)"
+        ).bind(self.algorithm_id).bind(&self.version)
+            .bind(items.iter().map(|i| i.exchange.as_str()).collect::<Vec<_>>())
+            .bind(items.iter().map(|i| format!("{}:{}", i.category, i.symbol)).collect::<Vec<_>>())
+            .bind(WINDOW_FORMAT.as_bytes()).fetch_one(&self.pool).await?)
+    }
+
     async fn run(
         &mut self,
         market: Arc<MarketDataClient>,
         stopped: Arc<AtomicBool>,
         notify: Arc<Notify>,
-    ) -> Result<(), WorkerError> {
+        reserve: &crate::live::FixedReserve,
+    ) -> Result<bool, WorkerError> {
         let status_key = format!("live-directional-status:{}", self.algorithm_id);
         let mut plan = String::new();
         // A repaired bar is no longer missing on retry, even if persistence failed.
@@ -1204,14 +1269,14 @@ impl<const B: bool> Engine<B> {
             let Some(stored) = stored else {
                 // The algorithm was deleted; let the outer loop wait for a new
                 // configuration instead of publishing with stale parameters.
-                return Ok(());
+                return Ok(false);
             };
             if !enabled || !stored_timeframes_supported(&stored) {
-                return Ok(());
+                return Ok(false);
             }
             match crate::live::fixed::triangle_frames::decode_params::<B>(&stored) {
                 Ok(Some(current)) if current == self.params => {}
-                _ => return Ok(()),
+                _ => return Ok(false),
             }
             let next_plan = serde_json::json!([enabled, stored]).to_string();
             let changed = next_plan != plan;
@@ -1271,6 +1336,21 @@ impl<const B: bool> Engine<B> {
             };
             repaired.retain(|(id, _)| self.admitted.contains_key(id));
             missing.retain(|(id, _, _)| self.admitted.contains_key(id));
+            let bytes = window_bytes(&self.params, target, selected.len())?;
+            if self.lease.as_ref().map_or(0, |l| l.2) != bytes {
+                after = (0, 0);
+                polling = None;
+                retry_target = None;
+                if !self.resize(bytes, reserve) {
+                    if !self.has_window_checkpoint(&selected).await? {
+                        return Ok(true);
+                    }
+                    // HTTP cannot restore window pending ranges. Retry from durable
+                    // cursors rather than replacing them with an HTTP bootstrap.
+                    tokio::time::sleep(STATUS_POLL).await;
+                    continue;
+                }
+            }
             if selected.is_empty() {
                 polling = None;
                 retry_target = None;
@@ -1631,7 +1711,7 @@ impl<const B: bool> Engine<B> {
             };
             tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(delay)=>{} }
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1642,9 +1722,10 @@ pub(crate) async fn run_side_batched<const B: bool>(
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
     params: VersionedTrianglesParams<B>,
-) -> Result<(), WorkerError> {
+    reserve: &crate::live::FixedReserve,
+) -> Result<bool, WorkerError> {
     let id = params.identity();
-    Engine::new(pool,market_data,params,id.algorithm_id,id.version.into()).run(market,stopped,notify).await
+    Engine::new(pool,market_data,params,id.algorithm_id,id.version.into()).run(market,stopped,notify,reserve).await
 }
 
 #[cfg(test)]
@@ -1653,6 +1734,40 @@ mod publication_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn window_budget_tracks_selection_not_minute() {
+        let p = VersionedTrianglesParams::V1(serde_json::from_value::<DirectionalTrianglesParams<true>>(
+            serde_json::json!({"timeframes":["5m","15m","1h"],"gapLeftMinutes":53})
+        ).unwrap());
+        let t = 1_706_745_600;
+        let bytes = |n| window_bytes(&p, t, n).unwrap();
+        assert_eq!(bytes(0), 0);
+        for i in 0..60 {
+            assert_eq!(bytes(200), window_bytes(&p, t + i * 60, 200).unwrap());
+        }
+        assert!(bytes(201) - bytes(200) < bytes(200) - bytes(199));
+        eprintln!("window budget 1/200/1000: {}/{}/{} bytes", bytes(1), bytes(200), bytes(1000));
+        let pool = PgPool::connect_lazy("postgres:///unused").unwrap();
+        let mut engine = Engine::new(pool.clone(), pool, p.clone(), p.identity().algorithm_id, "1".into());
+        let guard = Arc::new(());
+        let held = guard.clone();
+        let reserve: crate::live::FixedReserve = Arc::new(move |_| {
+            assert_eq!(Arc::strong_count(&held), 2);
+            let memory = held.clone();
+            Some(Box::new(move || Some(Box::new(memory.clone()))))
+        });
+        for n in [1, 200, 200, 2, 0, 3] {
+            assert!(engine.resize(bytes(n), &reserve));
+            assert_eq!(Arc::strong_count(&guard), if n == 0 { 2 } else { 4 });
+        }
+        let deny: crate::live::FixedReserve = Arc::new(|_| None);
+        assert!(!engine.resize(bytes(4), &deny));
+        assert_eq!(Arc::strong_count(&guard), 2);
+        assert!(engine.resize(bytes(4), &reserve));
+        drop(engine);
+        assert_eq!(Arc::strong_count(&guard), 2);
+    }
 
     #[test]
     fn route_changes_per_direction_and_version() {

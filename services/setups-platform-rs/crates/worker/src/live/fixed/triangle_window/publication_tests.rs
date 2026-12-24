@@ -506,6 +506,12 @@ async fn restart_pair<const B: bool>(
     let mut late = items[..1].to_vec();
     late[0].symbol = "GAP".into();
     let mut engine = make();
+    let deny: crate::live::FixedReserve = Arc::new(|_| None);
+    let market = Arc::new(MarketDataClient::new("http://127.0.0.1:0", "fixture"));
+    engine.catalog = Some((Instant::now(), late.clone()));
+    let fallback = engine.run(market.clone(), Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()), &deny);
+    assert!(tokio::time::timeout(Duration::from_secs(3), fallback).await.unwrap().unwrap());
+    let mut engine = make();
     engine.admit(&late, end - 180);
     engine
         .admit_durable(&late, end - 180, stored, &stop)
@@ -555,6 +561,12 @@ async fn restart_pair<const B: bool>(
         .unwrap();
     drop(engine);
     let now = end + 53 * 60;
+    let mut engine = make();
+    engine.catalog = Some((Instant::now(), late.clone()));
+    assert!(engine.has_window_checkpoint(&late).await.unwrap());
+    let denied = engine.run(market, Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()), &deny);
+    assert!(tokio::time::timeout(Duration::from_millis(250), denied).await.is_err());
+    assert!(engine.states.is_empty() && engine.lease.is_none());
     let mut engine = make();
     engine.admit(&late, now);
     engine

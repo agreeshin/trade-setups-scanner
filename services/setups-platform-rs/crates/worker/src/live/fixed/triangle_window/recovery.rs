@@ -36,10 +36,10 @@ impl WindowState {
             }
         });
         // A fragmented history can be replayed conservatively: publication is idempotent.
-        if self.pending.len() > 256 {
+        if self.pending.len() > MAX_PENDING {
             let end = self.pending.last().unwrap().1;
-            self.pending.truncate(256);
-            self.pending[255].1 = end;
+            self.pending.truncate(MAX_PENDING);
+            self.pending[MAX_PENDING - 1].1 = end;
         }
         Ok(())
     }
@@ -130,7 +130,7 @@ impl<const B: bool> Engine<B> {
             })
             .collect();
         batch.sort_unstable_by_key(|i| i.id);
-        let batch: Vec<_> = batch.into_iter().take(200).cloned().collect();
+        let batch: Vec<_> = batch.into_iter().take(READ_BATCH).cloned().collect();
         let last = batch
             .last()
             .ok_or_else(|| invalid("empty triangle recovery batch"))?

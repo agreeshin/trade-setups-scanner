@@ -757,6 +757,7 @@ async fn run_side<const B: bool>(
     let status_key = format!("live-directional-status:{algorithm_id}");
     let mut catalog: Option<(Instant, Vec<CatalogInstrument>)> = None;
     let mut plan = String::new();
+    let mut batch_retry = None;
     let mut retry = HashSet::<i64>::new();
     let mut last_rebuild = HashMap::<i64, (Instant, u32)>::new();
     let mut outcomes = HashMap::<i64, ProcessOutcome>::new();
@@ -787,21 +788,31 @@ async fn run_side<const B: bool>(
         let next_plan = json!([enabled, stored]).to_string();
         // One owner per direction: never poll HTTP while its window engine runs.
         if let (Some(md), Some(current)) = (&market_data, &params)
-            && enabled && stored.as_ref().is_some_and(super::triangle_window::stored_timeframes_supported)
+            && enabled && batch_retry.as_ref().is_none_or(|(key, until)| key != &next_plan || Instant::now() >= *until)
+            && stored.as_ref().is_some_and(super::triangle_window::stored_timeframes_supported)
         {
-            let bytes = 2048usize.saturating_mul(3).saturating_mul(192)
-                .saturating_mul(std::mem::size_of::<crate::triangle_frames::TriangleFrameEvent>())
-                .saturating_add(1 << 20) as u64;
-            if let Some(memory) = reserve(bytes) && let Some(_cpu) = memory() {
-                plan.clear();
-                catalog = None;
-                if let Err(error) = super::triangle_window::run_side_batched(
-                    pool.clone(),md.clone(),market.clone(),stopped.clone(),notify.clone(),current.clone(),
-                ).await {
-                    eprintln!("triangle batched live {algorithm_id} failed: {error}");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+            match super::triangle_window::run_side_batched(
+                pool.clone(), md.clone(), market.clone(), stopped.clone(), notify.clone(),
+                current.clone(), &reserve,
+            ).await {
+                Ok(true) => {
+                    batch_retry = Some((next_plan, Instant::now() + CATALOG_TTL));
+                    // The window loop may have waited on an empty selection for hours.
+                    // Re-read settings and target before the first HTTP pass.
+                    catalog = None;
+                    continue;
                 }
-                continue;
+                Ok(false) => {
+                    batch_retry = None;
+                    plan.clear();
+                    catalog = None;
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("triangle batched live {algorithm_id} failed: {error}");
+                    tokio::time::sleep(STATUS_POLL).await;
+                    continue;
+                }
             }
         }
         let changed = next_plan != plan;
@@ -1070,7 +1081,7 @@ mod tests {
         let url = std::env::var("TEST_DATABASE_URL").unwrap();
         let db = super::super::tests::Database::create(url.parse().unwrap()).await;
         settings_set(&db.pool, "live", &json!({"enabled":true})).await.unwrap();
-        let app = Router::new().route("/v1/instruments", get(|| async { Json(json!({"instruments":[]})) }));
+        let app = Router::new().route("/v1/instruments", get(|| async { Json(json!({"instruments":[late_fixture().1]})) }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let market = Arc::new(MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture"));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
