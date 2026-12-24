@@ -378,7 +378,7 @@ async fn restart_pair<const B: bool>(
     setups_db::settings_set(pool, &format!("algorithm:{id}"), stored)
         .await
         .unwrap();
-    sqlx::raw_sql("create table if not exists aggregated_candles(instrument_id int,timeframe text,open_time_unix bigint,end_time_unix bigint,open numeric,high numeric,low numeric,close numeric,volume numeric,real_minutes int,expected_minutes int,provenance jsonb);create table if not exists aggregation_heads(like aggregated_candles);truncate aggregated_candles").execute(pool).await.unwrap();
+    sqlx::raw_sql("create table if not exists aggregated_candles(instrument_id int,timeframe text,open_time_unix bigint,end_time_unix bigint,open numeric,high numeric,low numeric,close numeric,volume numeric,real_minutes int,expected_minutes int,provenance jsonb,revision bigint default 1);create table if not exists aggregation_heads(like aggregated_candles);truncate aggregated_candles,aggregation_heads").execute(pool).await.unwrap();
     let mut engine = make();
     engine.admit(&items, end - 180);
     engine
@@ -441,6 +441,68 @@ async fn restart_pair<const B: bool>(
     .await
     .unwrap();
     assert_eq!(rows, vec![json!(signal)]);
+    let one = &items[..1];
+    let mut cached = make();
+    cached.admit(one, end);
+    let frames = cached.frames(end).unwrap();
+    cached.load_states(one, &frames).await.unwrap();
+    sqlx::query("with moved as (delete from aggregated_candles where end_time_unix=$1 returning *) insert into aggregation_heads select * from moved").bind(end).execute(pool).await.unwrap();
+    let old = end - 600;
+    sqlx::query("update aggregated_candles set revision=999 where end_time_unix=$1")
+        .bind(end - 300)
+        .execute(pool)
+        .await
+        .unwrap();
+    cached.warmup(one, &frames, end).await.unwrap();
+    for sql in [
+        "update aggregated_candles set revision=2,provenance=jsonb_build_object('highTimeUnix',open_time_unix+60,'lowTimeUnix',open_time_unix+120) where end_time_unix=$1",
+        "update aggregated_candles set revision=3,high=200,low=1 where end_time_unix=$1",
+        "with moved as (delete from aggregation_heads returning *) insert into aggregated_candles select instrument_id,timeframe,open_time_unix,end_time_unix,open,high,low,close,volume+1,real_minutes,expected_minutes,provenance,revision from moved where end_time_unix>$1",
+    ] {
+        sqlx::query(sql).bind(old).execute(pool).await.unwrap();
+        assert_eq!(
+            cached
+                .refresh(one, &frames, end, &mut BTreeSet::new())
+                .await
+                .unwrap()
+                .1,
+            1
+        );
+        let mut fresh = make();
+        fresh.admit(one, end);
+        fresh.load_states(one, &frames).await.unwrap();
+        fresh.warmup(one, &frames, end).await.unwrap();
+        let a = &cached.states[&201].windows;
+        let b = &fresh.states[&201].windows;
+        let event = |w: &Vec<VecDeque<TriangleFrameEvent>>| {
+            let e = w[0].iter().find(|e| e.close_at == old).unwrap();
+            (e.extrema, e.bar)
+        };
+        assert_eq!(event(a), event(b));
+        assert_eq!(a[0].back().unwrap().bar, b[0].back().unwrap().bar);
+        let eval = |w: &Vec<VecDeque<TriangleFrameEvent>>| {
+            evaluate_instrument(params, w, &HashSet::from([end]), end - 180).unwrap()
+        };
+        assert_eq!(eval(a), eval(b));
+    }
+    sqlx::query("insert into aggregated_candles select instrument_id,timeframe,$1,$1+300,open,high,low,close,volume,real_minutes,expected_minutes,jsonb_build_object('highTimeUnix',$1::bigint,'lowTimeUnix',$1::bigint),5 from aggregated_candles where end_time_unix=$1").bind(end).execute(pool).await.unwrap();
+    let next = cached.frames(end + 300).unwrap();
+    for expected in [1, 0] {
+        assert_eq!(
+            cached
+                .refresh(one, &next, end + 300, &mut BTreeSet::new())
+                .await
+                .unwrap()
+                .1,
+            expected
+        );
+    }
+    sqlx::query("delete from aggregated_candles where open_time_unix=$1")
+        .bind(end)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("update aggregated_candles set high=$1::text::numeric,low=$2::text::numeric,provenance=jsonb_build_object('highTimeUnix',open_time_unix,'lowTimeUnix',open_time_unix) where end_time_unix=$3").bind(window[window.len()-3].bar.unwrap().high.to_string()).bind(window[window.len()-3].bar.unwrap().low.to_string()).bind(old).execute(pool).await.unwrap();
     let mut late = items[..1].to_vec();
     late[0].symbol = "GAP".into();
     let mut engine = make();
@@ -542,8 +604,8 @@ async fn partial_boundary_retries_each_frame() {
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
     let pool = &db.pool;
-    sqlx::raw_sql("create table aggregated_candles(instrument_id int,timeframe text,open_time_unix bigint,end_time_unix bigint,open numeric,high numeric,low numeric,close numeric,volume numeric,real_minutes int,expected_minutes int,provenance jsonb);
-        create table aggregation_heads(like aggregated_candles);
+    sqlx::raw_sql("create table aggregated_candles(instrument_id int,timeframe text,open_time_unix bigint,end_time_unix bigint,open numeric,high numeric,low numeric,close numeric,volume numeric,real_minutes int,expected_minutes int,provenance jsonb,revision bigint default 1);
+        create table aggregation_heads(like aggregated_candles including defaults);
         insert into aggregated_candles select i,'5m',1799999700,1800000000,1,2,1,2,1,5,5,'{}' from generate_series(1,8) i;
         insert into aggregation_heads select i,'15m',1799999100,1800000000,1,2,1,2,1,15,15,'{}' from generate_series(1,9) i").execute(pool).await.unwrap();
     let params = VersionedTrianglesParams::<true>::V1(
@@ -570,18 +632,15 @@ async fn partial_boundary_retries_each_frame() {
     engine.admit(&items, end - 60);
     engine.load_states(&items, &frames).await.unwrap();
     for (count, remaining) in [(17, 3), (1, 2), (2, 0), (0, 0)] {
-        let (_, _, rows) = tokio::time::timeout(
+        let mut repaired = BTreeSet::new();
+        let (_, fetched) = tokio::time::timeout(
             Duration::from_secs(2),
-            engine.readiness(&items, &frames, end),
+            engine.refresh(&items, &frames, end, &mut repaired),
         )
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(rows.len(), count);
-        engine
-            .append_boundary(&items, &frames, end, &rows)
-            .await
-            .unwrap();
+        assert_eq!(fetched, count);
         let missing = engine.pending_frames(&items, end);
         assert_eq!(missing.len(), remaining);
         if remaining == 3 {

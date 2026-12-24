@@ -14,7 +14,7 @@ use setups_indicators::{Fixed, TriangleBar, TriangleWarmupFrame};
 use setups_mdclient::{CatalogInstrument, MarketDataClient};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -141,79 +141,6 @@ impl FrameRow {
 
 const FRAME_COLUMNS: &str = "instrument_id,timeframe,open_time_unix,end_time_unix,open::text as open,high::text as high,low::text as low,close::text as close,volume::text as volume,real_minutes,expected_minutes,(provenance->>'highTimeUnix')::bigint as high_time_unix,(provenance->>'lowTimeUnix')::bigint as low_time_unix";
 
-async fn saved_frames(
-    market: &PgPool,
-    instrument_ids: &[i64],
-    timeframe: &str,
-    from_open: i64,
-    to_open: i64,
-) -> Result<Vec<FrameRow>, WorkerError> {
-    if instrument_ids.is_empty() || to_open <= from_open {
-        return Ok(Vec::new());
-    }
-    let rows = sqlx::query(&format!(
-        "select {FRAME_COLUMNS} from aggregated_candles \
-         where timeframe=$1 and instrument_id=any($2) and open_time_unix >= $3 and open_time_unix < $4 \
-         and real_minutes=expected_minutes and real_minutes>0 \
-         order by instrument_id,open_time_unix"
-    ))
-    .bind(timeframe)
-    .bind(instrument_ids)
-    .bind(from_open)
-    .bind(to_open)
-    .fetch_all(market)
-    .await
-    .map_err(|e| invalid(e.to_string()))?;
-    rows.iter().map(FrameRow::from_row).collect()
-}
-
-async fn head_frames(
-    market: &PgPool,
-    instrument_ids: &[i64],
-    timeframe: &str,
-    end_time: i64,
-) -> Result<Vec<FrameRow>, WorkerError> {
-    if instrument_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rows = sqlx::query(&format!(
-        "select {FRAME_COLUMNS} from aggregation_heads \
-         where timeframe=$1 and instrument_id=any($2) and end_time_unix=$3 \
-         order by instrument_id"
-    ))
-    .bind(timeframe)
-    .bind(instrument_ids)
-    .bind(end_time)
-    .fetch_all(market)
-    .await
-    .map_err(|e| invalid(e.to_string()))?;
-    rows.iter().map(FrameRow::from_row).collect()
-}
-
-async fn saved_by_open(
-    market: &PgPool,
-    instrument_ids: &[i64],
-    timeframe: &str,
-    opens: &[i64],
-) -> Result<Vec<FrameRow>, WorkerError> {
-    if instrument_ids.is_empty() || opens.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rows = sqlx::query(&format!(
-        "select {FRAME_COLUMNS} from aggregated_candles \
-         where timeframe=$1 and instrument_id=any($2) and open_time_unix=any($3) \
-         and real_minutes=expected_minutes and real_minutes>0 \
-         order by instrument_id,open_time_unix"
-    ))
-    .bind(timeframe)
-    .bind(instrument_ids)
-    .bind(opens)
-    .fetch_all(market)
-    .await
-    .map_err(|e| invalid(e.to_string()))?;
-    rows.iter().map(FrameRow::from_row).collect()
-}
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RecentSetup {
@@ -235,6 +162,7 @@ struct WindowState {
 
 #[derive(Debug, Clone)]
 struct InstrumentState {
+    versions: HashMap<usize, BTreeMap<i64, (i64, i64, bool)>>,
     pending: Vec<(i64, i64)>,
     generation: i64,
     committed_open: i64,
@@ -265,6 +193,7 @@ impl InstrumentState {
     fn new(timeframes: usize, emit_from: i64, config_hash: String) -> Self {
         Self {
             generation: 0,
+            versions: HashMap::new(),
             pending: Vec::new(),
             committed_open: emit_from,
             config_hash,
@@ -362,6 +291,7 @@ fn missing_event(
     }
 }
 
+#[cfg(test)]
 fn build_window(
     frame: &TriangleWarmupFrame,
     frame_index: usize,
@@ -388,6 +318,7 @@ fn build_window(
     Ok(window)
 }
 
+#[cfg(test)]
 fn append_event(
     window: &mut VecDeque<TriangleFrameEvent>,
     frame: &TriangleWarmupFrame,
@@ -463,6 +394,7 @@ fn evaluate_instrument<const B: bool>(
     Ok(setups)
 }
 
+#[cfg(test)]
 fn missing_opens(
     state: &InstrumentState,
     frames: &[TriangleWarmupFrame],
@@ -488,6 +420,7 @@ fn missing_opens(
     result
 }
 
+#[cfg(test)]
 fn replace_missing(
     state: &mut InstrumentState,
     frames: &[TriangleWarmupFrame],
@@ -800,6 +733,7 @@ impl<const B: bool> Engine<B> {
                         InstrumentState {
                             generation: *generation,
                             committed_open: *next_open,
+                            versions: HashMap::new(),
                             config_hash: self.config_hash.clone(),
                             emit_from: saved.emit_from,
                             last_close: saved.last_close,
@@ -812,6 +746,7 @@ impl<const B: bool> Engine<B> {
                         InstrumentState {
                             generation: *generation,
                             committed_open: *next_open,
+                            versions: HashMap::new(),
                             config_hash: self.config_hash.clone(),
                             emit_from: *emit_from,
                             last_close: vec![*next_open; frames.len()],
@@ -825,6 +760,7 @@ impl<const B: bool> Engine<B> {
                     InstrumentState {
                         generation: *generation,
                         committed_open: *next_open,
+                        versions: HashMap::new(),
                         config_hash: self.config_hash.clone(),
                         emit_from: *emit_from,
                         last_close: vec![*next_open; frames.len()],
@@ -852,59 +788,126 @@ impl<const B: bool> Engine<B> {
         frames: &[TriangleWarmupFrame],
         boundary: i64,
     ) -> Result<(), WorkerError> {
+        self.refresh(selected, frames, boundary, &mut BTreeSet::new())
+            .await
+            .map(|_| ())
+    }
+
+    async fn refresh(
+        &mut self,
+        selected: &[CatalogInstrument],
+        frames: &[TriangleWarmupFrame],
+        boundary: i64,
+        repaired: &mut BTreeSet<(i64, i64)>,
+    ) -> Result<(usize, usize), WorkerError> {
+        let mut fetched = 0;
+        let mut tx = self.market.begin().await?;
+        sqlx::query("set transaction isolation level repeatable read, read only")
+            .execute(&mut *tx)
+            .await?;
+        let mut requests = 0;
         let ids: Vec<i64> = selected.iter().map(|item| item.id).collect();
-        for chunk in ids.chunks(200) {
+        for group in ids.chunks(200) {
             for (index, frame) in frames.iter().enumerate() {
-                let saved = saved_frames(
-                    &self.market,
-                    chunk,
-                    &frame.timeframe,
-                    frame.start_unix,
-                    boundary,
-                )
-                .await?;
-                let mut by_instrument: HashMap<i64, HashMap<i64, FrameRow>> = HashMap::new();
-                for row in saved {
-                    by_instrument
-                        .entry(row.instrument_id)
-                        .or_default()
-                        .insert(row.end_time_unix, row);
-                }
-                let heads = head_frames(&self.market, chunk, &frame.timeframe, boundary).await?;
-                let mut heads_by_instrument: HashMap<i64, FrameRow> = HashMap::new();
-                for row in heads {
-                    if row.complete() {
-                        heads_by_instrument.insert(row.instrument_id, row);
+                // Sequence allocation is not commit order. Include every row and
+                // its source, so a late correction below max(revision) is visible.
+                let mut versions = HashMap::<i64, BTreeMap<_, _>>::new();
+                let stamps=sqlx::query_as::<_,(i64,i64,i64,i64,bool)>(
+                    "select instrument_id::bigint,end_time_unix,revision,xmin::text::bigint,false from aggregated_candles
+                        where instrument_id=any($1) and timeframe=$2 and open_time_unix >= $3 and open_time_unix < $4 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0
+                        union all select instrument_id::bigint,end_time_unix,revision,xmin::text::bigint,true from aggregation_heads
+                        where instrument_id=any($1) and timeframe=$2 and open_time_unix >= $3 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0")
+                    .bind(group).bind(&frame.timeframe).bind(frame.start_unix).bind(boundary).fetch_all(&mut *tx).await?;
+                for (id, close, rev, xid, head) in stamps {
+                    let map = versions.entry(id).or_default();
+                    if !head || !map.contains_key(&close) {
+                        map.insert(close, (rev, xid, head));
                     }
                 }
-                for id in chunk {
-                    let Some(state) = self.states.get_mut(id) else {
+                requests += 1;
+                let seconds = timeframe_seconds(&frame.timeframe)?;
+                let mut changes = HashMap::new();
+                for (table, head) in [("aggregated_candles", false), ("aggregation_heads", true)] {
+                    let mut keys = Vec::new();
+                    let mut opens = Vec::new();
+                    for (&id, map) in &versions {
+                        let before = self.states[&id].versions.get(&index);
+                        for (&close, stamp) in map {
+                            if stamp.2 == head && before.and_then(|m| m.get(&close)) != Some(stamp)
+                            {
+                                keys.push(id);
+                                opens.push(close - seconds);
+                            }
+                        }
+                    }
+                    if keys.is_empty() {
                         continue;
-                    };
-                    let saved = by_instrument.remove(id).unwrap_or_default();
-                    let head = heads_by_instrument.get(id);
-                    let window = build_window(
-                        frame,
-                        index,
-                        boundary,
-                        &saved,
-                        head,
-                        require_extrema(&self.params),
-                    )?;
+                    }
+                    let rows=sqlx::query(&format!("select {FRAME_COLUMNS} from {table} join unnest($1::bigint[],$2::bigint[]) k(id,at_open) on instrument_id=k.id and open_time_unix=k.at_open where timeframe=$3"))
+                        .bind(&keys).bind(&opens).bind(&frame.timeframe).fetch_all(&mut *tx).await?;
+                    requests += 1;
+                    fetched += rows.len();
+                    if rows.len() != keys.len() {
+                        return Err(invalid("triangle source key mismatch"));
+                    }
+                    for row in rows {
+                        let row = FrameRow::from_row(&row)?;
+                        if !row.complete() || row.end_time_unix != row.open_time_unix + seconds {
+                            return Err(invalid("invalid triangle snapshot row"));
+                        }
+                        changes.insert(
+                            (row.instrument_id, row.end_time_unix),
+                            row.event(index, require_extrema(&self.params))?,
+                        );
+                    }
+                }
+                let closes = frame.boundaries_until(boundary).map_err(detector_error)?;
+                for id in group {
+                    let state = self.states.get_mut(id).unwrap();
+                    let map = versions.remove(id).unwrap_or_default();
+                    let window = &mut state.windows[index];
+                    while window.front().is_some_and(|e| e.open_at < frame.start_unix) {
+                        window.pop_front();
+                    }
+                    for (pos, &close) in closes.iter().enumerate() {
+                        if !window.get(pos).is_some_and(|e| e.close_at == close) {
+                            window.insert(
+                                pos,
+                                missing_event(index, &frame.timeframe, close - seconds, close),
+                            );
+                        }
+                        let event = &mut window[pos];
+                        if let Some(new) = changes.remove(&(*id, close)) {
+                            if state.warmup_done
+                                && event.bar.is_none()
+                                && new.bar.is_some()
+                                && close < boundary
+                                && close >= boundary - seconds * REPAIR_LOOKBACK
+                            {
+                                repaired.insert((*id, close));
+                            }
+                            *event = new;
+                        } else if !map.contains_key(&close) && event.bar.is_some() {
+                            *event = missing_event(index, &frame.timeframe, close - seconds, close);
+                        }
+                    }
+                    window.truncate(closes.len());
+                    state.versions.insert(index, map);
                     state.last_close[index] =
                         window.back().map(|event| event.close_at).unwrap_or(0);
-                    state.windows[index] = window;
                 }
             }
         }
+        tx.commit().await?;
         for item in selected {
             if let Some(state) = self.states.get_mut(&item.id) {
                 state.warmup_done = true;
             }
         }
-        Ok(())
+        Ok((requests, fetched))
     }
 
+    #[cfg(test)]
     async fn append_boundary(
         &mut self,
         selected: &[CatalogInstrument],
@@ -940,62 +943,6 @@ impl<const B: bool> Engine<B> {
         Ok(())
     }
 
-    async fn repair(
-        &mut self,
-        selected: &[CatalogInstrument],
-        frames: &[TriangleWarmupFrame],
-        boundary: i64,
-        repaired: &mut BTreeSet<(i64, i64)>,
-    ) -> Result<(), WorkerError> {
-        let mut missing: Vec<(i64, usize, i64)> = Vec::new();
-        for item in selected {
-            if let Some(state) = self.states.get(&item.id) {
-                for (index, open) in missing_opens(state, frames, boundary) {
-                    missing.push((item.id, index, open));
-                }
-            }
-        }
-        if missing.is_empty() {
-            return Ok(());
-        }
-        for (index, frame) in frames.iter().enumerate() {
-            let entries: Vec<(i64, i64)> = missing
-                .iter()
-                .filter(|(_, i, _)| *i == index)
-                .map(|(id, _, open)| (*id, *open))
-                .collect();
-            if entries.is_empty() {
-                continue;
-            }
-            let mut ids: Vec<i64> = entries.iter().map(|(id, _)| *id).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            for chunk in ids.chunks(200) {
-                let opens: Vec<i64> = entries
-                    .iter()
-                    .filter(|(id, _)| chunk.contains(id))
-                    .map(|(_, open)| *open)
-                    .collect();
-                let rows = saved_by_open(&self.market, chunk, &frame.timeframe, &opens).await?;
-                for row in &rows {
-                    if let Some(state) = self.states.get_mut(&row.instrument_id) {
-                        let closes = replace_missing(
-                            state,
-                            frames,
-                            boundary,
-                            std::slice::from_ref(row),
-                            require_extrema(&self.params),
-                        )?;
-                        for close in closes {
-                            repaired.insert((row.instrument_id, close));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn pending_frames(
         &self,
         selected: &[CatalogInstrument],
@@ -1014,59 +961,6 @@ impl<const B: bool> Engine<B> {
             }
         }
         missing
-    }
-
-    async fn readiness(
-        &self,
-        selected: &[CatalogInstrument],
-        frames: &[TriangleWarmupFrame],
-        boundary: i64,
-    ) -> Result<(u128, usize, HashMap<(i64, String), FrameRow>), WorkerError> {
-        let started = Instant::now();
-        let mut requests = 0usize;
-        let closing: Vec<usize> = frames
-            .iter()
-            .enumerate()
-            .filter_map(|(index, frame)| {
-                frame
-                    .boundaries_until(boundary)
-                    .ok()
-                    .and_then(|values| (values.last() == Some(&boundary)).then_some(index))
-            })
-            .collect();
-        let mut rows: HashMap<(i64, String), FrameRow> = HashMap::new();
-        for index in closing {
-            let frame = &frames[index];
-            let seconds = timeframe_seconds(&frame.timeframe)?;
-            let ids: Vec<_> = selected
-                .iter()
-                .map(|item| item.id)
-                .filter(|id| {
-                    !self.states[id].windows[index]
-                        .back()
-                        .is_some_and(|bar| bar.close_at == boundary && bar.bar.is_some())
-                })
-                .collect();
-            for chunk in ids.chunks(200) {
-                let saved = saved_frames(
-                    &self.market,
-                    chunk,
-                    &frame.timeframe,
-                    boundary - seconds,
-                    boundary,
-                )
-                .await?;
-                let heads = head_frames(&self.market, chunk, &frame.timeframe, boundary).await?;
-                requests += 2;
-                for row in saved.into_iter().chain(heads) {
-                    if row.complete() && row.end_time_unix == boundary {
-                        rows.entry((row.instrument_id, row.timeframe.clone()))
-                            .or_insert(row);
-                    }
-                }
-            }
-        }
-        Ok((started.elapsed().as_millis(), requests, rows))
     }
 
     async fn persist(
@@ -1528,47 +1422,10 @@ impl<const B: bool> Engine<B> {
                     continue;
                 }
             }
-            let needs_warmup = selected
-                .iter()
-                .any(|item| !self.states[&item.id].warmup_done)
-                || selected.iter().any(|item| {
-                    let state = &self.states[&item.id];
-                    state
-                        .last_close
-                        .iter()
-                        .zip(frames.iter())
-                        .any(|(last, frame)| {
-                            *last < target - timeframe_seconds(&frame.timeframe).unwrap_or(i64::MAX)
-                        })
-                });
-            if needs_warmup {
-                if let Err(error) = self.warmup(&selected, &frames, target).await {
-                    let _ = setups_db::settings_set(
-                        &self.pool,
-                        &status_key,
-                        &settings_status(
-                            &self.version,
-                            target,
-                            selected.len(),
-                            0,
-                            0,
-                            1,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            Some(&error.to_string()),
-                        ),
-                    )
-                    .await;
-                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-                    continue;
-                }
-            }
             // Read once. Never hold a ready frame behind a percentage gate.
-            let (archive_lag, requests, boundary_rows) = match self
-                .readiness(&selected, &frames, target)
+            let read_started = Instant::now();
+            let (requests, _) = match self
+                .refresh(&selected, &frames, target, &mut repaired)
                 .await
             {
                 Ok(value) => value,
@@ -1596,32 +1453,7 @@ impl<const B: bool> Engine<B> {
                     continue;
                 }
             };
-            if let Err(error) = self
-                .append_boundary(&selected, &frames, target, &boundary_rows)
-                .await
-            {
-                let _ = setups_db::settings_set(
-                    &self.pool,
-                    &status_key,
-                    &settings_status(
-                        &self.version,
-                        target,
-                        selected.len(),
-                        0,
-                        selected.len(),
-                        1,
-                        started.elapsed().as_millis(),
-                        archive_lag,
-                        requests,
-                        0,
-                        0,
-                        Some(&error.to_string()),
-                    ),
-                )
-                .await;
-                tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-                continue;
-            }
+            let archive_lag = read_started.elapsed().as_millis();
             retry_target = Some(target);
             let gaps = self.pending_frames(&selected, target);
             if polling.is_none() {
@@ -1635,32 +1467,6 @@ impl<const B: bool> Engine<B> {
                 }
             }
             missing.extend(gaps);
-            match self.repair(&selected, &frames, target, &mut repaired).await {
-                Ok(()) => (),
-                Err(error) => {
-                    let _ = setups_db::settings_set(
-                        &self.pool,
-                        &status_key,
-                        &settings_status(
-                            &self.version,
-                            target,
-                            total,
-                            0,
-                            total,
-                            1,
-                            started.elapsed().as_millis(),
-                            archive_lag,
-                            requests,
-                            0,
-                            0,
-                            Some(&error.to_string()),
-                        ),
-                    )
-                    .await;
-                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
-                    continue;
-                }
-            };
             // Readiness describes warmup, not publication eligibility or delivery lag.
             let mut by_frame = serde_json::Map::new();
             let mut warming = HashSet::new();
