@@ -1215,7 +1215,7 @@ impl<const B: bool> FixedTriangles<B> {
 #[cfg(test)]
 mod tests {
     use super::EmitFrom::{Initial, Restore, Strict};
-    use super::RunAdmission::{CurrentCutoff, Explicit};
+    use super::RunAdmission::Explicit;
     use super::*;
     use setups_api::resources::ComputeBudget;
 
@@ -1782,6 +1782,8 @@ mod tests {
     }
 
     async fn catalog_minutes(api_settings: bool) {
+        #[cfg(not(feature = "replay-test-support"))]
+        let _ = api_settings;
         use axum::{Json, Router, extract::Query, routing::{get, post}};
         use serde_json::json;
         use std::collections::HashMap;
@@ -1795,7 +1797,7 @@ mod tests {
         let (tails, mut resumed) = tokio::sync::watch::channel([false; 2]);
         let reset_tails = tails.clone();
         let page_appended = appended.clone();
-        let candle = move |id: i64, at: i64| {
+        let candle = std::sync::Arc::new(move |id: i64, at: i64| {
             let i = (at - (numeric_end - 720)) / 60;
             let c = minute(if i == 13 { 11 } else { i.max(0) }, id == 2).unwrap();
             let spike = id == 1 && at == numeric_end - 60;
@@ -1803,14 +1805,43 @@ mod tests {
                 "open":c.open.unwrap().to_string(),"high":c.high.to_string(),"low":c.low.to_string(),
                 "close":c.close.to_string(),"volume":if spike { "10" } else { "1" },
                 "quoteTurnover":if spike { "1000".to_owned() } else { c.close.to_string() }})
-        };
+        });
+        let aggregate_candle = candle.clone();
+        let tail_candle = candle.clone();
+        let aggregate_available = available.clone();
+        let aggregate_appended = appended.clone();
         let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let trace = reads.clone();
+        let tail_reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tail_trace = tail_reads.clone();
         let app = Router::new().route("/v1/instruments", get(|| async {
             Json(json!({"instruments":[
                 {"id":1,"exchange":"fixture","category":"linear","symbol":"UP","status":"active"},
                 {"id":2,"exchange":"fixture","category":"linear","symbol":"DOWN","status":"active"}
             ]}))
+        })).route("/v1/aggregates/candles", get(move |Query(q): Query<HashMap<String,String>>| {
+            let id = q["instrumentId"].parse::<i64>().unwrap();
+            let from = q["fromUnix"].parse::<i64>().unwrap();
+            let to = q["toUnix"].parse::<i64>().unwrap();
+            let limit = q["limit"].parse::<usize>().unwrap();
+            let end = if from >= origin { *aggregate_appended.borrow() } else { *aggregate_available.borrow() };
+            let rows = (from..to.min(end)).step_by(60).take(limit).map(|at| {
+                let row = if from >= origin {
+                    aggregate_candle(id, at)
+                } else {
+                    let c = minute(at / 60, id == 2).unwrap();
+                    json!({"instrumentId":id,"source":"fixture","openTimeUnix":at,
+                        "open":c.open.unwrap().to_string(),"high":c.high.to_string(),"low":c.low.to_string(),
+                        "close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})
+                };
+                json!({"instrumentId":id,"timeframe":"1m","openTimeUnix":at,"endTimeUnix":at+60,
+                    "highTimeUnix":at,"lowTimeUnix":at,"timeClosed":true,"realComplete":true,
+                    "current":false,"quality":{},"candle":{
+                        "open":row["open"],"high":row["high"],"low":row["low"],"close":row["close"],
+                        "volume":row["volume"],"quoteTurnover":row["quoteTurnover"]}})
+            }).collect::<Vec<_>>();
+            std::future::ready(Json(json!({"candles":rows,"heads":[],
+                "snapshot":{"epoch":"fixture","revision":"1"},"checkedAt":"fixture"})))
         })).route("/v1/candles/tail-batch", post(move |Json(body): Json<serde_json::Value>| {
             let end = *appended.borrow();
             let from = body["fromUnix"].as_i64().unwrap();
@@ -1829,13 +1860,21 @@ mod tests {
                     row["latestStoredOpenTimeUnix"] = json!(end - 60);
                     if from < end {
                         let through = to.min(end);
-                        row["candles"] = json!((from..through).step_by(60).map(|at| candle(id.as_i64().unwrap(), at)).collect::<Vec<_>>());
+                        row["candles"] = json!((from..through).step_by(60).map(|at| tail_candle(id.as_i64().unwrap(), at)).collect::<Vec<_>>());
                         row["contiguousThroughOpenTimeUnix"] = json!(through - 60);
                         row["missingRanges"] = if through < to { json!([{"fromUnix":through,"toUnix":to}]) } else { json!([]) };
                     }
                 }
                 row
             }).collect::<Vec<_>>();
+            {
+                let mut trace = tail_trace.lock().unwrap();
+                for row in &rows {
+                    let id = row["instrumentId"].as_i64().unwrap();
+                    trace.extend(row["candles"].as_array().unwrap().iter()
+                        .map(|candle| (id, candle["openTimeUnix"].as_i64().unwrap())));
+                }
+            }
             std::future::ready(Json(json!({"checkedAt":"fixture","instruments":rows})))
         })).route("/v1/candles", get(move |Query(q): Query<HashMap<String,i64>>| {
             let id = q["instrumentId"];
@@ -1862,10 +1901,41 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
         let verify = async {
+            use std::{sync::Arc, time::Duration};
             let budget = ComputeBudget::new(1, 0, 1 << 30);
+            async fn wait_directional(pool: &PgPool, check: impl Fn(&[serde_json::Value; 2]) -> bool) -> [serde_json::Value; 2] {
+                let wait = async {
+                    loop {
+                        let mut current = [serde_json::Value::Null, serde_json::Value::Null];
+                        for (index, id) in ["triangles_bullish", "triangles_bearish"].into_iter().enumerate() {
+                            current[index] = setups_db::settings_get(pool, &format!("live-directional-status:{id}"))
+                                .await.unwrap().unwrap_or_default();
+                        }
+                        if check(&current) { return current; }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                match tokio::time::timeout(Duration::from_secs(15), wait).await {
+                    Ok(status) => status,
+                    Err(_) => {
+                        let mut status = [serde_json::Value::Null, serde_json::Value::Null];
+                        for (index, id) in ["triangles_bullish", "triangles_bearish"].into_iter().enumerate() {
+                            status[index] = setups_db::settings_get(pool, &format!("live-directional-status:{id}"))
+                                .await.unwrap().unwrap_or_default();
+                        }
+                        let checkpoints = sqlx::query("select instrument,algorithm_id,emit_from_open,next_open from triangle_fixed_checkpoints order by instrument,algorithm_id")
+                            .fetch_all(pool).await.unwrap().into_iter().map(|row| {
+                                use sqlx::Row;
+                                json!({"instrument":row.get::<String,_>(0),"algorithm":row.get::<String,_>(1),
+                                    "emitFrom":row.get::<i64,_>(2),"nextOpen":row.get::<i64,_>(3)})
+                            }).collect::<Vec<_>>();
+                        panic!("directional statuses did not converge: status={status:?} checkpoints={checkpoints:?}");
+                    }
+                }
+            }
             let valid = json!({"enabled":true,"params":{"signalMode":"recognition","timeframes":["1m"],
                 "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
-                "breakoutAtr":0.0,"minCompressionPct":20.0}});
+                "breakoutAtr":0.0,"minCompressionPct":20.0,"maxBars":11,"maxPoleBars":1}});
             {
                 let db = database().await;
                 let pool = &db.pool;
@@ -1875,44 +1945,41 @@ mod tests {
                     .execute(pool).await.unwrap();
                 setups_db::settings_set(pool, "algorithm:triangles_bullish", &valid).await.unwrap();
                 setups_db::settings_set(pool, "algorithm:triangles_bearish", &json!({"enabled":false})).await.unwrap();
-                let mut startup = Startup::new(pool, &market, budget.fixed_reserve());
-                let stopped = AtomicBool::new(false);
-                let notify = tokio::sync::Notify::new();
-                let now = std::sync::atomic::AtomicI64::new(680_000);
-                let (send, mut received) = tokio::sync::mpsc::channel(2);
-                let worker = startup.run(CurrentCutoff, &stopped, &notify, || now.load(Ordering::SeqCst), |item, pass| {
-                    send.try_send((item.id, pass.long.unwrap(), pass.short.unwrap())).unwrap();
-                });
-                let drive = async {
-                    for cutoff in [660,720,780,840] {
-                        if cutoff >= 780 {
-                            assert_eq!(received.recv().await.unwrap(), (1, Advanced(cutoff), Advanced(cutoff)));
+                let stopped = Arc::new(AtomicBool::new(false));
+                let notify = Arc::new(tokio::sync::Notify::new());
+                let now = Arc::new(std::sync::atomic::AtomicI64::new(660));
+                let mut fixed = tokio::spawn(super::super::triangle_frames::ROUTE_TIME.scope(
+                    now.clone(),
+                    super::super::triangle_frames::run(pool.clone(), market.clone(), budget.fixed_reserve(),
+                        stopped.clone(), notify.clone(), None),
+                ));
+                for cutoff in [660,720,780,840] {
+                    now.store(cutoff, Ordering::SeqCst);
+                    notify.notify_waiters();
+                    wait_directional(pool, |s| {
+                        s[0]["targetUnix"] == cutoff && s[0]["total"] == if cutoff < 780 { 1 } else { 2 }
+                            && (cutoff < 720 || s[1]["targetUnix"] == cutoff)
+                    }).await;
+                    let rows = sqlx::query_as::<_,(String,String,i64,i64)>("select instrument,algorithm_id,emit_from_open,next_open
+                        from triangle_fixed_checkpoints order by instrument,algorithm_id desc").fetch_all(pool).await.unwrap();
+                    let mut expected = vec![("linear:DOWN".to_owned(),"triangles_bullish".to_owned(),660,cutoff)];
+                    if cutoff >= 720 { expected.push(("linear:DOWN".into(),"triangles_bearish".into(),720,cutoff)); }
+                    if cutoff >= 780 {
+                        for id in ["triangles_bullish", "triangles_bearish"] {
+                            expected.push(("linear:UP".into(),id.into(),780,cutoff));
                         }
-                        let short = if cutoff == 660 { PageOutcome::Disabled } else { Advanced(cutoff) };
-                        assert_eq!(received.recv().await.unwrap(), (2, Advanced(cutoff), short));
-                        let rows = sqlx::query_as::<_,(String,String,i64,i64)>("select instrument,algorithm_id,emit_from_open,next_open
-                            from triangle_fixed_checkpoints order by instrument,algorithm_id desc").fetch_all(pool).await.unwrap();
-                        let mut expected = vec![("linear:DOWN".to_owned(),"triangles_bullish".to_owned(),660,cutoff)];
-                        if cutoff >= 720 { expected.push(("linear:DOWN".into(),"triangles_bearish".into(),720,cutoff)); }
-                        if cutoff >= 780 {
-                            for id in ["triangles_bullish", "triangles_bearish"] {
-                                expected.push(("linear:UP".into(),id.into(),780,cutoff));
-                            }
-                        }
-                        assert_eq!(rows, expected);
-                        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 0);
-                        match cutoff {
-                            660 => setups_db::settings_set(pool, "algorithm:triangles_bearish", &valid).await.unwrap(),
-                            720 => setups_db::settings_set(pool, "instrument-list:live", &json!({"configured":false})).await.unwrap(),
-                            840 => stopped.store(true, Ordering::SeqCst),
-                            _ => (),
-                        }
-                        now.store((cutoff + 80) * 1000, Ordering::SeqCst);
-                        notify.notify_waiters();
                     }
-                };
-                let (result, ()) = tokio::join!(worker, drive);
-                result.unwrap();
+                    assert_eq!(rows, expected);
+                    assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 0);
+                    match cutoff {
+                        660 => setups_db::settings_set(pool, "algorithm:triangles_bearish", &valid).await.unwrap(),
+                        720 => setups_db::settings_set(pool, "instrument-list:live", &json!({"configured":false})).await.unwrap(),
+                        840 => stopped.store(true, Ordering::SeqCst),
+                        _ => (),
+                    }
+                    notify.notify_waiters();
+                }
+                tokio::time::timeout(Duration::from_secs(3), &mut fixed).await.unwrap().unwrap();
                 assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
                 db.close().await;
             }
@@ -1965,37 +2032,11 @@ mod tests {
                 let slots = budget.try_acquire(usize::MAX, 0, 0).unwrap().threads();
                 let close = if mixed { numeric_end } else { 720 };
                 let open_at = close - 60;
-                let now = Arc::new(std::sync::atomic::AtomicI64::new(open_at * 1000));
-                let clock_time = now.clone();
-                let report_time = now.clone();
-                let (send, mut received) = tokio::sync::mpsc::channel(2);
-                let mut timer_start = None;
-                let clock = move || {
-                    let ms = clock_time.load(Ordering::SeqCst);
-                    if ms == 779_900 {
-                        // Finish the denied pass in the same minute. Measure until the next
-                        // pass starts, excluding any time spent reading candles or writing PG.
-                        timer_start = Some(std::time::Instant::now());
-                        clock_time.store(780_000, Ordering::SeqCst);
-                    } else if let Some(start) = timer_start.take() {
-                        assert_eq!(ms, 780_000);
-                        assert!(start.elapsed() >= Duration::from_millis(100));
-                    }
-                    ms
-                };
-                let report = move |item: &CatalogInstrument, pass: Pass| {
-                    if timer_recovery && item.id == 2 && matches!(&pass.long,
-                        Err(WorkerError::Source(s)) if s == "fixed triangle memory budget exhausted") {
-                        report_time.store(779_900, Ordering::SeqCst);
-                    }
-                    send.try_send((item.id, pass.long, pass.short)).unwrap();
-                };
-                let mut fixed = if recovery.is_none() {
-                    tokio::spawn(super::super::run(pool.clone(), market.clone(), stopped.clone(), notify.clone(), reserve, None))
-                } else {
-                    tokio::spawn(super::super::run_with(pool.clone(), market.clone(), stopped.clone(),
-                        notify.clone(), reserve, None, clock, report))
-                };
+                let now = Arc::new(std::sync::atomic::AtomicI64::new(open_at));
+                let mut fixed = tokio::spawn(super::super::triangle_frames::ROUTE_TIME.scope(
+                    now.clone(),
+                    super::super::run(pool.clone(), market.clone(), stopped.clone(), notify.clone(), reserve, None),
+                ));
                 // Dropping a JoinHandle alone detaches the controller on a fixture panic or timeout.
                 struct Cleanup(Arc<AtomicBool>, Arc<tokio::sync::Notify>, tokio::task::AbortHandle);
                 impl Drop for Cleanup {
@@ -2026,19 +2067,38 @@ mod tests {
                     }
                     if mixed {
                         for id in [1,2] {
-                            let (actual, long, short) = received.recv().await.unwrap();
-                            let next = origin + super::super::PAGE_BARS as i64 * 60;
-                            assert_eq!((actual,long.unwrap(),short.unwrap()), (id,Advanced(next),Advanced(next)));
+                            let key = format!("live-checkpoint:{id}");
+                            let wait = async {
+                                loop {
+                                    if let Some(cp) = setups_db::settings_get(pool, &key).await.unwrap()
+                                        && cp["nextUnix"].as_i64().is_some_and(|next| next > numeric_start) {
+                                        assert_eq!(cp["consumedThroughUnix"], cp["nextUnix"]);
+                                        assert_eq!(cp["warmupFromUnix"], origin);
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
+                            };
+                            tokio::time::timeout(Duration::from_secs(15), wait).await.expect("numeric warmup did not advance");
                         }
                     }
                     let recovered = if timer_recovery { 780 } else { close };
-                    for (round, expected) in [Advanced(open_at), Advanced(recovered), Waiting].into_iter().enumerate() {
-                        for id in [1,2] {
-                            let (actual, long, short) = received.recv().await.unwrap();
-                            assert_eq!(actual, id);
-                            assert_eq!(long.unwrap(), expected);
-                            assert_eq!(short.unwrap(), expected);
-                        }
+                    let mut previous = wait_directional(pool, |s| s.iter().all(|status| {
+                        status["targetUnix"] == open_at && status["total"] == 2 && status["errors"] == 0
+                    })).await;
+                    for round in 0..3 {
+                        let expected = if round == 0 { open_at } else { recovered };
+                        previous = wait_directional(pool, |s| s.iter().enumerate().all(|(index, status)| {
+                            let warming = round == 0 && !mixed;
+                            status["targetUnix"] == expected && status["total"] == 2 && status["errors"] == 0
+                                && if warming {
+                                    status["state"] == "warming" && status["ready"] == 0
+                                        && status["waiting"] == 2 && status["deferred"] == 2
+                                } else {
+                                    status["ready"] == 2
+                                }
+                                && (round == 0 || status["lastScanAt"] != previous[index]["lastScanAt"])
+                        })).await;
                         let heads = sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
                             .fetch_all(pool).await.unwrap();
                         assert_eq!(heads, [(open_at, if round == 0 { open_at } else { recovered }); 4]);
@@ -2069,32 +2129,44 @@ mod tests {
                                 }
                                 tokio::time::sleep(Duration::from_millis(10)).await;
                             }
-                            // No clock crossing while the first pass is busy. The worker must
-                            // already be asleep with 60s remaining before we advance and notify.
-                            assert!(tokio::time::timeout(Duration::from_millis(50), received.recv()).await.is_err());
+                            // A repeated notification at the same close must not publish or advance.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            assert_eq!(sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
+                                .fetch_all(pool).await.unwrap(), heads);
+                            let mut denied = wait_directional(pool, |s| {
+                                s.iter().all(|status| status["targetUnix"] == open_at && status["total"] == 2)
+                            }).await;
                             for resource in ["CPU", "memory"] {
                                 let holder = if resource == "CPU" {
                                     budget.try_acquire(usize::MAX, 0, 0).unwrap()
                                 } else {
                                     budget.try_reserve_memory(1 << 30).unwrap()
                                 };
-                                now.store(close * 1000, Ordering::SeqCst);
+                                now.store(close, Ordering::SeqCst);
                                 notify.notify_waiters();
-                                let message = format!("fixed triangle {resource} budget exhausted");
-                                for id in [1,2] {
-                                    let (actual, long, short) = received.recv().await.unwrap();
-                                    assert_eq!(actual, id);
-                                    for lane in [long, short] {
-                                        assert!(matches!(&lane, Err(WorkerError::Source(s)) if s == &message), "{lane:?}");
-                                    }
-                                }
+                                denied = wait_directional(pool, |s| s.iter().enumerate().all(|(index, status)| {
+                                    status["targetUnix"] == close && status["total"] == 2
+                                        && status["ready"] == 0 && status["waiting"] == 2
+                                        && status["errors"] == 0
+                                        && status["lastScanAt"] != denied[index]["lastScanAt"]
+                                })).await;
                                 assert_eq!(sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
                                     .fetch_all(pool).await.unwrap(), heads);
                                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups where algorithm_id <> 'price_volume_spike'").fetch_one(pool).await.unwrap(), 0);
                                 drop(holder);
                                 assert_eq!(budget.try_acquire(slots, 1 << 30, 0).unwrap().threads(), slots);
                             }
-                            if timer_recovery { continue; } // no Notify until both instruments have caught up
+                            if timer_recovery {
+                                // No Notify: the current controller must leave its resource wait by timer.
+                                now.store(recovered, Ordering::SeqCst);
+                                let started = std::time::Instant::now();
+                                wait_directional(pool, |s| s.iter().all(|status| {
+                                    status["targetUnix"] == recovered && status["ready"] == 2 && status["errors"] == 0
+                                })).await;
+                                assert!(started.elapsed() >= Duration::from_millis(100));
+                            } else {
+                                notify.notify_waiters();
+                            }
                         }
                         if mixed && round > 0 {
                             let target = if round == 1 { numeric_end } else { numeric_end + 60 };
@@ -2160,20 +2232,21 @@ mod tests {
                     assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from triangle_fixed_checkpoints),
                         (select count(*) from live_setups)").fetch_one(pool).await.unwrap(), (0,0));
                 }
-                assert!(received.try_recv().is_err());
                 assert_eq!(budget.try_acquire(slots, 1 << 30, 0).unwrap().threads(), slots);
                 if mixed {
                     // The first worker consumed the extra minute only on the numeric side.
                     let restored = numeric_end + 60;
                     let stopped = Arc::new(AtomicBool::new(false));
                     let notify = Arc::new(tokio::sync::Notify::new());
-                    let (tick, clock) = tokio::sync::watch::channel(restored);
-                    let (send, mut received) = tokio::sync::mpsc::channel(2);
+                    let now = Arc::new(std::sync::atomic::AtomicI64::new(restored));
                     reads.lock().unwrap().clear();
+                    tail_reads.lock().unwrap().clear();
                     reset_tails.send([false; 2]).unwrap();
-                    let mut fixed = tokio::spawn(super::super::run_with(pool.clone(), market.clone(), stopped.clone(),
-                        notify.clone(), budget.fixed_reserve(), None, move || *clock.borrow() * 1000,
-                        move |item, pass| send.try_send((item.id, pass.long, pass.short)).unwrap()));
+                    let mut fixed = tokio::spawn(super::super::triangle_frames::ROUTE_TIME.scope(
+                        now.clone(),
+                        super::super::run(pool.clone(), market.clone(), stopped.clone(), notify.clone(),
+                            budget.fixed_reserve(), None),
+                    ));
                     let _cleanup = Cleanup(stopped.clone(), notify.clone(), fixed.abort_handle());
                     for target in [restored, restored + 60] {
                         if target == restored {
@@ -2181,13 +2254,13 @@ mod tests {
                             resumed.wait_for(|seen| *seen == [true; 2]).await.unwrap();
                         } else {
                             append.send(target).unwrap();
-                            tick.send(target).unwrap();
+                            now.store(target, Ordering::SeqCst);
                             notify.notify_waiters();
                         }
+                        wait_directional(pool, |s| s.iter().all(|status| {
+                            status["targetUnix"] == target && status["ready"] == 2 && status["errors"] == 0
+                        })).await;
                         for id in [1,2] {
-                            let (actual, long, short) = received.recv().await.unwrap();
-                            assert_eq!((actual,long.unwrap(),short.unwrap()), (id,Advanced(target),Advanced(target)));
-                            assert_eq!(reads.lock().unwrap().iter().filter(|&&r| r == (id,target-60)).count(), 2);
                             let key = format!("live-checkpoint:{id}");
                             loop {
                                 let cp = setups_db::settings_get(pool, &key).await.unwrap().unwrap();
@@ -2199,6 +2272,10 @@ mod tests {
                                 assert_eq!(cp["nextUnix"], target - 60);
                                 tokio::time::sleep(Duration::from_millis(20)).await;
                             }
+                        }
+                        for id in [1,2] {
+                            assert_eq!(tail_reads.lock().unwrap().iter()
+                                .any(|&read| read == (id,target-60)), target > restored);
                         }
                         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
                             .fetch_all(pool).await.unwrap(), [(open_at,target); 4]);

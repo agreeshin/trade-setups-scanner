@@ -1225,6 +1225,8 @@ mod tests {
         let id = setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
         let key = format!("algorithm:{id}");
         let status = format!("live-directional-status:{id}");
+        sqlx::query("delete from triangle_fixed_checkpoints where algorithm_id=$1 and algorithm_version='2'")
+            .bind(id).execute(pool).await.unwrap();
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(end-180));
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(Notify::new());
