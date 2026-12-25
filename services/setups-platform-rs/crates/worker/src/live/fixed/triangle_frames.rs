@@ -30,6 +30,7 @@ const REBUILD_INTERVAL: Duration = Duration::from_secs(60);
 const REBUILD_MAX_INTERVAL: Duration = Duration::from_secs(300);
 const SCRATCH_BYTES: u64 = 1 << 20;
 const MAX_RECENT: usize = 4096;
+const LATE_DEDUP_SECONDS: i64 = 24 * 60 * 60;
 
 fn invalid(message: impl Into<String>) -> WorkerError {
     WorkerError::Source(message.into())
@@ -379,11 +380,7 @@ fn evaluate<const B: bool>(
         let missing = indices
             .iter()
             .any(|index| snapshot.events[*index].bar.is_none());
-        if missing
-            && pending.is_none()
-            && close_at >= floor
-            && close_at.saturating_add(ttl) >= target
-        {
+        if missing && pending.is_none() && close_at >= floor {
             let bytes = detector
                 .encode_checkpoint(&current_source)
                 .map_err(detector_error)?;
@@ -412,7 +409,6 @@ fn evaluate<const B: bool>(
             if suppress_initial_signals
                 || setup.open_time_unix < floor
                 || setup.close_time_unix > target
-                || target.saturating_sub(setup.close_time_unix) > ttl
             {
                 continue;
             }
@@ -420,17 +416,11 @@ fn evaluate<const B: bool>(
             if known.insert(fingerprint.clone()) {
                 recent.push(RecentSetup {
                     fingerprint,
-                    expires_at: setup.close_time_unix.saturating_add(ttl),
+                    expires_at: setup.close_time_unix.max(target).saturating_add(LATE_DEDUP_SECONDS),
                 });
                 setups.push(setup);
             }
         }
-    }
-    if pending
-        .as_ref()
-        .is_some_and(|value| value.expires_at < target)
-    {
-        pending = None;
     }
     if recent.len() > MAX_RECENT {
         recent.drain(..recent.len() - MAX_RECENT);
@@ -513,13 +503,18 @@ async fn publish<const B: bool>(
             tx.rollback().await?;
             return Err(invalid("fixed triangle frame live stopped"));
         }
-        let setup_id: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version, \
-            params,open_time,close_time,close_price,details,fixed_recommendation) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id")
+        let setup_id: Option<i32> = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version, \
+            params,open_time,close_time,close_price,details,fixed_recommendation) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
+            on conflict (exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,coalesce(details#>>'{figure,id}','')) \
+            where adaptive_slot_id is null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id")
             .bind(&instrument.exchange).bind(&instrument.category).bind(&instrument.symbol)
             .bind(id.algorithm_id).bind(id.version).bind(&params_value)
             .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix,0).ok_or_else(|| invalid("invalid triangle open time"))?)
             .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix,0).ok_or_else(|| invalid("invalid triangle close time"))?)
-            .bind(setup.close_price.to_string()).bind(sqlx::types::Json(setup)).bind(&fixed).fetch_one(&mut *tx).await?;
+            .bind(setup.close_price.to_string()).bind(sqlx::types::Json(setup)).bind(&fixed).fetch_optional(&mut *tx).await?;
+        let Some(setup_id) = setup_id else {
+            continue;
+        };
         setups_db::telegram::fixed_triangle(
             &mut tx,
             setup_id,
@@ -534,12 +529,7 @@ async fn publish<const B: bool>(
     Ok(true)
 }
 
-fn bootstrap_retry_from(
-    claim: &Claim,
-    hash: &str,
-    target: i64,
-    ttl: i64,
-) -> Result<Option<i64>, WorkerError> {
+fn bootstrap_retry_from(claim: &Claim, hash: &str, target: i64) -> Result<Option<i64>, WorkerError> {
     // Only the unchanged admission marker proves that no setup has committed.
     if claim.next_open != claim.emit_from
         || target <= claim.emit_from
@@ -547,9 +537,7 @@ fn bootstrap_retry_from(
     {
         return Ok(None);
     }
-    // Include the candle closing exactly at expiry, not just later closes.
-    let earliest = target.saturating_sub(ttl).saturating_sub(60).div_euclid(60) * 60;
-    Ok(Some(claim.emit_from.max(earliest)))
+    Ok(Some(claim.emit_from))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -571,21 +559,15 @@ async fn process_item<const B: bool>(
     }
     let claim = claim(pool, instrument, params, hash, target).await?;
     let state = decode_state(&claim.bytes, claim.emit_from, hash)?;
-    let replay = state
-        .as_ref()
-        .and_then(|state| state.pending.as_ref())
-        .filter(|pending| pending.expires_at >= target);
+    let replay = state.as_ref().and_then(|state| state.pending.as_ref());
     let retry_bootstrap = if state.is_none() {
-        bootstrap_retry_from(&claim, hash, target, ttl)?
+        bootstrap_retry_from(&claim, hash, target)?
     } else {
         None
     };
     let rebuild = force_warmup
         && state.is_some()
-        && state
-            .as_ref()
-            .and_then(|state| state.pending.as_ref())
-            .is_none_or(|pending| pending.expires_at < target);
+        && state.as_ref().is_some_and(|state| state.pending.is_none());
     let (from, warmup) = if let Some(pending) = replay {
         (pending.from_close, false)
     } else if rebuild {
@@ -1578,7 +1560,21 @@ mod tests {
     #[ignore = "requires isolated TEST_DATABASE_URL"]
     async fn fixed_pair_pg_http_retry() {
         let (app, params, item, close, phase) = pair_server();
-        run_http_fixture(app, params, item, close, Some(phase)).await;
+        run_http_fixture(app, params, item, close, Some(phase), 60, false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TEST_DATABASE_URL"]
+    async fn fixed_pair_pg_http_recovery_after_notification_ttl() {
+        let (app, params, item, close, phase) = pair_server();
+        run_http_fixture(app, params, item, close, Some(phase), 53 * 60, false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TEST_DATABASE_URL"]
+    async fn fixed_pair_pg_http_bootstrap_after_notification_ttl() {
+        let (app, params, item, close, phase) = pair_server();
+        run_http_fixture(app, params, item, close, Some(phase), 53 * 60, true).await;
     }
 
     fn pair_server() -> (
@@ -1593,8 +1589,22 @@ mod tests {
             collections::HashMap,
             sync::{Arc, atomic::AtomicUsize},
         };
-        let (params, item, snapshot) = pair_fixture();
+        let (params, item, mut snapshot) = pair_fixture();
         let close = snapshot.target_unix;
+        let last = snapshot.events.last().unwrap().bar.unwrap();
+        for open_at in (close..close + 3600).step_by(120) {
+            snapshot.events.push(crate::triangle_frames::TriangleFrameEvent {
+                frame_index: 0,
+                timeframe: "2m".into(),
+                open_at,
+                close_at: open_at + 120,
+                bar: Some(setups_indicators::TriangleBar {
+                    open_at,
+                    ..last
+                }),
+                extrema: Some((open_at, open_at)),
+            });
+        }
         let phase = Arc::new(AtomicUsize::new(0));
         let mode = phase.clone();
         let app = Router::new().route("/v1/aggregates/candles", get(move |Query(q): Query<HashMap<String,String>>| {
@@ -1719,7 +1729,7 @@ mod tests {
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                 "readGuard":{"status":status,"token":{"epoch":"fixture","revision":rev}}}]})) }
         }));
-        run_http_fixture(app, params, item, close, None).await;
+        run_http_fixture(app, params, item, close, None, 60, false).await;
     }
 
     async fn run_http_fixture(
@@ -1728,6 +1738,8 @@ mod tests {
         item: CatalogInstrument,
         close: i64,
         phase: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+        delay: i64,
+        bootstrap: bool,
     ) {
         let floor = close - 60;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1747,6 +1759,10 @@ mod tests {
         sqlx::query("insert into settings(key,value) values ('live','{\"enabled\":true}'),($1,$2) on conflict(key) do update set value=excluded.value")
             .bind(format!("algorithm:{}",params.identity().algorithm_id)).bind(json!({"enabled":true,"algorithmVersion":"2","params":params}))
             .execute(pool).await.unwrap();
+        if delay > 120 && phase.is_some() {
+            sqlx::raw_sql("update telegram_relay_config set enabled=true,endpoint_url='https://relay.example/',revision=1 where id=1;update telegram_registry set channels='[{\"id\":\"fixture\",\"name\":\"Fixture\"}]' where owner_id='admin'").execute(pool).await.unwrap();
+            sqlx::query("insert into telegram_routes(owner_id,algorithm_id,channel_ids,mode) values('admin',$1,array['fixture'],'immediate')").bind(params.identity().algorithm_id).execute(pool).await.unwrap();
+        }
         let hash = config_hash(&params).unwrap();
         let reserve = setups_api::resources::ComputeBudget::new(1, 0, 1 << 30).fixed_reserve();
         let stopped = AtomicBool::new(false);
@@ -1773,11 +1789,6 @@ mod tests {
         if let Some(phase) = phase {
             assert!(matches!(run(floor).await, Err(WorkerError::Source(_))));
             check(floor, 0).await;
-            phase.store(1, Ordering::SeqCst);
-            // The warmup has enough bars; the missing close needs replay, not a new warmup.
-            let outcome = run(close).await.unwrap();
-            assert!(outcome.ready && outcome.waiting_frames.is_empty());
-            assert_eq!(outcome.ready_frames, ["2m"]);
             let saved = async || {
                 let bytes = sqlx::query_scalar::<_, Vec<u8>>(
                     "select checkpoint from triangle_fixed_checkpoints",
@@ -1787,26 +1798,39 @@ mod tests {
                 .unwrap();
                 serde_json::from_slice::<FrameState>(&bytes).unwrap()
             };
-            let state = saved().await;
-            assert!(state.ready);
-            let pending = state.pending.unwrap();
-            assert_eq!(
-                (pending.from_close, pending.expires_at),
-                (floor, close + 120)
-            );
-            check(close, 0).await;
-            phase.store(2, Ordering::SeqCst);
+            if bootstrap {
+                phase.store(2, Ordering::SeqCst);
+            } else {
+                phase.store(1, Ordering::SeqCst);
+                // The warmup has enough bars; the missing close needs replay, not a new warmup.
+                let outcome = run(close).await.unwrap();
+                assert!(outcome.ready && outcome.waiting_frames.is_empty());
+                assert_eq!(outcome.ready_frames, ["2m"]);
+                let state = saved().await;
+                assert!(state.ready);
+                let pending = state.pending.unwrap();
+                assert_eq!(
+                    (pending.from_close, pending.expires_at),
+                    (floor, close + 120)
+                );
+                check(close, 0).await;
+                phase.store(2, Ordering::SeqCst);
+            }
             for _ in 0..2 {
-                assert!(run(close + 60).await.unwrap().ready);
-                check(close + 60, 1).await;
+                assert!(run(close + delay).await.unwrap().ready);
+                check(close + delay, 1).await;
                 assert!(saved().await.pending.is_none());
-                let times: (i64, i64) = sqlx::query_as(
-                    "select extract(epoch from open_time)::bigint, extract(epoch from close_time)::bigint from live_setups",
+                if delay > 120 {
+                    assert!(setups_db::telegram::claim(pool, "fixture", 1).await.unwrap().is_empty());
+                }
+                let row: (i64, i64, String, i64) = sqlx::query_as(
+                    "select extract(epoch from open_time)::bigint,extract(epoch from close_time)::bigint,telegram_delivery_status,(select count(*) from telegram_delivery_outbox) from live_setups",
                 )
                 .fetch_one(pool)
                 .await
                 .unwrap();
-                assert_eq!(times, (floor, close));
+                let expected_delivery = if delay > 120 { "expired" } else { "disabled" };
+                assert_eq!(row, (floor, close, expected_delivery.into(), 0));
             }
         } else {
             assert!(run(floor).await.unwrap().ready);
@@ -1832,7 +1856,7 @@ mod tests {
     }
 
     #[test]
-    fn late_pair_recognition_respects_original_close_and_ttl() {
+    fn late_pair_recognition_preserves_original_close_beyond_notification_ttl() {
         let (params, instrument, mut snapshot) = pair_fixture();
         let hash = config_hash(&params).unwrap();
         let close = snapshot.target_unix;
@@ -1867,7 +1891,7 @@ mod tests {
         let state = decode_state(&bytes, floor, &hash).unwrap().unwrap();
         let pending = state.pending.as_ref().unwrap();
         snapshot.events = vec![late];
-        for delay in [60, 120, 180] {
+        for delay in [60, 120, 180, 53 * 60] {
             snapshot.target_unix = close + delay;
             let detector = TriangleFrameDetector::from_checkpoint(
                 &unhex(&pending.detector_hex).unwrap(),
@@ -1890,11 +1914,7 @@ mod tests {
                 false,
             )
             .unwrap();
-            if delay <= 120 {
-                assert_eq!(retry.setups, baseline.setups);
-            } else {
-                assert!(retry.setups.is_empty());
-            }
+            assert_eq!(retry.setups, baseline.setups);
         }
     }
 
@@ -2049,10 +2069,11 @@ mod tests {
             bytes: bootstrap_marker("same", 600, 600).unwrap(),
             stored: Value::Null,
         };
-        let from = |c: &Claim, hash, target| bootstrap_retry_from(c, hash, target, 120).unwrap();
+        let from = |c: &Claim, hash, target| bootstrap_retry_from(c, hash, target).unwrap();
         assert_eq!(from(&claim, "same", 600), None);
         assert_eq!(from(&claim, "same", 660), Some(600));
-        assert_eq!(from(&claim, "same", 1200), Some(1020));
+        assert_eq!(from(&claim, "same", 1200), Some(600));
+        assert_eq!(from(&claim, "same", 600 + 53 * 60), Some(600));
         assert_eq!(from(&claim, "changed", 660), None);
         claim.next_open = 660;
         assert_eq!(from(&claim, "same", 720), None);
