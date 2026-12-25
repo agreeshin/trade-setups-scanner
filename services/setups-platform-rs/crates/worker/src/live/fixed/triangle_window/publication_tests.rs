@@ -310,7 +310,17 @@ impl Market848 {
 
     async fn load(&self, pool: &PgPool) {
         empty_aggregates(pool).await;
+        // The warm test reloads the same tables; TRUNCATE preserves both keys.
+        sqlx::raw_sql("do $$ begin
+            if to_regclass('aggregated_candles_pkey') is null then
+                alter table aggregated_candles add primary key (instrument_id, timeframe, open_time_unix);
+            end if;
+            if to_regclass('aggregation_heads_pkey') is null then
+                alter table aggregation_heads add primary key (instrument_id, timeframe);
+            end if;
+        end $$").execute(pool).await.unwrap();
         self.insert_groups(pool, &self.groups).await;
+        sqlx::raw_sql("analyze aggregated_candles; analyze aggregation_heads").execute(pool).await.unwrap();
     }
 
     async fn insert_groups(&self, pool: &PgPool, groups: &[VecDeque<TriangleFrameEvent>; 4]) {
