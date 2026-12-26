@@ -501,6 +501,8 @@ struct BatchOutcome {
 
 #[derive(Default)]
 struct Scan {
+    #[cfg(test)]
+    stamp_time: Duration,
     failed: HashSet<i64>,
     missing_floor: usize,
     live_boundary: bool,
@@ -856,6 +858,8 @@ impl<const B: bool> Engine<B> {
                 // its source, so a late correction below max(revision) is visible.
                 let mut versions = HashMap::<i64, BTreeMap<_, _>>::new();
                 self.scan.sql += 1;
+                #[cfg(test)]
+                let stamp_start = Instant::now();
                 let stamps=sqlx::query_as::<_,(i64,i64,i64,i64,bool,Option<i64>)>(
                     "select instrument_id::bigint,end_time_unix,revision,xmin::text::bigint,false,
                         case when end_time_unix=$4 and computed_at >= to_timestamp(end_time_unix) then
@@ -872,6 +876,8 @@ impl<const B: bool> Engine<B> {
                     }
                 }
                 let seconds = timeframe_seconds(&frame.timeframe)?;
+                #[cfg(test)]
+                { self.scan.stamp_time += stamp_start.elapsed(); }
                 let mut changes = HashMap::new();
                 for (table, head) in [("aggregated_candles", false), ("aggregation_heads", true)] {
                     let mut keys = Vec::new();
@@ -1554,6 +1560,8 @@ impl<const B: bool> Engine<B> {
                 }
             }
             // Read once. Never hold a ready frame behind a percentage gate.
+            #[cfg(test)]
+            let refresh_start = Instant::now();
             if self
                 .refresh(&selected, &frames, target, &mut repaired)
                 .await.is_err()
@@ -1564,6 +1572,8 @@ impl<const B: bool> Engine<B> {
                 continue;
             }
             retry_target = Some(target);
+            #[cfg(test)]
+            let refresh_time = refresh_start.elapsed();
             let gaps = self.pending_frames(&selected, target);
             if polling.is_none() {
                 for item in &selected {
@@ -1612,6 +1622,8 @@ impl<const B: bool> Engine<B> {
                 let state = &states[&item.id];
                 evaluate_instrument(params, &state.windows, &target_closes[&item.id], state.emit_from)
             });
+            #[cfg(test)]
+            let eval_start = Instant::now();
             let mut evaluated = evaluate()?;
             if evaluated.is_none() {
                 cpu_target = Some(target);
@@ -1628,6 +1640,8 @@ impl<const B: bool> Engine<B> {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             };
+            #[cfg(test)]
+            let eval_time = eval_start.elapsed();
             let mut outcome = BatchOutcome {
                 recovered: None,
                 setups: Vec::new(),
@@ -1673,6 +1687,8 @@ impl<const B: bool> Engine<B> {
             // Only successful evaluations stage recent, including those without setups.
             // Keep failed cursors untouched for retry and durable recovery.
             selected.retain(|item| outcome.recent.contains_key(&item.id));
+            #[cfg(test)]
+            let persist_start = Instant::now();
             let result = if selected.is_empty() {
                 Ok(())
             } else {
@@ -1684,6 +1700,11 @@ impl<const B: bool> Engine<B> {
                 self.report(target, started, Some("publication")).await;
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
+            }
+            #[cfg(test)]
+            if selected.len() >= READ_BATCH {
+                eprintln!("profile side={B} target={target} stamps_ms={} refresh_ms={} eval_grant_ms={} persist_ms={}",
+                    self.scan.stamp_time.as_millis(), refresh_time.as_millis(), eval_time.as_millis(), persist_start.elapsed().as_millis());
             }
             cpu_target = None;
             let committed: HashSet<_> = selected.iter().map(|item| item.id).collect();
