@@ -377,10 +377,13 @@ fn evaluate<const B: bool>(
         detector.set_readiness_override(&available);
     }
     for (close_at, indices) in groups(snapshot) {
+        // The extra pre-gap history primes the detector only. It must not
+        // move the pending anchor backwards or publish older setups.
+        let priming = replay.is_some_and(|p| close_at <= p.from_close);
         let missing = indices
             .iter()
             .any(|index| snapshot.events[*index].bar.is_none());
-        if missing && pending.is_none() && close_at >= floor {
+        if !priming && missing && pending.is_none() && close_at >= floor {
             let bytes = detector
                 .encode_checkpoint(&current_source)
                 .map_err(detector_error)?;
@@ -406,7 +409,8 @@ fn evaluate<const B: bool>(
             .step_group(close_at, &input)
             .map_err(detector_error)?
         {
-            if suppress_initial_signals
+            if priming
+                || suppress_initial_signals
                 || setup.open_time_unix < floor
                 || setup.close_time_unix > target
             {
@@ -566,10 +570,11 @@ async fn process_item<const B: bool>(
         None
     };
     let rebuild = force_warmup
-        && state.is_some()
-        && state.as_ref().is_some_and(|state| state.pending.is_none());
+        && state
+            .as_ref()
+            .is_some_and(|state| state.pending.is_none() || !state.ready);
     let (from, warmup) = if let Some(pending) = replay {
-        (pending.from_close, false)
+        (pending.from_close, rebuild)
     } else if rebuild {
         // A bounded rebuild re-reads the whole warmup window from saved
         // aggregates. Late materialisation must not leave the detector stuck
@@ -654,7 +659,9 @@ async fn process_item<const B: bool>(
         state.as_ref(),
         replay,
         warmup && !rebuild && retry_bootstrap.is_none(),
-        warmup,
+        // On replay the window ends before the gap. Advance readiness with
+        // each replayed close instead of freezing it at the pre-gap count.
+        warmup && replay.is_none(),
     )?;
     drop(_cpu);
     let published = publish(pool, instrument, params, &claim, &evaluated, stopped).await?;
@@ -1577,6 +1584,62 @@ mod tests {
         run_http_fixture(app, params, item, close, Some(phase), 53 * 60, true).await;
     }
 
+    #[tokio::test]
+    #[ignore = "requires isolated TEST_DATABASE_URL"]
+    async fn fixed_pair_pg_http_late_recovery_rechecks_incomplete_warmup() {
+        let (app, params, item, close, phase) = pair_server();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let market = MarketDataClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "fixture",
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let options: sqlx::postgres::PgConnectOptions =
+            std::env::var("TEST_DATABASE_URL").unwrap().parse().unwrap();
+        assert!(matches!(options.get_host(), "localhost" | "127.0.0.1" | "::1")
+            || options.get_host().starts_with("/tmp/opencode/"));
+        let db = super::super::tests::Database::create(options).await;
+        let pool = &db.pool;
+        settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+        settings_set(pool, &format!("algorithm:{}",params.identity().algorithm_id),
+            &json!({"enabled":true,"algorithmVersion":"2","params":params})).await.unwrap();
+        let hash = config_hash(&params).unwrap();
+        let reserve = setups_api::resources::ComputeBudget::new(1, 0, 1 << 30).fixed_reserve();
+        let stopped = AtomicBool::new(false);
+        let warmup_jobs = Arc::new(Semaphore::new(1));
+        let run = |at, force| process_item(pool, &market, &item, &params, &hash, at, 120,
+            &reserve, &stopped, force, &warmup_jobs);
+        phase.store(0, Ordering::SeqCst);
+        assert!(matches!(run(close - 60, true).await, Err(WorkerError::Source(_))));
+        phase.store(3, Ordering::SeqCst);
+        let incomplete = run(close, true).await.unwrap();
+        assert!(!incomplete.ready && incomplete.waiting_frames == ["2m"], "{incomplete:?}");
+        let before: FrameState = serde_json::from_slice(
+            &sqlx::query_scalar::<_, Vec<u8>>("select checkpoint from triangle_fixed_checkpoints")
+                .fetch_one(pool).await.unwrap(),
+        ).unwrap();
+        assert!(!before.ready);
+        let pending = before.pending.unwrap();
+        assert_eq!((pending.from_close, pending.expires_at), (close - 60, close + 120));
+        assert!(!run(close + 180, true).await.unwrap().ready);
+        phase.store(2, Ordering::SeqCst);
+        let target = close + 53 * 60;
+        let restored = load_versioned_frames(&market, item.id, &params, target, target, true).await.unwrap();
+        assert!(restored.readiness[0].available_bars >= restored.readiness[0].required_bars);
+        let outcome = run(target, true).await.unwrap();
+        assert!(outcome.ready, "late replay must not bypass full-window readiness: {outcome:?}");
+        assert!(run(target, false).await.unwrap().ready);
+        let state: FrameState = serde_json::from_slice(
+            &sqlx::query_scalar::<_, Vec<u8>>("select checkpoint from triangle_fixed_checkpoints")
+                .fetch_one(pool).await.unwrap(),
+        ).unwrap();
+        assert!(state.pending.is_none() && state.ready);
+        assert_eq!(sqlx::query_scalar::<_, i64>("select extract(epoch from close_time)::bigint from live_setups")
+            .fetch_all(pool).await.unwrap(), [close]);
+        server.abort();
+        db.close().await;
+    }
+
     fn pair_server() -> (
         axum::Router,
         VersionedTrianglesParams<true>,
@@ -1613,6 +1676,8 @@ mod tests {
             let to = q["toUnix"].parse::<i64>().unwrap();
             let limit = q["limit"].parse::<usize>().unwrap();
             let rows = snapshot.events.iter().filter(|e| e.open_at >= from && e.close_at <= to && (step == 2 || e.close_at < close))
+                // Only the recent pattern is initially materialised, not its warmup history.
+                .filter(|e| step != 3 || e.open_at >= close - 12 * 120)
                 .take(limit).map(|e| {
                     let b = e.bar.unwrap();
                     json!({"instrumentId":1,"timeframe":"2m","openTimeUnix":e.open_at,"endTimeUnix":e.close_at,
