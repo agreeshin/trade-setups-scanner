@@ -30,8 +30,11 @@ async fn cancel_removed(tx:&mut Transaction<'_,Postgres>,owner:&str)->Result<(),
 pub async fn sync_channels(pool:&PgPool,owner:&str,channels:&Value)->Result<Value,DbError>{
     #[derive(Serialize,Deserialize)]
     #[serde(rename_all="camelCase",deny_unknown_fields)]
-    struct Channel { id:String,name:String,telegram_title:String,masked_chat_id:String,status:String,is_default:bool }
+    struct Channel { id:String,name:String,telegram_title:String,masked_chat_id:String,topic_id:Option<i32>,status:String,is_default:bool }
     let items:Vec<Channel>=serde_json::from_value(channels.clone()).map_err(crate::json_error)?;
+    if items.iter().any(|c| c.topic_id.is_some_and(|id| id <= 1 || c.is_default)) {
+        return Err(DbError::Json("invalid_telegram_channels".into()));
+    }
     let mut seen=std::collections::HashSet::new();
     if items.len()>128 || items.iter().filter(|c|c.is_default).count()>1 || items.iter().any(|c| !seen.insert(&c.id)||c.id.is_empty()||c.id.len()>128||c.name.is_empty()||c.name.chars().count()>128||c.telegram_title.chars().count()>256||c.masked_chat_id.len()>128||c.masked_chat_id.parse::<i64>().is_ok()||!matches!(c.status.as_str(),"ready"|"unknown"|"error")){
         return Err(DbError::Json("invalid_telegram_channels".into()));

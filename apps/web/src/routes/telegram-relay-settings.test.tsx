@@ -66,6 +66,40 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+it("registers a group topic separately and clears the address after submit", async () => {
+  render(<TelegramRelaySettingsSection active />); await tick();
+  expect(screen.queryByLabelText("Topic ID")).toBeNull();
+  fireEvent.click(screen.getByLabelText("Топик группы"));
+  fireEvent.change(screen.getByLabelText("Имя топика"), { target: { value: "Triangles" } });
+  fireEvent.change(screen.getByLabelText("Chat ID"), { target: { value: "-1001234567890" } });
+  const topic = screen.getByLabelText("Topic ID");
+  fireEvent.change(topic, { target: { value: "1" } });
+  expect(topic).toBeInvalid();
+  fireEvent.change(topic, { target: { value: "42" } });
+  vi.mocked(globalThis.fetch).mockImplementationOnce((url, init) => { record(url, init); return Promise.resolve(json({})); });
+  fireEvent.click(screen.getByRole("button", { name: "Добавить топик" })); await tick();
+  expect(mutations()).toEqual([expect.objectContaining({ path: channelsPath, method: "POST",
+    body: { requestId, name: "Triangles", chatId: "-1001234567890", topicId: 42 } })]);
+  expect(screen.getByLabelText("Chat ID")).toHaveValue("");
+  expect(screen.queryByLabelText("Topic ID")).toBeNull();
+});
+
+it("keeps a topic binding when only its name changes", async () => {
+  const topic = { ...channels[1], topicId: 42 };
+  vi.mocked(globalThis.fetch).mockImplementation((url, init) => {
+    if (requestPath(url) === channelsPath) return Promise.resolve(json({ channels: [topic], routes: [] }));
+    if (requestPath(url) === `${channelsPath}/c1`) { record(url, init); return Promise.resolve(json({})); }
+    return fetchRelay(url, init);
+  });
+  render(<TelegramRelaySettingsSection active />); await tick();
+  expect(screen.getByText(/Топик 42/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Изменить" }));
+  expect(screen.getByLabelText("Topic ID")).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("Имя топика"), { target: { value: "Renamed" } });
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить адресата" })); await tick();
+  expect(mutations()).toEqual([expect.objectContaining({ path: `${channelsPath}/c1`, method: "PUT", body: { requestId, name: "Renamed" } })]);
+});
+
 it("keeps relay authentication separate from channel readiness and never probes or sends on render/read/poll", async () => {
   render(<TelegramRelaySettingsSection active />); await tick();
   expect(screen.getByText("Relay доступен · ключ подтверждён")).toBeInTheDocument();

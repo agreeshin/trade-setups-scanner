@@ -5,6 +5,12 @@ use std::time::Duration;
 
 pub(crate) const TELEGRAM_TIMEOUT: Duration = Duration::from_secs(4);
 const RESPONSE_LIMIT: usize = 32 * 1024;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Destination {
+    pub chat_id: i64,
+    pub topic_id: Option<i32>,
+}
+
 pub(crate) struct Telegram {
     client: reqwest::Client,
     token: String,
@@ -119,7 +125,7 @@ impl Telegram {
     }
     pub async fn send_rich(
         &self,
-        chat_id: i64,
+        Destination { chat_id, topic_id }: Destination,
         message: &setups_relay_protocol::v2::RelayMessage,
         png: Option<Vec<u8>>,
     ) -> Result<i64, TelegramError> {
@@ -132,50 +138,64 @@ impl Telegram {
                 .file_name("expectancy.png")
                 .mime_str("image/png")
                 .map_err(|_| TelegramError::InvalidResponse)?;
-            let form = reqwest::multipart::Form::new()
+            let mut form = reqwest::multipart::Form::new()
                 .text("chat_id", chat_id.to_string())
                 .text("caption", message.text.clone())
                 .text("caption_entities", entities)
                 .part("photo", photo);
+            if let Some(topic) = topic_id {
+                form = form.text("message_thread_id", topic.to_string());
+            }
             self.response(self.request("sendPhoto").multipart(form))
                 .await?
         } else {
-            self.call(
-                "sendMessage",
-                json!({
-                    "chat_id": chat_id,
-                    "text": message.text,
-                    "entities": message.entities,
-                    "link_preview_options": {"is_disabled": true},
-                }),
-            )
-            .await?
+            let mut body = json!({
+                "chat_id": chat_id,
+                "text": message.text,
+                "entities": message.entities,
+                "link_preview_options": {"is_disabled": true},
+            });
+            if let Some(topic) = topic_id {
+                body["message_thread_id"] = json!(topic);
+            }
+            self.call("sendMessage", body).await?
         };
         message_id(value)
     }
     pub async fn permission(&self) -> Result<(), TelegramError> {
-        self.permission_for(self.chat_id).await
+        self.permission_for(self.chat_id, None).await
     }
-    pub async fn inspect(&self, chat_id:i64) -> Result<String,TelegramError> {
+    pub async fn inspect(&self, Destination { chat_id, topic_id }: Destination) -> Result<String,TelegramError> {
         let value=self.call("getChat",json!({"chat_id":chat_id})).await?;
-        if value["id"].as_i64()!=Some(chat_id) || value["type"].as_str()!=Some("channel") || value.get("username").is_some_and(|v|!v.is_null()) || value["active_usernames"].as_array().is_some_and(|v|!v.is_empty()) {
+        let valid_type = if topic_id.is_some() {
+            value["type"] == "supergroup" && value["is_forum"] == true
+        } else {
+            value["type"] == "channel" && value["username"].is_null()
+                && !value["active_usernames"].as_array().is_some_and(|v| !v.is_empty())
+        };
+        if value["id"].as_i64() != Some(chat_id) || !valid_type {
             return Err(TelegramError::Rejected);
         }
         let title=value["title"].as_str().filter(|s|!s.trim().is_empty() && s.chars().count()<=256 && !s.chars().any(char::is_control)).ok_or(TelegramError::InvalidResponse)?;
-        self.permission_for(chat_id).await?;
+        self.permission_for(chat_id, topic_id.map(|_| &value["permissions"])).await?;
         Ok(title.to_owned())
     }
-    async fn permission_for(&self, chat_id:i64) -> Result<(),TelegramError> {
+    async fn permission_for(&self, chat_id:i64, group_defaults:Option<&Value>) -> Result<(),TelegramError> {
         let value = self
             .call(
                 "getChatMember",
                 json!({"chat_id":chat_id,"user_id":self.bot_id}),
             )
             .await?;
-        if value.pointer("/user/id").and_then(Value::as_i64) != Some(self.bot_id)
-            || value.get("status").and_then(Value::as_str) != Some("administrator")
-            || value.get("can_post_messages").and_then(Value::as_bool) != Some(true)
-        {
+        let can_send = |rights: &Value| rights["can_send_messages"] == true && rights["can_send_photos"] == true;
+        let allowed = match (group_defaults, value["status"].as_str()) {
+            (None, Some("administrator")) => value["can_post_messages"] == true,
+            (Some(_), Some("administrator")) => true,
+            (Some(defaults), Some("member")) => can_send(defaults),
+            (Some(_), Some("restricted")) => value["is_member"] == true && can_send(&value),
+            _ => false,
+        };
+        if value.pointer("/user/id").and_then(Value::as_i64) != Some(self.bot_id) || !allowed {
             return Err(TelegramError::Permission);
         }
         Ok(())
