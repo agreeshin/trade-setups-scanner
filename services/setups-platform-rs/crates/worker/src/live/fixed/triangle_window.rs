@@ -502,6 +502,7 @@ struct BatchOutcome {
 
 #[derive(Default)]
 struct Scan {
+    evaluation_errors: usize,
     pass: Option<(i64, Instant)>,
     http: usize,
     sql: usize,
@@ -597,6 +598,8 @@ struct Engine<const B: bool> {
     // Drop after states. CPU grants never cross an await.
     lease: Option<(crate::live::FixedMemory, u64)>,
     #[cfg(test)]
+    fail_evaluation: HashSet<i64>,
+    #[cfg(test)]
     observed: Option<tokio::sync::mpsc::Sender<(Vec<i64>, Vec<(i64, i64)>)>>,
     #[cfg(test)]
     timed_scan: Option<(i64, Instant, tokio::sync::mpsc::Sender<(Duration, Option<i64>, Value)>)>,
@@ -624,6 +627,8 @@ impl<const B: bool> Engine<B> {
             last_processed: 0,
             recovery_resume: None,
             lease: None,
+            #[cfg(test)]
+            fail_evaluation: HashSet::new(),
             #[cfg(test)]
             observed: None,
             #[cfg(test)]
@@ -1282,7 +1287,7 @@ impl<const B: bool> Engine<B> {
         } else if ready < total || total == 0 { "warming" } else { "ready" };
         serde_json::json!({
             "state":state,"running":true,"algorithmVersion":self.version,"total":total,
-            "ready":ready,"waiting":total-ready,"deferred":total-ready,"errors":usize::from(error.is_some()),
+            "ready":ready,"waiting":total-ready,"deferred":total-ready,"errors":self.scan.evaluation_errors.max(usize::from(error.is_some())),
             "waitingFrames":waiting_frames,"waitingByTimeframe":waiting_frames,"readyFrames":ready_frames,
             "pendingFrameCloses":gaps,"pendingInstruments":pending,"waitingReason":blocked.or_else(|| {
                 if gaps > 0 { Some("missing_frame") } else if pending > 0 { Some("recovery") }
@@ -1571,6 +1576,10 @@ impl<const B: bool> Engine<B> {
             let states = &self.states;
             let params = &self.params;
             let evaluate = || compute_batch(memory, &selected, |item| {
+                #[cfg(test)]
+                if self.fail_evaluation.contains(&item.id) {
+                    return Err(invalid("injected detector error"));
+                }
                 let state = &states[&item.id];
                 evaluate_instrument(params, &state.windows, &target_closes[&item.id], state.emit_from)
             });
@@ -1633,18 +1642,18 @@ impl<const B: bool> Engine<B> {
                 }
                 outcome.recent.insert(id, recent);
             }
-            let result = if evaluation_errors > 0 {
-                Err(invalid(format!(
-                    "triangle detector failed for {evaluation_errors} instruments"
-                )))
-            } else if selected.is_empty() {
+            // Only successful evaluations stage recent, including those without setups.
+            // Keep failed cursors untouched for retry and durable recovery.
+            self.scan.evaluation_errors = evaluation_errors;
+            selected.retain(|item| outcome.recent.contains_key(&item.id));
+            let result = if selected.is_empty() {
                 Ok(())
             } else {
                 self.persist(&selected, target, &mut outcome, &stored, &stopped)
                     .await
             };
             if result.is_err() {
-                self.report(target, started, Some(if evaluation_errors > 0 { "evaluation" } else { "publication" })).await;
+                self.report(target, started, Some("publication")).await;
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
@@ -1664,14 +1673,20 @@ impl<const B: bool> Engine<B> {
             repaired.retain(|(id, _)| !committed.contains(id));
             retry_target = None;
             let deadline = polling.map_or(started + READINESS_MAX, |(_, deadline)| deadline);
-            polling = (missing.iter().any(|(_, _, at)| *at == target) && Instant::now() < deadline)
+            polling = ((evaluation_errors > 0 || missing.iter().any(|(_, _, at)| *at == target)) && Instant::now() < deadline)
                 .then_some((target, deadline));
             self.last_processed = target;
-            let evaluation_error = (missing_floor > 0).then(|| {
-                format!(
+            // After polling, durable cursors/pending ranges own the remaining retries.
+            if polling.is_none() {
+                repaired.clear();
+            }
+            let evaluation_error = if evaluation_errors > 0 {
+                Some("evaluation".to_owned())
+            } else {
+                (missing_floor > 0).then(|| format!(
                     "missing triangle checkpoint emission floor for {missing_floor} instruments"
-                )
-            });
+                ))
+            };
             self.scan.late = outcome.late;
             self.scan.skipped = outcome.skipped;
             self.report(target, started, evaluation_error.as_deref()).await;

@@ -1238,6 +1238,58 @@ async fn insert_event(pool: &PgPool, event: &TriangleFrameEvent) {
 }
 
 #[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn live_detector_failure_isolated_across_restart() {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let pool = &db.pool;
+    empty_aggregates(pool).await;
+    let stored = figure_settings("2", "recognition");
+    let params = super::super::triangle_frames::decode_params::<true>(&stored).unwrap().unwrap();
+    let id = params.identity().algorithm_id;
+    setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+    setups_db::settings_set(pool, &format!("algorithm:{id}"), &stored).await.unwrap();
+    let end = chrono::Utc::now().timestamp().div_euclid(300) * 300;
+    let items: Vec<_> = (201..=202).map(|id| CatalogInstrument {
+        id, exchange:"fixture".into(), category:"linear".into(), symbol:format!("T{id}"), status:"active".into()
+    }).collect();
+    let fresh = || Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into());
+    let mut engine = fresh();
+    for event in figure_window::<true>(end, 12, engine.frames(end).unwrap()[0].bars.into()) {
+        insert_event(pool, &event).await;
+    }
+    sqlx::query("insert into aggregated_candles select 202,timeframe,open_time_unix,end_time_unix,open,high,low,close,volume,real_minutes,expected_minutes,provenance from aggregated_candles").execute(pool).await.unwrap();
+    engine.admit(&items, end-60);
+    engine.admit_durable(&items, end-60, &stored, &AtomicBool::new(false)).await.unwrap();
+    for (failed, published) in [(vec![201,202],0), (vec![201],1), (vec![],2)] {
+        let mut run = fresh();
+        run.catalog = Some((Instant::now(), items.clone()));
+        run.fail_evaluation.extend(failed.iter().copied());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        run.timed_scan = Some((end, Instant::now(), tx));
+        let stop = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let reserve: crate::live::FixedReserve = Arc::new(|_| Some(Box::new(|| Some(Box::new(())))));
+        let market = Arc::new(MarketDataClient::new("http://127.0.0.1:1", "fixture"));
+        let observe = async {
+            let (_, _, status) = rx.recv().await.unwrap();
+            stop.store(true, Ordering::SeqCst);
+            notify.notify_one();
+            status
+        };
+        let (result, status) = tokio::join!(run.run(market, stop.clone(), notify.clone(), &reserve), observe);
+        assert!(!result.unwrap());
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), published, "{status}");
+        assert_eq!(status["errors"], failed.len());
+        for key in failed {
+            assert_eq!(run.states[&key].committed_open, end-60);
+            assert!(run.states[&key].recent.is_empty());
+        }
+    }
+    db.close().await;
+}
+
+#[tokio::test]
 #[ignore = "isolated PostgreSQL 16, physical 30s readiness window"]
 async fn physical_polling_then_recovery() {
     use axum::{Json, Router, routing::get};
