@@ -418,6 +418,7 @@ impl AuthenticatedRelayV2<'_, '_> {
 /// Presentation-only seam: immutable saved metrics belong to the formatter and
 /// study artifact owner, never to the relay sender. Owned buffers live for one
 /// attempt and are dropped after freeze/send; no global image or payload cache.
+#[derive(Clone)]
 pub struct TelegramV2Presentation {
     pub text: String,
     pub entities: Vec<v2::TextEntity>,
@@ -679,7 +680,10 @@ async fn build_images(
     // Telegram cannot turn a text message into a photo. In edit mode the first
     // publication is a photo placeholder carrying the full caption; the real
     // chart replaces it through editMessageMedia from telegram_edit_outbox.
-    if settings.delivery_mode == setups_domain::telegram_chart::DeliveryMode::Edit {
+    if settings.delivery_mode == setups_domain::telegram_chart::DeliveryMode::Edit
+        && job.wire_version == 3
+        && job.channel_id.is_some()
+    {
         let png = match charts {
             Some(charts) => charts
                 .render(move || {
@@ -1883,10 +1887,25 @@ async fn send_v2_job_via(
         reason: (!authenticated.status.telegram_ready).then(|| reason("telegram_not_ready")),
     };
     db::record_status(pool, job.settings_revision, &status).await?;
+    let photo_supported = authenticated
+        .status
+        .capabilities
+        .iter()
+        .any(|value| value == "photo_png");
+    let tall_supported = authenticated
+        .status
+        .capabilities
+        .iter()
+        .any(|value| value == "photo_png_tall");
+    let edit_supported = authenticated
+        .status
+        .capabilities
+        .iter()
+        .any(|value| value == "message_edit");
     let (raw_body, diagnostic) = if let Some(body) = &job.request_body {
         (body.clone(), None)
     } else {
-        let content = match access.presentation(pool, job).await {
+        let mut content = match access.presentation(pool, job).await {
             Ok(content) => content,
             Err(error) => {
                 return Ok(TelegramOutcome::Failed {
@@ -1894,16 +1913,18 @@ async fn send_v2_job_via(
                 });
             }
         };
-        let photo_supported = authenticated
-            .status
-            .capabilities
-            .iter()
-            .any(|value| value == "photo_png");
-        let tall_supported = authenticated
-            .status
-            .capabilities
-            .iter()
-            .any(|value| value == "photo_png_tall");
+        // If this relay cannot edit media, never publish the placeholder photo:
+        // it would remain forever. Fall back to the ordinary text message.
+        if !edit_supported
+            && content
+                .png
+                .as_deref()
+                .and_then(v2::png_height)
+                == Some(v2::PNG_CANDLE_HEIGHT)
+        {
+            content.png = None;
+            content.unavailable_reason = None;
+        }
         match render_v2_message_with_tall(
             job,
             chrono::Utc::now().timestamp(),
@@ -1962,16 +1983,6 @@ async fn send_v2_job_via(
     {
         return Ok(disabled("delivery_fenced"));
     }
-    let edit_supported = authenticated
-        .status
-        .capabilities
-        .iter()
-        .any(|value| value == "message_edit");
-    let tall_supported = authenticated
-        .status
-        .capabilities
-        .iter()
-        .any(|value| value == "photo_png_tall");
     let result = match authenticated.post(&body, message.expires_at).await {
         Ok(reply) => {
             let receipt = serde_json::from_slice::<v2::RelayMessageResponse>(&reply.body)
@@ -2226,9 +2237,21 @@ async fn send_edit(
         400 | 401 | 413 | 422 => EditOutcome::Failed {
             code: "relay_message_rejected",
         },
+        404 => EditOutcome::Failed {
+            code: "channel_not_registered",
+        },
         429 => EditOutcome::Retry {
             delay_seconds: i64::from(after),
             code: "telegram_rate_limited",
+        },
+        409 if matches!(error.code.as_str(), "delivery_in_flight" | "channel_busy") => {
+            EditOutcome::Retry {
+                delay_seconds: i64::from(after),
+                code: "relay_edit_busy",
+            }
+        }
+        409 => EditOutcome::Failed {
+            code: "relay_edit_conflict",
         },
         _ => EditOutcome::Retry {
             delay_seconds: i64::from(after),

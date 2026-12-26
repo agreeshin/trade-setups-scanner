@@ -19,6 +19,10 @@ pub(super) async fn send(pool:&PgPool,worker:&str,job:&TelegramJob,stopped:&Atom
     let edit_supported=status.capabilities.iter().any(|value|value=="message_edit");
     let body=if let Some(body)=&job.request_body {body.clone()} else {
         let mut content=match access.presentation(pool,job).await {Ok(v)=>v,Err(e)=>return Ok(fail(e.code))};
+        if !edit_supported && content.png.as_deref().and_then(v2::png_height)==Some(v2::PNG_CANDLE_HEIGHT) {
+            content.png=None;
+            content.unavailable_reason=None;
+        }
         if job.target.is_some() && let Err(e)=confirmed(&mut content,&job.payload["recommendation"]) {return Ok(fail(e.code))}
         let rendered=match render_v2_message_with_tall(job,now,content,photo_supported,tall_supported){Ok(v)=>v,Err(e)=>return Ok(fail(e.code))};
         let mut value:Value=serde_json::from_slice(&rendered.body)?;

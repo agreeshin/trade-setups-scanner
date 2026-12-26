@@ -607,6 +607,7 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
         path.as_str(),
         protocol::v3::STATUS_PATH
             | protocol::v3::MESSAGES_PATH
+            | protocol::v3::EDIT_MESSAGES_PATH
             | protocol::v3::CHANNELS_PATH
     ) {
         3

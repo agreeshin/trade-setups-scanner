@@ -128,7 +128,7 @@ async fn mock_handler(
     let bytes = to_bytes(request.into_body(), protocol::v2::MAX_BODY_BYTES)
         .await
         .unwrap();
-    let body = if method == "sendPhoto" {
+    let body = if method == "sendPhoto" || method == "editMessageMedia" {
         multipart_fields(&content_type, &bytes)
     } else {
         assert!(content_type.starts_with("application/json"));
@@ -198,7 +198,10 @@ fn multipart_fields(content_type: &str, bytes: &[u8]) -> Value {
             .unwrap();
         let data = &remaining[..end];
         let value = if name == "photo" {
-            assert!(headers.contains("filename=\"expectancy.png\""));
+            assert!(
+                headers.contains("filename=\"expectancy.png\"")
+                    || headers.contains("filename=\"chart.png\"")
+            );
             assert!(
                 headers
                     .to_ascii_lowercase()
@@ -260,6 +263,18 @@ impl Fixture {
         }
     }
 }
+fn tall_png() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 900, 520);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&vec![7; 900 * 520 * 3]).unwrap();
+    }
+    bytes
+}
+
 fn message(id: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({"version":1,"id":id,"text":"plain <b>text</b> https://invalid.example/private","expiresAt":NOW+60,"attachment":null})).unwrap()
 }
@@ -284,7 +299,10 @@ fn request_nonce(
     let key = SecretKey::from_bytes([key; 32]);
     let auth = if matches!(
         path,
-        protocol::v3::MESSAGES_PATH | protocol::v3::STATUS_PATH | protocol::v3::CHANNELS_PATH
+        protocol::v3::MESSAGES_PATH
+            | protocol::v3::STATUS_PATH
+            | protocol::v3::CHANNELS_PATH
+            | protocol::v3::EDIT_MESSAGES_PATH
     ) {
         protocol::v3::sign_request(&key, method, path, timestamp, nonce, &body).unwrap()
     } else if matches!(
@@ -620,6 +638,96 @@ async fn v3_message_routes_only_to_a_registered_channel_and_is_duplicate_safe() 
 }
 
 #[tokio::test]
+async fn v3_edit_replaces_only_the_exact_sent_photo_and_is_duplicate_safe() {
+    let f = Fixture::new().await;
+    let create = serde_json::to_vec(&json!({
+        "action":"create","requestId":"66666666-6666-4666-8666-666666666666",
+        "name":"Edits","chatId":"-100999"
+    }))
+    .unwrap();
+    let (_, registry) = execute(
+        &f.app,
+        request("POST", protocol::v3::CHANNELS_PATH, create, NOW, 7),
+        true,
+    )
+    .await;
+    let channel_id = registry["channels"][0]["id"].as_str().unwrap().to_owned();
+    let attachment = protocol::v2::Attachment::from_png(&tall_png()).unwrap();
+    let original = json!({
+        "version":3,"id":"v3-edit-original","channelId":channel_id,
+        "text":"addressed relay","entities":[],"expiresAt":NOW+60,"attachment":attachment
+    });
+    let original_body = serde_json::to_vec(&original).unwrap();
+    let (status, receipt) = execute(
+        &f.app,
+        request(
+            "POST",
+            protocol::v3::MESSAGES_PATH,
+            original_body.clone(),
+            NOW,
+            7,
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(receipt["outcome"], "sent");
+    assert_eq!(receipt["telegramMessageId"], 42);
+
+    let edit = protocol::v3::RelayEditMessage {
+        version: protocol::v3::VERSION,
+        id: "v3-edit-1".into(),
+        original_id: "v3-edit-original".into(),
+        channel_id: channel_id.clone(),
+        original_hash: protocol::body_sha256(&original_body),
+        text: "addressed relay".into(),
+        entities: Vec::new(),
+        attachment: protocol::v2::Attachment::from_png(&tall_png()).unwrap(),
+        expires_at: NOW + 60,
+    };
+    let body = edit.encode(NOW).unwrap();
+    let (status, receipt) = execute(
+        &f.app,
+        request("POST", protocol::v3::EDIT_MESSAGES_PATH, body.clone(), NOW, 7),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(receipt["outcome"], "edited");
+    assert_eq!(receipt["telegramMessageId"], 42);
+    assert_eq!(f.mock.calls("editMessageMedia"), 1);
+
+    let (status, duplicate) = execute(
+        &f.app,
+        request("POST", protocol::v3::EDIT_MESSAGES_PATH, body, NOW, 7),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(duplicate["outcome"], "duplicate");
+    assert_eq!(f.mock.calls("editMessageMedia"), 1);
+
+    let mut wrong = edit.clone();
+    wrong.id = "v3-edit-2".into();
+    wrong.original_hash = "0".repeat(64);
+    let (status, error) = execute(
+        &f.app,
+        request(
+            "POST",
+            protocol::v3::EDIT_MESSAGES_PATH,
+            wrong.encode(NOW).unwrap(),
+            NOW,
+            7,
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(error["code"], "id_body_conflict");
+    assert_eq!(f.mock.calls("editMessageMedia"), 1);
+}
+
+#[tokio::test]
 async fn loopback_client_survives_scheduler_gap_larger_than_legacy_deadline() {
     let f = Fixture::new().await;
     let operation = f.app.telegram.send("scheduler-gap");
@@ -633,6 +741,50 @@ async fn loopback_client_survives_scheduler_gap_larger_than_legacy_deadline() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(operation.await, Ok(42));
     assert_eq!(f.mock.calls("sendMessage"), 1);
+}
+
+#[tokio::test]
+async fn edit_media_sends_caption_entities_and_exact_message_id() {
+    let f = Fixture::new().await;
+    let telegram = Telegram::for_test(f.mock.origin.clone(), TEST_HTTP_TIMEOUT);
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 2, 2);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[7; 12]).unwrap();
+    }
+    let entities = vec![setups_relay_protocol::v2::TextEntity {
+        kind: setups_relay_protocol::v2::EntityKind::Bold,
+        offset: 0,
+        length: 3,
+    }];
+    let id = telegram
+        .edit_media(
+            Destination {
+                chat_id: -10012345,
+                topic_id: None,
+            },
+            42,
+            "caption",
+            &entities,
+            png,
+        )
+        .await
+        .unwrap();
+    assert_eq!(id, 42);
+    let calls = f.mock.state.calls.lock().unwrap();
+    let (method, body) = calls.last().unwrap();
+    assert_eq!(method, "editMessageMedia");
+    assert_eq!(body["chat_id"], "-10012345");
+    assert_eq!(body["message_id"], "42");
+    let media: Value = serde_json::from_str(body["media"].as_str().unwrap()).unwrap();
+    assert_eq!(media["type"], "photo");
+    assert_eq!(media["media"], "attach://photo");
+    assert_eq!(media["caption"], "caption");
+    assert_eq!(media["caption_entities"][0]["type"], "bold");
+    assert!(body["photo"]["bytes"].is_array());
 }
 
 #[tokio::test]
@@ -1258,13 +1410,13 @@ async fn versioned_status_views_share_readiness_but_never_leak_v2_capabilities_t
         (
             protocol::v2::STATUS_PATH,
             2,
-            json!(["text", "text_entities", "photo_png"]),
+            json!(["text", "text_entities", "photo_png", "photo_png_tall"]),
         ),
         (protocol::STATUS_PATH, 1, json!(["text"])),
         (
             protocol::v2::STATUS_PATH,
             2,
-            json!(["text", "text_entities", "photo_png"]),
+            json!(["text", "text_entities", "photo_png", "photo_png_tall"]),
         ),
     ] {
         let (status, value) = execute(&f.app, request("GET", path, vec![], NOW, 7), true).await;

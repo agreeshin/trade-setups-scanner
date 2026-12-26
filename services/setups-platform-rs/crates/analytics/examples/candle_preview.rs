@@ -68,7 +68,9 @@ fn main() {
             pole: Some((70 * 60, 43600.0, 90 * 60, 43400.0)),
         }],
     };
+    let started = std::time::Instant::now();
     let png = render_png(&chart).expect("render");
+    println!("render 260 candles: {} ms", started.elapsed().as_millis());
     std::fs::write("/tmp/telegram-candle-example.png", &png).expect("write");
     // Synthetic 900x320 expectancy-like band for the stitched preview.
     let mut expectancy = Vec::new();
@@ -89,7 +91,9 @@ fn main() {
         }
         writer.write_image_data(&rgb).expect("pixels");
     }
+    let started = std::time::Instant::now();
     let stitched = stitch_vertical(&png, &expectancy).expect("stitch");
+    println!("stitch: {} ms", started.elapsed().as_millis());
     std::fs::write("/tmp/telegram-candle-stitched-example.png", &stitched).expect("write");
     println!("wrote /tmp/telegram-candle-example.png ({} bytes)", png.len());
     println!("wrote /tmp/telegram-candle-stitched-example.png ({} bytes)", stitched.len());

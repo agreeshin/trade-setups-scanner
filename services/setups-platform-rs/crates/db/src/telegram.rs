@@ -181,7 +181,7 @@ pub async fn set_config(
         }));
     }
     if old_endpoint != endpoint {
-        let busy:bool=sqlx::query_scalar("select exists(select 1 from telegram_delivery_outbox where lease_owner is not null or attempts>0) or exists(select 1 from telegram_relay_tests where in_flight_until>=date_trunc('second',clock_timestamp()))").fetch_one(&mut *tx).await?;
+        let busy:bool=sqlx::query_scalar("select exists(select 1 from telegram_delivery_outbox where lease_owner is not null or attempts>0) or exists(select 1 from telegram_edit_outbox where lease_owner is not null or attempts>0) or exists(select 1 from telegram_relay_tests where in_flight_until>=date_trunc('second',clock_timestamp()))").fetch_one(&mut *tx).await?;
         if busy {
             return Ok(ConfigUpdate::EndpointBusy);
         }
@@ -1010,7 +1010,7 @@ pub async fn enqueue_edit(pool: &PgPool, source: EditEnqueue<'_>) -> Result<bool
 fn edit_job(row: &sqlx::postgres::PgRow) -> Result<TelegramEditJob, DbError> {
     Ok(TelegramEditJob {
         id: row.try_get("id")?,
-        setup_id: row.try_get("setup_id")?,
+        setup_id: i64::from(row.try_get::<i32, _>("setup_id")?),
         delivery_id: row.try_get("delivery_id")?,
         original_delivery_id: row.try_get("original_delivery_id")?,
         channel_id: row.try_get("channel_id")?,
@@ -1117,6 +1117,152 @@ mod tests {
     async fn test_setup(pool: &PgPool, symbol: &str) -> i32 {
         sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details) values('bybit','linear',$1,'price_volume_spike','1.1.1','{}',to_timestamp(0),to_timestamp(60),'100','{}') returning id")
             .bind(symbol).fetch_one(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn telegram_route_image_settings_round_trip() {
+        use setups_domain::telegram_chart::{
+            DeliveryMode, TelegramImageSettings, TimeframeMode,
+        };
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL absent; image settings test skipped");
+            return;
+        };
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        assert!(options.get_database().unwrap_or("").ends_with("_test"));
+        let name = format!("telegram_image_{}_test", std::process::id());
+        let mut admin = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        sqlx::query(&format!("create database {name}"))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options.database(&name))
+            .await
+            .unwrap();
+        crate::migrate::ensure_migrations(&pool).await.unwrap();
+        crate::telegram::routes::sync_channels(
+            &pool,
+            "admin",
+            &json!([{"id":"fixture","name":"Fixture","telegramTitle":"Channel","maskedChatId":"***123","status":"ready","isDefault":true}]),
+        )
+        .await
+        .unwrap();
+        let settings = TelegramImageSettings {
+            expectancy: false,
+            candles: true,
+            timeframe_mode: TimeframeMode::Indicator,
+            timeframe: "1h".into(),
+            timeframe_source: Some("imbalance".into()),
+            visible_indicators: Some(vec!["imbalance".into(), "rsi-divergence".into()]),
+            candle_count: 300,
+            delivery_mode: DeliveryMode::Edit,
+        };
+        crate::telegram::routes::set_route(
+            &pool,
+            "admin",
+            "resistance_short",
+            &["fixture".into()],
+            "confirmed",
+            &settings,
+        )
+        .await
+        .unwrap();
+        let read = crate::telegram::routes::image_settings(&pool, "admin", "resistance_short")
+            .await
+            .unwrap();
+        assert_eq!(read, settings);
+        let value = crate::telegram::routes::settings(&pool, "admin").await.unwrap();
+        let route = value["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|route| route["algorithmId"] == "resistance_short")
+            .unwrap();
+        assert_eq!(route["image"]["candles"], true);
+        assert_eq!(route["image"]["timeframeSource"], "imbalance");
+        assert_eq!(
+            route["image"]["visibleIndicators"],
+            json!(["imbalance", "rsi-divergence"])
+        );
+        assert_eq!(route["availableIndicators"].as_array().unwrap().len(), 3);
+        pool.close().await;
+        sqlx::query(&format!("drop database {name}"))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn telegram_edit_queue_round_trip_and_budget() {
+        use setups_domain::telegram_chart::TelegramImageSettings;
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL absent; edit queue test skipped");
+            return;
+        };
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        assert!(options.get_database().unwrap_or("").ends_with("_test"));
+        let name = format!("telegram_edit_{}_test", std::process::id());
+        let mut admin = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        sqlx::query(&format!("create database {name}"))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options.database(&name))
+            .await
+            .unwrap();
+        crate::migrate::ensure_migrations(&pool).await.unwrap();
+        let setup = test_setup(&pool, "EDIT").await;
+        let budget_before: i64 = sqlx::query_scalar("select pending_jobs from telegram_delivery_budget where id=1")
+            .fetch_one(&pool).await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let source = EditEnqueue {
+            setup_id: setup,
+            original_delivery_id: "live:1",
+            delivery_id: "edit:test",
+            channel_id: "fixture",
+            message_id: 42,
+            original_body_hash: &"0".repeat(64),
+            text: "caption",
+            entities: &json!([]),
+            payload: &json!({}),
+            settings: &TelegramImageSettings::default(),
+            algorithm_id: "price_volume_spike",
+            owner_id: "admin",
+            endpoint_url: "https://relay.example/",
+            slot_id: None,
+            generation_id: None,
+            config_revision: None,
+            fixed_config: None,
+            raw_close_unix: now,
+            expires_at_unix: now + 3600,
+        };
+        assert!(enqueue_edit(&pool, source).await.unwrap());
+        let budget_after: i64 = sqlx::query_scalar("select pending_jobs from telegram_delivery_budget where id=1")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(budget_after, budget_before + 1);
+        let mut jobs = claim_edit(&pool, "edit-worker", 1).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        let job = jobs.remove(0);
+        assert_eq!(job.delivery_id, "edit:test");
+        assert_eq!(job.original_delivery_id, "live:1");
+        assert_eq!(job.message_id, 42);
+        assert_eq!(job.settings, TelegramImageSettings::default());
+        assert!(finish_edit(&pool, "edit-worker", &job, TelegramEditOutcome::Sent).await.unwrap());
+        let remaining: i64 = sqlx::query_scalar("select count(*) from telegram_edit_outbox")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(remaining, 0);
+        let budget_final: i64 = sqlx::query_scalar("select pending_jobs from telegram_delivery_budget where id=1")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(budget_final, budget_before);
+        pool.close().await;
+        sqlx::query(&format!("drop database {name}"))
+            .execute(&mut admin)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

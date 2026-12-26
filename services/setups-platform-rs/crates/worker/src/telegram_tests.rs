@@ -419,6 +419,46 @@ fn png_fixture() -> Vec<u8> {
     png
 }
 
+#[test]
+fn tall_candle_png_requires_the_tall_relay_capability() {
+    use setups_analytics::candle_chart::{Candle, CandleChart, render_png};
+    let chart = CandleChart {
+        symbol: "BTCUSDT".into(),
+        timeframe: "1m".into(),
+        candles: (0..12)
+            .map(|index| Candle {
+                open_at: index * 60,
+                close_at: index * 60 + 60,
+                open: 100.0 + index as f64,
+                high: 101.0 + index as f64,
+                low: 99.0 + index as f64,
+                close: 100.5 + index as f64,
+                volume: 10.0,
+            })
+            .collect(),
+        rays: Vec::new(),
+        imbalances: Vec::new(),
+        divergences: Vec::new(),
+        triangles: Vec::new(),
+    };
+    let png = render_png(&chart).unwrap();
+    assert_eq!(v2::png_height(&png), Some(v2::PNG_CANDLE_HEIGHT));
+    let now = chrono::Utc::now().timestamp();
+    let job = fixed_job(now);
+    let presentation = TelegramV2Presentation {
+        text: "literal".into(),
+        entities: Vec::new(),
+        png: Some(png.clone()),
+        unavailable_reason: None,
+    };
+    let old = render_v2_message_with_tall(&job, now, presentation.clone(), true, false).unwrap();
+    assert_eq!(old.diagnostic.unwrap().code, "relay_photo_unsupported");
+    assert!(v2::RelayMessage::parse(&old.body, now).unwrap().attachment.is_none());
+    let tall = render_v2_message_with_tall(&job, now, presentation, true, true).unwrap();
+    assert!(tall.diagnostic.is_none());
+    assert!(v2::RelayMessage::parse(&tall.body, now).unwrap().attachment.is_some());
+}
+
 #[tokio::test]
 async fn current_admission_dispatch_owns_matching_png_and_caption_without_db_or_render_lane() {
     use base64::{Engine as _,engine::general_purpose::STANDARD};

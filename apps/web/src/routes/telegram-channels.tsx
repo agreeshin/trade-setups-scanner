@@ -130,12 +130,12 @@ export function inheritedChannels(data: Registry | null, algorithmId: string) {
   return data.channels.filter(channel => ids.includes(channel.id)).map(channel => channel.name).join(", ") || "Не настроено";
 }
 
-const defaultImage = (algorithmId: string): TelegramImageSettings => ({
+const defaultImage = (): TelegramImageSettings => ({
   expectancy: true, candles: false, timeframeMode: "fixed", timeframe: "1m", timeframeSource: null,
   visibleIndicators: null, candleCount: 260, deliveryMode: "wait",
 });
 function emptyRoute(algorithmId: string): Route {
-  return { algorithmId, mode: "immediate", channelIds: [], image: defaultImage(algorithmId), availableIndicators: [] };
+  return { algorithmId, mode: "immediate", channelIds: [], image: defaultImage(), availableIndicators: [] };
 }
 
 function ImageSettings({ route, onChange, disabled }: {
@@ -196,6 +196,7 @@ function ImageSettings({ route, onChange, disabled }: {
       <legend className="font-medium">Когда добавлять график</legend>
       <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-delivery-${route.algorithmId}`} checked={image.deliveryMode === "wait"} onChange={() => onChange({ ...image, deliveryMode: "wait" })} />Ждать подготовки графика</label>
       <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-delivery-${route.algorithmId}`} checked={image.deliveryMode === "edit"} onChange={() => onChange({ ...image, deliveryMode: "edit" })} />Отправить текст сразу, затем добавить график редактированием</label>
+      <p className="text-muted-foreground">Telegram не превращает текстовое сообщение в фото: сначала уходит фото-заглушка с полным текстом в подписи, затем заглушка заменяется графиком. Если посредник не поддерживает редактирование, останется обычное текстовое сообщение.</p>
     </fieldset>
   </section>;
 }

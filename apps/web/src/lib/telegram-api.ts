@@ -38,9 +38,11 @@ async function request(path: string, signal: AbortSignal, method = "GET", body?:
 }
 
 export async function getRegistry(signal: AbortSignal): Promise<Registry> {
-  const { channels, routes }: Registry = await (await request("channels", signal)).json();
+  const payload = await (await request("channels", signal)).json() as unknown;
   const strings = (ids: string[]) => Array.isArray(ids) && ids.every(id => typeof id === "string");
   const invalid = new TelegramError("Некорректный ответ реестра Telegram.");
+  if (!payload || typeof payload !== "object") throw invalid;
+  const { channels, routes } = payload as Registry;
   if (!Array.isArray(channels) || !Array.isArray(routes)) throw invalid;
   return {
     channels: channels.map(({ id, name, telegramTitle, maskedChatId, topicId, status, algorithmIds }) => {
@@ -86,7 +88,10 @@ export function saveRoute({ algorithmId, mode, channelIds, image }: Route, signa
   return request(`routes/${encodeURIComponent(algorithmId)}`, signal, "PUT", { mode, channelIds, image });
 }
 export async function getDeliveries(setupId: number, signal: AbortSignal): Promise<Delivery[]> {
-  const { deliveries }: { deliveries: Delivery[] } = await (await request(`setups/${setupId}`, signal)).json();
+  const payload = await (await request(`setups/${setupId}`, signal)).json() as unknown;
+  if (!payload || typeof payload !== "object") throw new TelegramError("Некорректный ответ об отправках Telegram.");
+  const { deliveries } = payload as { deliveries: Delivery[] };
+  if (!Array.isArray(deliveries)) throw new TelegramError("Некорректный ответ об отправках Telegram.");
   return deliveries.map(({ channelId, name, status }) => {
     if (![channelId, name, status].every(value => typeof value === "string")) throw new TelegramError("Некорректный ответ об отправках Telegram.");
     return { channelId, name, status };
