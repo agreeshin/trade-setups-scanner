@@ -623,11 +623,11 @@ async fn enqueue_chart_edit(
     text: &str,
     entities: &[v2::TextEntity],
     settings: &setups_domain::telegram_chart::TelegramImageSettings,
-) -> Result<(), setups_db::DbError> {
+) -> Result<bool, setups_db::DbError> {
     if settings.delivery_mode != setups_domain::telegram_chart::DeliveryMode::Edit
         || (!settings.expectancy && !settings.candles)
     {
-        return Ok(());
+        return Ok(false);
     }
     let original_body_hash = format!("{:x}", Sha256::digest(body));
     let stable = format!(
@@ -662,8 +662,7 @@ async fn enqueue_chart_edit(
             expires_at_unix: job.expires_at_unix,
         },
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 async fn build_images(
@@ -696,10 +695,29 @@ async fn build_images(
                 .flatten(),
             None => None,
         };
-        let unavailable = png.is_none().then_some("placeholder_unavailable");
+        // Mark the successful placeholder explicitly. A relay without the
+        // edit capability must drop only this placeholder; a real candle PNG
+        // in "wait" mode is still a valid tall photo and must be delivered.
+        let unavailable = if png.is_some() {
+            Some("edit_placeholder")
+        } else {
+            Some("placeholder_unavailable")
+        };
         return Ok((png, unavailable));
     }
     build_real_images(pool, job, charts, market, catalog, settings).await
+}
+
+/// True only for the immediate edit-mode placeholder. A real candle chart in
+/// "wait" mode has the same 900x520 height but must not be dropped when the
+/// relay lacks the edit capability.
+fn is_edit_placeholder(presentation: &TelegramV2Presentation) -> bool {
+    presentation.unavailable_reason == Some("edit_placeholder")
+        && presentation
+            .png
+            .as_deref()
+            .and_then(v2::png_height)
+            == Some(v2::PNG_CANDLE_HEIGHT)
 }
 
 async fn build_real_images(
@@ -1915,13 +1933,7 @@ async fn send_v2_job_via(
         };
         // If this relay cannot edit media, never publish the placeholder photo:
         // it would remain forever. Fall back to the ordinary text message.
-        if !edit_supported
-            && content
-                .png
-                .as_deref()
-                .and_then(v2::png_height)
-                == Some(v2::PNG_CANDLE_HEIGHT)
-        {
+        if !edit_supported && is_edit_placeholder(&content) {
             content.png = None;
             content.unavailable_reason = None;
         }
@@ -1999,7 +2011,7 @@ async fn send_v2_job_via(
             {
                 match db::routes::image_settings(pool, &job.owner_id, &job.algorithm_id).await {
                     Ok(settings) => {
-                        if let Err(error) = enqueue_chart_edit(
+                        match enqueue_chart_edit(
                             pool,
                             job,
                             message_id,
@@ -2010,11 +2022,16 @@ async fn send_v2_job_via(
                         )
                         .await
                         {
-                            eprintln!(
+                            Ok(true) => (),
+                            Ok(false) => eprintln!(
+                                "[telegram-delivery] job={} code=edit_capacity_skipped",
+                                job.id
+                            ),
+                            Err(error) => eprintln!(
                                 "[telegram-delivery] job={} code=edit_enqueue_failed error={}",
                                 job.id,
                                 setups_db::diagnostics::db_error_code(&error)
-                            );
+                            ),
                         }
                     }
                     Err(_) => eprintln!(

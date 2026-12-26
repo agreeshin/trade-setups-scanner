@@ -84,6 +84,7 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS relay_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL,bot_id INTEGER NOT NULL,chat_id INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 128),body_hash TEXT NOT NULL CHECK(length(body_hash)=64),expires_at INTEGER NOT NULL,retain_until INTEGER NOT NULL,state INTEGER NOT NULL CHECK(state BETWEEN 0 AND 3),epoch INTEGER NOT NULL,lease_until INTEGER NOT NULL,retry_at INTEGER NOT NULL DEFAULT 0,telegram_id INTEGER);
             CREATE INDEX IF NOT EXISTS receipts_retention ON receipts(retain_until);
+            CREATE TABLE IF NOT EXISTS receipt_channels(id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 128),channel_id TEXT NOT NULL CHECK(length(channel_id) BETWEEN 1 AND 128));
             CREATE TABLE IF NOT EXISTS post_attempts(nonce TEXT PRIMARY KEY CHECK(length(nonce)=32),id TEXT NOT NULL CHECK(length(id) BETWEEN 1 AND 128),body_hash TEXT NOT NULL CHECK(length(body_hash)=64),valid_until INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS post_attempts_expiry ON post_attempts(valid_until);").map_err(|_|RelayError::Storage)?;
         let binding: Option<(i64, i64, i64)> = connection
@@ -185,21 +186,38 @@ impl Store {
         }).await
     }
     /// A successfully sent photo's authenticated body hash and Telegram message
-    /// id. The edit endpoint uses this to prove that it is editing the exact
-    /// original publication, never an arbitrary chat/message.
+    /// id, only when it was published in the requested channel. The edit
+    /// endpoint uses this to prove that it is editing the exact original
+    /// publication, never an arbitrary chat/message or another channel's
+    /// message id.
     pub async fn sent_receipt(
         &self,
         id: String,
+        channel_id: String,
     ) -> Result<Option<(String, i64)>, RelayError> {
         self.operation(move |connection| {
             connection
                 .query_row(
-                    "SELECT body_hash,telegram_id FROM receipts WHERE id=?1 AND state=1 AND telegram_id IS NOT NULL",
-                    params![id],
+                    "SELECT r.body_hash,r.telegram_id FROM receipts r JOIN receipt_channels c ON c.id=r.id WHERE r.id=?1 AND c.channel_id=?2 AND r.state=1 AND r.telegram_id IS NOT NULL",
+                    params![id, channel_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(|_| RelayError::Storage)
+        })
+        .await
+    }
+    /// Bind a successful send to its opaque channel id. A later edit must
+    /// present the same channel; the receipt alone does not identify a chat.
+    pub async fn bind_channel(&self, id: String, channel_id: String) -> Result<(), RelayError> {
+        self.operation(move |connection| {
+            connection
+                .execute(
+                    "INSERT OR IGNORE INTO receipt_channels(id,channel_id) VALUES(?1,?2)",
+                    params![id, channel_id],
+                )
+                .map_err(|_| RelayError::Storage)?;
+            Ok(())
         })
         .await
     }
@@ -222,10 +240,11 @@ impl Store {
     }
     pub async fn cleanup(&self, now: i64) -> Result<usize, RelayError> {
         self.operation(move|connection|{
+            let channels=connection.execute("DELETE FROM receipt_channels WHERE id IN(SELECT id FROM receipt_channels WHERE id NOT IN(SELECT id FROM receipts) LIMIT 256)",[]).map_err(|_|RelayError::Storage)?;
             let deleted=connection.execute("DELETE FROM receipts WHERE id IN(SELECT id FROM receipts WHERE retain_until < ?1 AND lease_until < ?1 LIMIT 256)",[now]).map_err(|_|RelayError::Storage)?;
             let attempts=connection.execute("DELETE FROM post_attempts WHERE nonce IN(SELECT nonce FROM post_attempts WHERE valid_until < ?1 LIMIT 256)",[now]).map_err(|_|RelayError::Storage)?;
             let commands=connection.execute("DELETE FROM channel_commands WHERE request_id IN(SELECT request_id FROM channel_commands WHERE retain_until < ?1 LIMIT 256)",[now]).map_err(|_|RelayError::Storage)?;
-            connection.execute_batch("PRAGMA incremental_vacuum(256)").map_err(|_|RelayError::Storage)?;Ok(deleted+attempts+commands)
+            connection.execute_batch("PRAGMA incremental_vacuum(256)").map_err(|_|RelayError::Storage)?;Ok(deleted+attempts+commands+channels)
         }).await
     }
     pub async fn health(&self) -> Result<(), RelayError> {

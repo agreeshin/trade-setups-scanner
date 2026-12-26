@@ -209,8 +209,31 @@ fn format_date(unix: i64, timeframe: &str) -> String {
     }
 }
 
-fn x_at(open_at: i64, first: i64, slot: f64) -> f64 {
-    PLOT_LEFT + ((open_at - first) as f64 / 60.0) * slot
+fn timeframe_seconds(timeframe: &str) -> Option<i64> {
+    Some(match timeframe {
+        "1m" => 60,
+        "2m" => 120,
+        "5m" => 300,
+        "10m" => 600,
+        "15m" => 900,
+        "30m" => 1800,
+        "1h" => 3600,
+        "2h" => 7200,
+        "4h" => 14_400,
+        "1d" => 86_400,
+        "1w" => 604_800,
+        "1M" => 30 * 86_400,
+        _ => return None,
+    })
+}
+
+/// Time-proportional x coordinate for one candle slot. The slot is derived
+/// from the visible candle count, but the time step comes from the chart
+/// timeframe: a 15m chart must advance one slot per 15 minutes, not per
+/// minute. Overlays keep their real timestamps, so a higher-timeframe zone or
+/// figure lands at the same place as on the interactive chart.
+fn x_at(open_at: i64, first: i64, slot: f64, step_seconds: i64) -> f64 {
+    PLOT_LEFT + ((open_at - first) as f64 / step_seconds as f64) * slot
 }
 
 fn price_y(price: f64, min: f64, max: f64) -> f64 {
@@ -231,23 +254,44 @@ fn candle_slot(candles: &[Candle]) -> f64 {
 fn overlay_bounds(chart: &CandleChart) -> (f64, f64) {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
+    let first = chart.candles.first().map(|candle| candle.open_at).unwrap_or(0);
+    let last = chart
+        .candles
+        .last()
+        .map(|candle| candle.close_at)
+        .unwrap_or(0);
+    let visible = |start_at: i64, end_at: Option<i64>| {
+        end_at.map_or(true, |end| end >= first) && start_at <= last
+    };
     for candle in &chart.candles {
         min = min.min(candle.low);
         max = max.max(candle.high);
     }
     for ray in &chart.rays {
+        if !visible(ray.anchor_at, ray.ended_at) {
+            continue;
+        }
         min = min.min(ray.price);
         max = max.max(ray.price);
     }
     for zone in &chart.imbalances {
+        if !visible(zone.start_at, zone.end_at) {
+            continue;
+        }
         min = min.min(zone.lower);
         max = max.max(zone.upper);
     }
     for zone in &chart.divergences {
+        if !visible(zone.start_at, Some(zone.end_at.unwrap_or(zone.through_at))) {
+            continue;
+        }
         min = min.min(zone.price);
         max = max.max(zone.price);
     }
     for triangle in &chart.triangles {
+        if !visible(triangle.start_at, Some(triangle.end_at)) {
+            continue;
+        }
         for price in [
             triangle.upper_start,
             triangle.upper_end,
@@ -290,6 +334,7 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
     if chart.timeframe.is_empty() || chart.timeframe.len() > 8 {
         return Err(CandleChartError::InvalidTimeframe);
     }
+    let step_seconds = timeframe_seconds(&chart.timeframe).ok_or(CandleChartError::InvalidTimeframe)?;
     for (index, candle) in chart.candles.iter().enumerate() {
         if !candle.open.is_finite()
             || !candle.high.is_finite()
@@ -352,7 +397,7 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
     for index in 0..=tick_count {
         let candle_index = index * (chart.candles.len() - 1) / tick_count;
         let candle = &chart.candles[candle_index];
-        let x = x_at(candle.open_at, first, slot);
+        let x = x_at(candle.open_at, first, slot, step_seconds);
         writeln!(
             svg,
             r#"<line x1="{x:.2}" y1="{PLOT_TOP}" x2="{x:.2}" y2="{VOLUME_BOTTOM}" stroke="{GRID}" stroke-width="1" stroke-opacity="0.55"/>"#
@@ -373,8 +418,8 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
 
     // Divergence bands: full-height translucent, as on the chart page.
     for zone in &chart.divergences {
-        let left = x_at(zone.start_at, first, slot);
-        let right = x_at(zone.end_at.unwrap_or(zone.through_at), first, slot);
+        let left = x_at(zone.start_at, first, slot, step_seconds);
+        let right = x_at(zone.end_at.unwrap_or(zone.through_at), first, slot, step_seconds);
         if right <= left {
             continue;
         }
@@ -390,8 +435,8 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
 
     // Imbalance rectangles: filled zone with a thin border.
     for zone in &chart.imbalances {
-        let left = x_at(zone.start_at, first, slot);
-        let right = zone.end_at.map_or(PLOT_RIGHT, |end| x_at(end, first, slot));
+        let left = x_at(zone.start_at, first, slot, step_seconds);
+        let right = zone.end_at.map_or(PLOT_RIGHT, |end| x_at(end, first, slot, step_seconds));
         if right <= left {
             continue;
         }
@@ -412,10 +457,10 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
 
     // Pivot-high rays: horizontal dashed lines.
     for ray in &chart.rays {
-        let left = x_at(ray.anchor_at, first, slot).max(PLOT_LEFT);
+        let left = x_at(ray.anchor_at, first, slot, step_seconds).max(PLOT_LEFT);
         let right = ray
             .ended_at
-            .map_or(PLOT_RIGHT, |end| x_at(end, first, slot))
+            .map_or(PLOT_RIGHT, |end| x_at(end, first, slot, step_seconds))
             .min(PLOT_RIGHT);
         if right <= left {
             continue;
@@ -429,7 +474,7 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
             r#"<line x1="{left:.2}" y1="{y:.2}" x2="{right:.2}" y2="{y:.2}" stroke="{RAY}" stroke-width="2" stroke-dasharray="6 4"/>"#
         )
         .map_err(|_| CandleChartError::SvgTooLarge)?;
-        let anchor_x = x_at(ray.anchor_at, first, slot);
+        let anchor_x = x_at(ray.anchor_at, first, slot, step_seconds);
         if anchor_x >= PLOT_LEFT && anchor_x <= PLOT_RIGHT {
             writeln!(
                 svg,
@@ -447,8 +492,8 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
             Some(false) => NEGATIVE,
             None => NEUTRAL,
         };
-        let left = x_at(triangle.start_at, first, slot);
-        let right = x_at(triangle.end_at, first, slot);
+        let left = x_at(triangle.start_at, first, slot, step_seconds);
+        let right = x_at(triangle.end_at, first, slot, step_seconds);
         if right <= left {
             continue;
         }
@@ -467,7 +512,7 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
         )
         .map_err(|_| CandleChartError::SvgTooLarge)?;
         for (at, price, _upper) in &triangle.touches {
-            let x = x_at(*at, first, slot);
+            let x = x_at(*at, first, slot, step_seconds);
             if x < PLOT_LEFT || x > PLOT_RIGHT {
                 continue;
             }
@@ -476,8 +521,8 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
                 .map_err(|_| CandleChartError::SvgTooLarge)?;
         }
         if let Some((start_at, start_price, end_at, end_price)) = triangle.pole {
-            let x0 = x_at(start_at, first, slot);
-            let x1 = x_at(end_at, first, slot);
+            let x0 = x_at(start_at, first, slot, step_seconds);
+            let x1 = x_at(end_at, first, slot, step_seconds);
             let y0 = price_y(start_price, min, max);
             let y1 = price_y(end_price, min, max);
             writeln!(svg, r#"<line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}" stroke="{color}" stroke-width="1.5" stroke-dasharray="5 4"/>"#)
@@ -502,7 +547,7 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
         .fold(0.0f64, f64::max)
         .max(f64::EPSILON);
     for candle in &chart.candles {
-        let x = x_at(candle.open_at, first, slot) + slot / 2.0;
+        let x = x_at(candle.open_at, first, slot, step_seconds) + slot / 2.0;
         let color = if candle.close >= candle.open {
             POSITIVE
         } else {
@@ -538,7 +583,7 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
     writeln!(svg, r#"</g>"#).map_err(|_| CandleChartError::SvgTooLarge)?;
     // Volumes are outside the price-plot clip: their own pane starts below it.
     for candle in &chart.candles {
-        let x = x_at(candle.open_at, first, slot) + slot / 2.0;
+        let x = x_at(candle.open_at, first, slot, step_seconds) + slot / 2.0;
         let color = if candle.close >= candle.open {
             POSITIVE
         } else {
@@ -744,7 +789,7 @@ mod tests {
         }
         CandleChart {
             symbol: "BTCUSDT".into(),
-            timeframe: "15m".into(),
+            timeframe: "1m".into(),
             candles,
             rays: vec![RayOverlay {
                 anchor_at: 20 * 60,
@@ -786,7 +831,7 @@ mod tests {
     fn renders_bounded_900x520_dark_png() {
         let chart = chart();
         let svg = render_svg(&chart).expect("svg");
-        assert!(svg.contains("BTCUSDT · 15m"));
+        assert!(svg.contains("BTCUSDT · 1m"));
         assert!(svg.contains("#121314"));
         let png = render_png(&chart).expect("png");
         assert!(png.len() <= MAX_PNG_BYTES);
@@ -803,9 +848,57 @@ mod tests {
         let svg = render_svg(&chart).expect("svg");
         let last = chart.candles.last().unwrap();
         let slot = candle_slot(&chart.candles);
-        let x = x_at(last.open_at, chart.candles[0].open_at, slot) + slot / 2.0;
+        let x = x_at(last.open_at, chart.candles[0].open_at, slot, 60) + slot / 2.0;
         assert!(x < PLOT_RIGHT - 10.0, "last candle x={x}");
         assert!(svg.contains("stroke-dasharray=\"6 4\""));
+    }
+
+    #[test]
+    fn non_minute_timeframe_spaces_candles_by_their_real_step() {
+        let mut chart = chart();
+        chart.timeframe = "15m".into();
+        for (index, candle) in chart.candles.iter_mut().enumerate() {
+            candle.open_at = index as i64 * 900;
+            candle.close_at = candle.open_at + 900;
+        }
+        // The fixture overlays use minute timestamps; this test is about the
+        // candle axis, so remove them instead of moving them into the window.
+        chart.rays.clear();
+        chart.imbalances.clear();
+        chart.divergences.clear();
+        chart.triangles.clear();
+        let svg = render_svg(&chart).expect("svg");
+        assert!(svg.contains("BTCUSDT · 15m"));
+        let slot = candle_slot(&chart.candles);
+        let last = chart.candles.last().unwrap();
+        let x = x_at(last.open_at, chart.candles[0].open_at, slot, 900) + slot / 2.0;
+        assert!(x < PLOT_RIGHT - 10.0, "last candle x={x}");
+        assert!(x > PLOT_RIGHT - 100.0, "right band too wide x={x}");
+        // A 15m candle must not be squeezed into the first few minute slots.
+        let second = &chart.candles[1];
+        let second_x = x_at(second.open_at, chart.candles[0].open_at, slot, 900);
+        assert!((second_x - PLOT_LEFT - slot).abs() < 0.01);
+    }
+
+    #[test]
+    fn overlay_outside_the_visible_window_does_not_stretch_the_price_scale() {
+        let mut chart = chart();
+        chart.triangles = vec![TriangleOverlay {
+            id: "tri:old".into(),
+            timeframe: "1m".into(),
+            direction: Some(true),
+            start_at: -100_000,
+            end_at: -90_000,
+            upper_start: 1000.0,
+            upper_end: 2000.0,
+            lower_start: 900.0,
+            lower_end: 1900.0,
+            touches: Vec::new(),
+            pole: None,
+        }];
+        let (min, max) = overlay_bounds(&chart);
+        assert!(min > 0.0 && min < 200.0, "min={min}");
+        assert!(max > 0.0 && max < 200.0, "max={max}");
     }
 
     #[test]

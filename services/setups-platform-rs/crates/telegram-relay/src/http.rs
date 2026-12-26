@@ -282,7 +282,7 @@ impl App {
         let original_id = edit.original_id.clone();
         let Some((body_hash, telegram_id)) = self
             .store
-            .sent_receipt(original_id)
+            .sent_receipt(original_id, edit.channel_id.clone())
             .await
             .map_err(Failure::storage)?
         else {
@@ -813,6 +813,20 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
                         .await
                     {
                         Ok(receipt) => {
+                            // Bind the exact sent message to its opaque channel
+                            // before an edit can reference it. A bind failure
+                            // must not turn a successful publication into a
+                            // retry/duplicate; the edit will fail closed.
+                            if let Err(error) = app
+                                .store
+                                .bind_channel(receipt.id.clone(), channel_id.clone())
+                                .await
+                            {
+                                eprintln!(
+                                    "[relay] code=receipt_channel_bind_failed error={}",
+                                    error.code()
+                                );
+                            }
                             let receipt = protocol::v3::RelayMessageResponse {
                                 version: protocol::v3::VERSION,
                                 id: receipt.id,

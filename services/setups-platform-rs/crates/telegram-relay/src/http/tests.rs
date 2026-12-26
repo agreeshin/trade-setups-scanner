@@ -728,6 +728,72 @@ async fn v3_edit_replaces_only_the_exact_sent_photo_and_is_duplicate_safe() {
 }
 
 #[tokio::test]
+async fn v3_edit_cannot_target_another_channels_message_id() {
+    let f = Fixture::new().await;
+    let mut channels = Vec::new();
+    for (index, chat) in ["-100111", "-100222"].iter().enumerate() {
+        let create = serde_json::to_vec(&json!({
+            "action":"create","requestId":format!("77777777-7777-4777-8777-{index:012}"),
+            "name":format!("Channel {index}"),"chatId":chat
+        }))
+        .unwrap();
+        let (_, registry) = execute(
+            &f.app,
+            request("POST", protocol::v3::CHANNELS_PATH, create, NOW, 7),
+            true,
+        )
+        .await;
+        channels.push(registry["channels"][index]["id"].as_str().unwrap().to_owned());
+    }
+    let attachment = protocol::v2::Attachment::from_png(&tall_png()).unwrap();
+    let original = json!({
+        "version":3,"id":"v3-cross-original","channelId":channels[0],
+        "text":"addressed relay","entities":[],"expiresAt":NOW+60,"attachment":attachment
+    });
+    let original_body = serde_json::to_vec(&original).unwrap();
+    let (status, _) = execute(
+        &f.app,
+        request(
+            "POST",
+            protocol::v3::MESSAGES_PATH,
+            original_body.clone(),
+            NOW,
+            7,
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let wrong_channel = protocol::v3::RelayEditMessage {
+        version: protocol::v3::VERSION,
+        id: "v3-cross-edit".into(),
+        original_id: "v3-cross-original".into(),
+        channel_id: channels[1].clone(),
+        original_hash: protocol::body_sha256(&original_body),
+        text: "addressed relay".into(),
+        entities: Vec::new(),
+        attachment: protocol::v2::Attachment::from_png(&tall_png()).unwrap(),
+        expires_at: NOW + 60,
+    };
+    let (status, error) = execute(
+        &f.app,
+        request(
+            "POST",
+            protocol::v3::EDIT_MESSAGES_PATH,
+            wrong_channel.encode(NOW).unwrap(),
+            NOW,
+            7,
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(error["code"], "original_message_unavailable");
+    assert_eq!(f.mock.calls("editMessageMedia"), 0);
+}
+
+#[tokio::test]
 async fn loopback_client_survives_scheduler_gap_larger_than_legacy_deadline() {
     let f = Fixture::new().await;
     let operation = f.app.telegram.send("scheduler-gap");

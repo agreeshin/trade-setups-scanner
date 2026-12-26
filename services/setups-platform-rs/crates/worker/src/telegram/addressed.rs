@@ -19,7 +19,7 @@ pub(super) async fn send(pool:&PgPool,worker:&str,job:&TelegramJob,stopped:&Atom
     let edit_supported=status.capabilities.iter().any(|value|value=="message_edit");
     let body=if let Some(body)=&job.request_body {body.clone()} else {
         let mut content=match access.presentation(pool,job).await {Ok(v)=>v,Err(e)=>return Ok(fail(e.code))};
-        if !edit_supported && content.png.as_deref().and_then(v2::png_height)==Some(v2::PNG_CANDLE_HEIGHT) {
+        if !edit_supported && is_edit_placeholder(&content) {
             content.png=None;
             content.unavailable_reason=None;
         }
@@ -46,8 +46,10 @@ pub(super) async fn send(pool:&PgPool,worker:&str,job:&TelegramJob,stopped:&Atom
         {
             match db::routes::image_settings(pool,&job.owner_id,&job.algorithm_id).await {
                 Ok(settings)=>{
-                    if let Err(error)=enqueue_chart_edit(pool,job,message_id,&body,&sent.text,&sent.entities,&settings).await {
-                        eprintln!("[telegram-delivery] job={} code=edit_enqueue_failed error={}",job.id,setups_db::diagnostics::db_error_code(&error));
+                    match enqueue_chart_edit(pool,job,message_id,&body,&sent.text,&sent.entities,&settings).await {
+                        Ok(true)=>(),
+                        Ok(false)=>eprintln!("[telegram-delivery] job={} code=edit_capacity_skipped",job.id),
+                        Err(error)=>eprintln!("[telegram-delivery] job={} code=edit_enqueue_failed error={}",job.id,setups_db::diagnostics::db_error_code(&error)),
                     }
                 }
                 Err(_)=>eprintln!("[telegram-delivery] job={} code=edit_settings_unavailable",job.id),

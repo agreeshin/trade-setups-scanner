@@ -459,6 +459,49 @@ fn tall_candle_png_requires_the_tall_relay_capability() {
     assert!(v2::RelayMessage::parse(&tall.body, now).unwrap().attachment.is_some());
 }
 
+#[test]
+fn real_tall_candle_png_is_not_mistaken_for_an_edit_placeholder() {
+    use setups_analytics::candle_chart::{Candle, CandleChart, render_png};
+    let chart = CandleChart {
+        symbol: "BTCUSDT".into(),
+        timeframe: "1m".into(),
+        candles: (0..12)
+            .map(|index| Candle {
+                open_at: index * 60,
+                close_at: index * 60 + 60,
+                open: 100.0 + index as f64,
+                high: 101.0 + index as f64,
+                low: 99.0 + index as f64,
+                close: 100.5 + index as f64,
+                volume: 10.0,
+            })
+            .collect(),
+        rays: Vec::new(),
+        imbalances: Vec::new(),
+        divergences: Vec::new(),
+        triangles: Vec::new(),
+    };
+    let png = render_png(&chart).unwrap();
+    let real = TelegramV2Presentation {
+        text: "literal".into(),
+        entities: Vec::new(),
+        png: Some(png.clone()),
+        unavailable_reason: None,
+    };
+    assert!(!is_edit_placeholder(&real));
+    let placeholder = TelegramV2Presentation {
+        unavailable_reason: Some("edit_placeholder"),
+        ..real.clone()
+    };
+    assert!(is_edit_placeholder(&placeholder));
+    let missing = TelegramV2Presentation {
+        unavailable_reason: Some("edit_placeholder"),
+        png: None,
+        ..real
+    };
+    assert!(!is_edit_placeholder(&missing));
+}
+
 #[tokio::test]
 async fn current_admission_dispatch_owns_matching_png_and_caption_without_db_or_render_lane() {
     use base64::{Engine as _,engine::general_purpose::STANDARD};

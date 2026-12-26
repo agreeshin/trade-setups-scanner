@@ -10,8 +10,8 @@ fn candle(index: i64, base: f64, volume: f64) -> Candle {
     let open = base;
     let close = base + if index % 4 == 0 { -1.2 } else { 1.1 };
     Candle {
-        open_at: index * 60,
-        close_at: index * 60 + 60,
+        open_at: index * 900,
+        close_at: index * 900 + 900,
         open,
         high: open.max(close) + 0.8,
         low: open.min(close) - 0.8,
@@ -35,37 +35,37 @@ fn main() {
         timeframe: "15m".into(),
         candles,
         rays: vec![RayOverlay {
-            anchor_at: 30 * 60,
+            anchor_at: 30 * 900,
             price: 42900.0,
-            ended_at: Some(150 * 60),
+            ended_at: Some(150 * 900),
         }],
         imbalances: vec![ImbalanceOverlay {
             timeframe: "1h".into(),
             bullish: true,
             lower: 41400.0,
             upper: 41900.0,
-            start_at: 50 * 60,
+            start_at: 50 * 900,
             end_at: None,
         }],
         divergences: vec![DivergenceOverlay {
             bullish: false,
-            start_at: 70 * 60,
-            end_at: Some(130 * 60),
-            through_at: 130 * 60,
+            start_at: 70 * 900,
+            end_at: Some(130 * 900),
+            through_at: 130 * 900,
             price: 43100.0,
         }],
         triangles: vec![TriangleOverlay {
             id: "tri:preview".into(),
             timeframe: "15m".into(),
             direction: Some(true),
-            start_at: 90 * 60,
-            end_at: 210 * 60,
+            start_at: 90 * 900,
+            end_at: 210 * 900,
             upper_start: 43400.0,
             upper_end: 42900.0,
             lower_start: 42100.0,
             lower_end: 42600.0,
-            touches: vec![(110 * 60, 43200.0, true), (140 * 60, 42300.0, false)],
-            pole: Some((70 * 60, 43600.0, 90 * 60, 43400.0)),
+            touches: vec![(110 * 900, 43200.0, true), (140 * 900, 42300.0, false)],
+            pole: Some((70 * 900, 43600.0, 90 * 900, 43400.0)),
         }],
     };
     let started = std::time::Instant::now();

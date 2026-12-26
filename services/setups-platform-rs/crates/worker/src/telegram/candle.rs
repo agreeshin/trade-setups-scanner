@@ -191,6 +191,44 @@ async fn fetch_timeframe_candles(
         .checked_sub(i64::from(count + 4) * seconds)
         .ok_or("candle_window_invalid")?
         .max(0);
+    // The market-data aggregate API starts at 2m; the 1m chart is built from
+    // the same canonical raw minute candles the chart page reads. This keeps
+    // the default timeframe valid and avoids a second calculation source.
+    if timeframe == "1m" {
+        let rows = fetch_minutes(market, instrument_id, from, close).await?;
+        let mut candles = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.open_time_unix + 60 > close {
+                continue;
+            }
+            let open = price(&row.open)?;
+            let high = price(&row.high)?;
+            let low = price(&row.low)?;
+            let close_price = price(&row.close)?;
+            let volume = row.volume.parse::<f64>().unwrap_or(0.0).max(0.0);
+            if low <= 0.0 || low > open.min(close_price) || high < open.max(close_price) {
+                return Err("candle_invalid_price");
+            }
+            candles.push(Candle {
+                open_at: row.open_time_unix,
+                close_at: row.open_time_unix + 60,
+                open,
+                high,
+                low,
+                close: close_price,
+                volume,
+            });
+        }
+        candles.sort_by_key(|candle| candle.open_at);
+        candles.dedup_by_key(|candle| candle.open_at);
+        if candles.len() > count as usize {
+            candles.drain(0..candles.len() - count as usize);
+        }
+        if candles.len() < 10 {
+            return Err("candle_data_unavailable");
+        }
+        return Ok(candles);
+    }
     let page = market
         .chart_aggregate_page(&AggregateChartQuery {
             instrument_id,
@@ -206,7 +244,36 @@ async fn fetch_timeframe_candles(
         .await
         .map_err(|_| "candle_data_unavailable")?;
     let mut candles = Vec::new();
-    for row in page.candles {
+    let mut rows = page.candles;
+    let mut after = page.next_cursor_unix;
+    let mut pages = 1usize;
+    while let Some(next) = after
+        && next < close
+        && pages < 16
+    {
+        let page = market
+            .chart_aggregate_page(&AggregateChartQuery {
+                instrument_id,
+                timeframe,
+                from_unix: from,
+                to_unix: close,
+                limit: count + 4,
+                after_unix: Some(next),
+                snapshot: None,
+                cutoff_unix: Some(close),
+                include_partial: false,
+            })
+            .await
+            .map_err(|_| "candle_data_unavailable")?;
+        pages += 1;
+        after = page.next_cursor_unix;
+        let added = page.candles.len();
+        rows.extend(page.candles);
+        if added == 0 {
+            break;
+        }
+    }
+    for row in rows {
         let Some(ohlcv) = row.candle else {
             continue;
         };
@@ -237,6 +304,9 @@ async fn fetch_timeframe_candles(
     }
     candles.sort_by_key(|candle| candle.open_at);
     candles.dedup_by_key(|candle| candle.open_at);
+    if candles.len() > count as usize {
+        candles.drain(0..candles.len() - count as usize);
+    }
     if candles.len() < 10 {
         return Err("candle_data_unavailable");
     }
@@ -542,11 +612,25 @@ pub async fn render(
     let is_triangle = job.algorithm_id == "triangles_bullish" || job.algorithm_id == "triangles_bearish";
     let frame = if is_resistance {
         let params = resistance_params(job)?;
+        // Feed the core enough canonical minutes for every configured
+        // imbalance/divergence timeframe, not only the pivot warmup. A weekly
+        // imbalance needs prior weekly buckets; the PRD allows up to 30 days.
+        let configured_minutes = params
+            .imbalance
+            .timeframes
+            .as_slice()
+            .iter()
+            .chain(params.divergence_timeframes.as_slice().iter())
+            .filter_map(|timeframe| tf_seconds(timeframe.label()))
+            .map(|seconds| seconds / 60)
+            .max()
+            .unwrap_or(0);
         let warmup_minutes = (params.pivot.left_minutes as i64
             + params.pivot.right_minutes as i64
             + params.pivot.confirmation_minutes as i64)
-            .max(1440)
-            .min(43_200);
+        .max(configured_minutes * 2 + 1440)
+        .max(1440)
+        .min(43_200);
         let from = close
             .checked_sub(warmup_minutes * 60)
             .ok_or("candle_window_invalid")?;
@@ -611,6 +695,7 @@ pub async fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn timeframe_seconds_are_explicit() {
@@ -624,5 +709,53 @@ mod tests {
     fn fixed_price_conversion_is_exact_enough_for_display() {
         assert_eq!(fixed_f64(Fixed::ZERO), 0.0);
         assert_eq!(fixed_f64("1.5".parse().unwrap()), 1.5);
+    }
+
+    #[tokio::test]
+    async fn one_minute_chart_reads_raw_candles_not_aggregates() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buffer = vec![0u8; 8192];
+            let read = socket.read(&mut buffer).await.expect("read");
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            assert!(request.starts_with("GET /v1/candles?"), "{request}");
+            assert!(request.contains("instrumentId=1"), "{request}");
+            let mut rows = Vec::new();
+            for index in 0..264i64 {
+                rows.push(serde_json::json!({
+                    "instrumentId": 1,
+                    "openTimeUnix": 1200 + index * 60,
+                    "open": "100",
+                    "high": "101",
+                    "low": "99",
+                    "close": "100",
+                    "volume": "10",
+                    "quoteTurnover": "1000"
+                }));
+            }
+            let body = serde_json::json!({ "candles": rows, "nextCursorUnix": null }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write");
+        });
+        let market = MarketDataClient::new(format!("http://{address}"), "test");
+        let candles = fetch_timeframe_candles(&market, 1, "1m", 1200 + 264 * 60, 260)
+            .await
+            .expect("candles");
+        assert_eq!(candles.len(), 260);
+        assert_eq!(candles[0].open_at, 1200 + 4 * 60);
+        assert_eq!(candles[0].close_at, 1200 + 5 * 60);
+        assert_eq!(candles[259].open_at, 1200 + 263 * 60);
+        server.await.expect("server");
     }
 }

@@ -50,6 +50,7 @@ BEGIN
         UPDATE telegram_delivery_budget SET pending_jobs=pending_jobs+1,pending_bytes=pending_bytes+NEW.reserved_bytes
           WHERE id=1 AND pending_jobs<max_jobs AND pending_bytes+NEW.reserved_bytes<=max_bytes;
         IF NOT FOUND THEN
+            UPDATE telegram_delivery_budget SET capacity_skipped=capacity_skipped+1,last_capacity_skip_at=clock_timestamp() WHERE id=1;
             RETURN NULL;
         END IF;
         RETURN NEW;
