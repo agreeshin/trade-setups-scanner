@@ -547,7 +547,9 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
                 if htf {
                     for tf in ["15m","30m","1h"] { assert_eq!(s["readyFrames"][tf], 848, "{s}"); }
                 }
-                assert!(sql >= 10);
+                if at == end {
+                    assert_eq!(sql as usize, input.items.len().div_ceil(READ_BATCH) * long.indicator_params().timeframes.len());
+                } else { assert!(sql >= 10); }
             }
         }
         for id in ids {
@@ -637,7 +639,8 @@ async fn batch_side<const B: bool>(pool: &PgPool, input: &Market848, client: Arc
             assert_eq!(status["total"], 848);
             assert_ne!(status["waitingReason"], "memory", "{status}");
             assert_eq!(status["httpRequests"], http);
-            assert_eq!(status["sqlRequests"], if at == floor { 0 } else { 2 * input.items.len().div_ceil(READ_BATCH) });
+            let passes = if at == floor { 0 } else if at == end { 1 } else { 2 };
+            assert_eq!(status["sqlRequests"], passes * input.items.len().div_ceil(READ_BATCH));
             if at >= end {
                 assert_eq!(status["ready"], 848, "{status}");
             }
@@ -754,7 +757,7 @@ async fn shared_market_848_batch_replay() {
     let (sql, rows) = engine.refresh(&market.items, &frames, market.end, &mut BTreeSet::new()).await.unwrap();
     eprintln!("bars={} start={} end={} full={} sql={sql} rows={rows}", frames[0].bars,
               frames[0].start_unix, market.end, market.groups[0].len());
-    assert_eq!(sql, 2 * market.items.len().div_ceil(READ_BATCH));
+    assert_eq!(sql, market.items.len().div_ceil(READ_BATCH));
     assert_eq!(rows, market.items.len() * market.groups[0].len());
     market.check::<true>(&engine);
     market.check::<false>(&engine);
@@ -1380,12 +1383,12 @@ async fn physical_polling_then_recovery() {
             if let Some(at) = recovery {
                 assert_eq!(at, end);
                 assert_eq!(status["lateSetups"], 1);
-                assert_eq!(status["sqlRequests"], 2);
+                assert_eq!(status["sqlRequests"], 1);
                 eprintln!("live polls={} last={:?} recovery={elapsed:?}", times.len(), times.last());
                 break;
             }
             assert_eq!(status["pendingFrameCloses"], 1);
-            assert_eq!(status["sqlRequests"], if times.is_empty() { 2 } else { 1 });
+            assert_eq!(status["sqlRequests"], 1);
             times.push(elapsed);
         }
         assert!(times.len() >= 20);
@@ -1509,7 +1512,7 @@ async fn partial_boundary_retries_each_frame() {
         .unwrap()
         .unwrap();
         assert_eq!(fetched, count);
-        let expected = match count { 17 | 2 => 4, 1 => 3, _ => 2 };
+        let expected = match count { 2 => 4, 1 => 3, _ => 2 };
         assert_eq!(requests, expected);
         let status = engine.status(end, Instant::now(), None);
         assert_eq!(status["requests"], expected);

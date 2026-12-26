@@ -859,70 +859,103 @@ impl<const B: bool> Engine<B> {
                 // Sequence allocation is not commit order. Include every row and
                 // its source, so a late correction below max(revision) is visible.
                 let mut versions = HashMap::<i64, BTreeMap<_, _>>::new();
-                self.scan.sql += 1;
-                #[cfg(test)]
-                let stamp_start = Instant::now();
-                // One binary stream per instrument/source. PostgreSQL send functions
-                // encode each exact (close, revision, xid) in 8+8+4 network-order bytes.
-                let stamps=sqlx::query_as::<_,(i64,bool,Vec<u8>,Option<i64>)>(
-                    "select instrument_id::bigint,head,string_agg(int8send(end_time_unix)||int8send(revision)||xidsend(xid),''::bytea),max(lag_ms)
-                     from (select instrument_id,end_time_unix,revision,xmin as xid,false as head,
-                        case when end_time_unix=$4 and computed_at >= to_timestamp(end_time_unix) then
-                        floor((extract(epoch from computed_at)-end_time_unix)*1000)::bigint end as lag_ms from aggregated_candles
-                        where instrument_id=any($1) and timeframe=$2 and open_time_unix >= $3 and open_time_unix < $4 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0
-                        union all select instrument_id,end_time_unix,revision,xmin,true,null from aggregation_heads
-                        where instrument_id=any($1) and timeframe=$2 and open_time_unix >= $3 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0
-                     ) as stamps group by instrument_id,head")
-                    .bind(group).bind(&frame.timeframe).bind(frame.start_unix).bind(boundary).fetch_all(&mut *tx).await?;
-                for (id, head, bytes, lag) in stamps {
-                    self.scan.archive_lag = self.scan.archive_lag.max(lag);
-                    let map = versions.entry(id).or_default();
-                    if bytes.len() % 20 != 0 { return Err(invalid("invalid triangle stamp length")); }
-                    for row in bytes.chunks_exact(20) {
-                        let close = i64::from_be_bytes(row[..8].try_into().unwrap());
-                        let rev = i64::from_be_bytes(row[8..16].try_into().unwrap());
-                        let xid = u32::from_be_bytes(row[16..].try_into().unwrap());
-                        if !head || !map.contains_key(&close) {
-                            map.insert(close, (rev, i64::from(xid), head));
-                        }
-                    }
-                }
-                let seconds = timeframe_seconds(&frame.timeframe)?;
-                #[cfg(test)]
-                { self.scan.stamp_time += stamp_start.elapsed(); }
                 let mut changes = HashMap::new();
-                for (table, head) in [("aggregated_candles", false), ("aggregation_heads", true)] {
-                    let mut keys = Vec::new();
-                    let mut opens = Vec::new();
-                    for (&id, map) in &versions {
-                        let before = self.states[&id].versions.get(&index);
-                        for (&close, stamp) in map {
-                            if stamp.2 == head && before.and_then(|m| m.get(&close)) != Some(stamp)
-                            {
-                                keys.push(id);
-                                opens.push(close - seconds);
-                            }
+                let seconds = timeframe_seconds(&frame.timeframe)?;
+                self.scan.sql += 1;
+                if group.iter().all(|id| self.states[id].windows[index].is_empty()) {
+                    // A cold window needs every bar. Fetch stamps and payload together;
+                    // a complete archive row supersedes the head regardless of row order.
+                    let rows = sqlx::query(&format!(
+                        "select {FRAME_COLUMNS},revision,xmin::text::bigint as xid,false as head,
+                         case when end_time_unix=$4 and computed_at >= to_timestamp(end_time_unix) then
+                         floor((extract(epoch from computed_at)-end_time_unix)*1000)::bigint end as lag_ms
+                         from aggregated_candles where instrument_id=any($1) and timeframe=$2
+                         and open_time_unix >= $3 and open_time_unix < $4 and end_time_unix <= $4
+                         and real_minutes=expected_minutes and real_minutes>0
+                         union all select {FRAME_COLUMNS},revision,xmin::text::bigint,true,null
+                         from aggregation_heads where instrument_id=any($1) and timeframe=$2
+                         and open_time_unix >= $3 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0"
+                    )).bind(group).bind(&frame.timeframe).bind(frame.start_unix).bind(boundary)
+                        .fetch_all(&mut *tx).await?;
+                    for raw in rows {
+                        let row = FrameRow::from_row(&raw)?;
+                        let head: bool = raw.try_get("head")?;
+                        let map = versions.entry(row.instrument_id).or_default();
+                        if let Some(&(_, _, previous_head)) = map.get(&row.end_time_unix) {
+                            if previous_head == head { return Err(invalid("duplicate triangle source key")); }
+                            if head { continue; }
                         }
-                    }
-                    if keys.is_empty() {
-                        continue;
-                    }
-                    self.scan.sql += 1;
-                    let rows=sqlx::query(&format!("select {FRAME_COLUMNS} from {table} join unnest($1::bigint[],$2::bigint[]) k(id,at_open) on instrument_id=k.id and open_time_unix=k.at_open where timeframe=$3"))
-                        .bind(&keys).bind(&opens).bind(&frame.timeframe).fetch_all(&mut *tx).await?;
-                    fetched += rows.len();
-                    if rows.len() != keys.len() {
-                        return Err(invalid("triangle source key mismatch"));
-                    }
-                    for row in rows {
-                        let row = FrameRow::from_row(&row)?;
                         if !row.complete() || row.end_time_unix != row.open_time_unix + seconds {
                             return Err(invalid("invalid triangle snapshot row"));
                         }
-                        changes.insert(
-                            (row.instrument_id, row.end_time_unix),
-                            row.event(index, require_extrema(&self.params))?,
-                        );
+                        self.scan.archive_lag = self.scan.archive_lag.max(raw.try_get("lag_ms")?);
+                        map.insert(row.end_time_unix, (raw.try_get("revision")?, raw.try_get("xid")?, head));
+                        changes.insert((row.instrument_id, row.end_time_unix), row.event(index, require_extrema(&self.params))?);
+                    }
+                    fetched += changes.len();
+                } else {
+                    #[cfg(test)]
+                    let stamp_start = Instant::now();
+                    // One binary stream per instrument/source. PostgreSQL send functions
+                    // encode each exact (close, revision, xid) in 8+8+4 network-order bytes.
+                    let stamps=sqlx::query_as::<_,(i64,bool,Vec<u8>,Option<i64>)>(
+                        "select instrument_id::bigint,head,string_agg(int8send(end_time_unix)||int8send(revision)||xidsend(xid),''::bytea),max(lag_ms)
+                         from (select instrument_id,end_time_unix,revision,xmin as xid,false as head,
+                            case when end_time_unix=$4 and computed_at >= to_timestamp(end_time_unix) then
+                            floor((extract(epoch from computed_at)-end_time_unix)*1000)::bigint end as lag_ms from aggregated_candles
+                            where instrument_id=any($1) and timeframe=$2 and open_time_unix >= $3 and open_time_unix < $4 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0
+                            union all select instrument_id,end_time_unix,revision,xmin,true,null from aggregation_heads
+                            where instrument_id=any($1) and timeframe=$2 and open_time_unix >= $3 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0
+                         ) as stamps group by instrument_id,head")
+                        .bind(group).bind(&frame.timeframe).bind(frame.start_unix).bind(boundary).fetch_all(&mut *tx).await?;
+                    for (id, head, bytes, lag) in stamps {
+                        self.scan.archive_lag = self.scan.archive_lag.max(lag);
+                        let map = versions.entry(id).or_default();
+                        if bytes.len() % 20 != 0 { return Err(invalid("invalid triangle stamp length")); }
+                        for row in bytes.chunks_exact(20) {
+                            let close = i64::from_be_bytes(row[..8].try_into().unwrap());
+                            let rev = i64::from_be_bytes(row[8..16].try_into().unwrap());
+                            let xid = u32::from_be_bytes(row[16..].try_into().unwrap());
+                            if !head || !map.contains_key(&close) {
+                                map.insert(close, (rev, i64::from(xid), head));
+                            }
+                        }
+                    }
+                    #[cfg(test)]
+                    { self.scan.stamp_time += stamp_start.elapsed(); }
+                    for (table, head) in [("aggregated_candles", false), ("aggregation_heads", true)] {
+                        let mut keys = Vec::new();
+                        let mut opens = Vec::new();
+                        for (&id, map) in &versions {
+                            let before = self.states[&id].versions.get(&index);
+                            for (&close, stamp) in map {
+                                if stamp.2 == head && before.and_then(|m| m.get(&close)) != Some(stamp)
+                                {
+                                    keys.push(id);
+                                    opens.push(close - seconds);
+                                }
+                            }
+                        }
+                        if keys.is_empty() {
+                            continue;
+                        }
+                        self.scan.sql += 1;
+                        let rows=sqlx::query(&format!("select {FRAME_COLUMNS} from {table} join unnest($1::bigint[],$2::bigint[]) k(id,at_open) on instrument_id=k.id and open_time_unix=k.at_open where timeframe=$3"))
+                            .bind(&keys).bind(&opens).bind(&frame.timeframe).fetch_all(&mut *tx).await?;
+                        fetched += rows.len();
+                        if rows.len() != keys.len() {
+                            return Err(invalid("triangle source key mismatch"));
+                        }
+                        for row in rows {
+                            let row = FrameRow::from_row(&row)?;
+                            if !row.complete() || row.end_time_unix != row.open_time_unix + seconds {
+                                return Err(invalid("invalid triangle snapshot row"));
+                            }
+                            changes.insert(
+                                (row.instrument_id, row.end_time_unix),
+                                row.event(index, require_extrema(&self.params))?,
+                            );
+                        }
                     }
                 }
                 let closes = frame.boundaries_until(boundary).map_err(detector_error)?;
