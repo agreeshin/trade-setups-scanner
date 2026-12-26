@@ -169,6 +169,10 @@ impl<const B: bool> Engine<B> {
         let states = &history.states;
         let params = &self.params;
         let Some(results) = compute_batch(memory, &batch, |item| {
+            #[cfg(test)]
+            if self.fail_evaluation.contains(&item.id) {
+                return Err(invalid("injected recovery detector error"));
+            }
             let state = &states[&item.id];
             evaluate_instrument(params, &state.windows, &targets, state.emit_from)
         })? else {
@@ -178,10 +182,15 @@ impl<const B: bool> Engine<B> {
         let now = chrono::Utc::now().timestamp();
         let mut changed = Vec::new();
         for (item, result) in batch.into_iter().zip(results) {
+            let Ok(setups) = result else {
+                // Rotate past this key, but leave its durable cursor and pending ranges intact.
+                self.scan.evaluation_errors += 1;
+                continue;
+            };
             let s = &self.states[&item.id];
             let mut recent = s.recent.clone();
             recent.retain(|entry| entry.expires_at >= now);
-            for setup in result? {
+            for setup in setups {
                 let fingerprint = fingerprint(&self.params, &setup)?;
                 if recent.iter().any(|entry| entry.fingerprint == fingerprint) {
                     continue;

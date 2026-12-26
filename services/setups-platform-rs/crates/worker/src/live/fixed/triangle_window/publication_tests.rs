@@ -1240,6 +1240,16 @@ async fn insert_event(pool: &PgPool, event: &TriangleFrameEvent) {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16"]
 async fn live_detector_failure_isolated_across_restart() {
+    detector_failure_across_restart(false).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn recovery_yields_then_isolates_detector_failure() {
+    detector_failure_across_restart(true).await;
+}
+
+async fn detector_failure_across_restart(recovery: bool) {
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
     let pool = &db.pool;
@@ -1266,21 +1276,33 @@ async fn live_detector_failure_isolated_across_restart() {
         run.catalog = Some((Instant::now(), items.clone()));
         run.fail_evaluation.extend(failed.iter().copied());
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        run.timed_scan = Some((end, Instant::now(), tx));
+        run.timed_scan = Some((if recovery { end + 60 } else { end }, Instant::now(), tx));
         let stop = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
         let reserve: crate::live::FixedReserve = Arc::new(|_| Some(Box::new(|| Some(Box::new(())))));
         let market = Arc::new(MarketDataClient::new("http://127.0.0.1:1", "fixture"));
+        let priority = recovery.then(setups_domain::live_priority::Guard::acquire);
         let observe = async {
+            if recovery {
+                assert!(tokio::time::timeout(Duration::from_millis(250), rx.recv()).await.is_err());
+                drop(priority);
+                notify.notify_one();
+            }
             let (_, _, status) = rx.recv().await.unwrap();
             stop.store(true, Ordering::SeqCst);
             notify.notify_one();
             status
         };
-        let (result, status) = tokio::join!(run.run(market, stop.clone(), notify.clone(), &reserve), observe);
+        let (result, status) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run.run(market, stop.clone(), notify.clone(), &reserve), observe)
+        }).await.unwrap();
         assert!(!result.unwrap());
         assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), published, "{status}");
         assert_eq!(status["errors"], failed.len());
+        if recovery {
+            assert_eq!(status["targetUnix"], end);
+            assert_eq!(status["lateSetups"], i64::from(published > 0));
+        }
         for key in failed {
             assert_eq!(run.states[&key].committed_open, end-60);
             assert!(run.states[&key].recent.is_empty());

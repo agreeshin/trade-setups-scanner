@@ -1365,6 +1365,7 @@ impl<const B: bool> Engine<B> {
             let minute = self.live_minute();
             let started = Instant::now();
             self.scan.pass = Some((minute, started));
+            self.scan.evaluation_errors = 0;
             self.scan.blocked = None;
             self.scan.recovery = None;
             self.scan.archive_lag = None;
@@ -1472,22 +1473,31 @@ impl<const B: bool> Engine<B> {
                     && retry_target.is_none()
                     && polling.is_none())
             {
+                // Yield only before admitting a historical batch. Recheck the live
+                // boundary on wake; never wait inside recovery with a stale minute.
+                if setups_domain::live_priority::active() {
+                    tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(READINESS_POLL)=>{} }
+                    continue;
+                }
                 let result = self
                     .recover(&selected, minute, &stored, &stopped, &mut after)
                     .await;
                 if let Err(error) = result {
                     eprintln!("triangle recovery {} failed: {error}", self.algorithm_id);
                     self.report(target, started, Some("recovery")).await;
+                } else if self.scan.evaluation_errors > 0 {
+                    self.report(target, started, Some("recovery_evaluation")).await;
                 } else if changed || new_selection || self.scan.recovery.is_some() || self.scan.http > 0 {
                     self.report(target, started, None).await;
                 }
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
-            let _priority = setups_domain::live_priority::Guard::acquire();
+            let priority = setups_domain::live_priority::Guard::acquire();
             let frames = match self.frames(target) {
                 Ok(frames) => frames,
                 Err(_) => {
+                    drop(priority);
                     self.report(target, started, Some("frames")).await;
                     tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                     continue;
@@ -1498,6 +1508,7 @@ impl<const B: bool> Engine<B> {
                 .any(|item| !self.states.contains_key(&item.id))
             {
                 if self.load_states(&selected, &frames).await.is_err() {
+                    drop(priority);
                     self.report(target, started, Some("checkpoint")).await;
                     tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                     continue;
@@ -1507,6 +1518,7 @@ impl<const B: bool> Engine<B> {
             selected.retain(|item| self.states.contains_key(&item.id));
             let missing_floor = before - selected.len();
             if selected.is_empty() {
+                drop(priority);
                 self.report(target, started, Some("missing checkpoint emission floor")).await;
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
@@ -1530,6 +1542,7 @@ impl<const B: bool> Engine<B> {
                 .refresh(&selected, &frames, target, &mut repaired)
                 .await.is_err()
             {
+                drop(priority);
                 self.report(target, started, Some("market_data_read")).await;
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
@@ -1592,6 +1605,7 @@ impl<const B: bool> Engine<B> {
                 evaluated = evaluate()?;
             }
             let Some(evaluated) = evaluated else {
+                drop(priority);
                 self.scan.blocked = Some("cpu");
                 self.report(target, started, None).await;
                 polling = None;
@@ -1653,6 +1667,7 @@ impl<const B: bool> Engine<B> {
                     .await
             };
             if result.is_err() {
+                drop(priority);
                 self.report(target, started, Some("publication")).await;
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
@@ -1690,6 +1705,7 @@ impl<const B: bool> Engine<B> {
             self.scan.late = outcome.late;
             self.scan.skipped = outcome.skipped;
             self.report(target, started, evaluation_error.as_deref()).await;
+            drop(priority);
             let delay = if polling.is_some() {
                 READINESS_POLL
             } else {
