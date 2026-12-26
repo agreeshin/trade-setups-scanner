@@ -24,6 +24,7 @@ pub struct RelayError {
 struct ChannelBody {
     name: String,
     chat_id: Option<String>,
+    topic_id: Option<i32>,
     request_id: String,
 }
 
@@ -47,6 +48,8 @@ struct RelayChannel {
     name: String,
     telegram_title: String,
     masked_chat_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    topic_id: Option<i32>,
     status: ChannelStatus,
     is_default: bool,
 }
@@ -108,6 +111,7 @@ fn validated_snapshot(value: Value) -> Option<Value> {
     let mut ids = HashSet::new();
     if channels.iter().any(|channel| {
         !valid_channel_id(&channel.id)
+            || channel.topic_id.is_some_and(|id| id <= 1 || channel.is_default)
             || !ids.insert(&channel.id)
             || !valid_name(&channel.name)
             || channel.telegram_title.chars().count() > 256
@@ -214,6 +218,7 @@ async fn save(
         || !db::valid_test_request_id(&body.request_id)
         || id.as_deref().is_some_and(|id| !valid_channel_id(id))
         || (id.is_none() && body.chat_id.is_none())
+        || body.topic_id.is_some_and(|topic| topic <= 1 || body.chat_id.is_none())
         || body.chat_id.as_deref().is_some_and(|id| !valid_chat_id(id))
     {
         return error(StatusCode::BAD_REQUEST, "invalid_telegram_channel");
@@ -224,6 +229,9 @@ async fn save(
     }
     if let Some(chat_id) = body.chat_id {
         command["chatId"] = json!(chat_id);
+    }
+    if let Some(topic_id) = body.topic_id {
+        command["topicId"] = json!(topic_id);
     }
     reconcile(state, Some(command)).await
 }
@@ -440,6 +448,13 @@ mod tests {
         let channel = json!({"id":"channel-1", "name":"Main", "telegramTitle":"Example", "maskedChatId":"-100*****6789", "status":"ready", "isDefault":true});
         let snapshot = json!([channel]);
         assert_eq!(validated_snapshot(snapshot.clone()), Some(snapshot));
+        let mut topic = channel.clone();
+        topic["topicId"] = json!(42);
+        assert!(validated_snapshot(json!([topic])).is_none());
+        topic["isDefault"] = json!(false);
+        assert_eq!(validated_snapshot(json!([topic])), Some(json!([topic])));
+        topic["topicId"] = json!(1);
+        assert!(validated_snapshot(json!([topic])).is_none());
         assert_eq!(validated_snapshot(json!([])), Some(json!([])));
         let mut raw = channel.clone();
         raw["chatId"] = json!("-100123456789");

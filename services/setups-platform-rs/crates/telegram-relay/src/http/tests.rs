@@ -149,9 +149,14 @@ async fn mock_handler(
     };
     if method == "getChat" {
         let chat_id = body["chat_id"].as_i64().unwrap_or(-10012345);
+        if chat_id == -1009876543210 {
+            return Json(json!({"ok":true,"result":{"id":chat_id,"type":"supergroup","is_forum":true,
+                "title":"Mock Group","permissions":{"can_send_messages":true,"can_send_photos":mode != 8}}})).into_response();
+        }
         return Json(json!({"ok":true,"result":{"id":chat_id,"type":"channel","title":"Mock Channel"}})).into_response();
     }
     match mode {
+        7 | 8 => Json(json!({"ok":true,"result":{"status":"member","user":{"id":12345}}})).into_response(),
         1=>(StatusCode::TOO_MANY_REQUESTS,Json(json!({"ok":false,"error_code":429,"description":"SECRET-UPSTREAM-DESCRIPTION","parameters":{"retry_after":7}}))).into_response(),
         2=>(StatusCode::FORBIDDEN,Json(json!({"ok":false,"error_code":403,"description":"SECRET-UPSTREAM-DESCRIPTION"}))).into_response(),
         3=>{let _closed=state.response_gate.acquire().await;Json(json!({"ok":true,"result":{"message_id":42}})).into_response()},
@@ -208,7 +213,7 @@ fn multipart_fields(content_type: &str, bytes: &[u8]) -> Value {
             fields.insert(name.into(), value).is_none(),
             "duplicate multipart part"
         );
-        assert!(fields.len() <= 4);
+        assert!(fields.len() <= 4 + usize::from(fields.contains_key("message_thread_id")));
         remaining = &remaining[end + marker.len()..];
     }
     Value::Object(fields)
@@ -469,6 +474,70 @@ async fn v3_registry_create_update_delete_and_list_are_signed_and_replay_safe() 
 }
 
 #[tokio::test]
+async fn v3_forum_topics_are_distinct_and_never_fall_back_to_general() {
+    let f = Fixture::new().await;
+    let post = async |path: &str, body: Value| {
+        execute(&f.app, request("POST", path, serde_json::to_vec(&body).unwrap(), NOW, 7), true).await
+    };
+    let create = |n: u32, topic: i32| json!({
+        "action":"create","requestId":format!("12345678-2222-4222-8222-{n:012}"),
+        "name":"Triangles","chatId":"-1009876543210","topicId":topic
+    });
+    let registry = protocol::v3::CHANNELS_PATH;
+    f.mock.state.permission_mode.store(8, Ordering::Relaxed);
+    assert_ne!(post(registry, create(1, 42)).await.0, 200);
+    f.mock.state.permission_mode.store(7, Ordering::Relaxed);
+    assert_eq!(post(registry, create(2, 1)).await.0, 400);
+    assert_eq!(post(registry, create(3, 42)).await.0, 200);
+    assert_eq!(post(registry, create(4, 42)).await.0, 409);
+    let (status, list) = post(registry, create(5, 43)).await;
+    assert_eq!(status, 200);
+    assert!(!list.to_string().contains("-1009876543210"));
+    let channels = list["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 3);
+    assert!(channels[0].get("topicId").is_none());
+    assert_eq!(channels[1]["topicId"], 42);
+    assert_eq!(channels[2]["topicId"], 43);
+    assert_eq!(f.mock.calls("sendMessage"), 0);
+    let send = async |id: &str, index: usize, photo: bool| {
+        let mut message = rich_message(id, photo);
+        message["version"] = json!(3);
+        message["channelId"] = channels[index]["id"].clone();
+        post(protocol::v3::MESSAGES_PATH, message).await.0
+    };
+    assert_eq!(send("topic-text", 1, false).await, 200);
+    assert_eq!(send("topic-photo", 2, true).await, 200);
+    f.mock.state.send_mode.store(2, Ordering::Relaxed);
+    assert_ne!(send("topic-denied", 1, false).await, 200);
+    assert!(f.app.probe.lock().await.cached.is_none());
+    assert_eq!(f.mock.calls("sendMessage"), 2);
+    assert_eq!(f.mock.calls("sendPhoto"), 1);
+    {
+        let calls = f.mock.state.calls.lock().unwrap();
+        for (method, body) in calls.iter() {
+            match method.as_str() {
+                "sendMessage" => {
+                    assert_eq!(body["chat_id"], -1009876543210i64);
+                    assert_eq!(body["message_thread_id"], 42);
+                }
+                "sendPhoto" => {
+                    assert_eq!(body["chat_id"], "-1009876543210");
+                    assert_eq!(body["message_thread_id"], "43");
+                }
+                _ => (),
+            }
+        }
+    }
+    let mut replace = create(6, 44);
+    replace["action"] = json!("update");
+    replace["channelId"] = channels[1]["id"].clone();
+    let (status, changed) = post(registry, replace).await;
+    assert_eq!(status, 200);
+    assert_ne!(changed["channels"][1]["id"], channels[1]["id"]);
+    assert_eq!(send("old-binding", 1, false).await, 404);
+}
+
+#[tokio::test]
 async fn v3_message_routes_only_to_a_registered_channel_and_is_duplicate_safe() {
     let f = Fixture::new().await;
     let create = serde_json::to_vec(&json!({
@@ -520,6 +589,7 @@ async fn v3_message_routes_only_to_a_registered_channel_and_is_duplicate_safe() 
         .unwrap()
         .1;
     assert_eq!(payload["chat_id"], -100888i64);
+    assert!(payload.get("message_thread_id").is_none());
     drop(calls);
 
     let duplicate = execute(

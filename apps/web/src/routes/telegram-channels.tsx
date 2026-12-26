@@ -60,6 +60,12 @@ const readiness = { ready: "Доступен", unknown: "Права не под�
 export function TelegramChannels({ disabled }: { disabled: boolean }) {
   const state = useTelegramRegistry(true);
   const [editing, setEditing] = useState<Channel | null>(null);
+  const [topic, setTopic] = useState(false);
+  const [hasChat, setHasChat] = useState(false);
+  function edit(channel: Channel | null) {
+    setEditing(channel); setTopic(channel?.topicId !== undefined); setHasChat(false);
+  }
+  const replacing = editing && topic !== (editing.topicId !== undefined);
   const [removing, setRemoving] = useState<string | null>(null);
   const blocked = state.busy || disabled || !state.data;
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -69,33 +75,42 @@ export function TelegramChannels({ disabled }: { disabled: boolean }) {
     const label = form.querySelector<HTMLInputElement>('input[name="channelName"]')!.value.trim();
     const address = form.querySelector<HTMLInputElement>('input[data-address]')!;
     const chatId = address.value.trim();
+    const topicId = form.querySelector<HTMLInputElement>('input[name="topicId"]')?.valueAsNumber;
     address.value = "";
-    void state.run(signal => saveChannel(editing?.id ?? null, label, chatId, signal), "Канал сохранён.");
-    form.reset(); setEditing(null);
+    void state.run(signal => saveChannel(editing?.id ?? null, label, chatId, signal, topicId), "Адресат сохранён.");
+    form.reset(); edit(null);
   }
   return <section aria-label="Реестр Telegram-каналов" className="grid min-w-0 gap-3 text-sm">
-    <h3 className="font-semibold">Telegram-каналы</h3>
-    <p>Добавьте бота в закрытый канал с правом публикации. Проверка прав не отправляет сообщений. Тест публикует одно сообщение только в выбранном канале.</p>
+    <h3 className="font-semibold">Каналы и топики Telegram</h3>
+    <p>Добавьте бота в закрытый канал с правом публикации или в группу с темами с правом отправки текста и фото. Проверка прав не публикует сообщений и не проверяет саму тему. Для этого отправьте тест выбранному адресату.</p>
     <form key={editing?.id ?? ""} autoComplete="off" onSubmit={submit} className="grid gap-3 sm:grid-cols-2">
-      <Field label="Имя канала">{control => <Input {...control} name="channelName" defaultValue={editing?.name} required pattern=".*\S.*" disabled={blocked} />}</Field>
-      <Field label="Chat ID" hint={editing ? `Оставьте пустым, чтобы сохранить ${editing.maskedChatId}. Новый ID заменит адресата.` : "Числовой ID канала, не ссылка и не токен."}>
-        {control => <Input {...control} data-address="" autoComplete="off" spellCheck={false} required={!editing} pattern="-?[0-9]+" disabled={blocked} />}
+      <fieldset disabled={blocked} className="flex flex-wrap gap-3 sm:col-span-2">
+        <legend className="font-medium">Тип адресата</legend>
+        <label><input type="radio" name="destination" checked={!topic} onChange={() => setTopic(false)} /> Закрытый канал</label>
+        <label><input type="radio" name="destination" checked={topic} onChange={() => setTopic(true)} /> Топик группы</label>
+      </fieldset>
+      <Field label={topic ? "Имя топика" : "Имя канала"}>{control => <Input {...control} name="channelName" defaultValue={editing?.name} required pattern=".*\S.*" disabled={blocked} />}</Field>
+      <Field label="Chat ID" hint={editing && !replacing ? `Оставьте пустым для переименования. Для замены ${editing.maskedChatId} укажите новый адрес и заново выберите его в алгоритмах.` : topic ? "Числовой ID группы, начинается с -100." : "Числовой ID канала, не ссылка и не токен."}>
+        {control => <Input {...control} data-address="" autoComplete="off" spellCheck={false} required={!editing || !!replacing} pattern="-[1-9][0-9]*" onChange={event => setHasChat(!!event.target.value)} disabled={blocked} />}
       </Field>
+      {topic && <Field label="Topic ID" hint="Номер темы, кроме общей. Для замены темы введите также Chat ID группы.">
+        {control => <Input {...control} name="topicId" type="number" min={2} max={2147483647} step={1} required defaultValue={editing?.topicId} disabled={blocked || (!!editing && !replacing && !hasChat)} />}
+      </Field>}
       <div className="flex flex-wrap gap-2 sm:col-span-2">
-        <Button type="submit" disabled={blocked}>{editing ? "Сохранить канал" : "Добавить канал"}</Button>
-        {editing && <Button type="button" variant="outline" onClick={() => setEditing(null)}>Отменить правку</Button>}
+        <Button type="submit" disabled={blocked}>{editing ? "Сохранить адресата" : topic ? "Добавить топик" : "Добавить канал"}</Button>
+        {editing && <Button type="button" variant="outline" onClick={() => edit(null)}>Отменить правку</Button>}
       </div>
     </form>
     <div className="flex flex-wrap items-center gap-2"><Feedback state={state} /></div>
     {state.data?.channels.length === 0 && <p>Каналов пока нет.</p>}
     {state.data?.channels.map(channel => <article key={channel.id} aria-label={channel.name} className="grid gap-2 rounded-md border p-3">
-      <p className="break-words"><strong>{channel.name}</strong> · {channel.telegramTitle || "Название неизвестно"} · {channel.maskedChatId}</p>
+      <p className="break-words"><strong>{channel.name}</strong> · {channel.telegramTitle || "Название неизвестно"} · {channel.maskedChatId}{channel.topicId && ` · Топик ${channel.topicId}`}</p>
       <p>{readiness[channel.status]} · Алгоритмов: {channel.algorithmIds.length}</p>
       <div className="flex flex-wrap gap-2">
-        <Button type="button" variant="outline" disabled={blocked} onClick={() => { setEditing(channel); setRemoving(null); }}>Изменить</Button>
+        <Button type="button" variant="outline" disabled={blocked} onClick={() => { edit(channel); setRemoving(null); }}>Изменить</Button>
         <Button type="button" variant="outline" disabled={blocked} onClick={() => void state.run(signal => channelAction(channel.id, "probe", signal), `Проверка прав: ${channel.name}.`)}>Проверить права</Button>
-        <Button type="button" variant="outline" disabled={blocked} onClick={() => void state.run(signal => channelAction(channel.id, "test", signal), `Тест для «${channel.name}» принят сервером. Проверьте канал.`)}>Отправить тест</Button>
-        <Button type="button" variant="outline" disabled={blocked} onClick={() => { setRemoving(channel.id); setEditing(null); }}>Удалить</Button>
+        <Button type="button" variant="outline" disabled={blocked} onClick={() => void state.run(signal => channelAction(channel.id, "test", signal), `Тест для «${channel.name}» принят сервером. Проверьте ${channel.topicId ? `топик ${channel.topicId}` : "канал"}.`)}>Отправить тест</Button>
+        <Button type="button" variant="outline" disabled={blocked} onClick={() => { setRemoving(channel.id); edit(null); }}>Удалить</Button>
       </div>
       {removing === channel.id && <div className="grid gap-2">
         <p>Убрать «{channel.name}» из реестра и всех списков? Затронутые алгоритмы: {channel.algorithmIds.join(", ") || "нет"}. Канал и сообщения в Telegram останутся.</p>
@@ -120,10 +135,10 @@ export function AlgorithmTelegram({ state, algorithmId }: { state: Controller; a
     <h4 className="font-semibold">Telegram</h4>
     <p>Общие настройки для всех live-профилей алгоритма, включая постоянные, адаптивные и добавленные вручную. Без выбранных каналов отправок нет.</p>
     {state.data && <>
-      <div className="flex flex-wrap gap-3">{state.data.channels.map(({ id, name }) => {
+      <div className="flex flex-wrap gap-3">{state.data.channels.map(({ id, name, topicId }) => {
         const checked = route.channelIds.includes(id);
         return <label key={id} className="flex items-center gap-2"><Checkbox checked={checked} disabled={state.busy}
-          onCheckedChange={() => setDraft({ ...route, channelIds: checked ? route.channelIds.filter(value => value !== id) : [...route.channelIds, id] })} />{name}</label>;
+          onCheckedChange={() => setDraft({ ...route, channelIds: checked ? route.channelIds.filter(value => value !== id) : [...route.channelIds, id] })} />{name}{topicId && ` · Топик ${topicId}`}</label>;
       })}</div>
       {!state.data.channels.length && <p>Добавьте каналы в «Настройки → Уведомления».</p>}
       <fieldset disabled={state.busy} className="grid gap-1">

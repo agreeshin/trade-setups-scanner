@@ -245,6 +245,8 @@ pub enum ChannelCommand {
         request_id: String,
         name: String,
         chat_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        topic_id: Option<i32>,
     },
     Update {
         request_id: String,
@@ -252,6 +254,8 @@ pub enum ChannelCommand {
         name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         chat_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        topic_id: Option<i32>,
     },
     Delete {
         request_id: String,
@@ -291,15 +295,15 @@ impl ChannelCommand {
             | Self::Probe { channel_id, .. } => check_channel_id(channel_id)?,
             _ => (),
         }
-        let (name, chat_id) = match self {
-            Self::Create { name, chat_id, .. } => (name, Some(chat_id)),
-            Self::Update { name, chat_id, .. } => (name, chat_id.as_ref()),
+        let (name, chat_id, topic_id) = match self {
+            Self::Create { name, chat_id, topic_id, .. } => (name, Some(chat_id), topic_id),
+            Self::Update { name, chat_id, topic_id, .. } => (name, chat_id.as_ref(), topic_id),
             _ => return Ok(()),
         };
         if !valid_name(name) {
             return Err(ProtocolError::InvalidText.into());
         }
-        if chat_id.is_some_and(|id| {
+        if topic_id.is_some_and(|id| id <= 1 || chat_id.is_none()) || chat_id.is_some_and(|id| {
             !id.parse::<i64>()
                 .is_ok_and(|n| n < 0 && n.to_string() == *id)
         }) {
@@ -324,6 +328,8 @@ pub struct Channel {
     pub name: String,
     pub telegram_title: String,
     pub masked_chat_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<i32>,
     pub status: ChannelStatus,
     pub is_default: bool,
 }
@@ -349,6 +355,7 @@ impl ChannelsResponse {
             check_channel_id(&channel.id)?;
             let mask = &channel.masked_chat_id;
             if !ids.insert(&channel.id)
+                || channel.topic_id.is_some_and(|id| id <= 1 || channel.is_default)
                 || !valid_name(&channel.name)
                 || channel.telegram_title.chars().count() > 256
                 || channel.telegram_title.chars().any(char::is_control)
@@ -588,6 +595,7 @@ mod tests {
             name: "Alerts".into(),
             telegram_title: "News".into(),
             masked_chat_id: "-100*****7890".into(),
+            topic_id: None,
             status: ChannelStatus::Ready,
             is_default: true,
         };

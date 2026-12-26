@@ -1,7 +1,7 @@
 use crate::{
     RelayError,
     store::{Change, Claim, Completion, PostAttempt, RegistryResult, Store},
-    telegram::{Telegram, TelegramError},
+    telegram::{Destination, Telegram, TelegramError},
 };
 use axum::{
     Router,
@@ -71,10 +71,10 @@ impl DeliveryMessage {
             Self::V2(message, _) => message.validate_expiry(now).map_err(|error| error.code()),
         }
     }
-    async fn send(self, telegram: &Telegram, chat_id: i64) -> Result<i64, TelegramError> {
+    async fn send(self, telegram: &Telegram, destination: Destination) -> Result<i64, TelegramError> {
         match self {
             Self::V1(message) => telegram.send(&message.text).await,
-            Self::V2(message, png) => telegram.send_rich(chat_id, &message, png).await,
+            Self::V2(message, png) => telegram.send_rich(destination, &message, png).await,
         }
     }
 }
@@ -177,8 +177,8 @@ impl App {
             RegistryResult::Missing => return Err(Failure::new(404, "channel_not_found", None)),
         }
         let change = match command {
-            protocol::v3::ChannelCommand::Create { chat_id, name, .. } => {
-                let chat = chat_id.parse::<i64>().expect("validated channel command");
+            protocol::v3::ChannelCommand::Create { chat_id, topic_id, name, .. } => {
+                let chat = Destination { chat_id: chat_id.parse().expect("validated channel command"), topic_id };
                 let title = self.telegram.inspect(chat).await.map_err(telegram_failure)?;
                 Change::Create { chat, name, title }
             }
@@ -186,6 +186,7 @@ impl App {
                 channel_id,
                 name,
                 chat_id,
+                topic_id,
                 ..
             } => {
                 let old = self
@@ -196,7 +197,7 @@ impl App {
                     .ok_or_else(|| Failure::new(404, "channel_not_found", None))?;
                 match chat_id {
                     Some(chat_id) => {
-                        let chat = chat_id.parse::<i64>().expect("validated channel command");
+                        let chat = Destination { chat_id: chat_id.parse().expect("validated channel command"), topic_id };
                         let title = self.telegram.inspect(chat).await.map_err(telegram_failure)?;
                         Change::Update { id: channel_id, old, chat, name, title: Some(title) }
                     }
@@ -273,7 +274,7 @@ impl App {
         message: DeliveryMessage,
         hash: String,
         attempt: PostAttempt,
-        chat_id: i64,
+        destination: Destination,
     ) -> Result<RelayMessageResponse, Failure> {
         let now = (self.clock)();
         let id = message.id().to_owned();
@@ -346,7 +347,7 @@ impl App {
                 .map_err(Failure::storage)?;
             return Err(Failure::new(400, error, None));
         }
-        match message.send(&self.telegram, chat_id).await {
+        match message.send(&self.telegram, destination).await {
             Ok(telegram_id) => {
                 self.store
                     .finish(
@@ -357,7 +358,9 @@ impl App {
                     )
                     .await
                     .map_err(Failure::storage)?;
-                self.actual_send_status(Ok(()));
+                if destination.topic_id.is_none() {
+                    self.actual_send_status(Ok(()));
+                }
                 Ok(RelayMessageResponse {
                     version,
                     id,
@@ -393,7 +396,10 @@ impl App {
                     .finish(id, epoch, completion, (self.clock)())
                     .await
                     .map_err(Failure::storage)?;
-                self.actual_send_status(Err(error));
+                // A missing or closed topic says nothing about channel readiness.
+                if destination.topic_id.is_none() {
+                    self.actual_send_status(Err(error));
+                }
                 Err(Failure::new(status, error.code(), retry))
             }
         }
@@ -590,8 +596,8 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
             Err(code) => signed_error(&app, &auth, Failure::new(400, code, None)),
             Ok(message) => {
                 let channel_id = message.channel_id.clone();
-                let chat_id = match app.store.destination(channel_id.clone()).await {
-                    Ok(Some(chat_id)) => chat_id,
+                let destination = match app.store.destination(channel_id.clone()).await {
+                    Ok(Some(destination)) => destination,
                     Ok(None) => {
                         return signed_error(
                             &app,
@@ -621,7 +627,7 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
                                 nonce: auth.nonce.clone(),
                                 signed_timestamp: auth.timestamp.parse().expect("verified timestamp"),
                             },
-                            chat_id,
+                            destination,
                         )
                         .await
                     {
@@ -664,7 +670,7 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
                         nonce: auth.nonce.clone(),
                         signed_timestamp: auth.timestamp.parse().expect("verified timestamp"),
                     },
-                    app.telegram.chat_id,
+                    Destination { chat_id: app.telegram.chat_id, topic_id: None },
                 )
                 .await
             {
