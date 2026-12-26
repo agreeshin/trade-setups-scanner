@@ -39,6 +39,47 @@ fn with_telegram_router(app:axum::Router,pool:sqlx::PgPool,auth:Arc<SessionAuth>
     ))))
 }
 
+struct PreviewOptions {
+    setup: i64,
+    output: String,
+    timeframe: String,
+    candles: u32,
+    no_expectancy: bool,
+    no_candles: bool,
+}
+
+fn parse_preview_args(args: &[String]) -> PreviewOptions {
+    let mut setup = None;
+    let mut output = None;
+    let mut timeframe = "15m".to_owned();
+    let mut candles = 260u32;
+    let mut no_expectancy = false;
+    let mut no_candles = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--setup" if index + 1 < args.len() => { setup = args[index + 1].parse().ok(); index += 2; }
+            "--output" if index + 1 < args.len() => { output = Some(args[index + 1].clone()); index += 2; }
+            "--timeframe" if index + 1 < args.len() => { timeframe = args[index + 1].clone(); index += 2; }
+            "--candles" if index + 1 < args.len() => { candles = args[index + 1].parse().unwrap_or(260); index += 2; }
+            "--no-expectancy" => { no_expectancy = true; index += 1; }
+            "--no-candles" => { no_candles = true; index += 1; }
+            "--help" => {
+                println!("usage: setups-platform-server render-telegram-chart --setup <id> --output <file.png> [--timeframe 15m] [--candles 260] [--no-expectancy] [--no-candles]");
+                std::process::exit(0);
+            }
+            other => { eprintln!("unknown preview argument: {other}"); std::process::exit(2); }
+        }
+    }
+    let Some(setup) = setup else { eprintln!("--setup is required"); std::process::exit(2); };
+    let Some(output) = output else { eprintln!("--output is required"); std::process::exit(2); };
+    if !matches!(timeframe.as_str(), "1m" | "2m" | "5m" | "10m" | "15m" | "30m" | "1h" | "2h" | "4h" | "1d" | "1w" | "1M") {
+        eprintln!("invalid --timeframe"); std::process::exit(2);
+    }
+    if !(60..=1000).contains(&candles) { eprintln!("--candles must be 60..=1000"); std::process::exit(2); }
+    PreviewOptions { setup, output, timeframe, candles, no_expectancy, no_candles }
+}
+
 #[tokio::main]
 async fn main() {
     let args=std::env::args().skip(1).collect::<Vec<_>>();
@@ -48,6 +89,11 @@ async fn main() {
             eprintln!("{error}\n{}",setups_api::study_actual::legacy_cli::USAGE);std::process::exit(2)
         }))
     }else{None};
+    let preview = if args.first().is_some_and(|arg| arg == "render-telegram-chart") {
+        Some(parse_preview_args(&args[1..]))
+    } else {
+        None
+    };
     let config = match PlatformConfig::from_env() {
         Ok(value) => value,
         Err(message) => {
@@ -55,6 +101,34 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(options) = preview {
+        // Explicit operator preview: read one saved setup, render the same
+        // image the sender would attach, write a PNG, and exit. No Telegram
+        // queue, relay call, migration, restore or live worker is started.
+        let pool = setups_db::pool_options().max_connections(2).acquire_timeout(Duration::from_secs(5))
+            .connect(&config.database_url).await.unwrap_or_else(|_| { eprintln!("preview database connection unavailable"); std::process::exit(1); });
+        let market = setups_mdclient::MarketDataClient::new(&config.market_data_url, &config.market_data_api_key);
+        let settings = setups_domain::telegram_chart::TelegramImageSettings {
+            expectancy: !options.no_expectancy,
+            candles: !options.no_candles,
+            timeframe_mode: setups_domain::telegram_chart::TimeframeMode::Fixed,
+            timeframe: options.timeframe,
+            timeframe_source: None,
+            visible_indicators: None,
+            candle_count: options.candles,
+            delivery_mode: setups_domain::telegram_chart::DeliveryMode::Wait,
+        };
+        let result = setups_worker::telegram::preview_chart(&pool, market, options.setup, &settings).await;
+        pool.close().await;
+        match result {
+            Ok(png) => match std::fs::write(&options.output, &png) {
+                Ok(()) => println!("wrote {} bytes to {}", png.len(), options.output),
+                Err(error) => { eprintln!("preview write failed: {error}"); std::process::exit(1); }
+            },
+            Err(error) => { eprintln!("preview failed: {error}"); std::process::exit(1); }
+        }
+        return;
+    }
     if let Some(options)=materialize {
         // Explicit one-shot operator mode: no restore, migration, status reset,
         // server listener, live/research/replay workers, or adaptive publication.

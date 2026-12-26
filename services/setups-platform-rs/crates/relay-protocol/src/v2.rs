@@ -223,15 +223,17 @@ impl Attachment {
     /// Header-only height of the encoded PNG, without decoding pixel data.
     pub fn png_height(&self) -> Option<u32> {
         match self {
-            Self::Png { data_base64 } if data_base64.len() >= 32 => {
-                let mut header = [0u8; 24];
+            Self::Png { data_base64 } if data_base64.len() >= 36 => {
+                // Decode one extra base64 quantum so a 24-byte header is never
+                // at a decoder boundary; only the first 24 bytes are used.
+                let mut header = [0u8; 27];
                 if base64::engine::general_purpose::STANDARD
-                    .decode_slice(&data_base64.as_bytes()[..32], &mut header)
+                    .decode_slice(&data_base64.as_bytes()[..36], &mut header)
                     .is_err()
                 {
                     return None;
                 }
-                png_height(&header)
+                png_height(&header[..24])
             }
             _ => None,
         }
@@ -241,7 +243,7 @@ impl Attachment {
 /// Bounded header-only height check used by a sender before choosing a tall
 /// attachment. Full structure/CRC validation still happens in `validate_png`.
 pub fn png_height(bytes: &[u8]) -> Option<u32> {
-    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || &bytes[8..12] != b"IHDR" {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || &bytes[12..16] != b"IHDR" {
         return None;
     }
     let width = u32::from_be_bytes(bytes[16..20].try_into().expect("four width bytes"));
@@ -721,6 +723,24 @@ mod tests {
         }
         bytes
     }
+    fn png_fixture_sized(color: png::ColorType, height: u32) -> Vec<u8> {
+        let channels = match color {
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            _ => 1,
+        };
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, PNG_WIDTH, height);
+            encoder.set_color(color);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&vec![25; PNG_WIDTH as usize * height as usize * channels])
+                .unwrap();
+        }
+        bytes
+    }
     fn photo() -> RelayMessage {
         RelayMessage {
             attachment: Some(Attachment::from_png(&png_fixture(png::ColorType::Rgb)).unwrap()),
@@ -990,6 +1010,21 @@ mod tests {
         let mut huge_chunk = bytes.clone();
         huge_chunk[33..37].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(validate_png(&huge_chunk), Err(Error::InvalidPng));
+    }
+
+    #[test]
+    fn tall_candle_and_stitched_pngs_are_accepted_and_advertised() {
+        for height in [PNG_CANDLE_HEIGHT, PNG_STITCHED_HEIGHT] {
+            let bytes = png_fixture_sized(png::ColorType::Rgb, height);
+            assert_eq!(validate_png(&bytes), Ok(()));
+            assert_eq!(png_height(&bytes), Some(height));
+            let attachment = Attachment::from_png(&bytes).unwrap();
+            assert_eq!(attachment.png_height(), Some(height));
+        }
+        assert!(CAPABILITIES.contains(&CAPABILITY_PHOTO_PNG_TALL));
+        let bad = png_fixture_sized(png::ColorType::Rgb, 500);
+        assert_eq!(validate_png(&bad), Err(Error::InvalidPng));
+        assert_eq!(png_height(&bad), None);
     }
 
     #[test]

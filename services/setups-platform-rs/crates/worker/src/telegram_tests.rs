@@ -950,7 +950,7 @@ async fn local_relay(mode: u8) -> (LocalRelay, tokio::task::JoinHandle<()>) {
                 200,
                 serde_json::to_vec(&serde_json::json!({
                     "version": if is_v2 {2}else{1},
-                    "capabilities":if is_v2 {vec!["text","text_entities","photo_png"]}else{vec!["text"]},
+                    "capabilities":if is_v2 {vec!["text","text_entities","photo_png","photo_png_tall"]}else{vec!["text"]},
                     "telegramReady":mode != 2,
                     "checkedAt":chrono::Utc::now().timestamp(),
                     "error":null,

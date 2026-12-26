@@ -5,7 +5,7 @@ use setups_domain::telegram_chart::{
 use sqlx::Row;
 
 pub async fn settings(pool:&PgPool,owner:&str)->Result<Value,DbError>{
-    let rows=sqlx::query("select a as algorithm_id,coalesce(r.channel_ids,'{}') as channel_ids,coalesce(r.mode,'immediate') as mode,r.image_expectancy,r.image_candles,r.timeframe_mode,r.timeframe,r.timeframe_source,r.visible_indicators,r.candle_count,r.delivery_mode from unnest($2::text[]) a left join telegram_routes r on r.owner_id=$1 and r.algorithm_id=a order by a")
+    let rows=sqlx::query("select a as algorithm_id,coalesce(r.channel_ids,'{}') as channel_ids,coalesce(r.mode,'immediate') as mode,coalesce(r.image_expectancy,true) image_expectancy,coalesce(r.image_candles,false) image_candles,coalesce(r.timeframe_mode,'fixed') timeframe_mode,coalesce(r.timeframe,'1m') timeframe,r.timeframe_source,r.visible_indicators,coalesce(r.candle_count,260) candle_count,coalesce(r.delivery_mode,'wait') delivery_mode from unnest($2::text[]) a left join telegram_routes r on r.owner_id=$1 and r.algorithm_id=a order by a")
         .bind(owner).bind(&chart::TELEGRAM_ALGORITHMS[..]).fetch_all(pool).await?;
     let mut routes=Vec::with_capacity(rows.len());
     for row in rows {

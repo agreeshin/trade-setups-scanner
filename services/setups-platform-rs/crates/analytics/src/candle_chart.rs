@@ -525,14 +525,6 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
             x - body_width / 2.0
         )
         .map_err(|_| CandleChartError::SvgTooLarge)?;
-        let volume_height = (candle.volume / max_volume * (VOLUME_BOTTOM - VOLUME_TOP)).max(0.0);
-        writeln!(
-            svg,
-            r#"<rect x="{:.2}" y="{:.2}" width="{body_width:.2}" height="{volume_height:.2}" fill="{color}" fill-opacity="0.35"/>"#,
-            x - body_width / 2.0,
-            VOLUME_BOTTOM - volume_height
-        )
-        .map_err(|_| CandleChartError::SvgTooLarge)?;
     }
 
     // Last price line and axis label.
@@ -544,6 +536,24 @@ pub fn render_svg(chart: &CandleChart) -> Result<String, CandleChartError> {
     )
     .map_err(|_| CandleChartError::SvgTooLarge)?;
     writeln!(svg, r#"</g>"#).map_err(|_| CandleChartError::SvgTooLarge)?;
+    // Volumes are outside the price-plot clip: their own pane starts below it.
+    for candle in &chart.candles {
+        let x = x_at(candle.open_at, first, slot) + slot / 2.0;
+        let color = if candle.close >= candle.open {
+            POSITIVE
+        } else {
+            NEGATIVE
+        };
+        let volume_height =
+            (candle.volume / max_volume * (VOLUME_BOTTOM - VOLUME_TOP)).max(0.0);
+        writeln!(
+            svg,
+            r#"<rect x="{:.2}" y="{:.2}" width="{body_width:.2}" height="{volume_height:.2}" fill="{color}" fill-opacity="0.35"/>"#,
+            x - body_width / 2.0,
+            VOLUME_BOTTOM - volume_height
+        )
+        .map_err(|_| CandleChartError::SvgTooLarge)?;
+    }
     writeln!(
         svg,
         r#"<rect x="{AXIS_LEFT}" y="{:.2}" width="{}" height="18" fill="{GRID}"/>"#,
@@ -623,6 +633,19 @@ fn encode_rgb(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, CandleChar
         return Err(CandleChartError::PngTooLarge);
     }
     Ok(output.0)
+}
+
+/// Immediate photo placeholder used by the "send text, then add the chart by
+/// editing the message" mode. Telegram cannot change a text-only message into a
+/// photo, so the message is sent as a photo with the full caption at once; this
+/// image is replaced by the real chart through editMessageMedia.
+pub fn placeholder_png() -> Result<Vec<u8>, CandleChartError> {
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{CANDLE_HEIGHT}" viewBox="0 0 {WIDTH} {CANDLE_HEIGHT}"><rect width="{WIDTH}" height="{CANDLE_HEIGHT}" fill="{BACKGROUND}"/><text x="{}" y="{}" font-family="{FONT_FAMILY}" font-size="24" fill="{MUTED}" text-anchor="middle">Подготовка графика…</text></svg>"#,
+        WIDTH / 2,
+        CANDLE_HEIGHT / 2
+    );
+    rasterize_svg(&svg)
 }
 
 pub fn render_png(chart: &CandleChart) -> Result<Vec<u8>, CandleChartError> {
@@ -817,6 +840,16 @@ mod tests {
         assert_eq!(reader.info().width, WIDTH);
         assert_eq!(reader.info().height, STITCHED_HEIGHT);
         assert_eq!(reader.info().color_type, png::ColorType::Rgb);
+    }
+
+    #[test]
+    fn placeholder_is_a_bounded_900x520_png() {
+        let png = placeholder_png().expect("placeholder");
+        assert!(png.len() <= MAX_PNG_BYTES);
+        let decoder = png::Decoder::new(Cursor::new(&png));
+        let reader = decoder.read_info().expect("info");
+        assert_eq!(reader.info().width, WIDTH);
+        assert_eq!(reader.info().height, CANDLE_HEIGHT);
     }
 
     #[test]

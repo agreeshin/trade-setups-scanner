@@ -241,6 +241,7 @@ impl RelayStatus {
 pub enum RelayOutcome {
     Sent,
     Duplicate,
+    Edited,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

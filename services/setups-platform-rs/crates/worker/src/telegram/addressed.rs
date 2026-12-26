@@ -16,6 +16,7 @@ pub(super) async fn send(pool:&PgPool,worker:&str,job:&TelegramJob,stopped:&Atom
     if !status.telegram_ready{return Ok(retry("relay_v3_unavailable"))}
     let photo_supported=status.capabilities.iter().any(|value|value=="photo_png");
     let tall_supported=status.capabilities.iter().any(|value|value=="photo_png_tall");
+    let edit_supported=status.capabilities.iter().any(|value|value=="message_edit");
     let body=if let Some(body)=&job.request_body {body.clone()} else {
         let mut content=match access.presentation(pool,job).await {Ok(v)=>v,Err(e)=>return Ok(fail(e.code))};
         if job.target.is_some() && let Err(e)=confirmed(&mut content,&job.payload["recommendation"]) {return Ok(fail(e.code))}
@@ -32,7 +33,23 @@ pub(super) async fn send(pool:&PgPool,worker:&str,job:&TelegramJob,stopped:&Atom
     if stopped.load(Ordering::SeqCst)||!db::permitted(pool,worker,job).await?||!db::renew(pool,worker,job).await?{return Ok(disabled("delivery_fenced"))}
     let reply=match session.request(Method::POST,v3::MESSAGES_PATH,&body,Some(job.expires_at_unix)).await{Ok(v)=>v,Err(e)=>return Ok(retry(e.code))};
     if reply.status==200 {
-        return Ok(if serde_json::from_slice::<v3::RelayMessageResponse>(&reply.body).is_ok_and(|r|r.validate().is_ok() && r.id==job.delivery_id && r.channel_id==channel){TelegramOutcome::Sent}else{retry("invalid_relay_receipt")});
+        let Some(receipt)=serde_json::from_slice::<v3::RelayMessageResponse>(&reply.body).ok().filter(|r|r.validate().is_ok() && r.id==job.delivery_id && r.channel_id==channel) else{return Ok(retry("invalid_relay_receipt"))};
+        if let Some(message_id)=receipt.telegram_message_id
+            && edit_supported
+            && tall_supported
+            && let Ok(sent)=v3::RelayMessage::parse(&body,now)
+            && sent.attachment.is_some()
+        {
+            match db::routes::image_settings(pool,&job.owner_id,&job.algorithm_id).await {
+                Ok(settings)=>{
+                    if let Err(error)=enqueue_chart_edit(pool,job,message_id,&body,&sent.text,&sent.entities,&settings).await {
+                        eprintln!("[telegram-delivery] job={} code=edit_enqueue_failed error={}",job.id,setups_db::diagnostics::db_error_code(&error));
+                    }
+                }
+                Err(_)=>eprintln!("[telegram-delivery] job={} code=edit_settings_unavailable",job.id),
+            }
+        }
+        return Ok(TelegramOutcome::Sent);
     }
     let Ok(error)=serde_json::from_slice::<v3::RelayErrorResponse>(&reply.body) else{return Ok(retry("invalid_relay_response"))};
     if error.validate().is_err(){return Ok(retry("invalid_relay_response"))}

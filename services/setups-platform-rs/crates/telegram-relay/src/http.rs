@@ -117,6 +117,7 @@ impl App {
             .route(protocol::v2::MESSAGES_PATH, any(handle))
             .route(protocol::v2::STATUS_PATH, any(handle))
             .route(protocol::v3::MESSAGES_PATH, any(handle))
+            .route(protocol::v3::EDIT_MESSAGES_PATH, any(handle))
             .route(protocol::v3::STATUS_PATH, any(handle))
             .route(protocol::v3::CHANNELS_PATH, any(handle))
             .with_state(self.clone())
@@ -267,6 +268,148 @@ impl App {
                     error: result.err().map(|e| e.code().into()),
                 },
             ));
+        }
+    }
+    async fn edit(
+        &self,
+        edit: protocol::v3::RelayEditMessage,
+        hash: String,
+        attempt: PostAttempt,
+        destination: Destination,
+    ) -> Result<protocol::v3::RelayMessageResponse, Failure> {
+        let now = (self.clock)();
+        let id = edit.id.clone();
+        let original_id = edit.original_id.clone();
+        let Some((body_hash, telegram_id)) = self
+            .store
+            .sent_receipt(original_id)
+            .await
+            .map_err(Failure::storage)?
+        else {
+            return Err(Failure::new(409, "original_message_unavailable", None));
+        };
+        if body_hash != edit.original_hash {
+            return Err(Failure::new(409, "id_body_conflict", None));
+        }
+        let png = edit
+            .attachment
+            .decode_png()
+            .map_err(|error| Failure::new(400, error.code(), None))?;
+        let claim = self
+            .store
+            .claim_attempt(id.clone(), hash, edit.expires_at, now, attempt)
+            .await
+            .map_err(Failure::storage)?;
+        let epoch = match claim {
+            Claim::Duplicate(telegram_id) => {
+                return Ok(protocol::v3::RelayMessageResponse {
+                    version: protocol::v3::VERSION,
+                    id,
+                    channel_id: edit.channel_id,
+                    outcome: RelayOutcome::Duplicate,
+                    telegram_message_id: Some(telegram_id),
+                });
+            }
+            Claim::Conflict => return Err(Failure::new(409, "id_body_conflict", None)),
+            Claim::Busy(after) => return Err(Failure::new(409, "delivery_in_flight", Some(after))),
+            Claim::Retry(code, after) => {
+                return Err(Failure::new(
+                    if code == "telegram_rate_limited" { 429 } else { 503 },
+                    code,
+                    Some(after),
+                ));
+            }
+            Claim::Denied => return Err(Failure::new(403, "telegram_permission_denied", None)),
+            Claim::Full => return Err(Failure::new(503, "receipt_capacity", Some(30))),
+            Claim::AttemptFull => return Err(Failure::new(503, "attempt_capacity", Some(30))),
+            Claim::Replay => return Err(Failure::new(409, "post_replay", None)),
+            Claim::Acquired(epoch) => epoch,
+        };
+        let Ok(_channel) = self.channel.try_acquire() else {
+            self.store
+                .finish(
+                    id.clone(),
+                    epoch,
+                    Completion::Retry {
+                        code: "channel_busy",
+                        after: 1,
+                        rate_limited: false,
+                    },
+                    (self.clock)(),
+                )
+                .await
+                .map_err(Failure::storage)?;
+            return Err(Failure::new(409, "channel_busy", Some(1)));
+        };
+        if let Err(error) = edit.validate_expiry((self.clock)()) {
+            self.store
+                .finish(
+                    id.clone(),
+                    epoch,
+                    Completion::Retry {
+                        code: "expired",
+                        after: 0,
+                        rate_limited: false,
+                    },
+                    (self.clock)(),
+                )
+                .await
+                .map_err(Failure::storage)?;
+            return Err(Failure::new(400, error.code(), None));
+        }
+        match self
+            .telegram
+            .edit_media(destination, telegram_id, &edit.text, &edit.entities, png)
+            .await
+        {
+            Ok(new_id) => {
+                self.store
+                    .finish(
+                        id.clone(),
+                        epoch,
+                        Completion::Sent(new_id),
+                        (self.clock)(),
+                    )
+                    .await
+                    .map_err(Failure::storage)?;
+                Ok(protocol::v3::RelayMessageResponse {
+                    version: protocol::v3::VERSION,
+                    id,
+                    channel_id: edit.channel_id,
+                    outcome: RelayOutcome::Edited,
+                    telegram_message_id: Some(new_id),
+                })
+            }
+            Err(error) => {
+                let (status, completion, retry) = match error {
+                    TelegramError::Permission | TelegramError::Rejected => {
+                        (403, Completion::Denied, None)
+                    }
+                    TelegramError::RateLimited(after) => (
+                        429,
+                        Completion::Retry {
+                            code: error.code(),
+                            after,
+                            rate_limited: true,
+                        },
+                        Some(after),
+                    ),
+                    _ => (
+                        503,
+                        Completion::Retry {
+                            code: error.code(),
+                            after: 1,
+                            rate_limited: false,
+                        },
+                        Some(1),
+                    ),
+                };
+                self.store
+                    .finish(id.clone(), epoch, completion, (self.clock)())
+                    .await
+                    .map_err(Failure::storage)?;
+                Err(Failure::new(status, error.code(), retry))
+            }
         }
     }
     async fn message(
@@ -586,6 +729,43 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
                 signed(&app, &auth, 200, &status)
             }
             Err(error) => signed_error(&app, &auth, Failure::storage(error)),
+        }
+    } else if path.as_str() == protocol::v3::EDIT_MESSAGES_PATH {
+        let parsed = protocol::v3::RelayEditMessage::parse(&body, (app.clock)())
+            .map_err(|error| error.code());
+        let hash = protocol::body_sha256(&body);
+        drop(body);
+        match parsed {
+            Err(code) => signed_error(&app, &auth, Failure::new(400, code, None)),
+            Ok(edit) => {
+                let channel_id = edit.channel_id.clone();
+                let destination = match app.store.destination(channel_id.clone()).await {
+                    Ok(Some(destination)) => destination,
+                    Ok(None) => {
+                        return signed_error(
+                            &app,
+                            &auth,
+                            Failure::new(404, "channel_not_registered", None),
+                        );
+                    }
+                    Err(error) => return signed_error(&app, &auth, Failure::storage(error)),
+                };
+                match app
+                    .edit(
+                        edit,
+                        hash,
+                        PostAttempt {
+                            nonce: auth.nonce.clone(),
+                            signed_timestamp: auth.timestamp.parse().expect("verified timestamp"),
+                        },
+                        destination,
+                    )
+                    .await
+                {
+                    Ok(receipt) => signed(&app, &auth, 200, &receipt),
+                    Err(error) => signed_error(&app, &auth, error),
+                }
+            }
         }
     } else if path.as_str() == protocol::v3::MESSAGES_PATH {
         let parsed = protocol::v3::RelayMessage::parse(&body, (app.clock)())

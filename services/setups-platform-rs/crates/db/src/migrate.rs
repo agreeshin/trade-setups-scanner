@@ -51,6 +51,7 @@ const TRIANGLE_BOUNDED_FRAME_CHECKPOINTS: &str = "0056_triangle_bounded_frame_ch
 const TRIANGLE_FIXED_GEOMETRY: &str = "0056_triangle_fixed_geometry.sql";
 const FIXED_RECOMMENDATION: &str = "0057_fixed_recommendation.sql";
 const TELEGRAM_IMAGE_SETTINGS: &str = "0058_telegram_image_settings.sql";
+const TELEGRAM_EDIT_QUEUE: &str = "0059_telegram_edit_queue.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -105,6 +106,7 @@ const MIGRATIONS: &[&str] = &[
     TRIANGLE_FIXED_GEOMETRY,
     FIXED_RECOMMENDATION,
     TELEGRAM_IMAGE_SETTINGS,
+    TELEGRAM_EDIT_QUEUE,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -164,6 +166,7 @@ fn migration_source(name: &str) -> &'static str {
         TRIANGLE_FIXED_GEOMETRY => include_str!("../migrations/0056_triangle_fixed_geometry.sql"),
         FIXED_RECOMMENDATION => include_str!("../migrations/0057_fixed_recommendation.sql"),
         TELEGRAM_IMAGE_SETTINGS => include_str!("../migrations/0058_telegram_image_settings.sql"),
+        TELEGRAM_EDIT_QUEUE => include_str!("../migrations/0059_telegram_edit_queue.sql"),
         TRIANGLE_BOUNDED_FRAME_CHECKPOINTS => include_str!(
             "../migrations/0056_triangle_bounded_frame_checkpoints.sql"
         ),
@@ -249,6 +252,19 @@ mod tests {
     }
 
     #[test]
+    fn telegram_image_and_edit_migrations_are_registered() {
+        assert!(MIGRATIONS.contains(&TELEGRAM_IMAGE_SETTINGS));
+        assert!(MIGRATIONS.contains(&TELEGRAM_EDIT_QUEUE));
+        let image = migration_source(TELEGRAM_IMAGE_SETTINGS);
+        assert!(image.contains("ADD COLUMN image_expectancy boolean"));
+        assert!(image.contains("ADD COLUMN image_candles boolean"));
+        assert!(image.contains("ADD COLUMN delivery_mode text"));
+        let edit = migration_source(TELEGRAM_EDIT_QUEUE);
+        assert!(edit.contains("CREATE TABLE telegram_edit_outbox"));
+        assert!(edit.contains("CREATE TRIGGER telegram_edit_insert_budget"));
+    }
+
+    #[test]
     fn run_names_migration_is_registered_after_baseline() {
         assert_eq!(
             MIGRATIONS,
@@ -302,6 +318,8 @@ mod tests {
                 TRIANGLE_BOUNDED_FRAME_CHECKPOINTS,
                 TRIANGLE_FIXED_GEOMETRY,
                 FIXED_RECOMMENDATION,
+                TELEGRAM_IMAGE_SETTINGS,
+                TELEGRAM_EDIT_QUEUE,
             ]
         );
         let source = migration_source(RUN_NAMES);

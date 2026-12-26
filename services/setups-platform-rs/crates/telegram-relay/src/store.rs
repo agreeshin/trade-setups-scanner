@@ -184,6 +184,25 @@ impl Store {
             tx.commit().map_err(|_|RelayError::Storage)?;Ok(claim)
         }).await
     }
+    /// A successfully sent photo's authenticated body hash and Telegram message
+    /// id. The edit endpoint uses this to prove that it is editing the exact
+    /// original publication, never an arbitrary chat/message.
+    pub async fn sent_receipt(
+        &self,
+        id: String,
+    ) -> Result<Option<(String, i64)>, RelayError> {
+        self.operation(move |connection| {
+            connection
+                .query_row(
+                    "SELECT body_hash,telegram_id FROM receipts WHERE id=?1 AND state=1 AND telegram_id IS NOT NULL",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| RelayError::Storage)
+        })
+        .await
+    }
     pub async fn finish(
         &self,
         id: String,

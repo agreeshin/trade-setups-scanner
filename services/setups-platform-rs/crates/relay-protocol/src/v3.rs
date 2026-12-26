@@ -19,13 +19,20 @@ pub const MESSAGES_PATH: &str = "/v3/messages";
 pub const CHANNELS_PATH: &str = "/v3/channels";
 pub const MAX_CHANNELS: usize = 128;
 pub const MAX_COMMAND_BYTES: usize = 4096;
-pub const CAPABILITIES: [&str; 5] = [
+pub const CAPABILITIES: [&str; 6] = [
     v2::CAPABILITY_TEXT,
     v2::CAPABILITY_TEXT_ENTITIES,
     v2::CAPABILITY_PHOTO_PNG,
     v2::CAPABILITY_PHOTO_PNG_TALL,
     "channels",
+    CAPABILITY_MESSAGE_EDIT,
 ];
+/// The relay can replace a previously sent photo message's media while keeping
+/// its caption. Telegram cannot turn a text-only message into a photo; the
+/// sender first publishes a photo placeholder with the full caption and then
+/// edits that photo to the real chart.
+pub const CAPABILITY_MESSAGE_EDIT: &str = "message_edit";
+pub const EDIT_MESSAGES_PATH: &str = "/v3/messages/edit";
 
 fn check_version(version: u8) -> Result<(), Error> {
     if version != VERSION {
@@ -48,6 +55,7 @@ pub fn canonical_request(
     match (method, path) {
         ("GET", STATUS_PATH) if body.is_empty() => (),
         ("POST", MESSAGES_PATH) => v2::check_body(body, MAX_REQUEST_BODY_BYTES)?,
+        ("POST", EDIT_MESSAGES_PATH) => v2::check_body(body, MAX_REQUEST_BODY_BYTES)?,
         ("POST", CHANNELS_PATH) => v2::check_body(body, MAX_COMMAND_BYTES)?,
         _ => return Err(ProtocolError::InvalidRoute.into()),
     }
@@ -213,6 +221,76 @@ impl RelayMessage {
         v2::check_body(&bytes, MAX_REQUEST_BODY_BYTES)?;
         Ok(bytes)
     }
+}
+
+/// Replace the media of an already sent Telegram message. The original delivery
+/// must be a successfully sent photo (normally the immediate placeholder) and
+/// `original_hash` must equal the authenticated body hash of that send. The edit
+/// keeps the same caption text/entities and the original TTL; it never creates a
+/// second message or extends the deadline.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RelayEditMessage {
+    pub version: u8,
+    pub id: String,
+    pub original_id: String,
+    pub channel_id: String,
+    pub original_hash: String,
+    pub text: String,
+    pub entities: Vec<TextEntity>,
+    pub attachment: Attachment,
+    pub expires_at: i64,
+}
+impl fmt::Debug for RelayEditMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayEditMessage")
+            .field("version", &self.version)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+impl RelayEditMessage {
+    pub fn parse(body: &[u8], now: i64) -> Result<Self, Error> {
+        v2::check_body(body, MAX_REQUEST_BODY_BYTES)?;
+        let value: Self = serde_json::from_slice(body).map_err(|_| ProtocolError::InvalidJson)?;
+        value.validate(now)?;
+        Ok(value)
+    }
+    pub fn validate(&self, now: i64) -> Result<(), Error> {
+        check_version(self.version)?;
+        crate::check_id(&self.id)?;
+        crate::check_id(&self.original_id)?;
+        check_channel_id(&self.channel_id)?;
+        check_hash(&self.original_hash)?;
+        v2::validate_content(
+            &self.id,
+            &self.text,
+            &self.entities,
+            self.expires_at,
+            Some(&self.attachment),
+            now,
+        )
+    }
+    pub fn validate_expiry(&self, now: i64) -> Result<(), Error> {
+        v2::validate_expiry(self.expires_at, now)
+    }
+    pub fn encode(&self, now: i64) -> Result<Vec<u8>, Error> {
+        self.validate(now)?;
+        let bytes = serde_json::to_vec(self).map_err(|_| ProtocolError::InvalidJson)?;
+        v2::check_body(&bytes, MAX_REQUEST_BODY_BYTES)?;
+        Ok(bytes)
+    }
+}
+
+fn check_hash(value: &str) -> Result<(), Error> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(ProtocolError::InvalidId.into());
+    }
+    Ok(())
 }
 
 fn check_request_id(id: &str) -> Result<(), Error> {
@@ -587,6 +665,52 @@ mod tests {
             assert!(ChannelCommand::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
         }
         assert!(ChannelCommand::parse(&[0; MAX_COMMAND_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn edit_message_requires_exact_original_media_and_ttl() {
+        let png = crate::v2::Attachment::from_png(&{
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, crate::v2::PNG_WIDTH, crate::v2::PNG_STITCHED_HEIGHT);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().unwrap();
+                writer.write_image_data(&vec![7; 900 * 840 * 3]).unwrap();
+            }
+            bytes
+        })
+        .unwrap();
+        let edit = RelayEditMessage {
+            version: VERSION,
+            id: "edit:1".into(),
+            original_id: "live:1".into(),
+            channel_id: "ch1".into(),
+            original_hash: "0".repeat(64),
+            text: "caption".into(),
+            entities: Vec::new(),
+            attachment: png.clone(),
+            expires_at: 100,
+        };
+        assert_eq!(edit.validate(100), Ok(()));
+        let parsed = RelayEditMessage::parse(&edit.encode(100).unwrap(), 100).unwrap();
+        assert_eq!(parsed.id, edit.id);
+        assert_eq!(parsed.original_id, edit.original_id);
+        assert!(CAPABILITIES.contains(&CAPABILITY_MESSAGE_EDIT));
+        let mut bad = edit.clone();
+        bad.original_hash = "short".into();
+        assert!(bad.validate(100).is_err());
+        let mut bad = edit.clone();
+        bad.text = String::new();
+        assert!(bad.validate(100).is_err());
+        let mut bad = edit.clone();
+        bad.expires_at = 99;
+        assert!(bad.validate(100).is_err());
+        let mut bad = edit.clone();
+        bad.attachment = crate::v2::Attachment::Png {
+            data_base64: "AAAA".into(),
+        };
+        assert!(bad.validate(100).is_err());
     }
 
     #[test]

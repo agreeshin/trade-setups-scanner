@@ -13,7 +13,9 @@ use setups_relay_protocol::{
     self as protocol, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP, HEADER_VERSION,
     MAX_BODY_BYTES, MESSAGES_PATH, ResponseAuth, SecretKey,
 };
-use sqlx::PgPool;
+use serde_json::{Value, json};
+use sqlx::{PgPool, Row};
+use sha2::{Digest, Sha256};
 use std::{
     io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -612,6 +614,57 @@ async fn saved_presentation_with_lane(
     Ok(presentation)
 }
 
+async fn enqueue_chart_edit(
+    pool: &PgPool,
+    job: &TelegramJob,
+    message_id: i64,
+    body: &[u8],
+    text: &str,
+    entities: &[v2::TextEntity],
+    settings: &setups_domain::telegram_chart::TelegramImageSettings,
+) -> Result<(), setups_db::DbError> {
+    if settings.delivery_mode != setups_domain::telegram_chart::DeliveryMode::Edit
+        || (!settings.expectancy && !settings.candles)
+    {
+        return Ok(());
+    }
+    let original_body_hash = format!("{:x}", Sha256::digest(body));
+    let stable = format!(
+        "edit:{}",
+        &format!("{:x}", Sha256::digest(format!("{}:{original_body_hash}", job.delivery_id)))
+            [..48]
+    );
+    let entities = serde_json::to_value(entities)
+        .map_err(|error| setups_db::DbError::Json(error.to_string()))?;
+    db::enqueue_edit(
+        pool,
+        db::EditEnqueue {
+            setup_id: i32::try_from(job.setup_id)
+                .map_err(|_| setups_db::DbError::Json("Telegram setup id overflow".into()))?,
+            original_delivery_id: &job.delivery_id,
+            delivery_id: &stable,
+            channel_id: job.channel_id.as_deref().unwrap_or_default(),
+            message_id,
+            original_body_hash: &original_body_hash,
+            text,
+            entities: &entities,
+            payload: &job.payload,
+            settings,
+            algorithm_id: &job.algorithm_id,
+            owner_id: &job.owner_id,
+            endpoint_url: &job.endpoint_url,
+            slot_id: job.slot_id,
+            generation_id: job.generation_id,
+            config_revision: job.config_revision,
+            fixed_config: job.fixed_config.as_ref(),
+            raw_close_unix: job.raw_close_unix,
+            expires_at_unix: job.expires_at_unix,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 async fn build_images(
     pool: &PgPool,
     job: &TelegramJob,
@@ -623,10 +676,54 @@ async fn build_images(
     if !settings.expectancy && !settings.candles {
         return Ok((None, None));
     }
+    // Telegram cannot turn a text message into a photo. In edit mode the first
+    // publication is a photo placeholder carrying the full caption; the real
+    // chart replaces it through editMessageMedia from telegram_edit_outbox.
+    if settings.delivery_mode == setups_domain::telegram_chart::DeliveryMode::Edit {
+        let png = match charts {
+            Some(charts) => charts
+                .render(move || {
+                    setups_analytics::candle_chart::placeholder_png()
+                        .map(Some)
+                        .map_err(|_| "placeholder_unavailable")
+                })
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let unavailable = png.is_none().then_some("placeholder_unavailable");
+        return Ok((png, unavailable));
+    }
+    build_real_images(pool, job, charts, market, catalog, settings).await
+}
+
+async fn build_real_images(
+    pool: &PgPool,
+    job: &TelegramJob,
+    charts: Option<&ChartRenderLane>,
+    market: Option<&setups_mdclient::MarketDataClient>,
+    catalog: Option<&candle::CatalogCache>,
+    settings: &setups_domain::telegram_chart::TelegramImageSettings,
+) -> Result<(Option<Vec<u8>>, Option<&'static str>), ClientFailure> {
+    if !settings.expectancy && !settings.candles {
+        return Ok((None, None));
+    }
+    let fixed_watch = job.slot_id.is_none() && job.payload["recommendation"].is_null();
     let expectancy = if settings.expectancy {
-        match saved_chart_png(pool, job, charts).await {
-            Ok(png) => Ok(png),
-            Err(code) => Err(code),
+        if fixed_watch {
+            // A fixed WATCH has no study artifact and historically sends plain
+            // text without a chart-fallback diagnostic.
+            Ok(None)
+        } else if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+            // Native resistance carrier has no expectancy artifact contract;
+            // keep the historical diagnostic instead of a generic lookup error.
+            Err("png_native_contract_unavailable")
+        } else {
+            match saved_chart_png(pool, job, charts).await {
+                Ok(png) => Ok(png),
+                Err(code) => Err(code),
+            }
         }
     } else {
         Ok(None)
@@ -662,7 +759,16 @@ async fn build_images(
         (Ok(Some(expectancy)), Ok(None)) => {
             Ok((Some(expectancy), settings.candles.then_some("candle_unavailable")))
         }
-        (Ok(None), Ok(None)) => Ok((None, Some(if settings.candles { "candle_unavailable" } else { "png_unavailable" }))),
+        (Ok(None), Ok(None)) => Ok((
+            None,
+            if !settings.expectancy || fixed_watch {
+                None
+            } else if settings.candles {
+                Some("candle_unavailable")
+            } else {
+                Some("png_unavailable")
+            },
+        )),
         (Err(expectancy), Ok(Some(candle))) => Ok((Some(candle), None)),
         (Err(expectancy), Ok(None)) => Ok((None, Some(expectancy))),
         (Ok(Some(expectancy)), Err(_)) => Ok((Some(expectancy), Some("candle_unavailable"))),
@@ -1856,8 +1962,58 @@ async fn send_v2_job_via(
     {
         return Ok(disabled("delivery_fenced"));
     }
+    let edit_supported = authenticated
+        .status
+        .capabilities
+        .iter()
+        .any(|value| value == "message_edit");
+    let tall_supported = authenticated
+        .status
+        .capabilities
+        .iter()
+        .any(|value| value == "photo_png_tall");
     let result = match authenticated.post(&body, message.expires_at).await {
-        Ok(reply) => classify_v2_reply(reply, &job.delivery_id),
+        Ok(reply) => {
+            let receipt = serde_json::from_slice::<v2::RelayMessageResponse>(&reply.body)
+                .ok()
+                .filter(|value| value.validate().is_ok() && value.id == job.delivery_id);
+            let result = classify_v2_reply(reply, &job.delivery_id);
+            if matches!(result, DeliveryResult::Sent)
+                && job.wire_version == 3
+                && job.channel_id.is_some()
+                && message.attachment.is_some()
+                && edit_supported
+                && tall_supported
+                && let Some(message_id) = receipt.and_then(|value| value.telegram_message_id)
+            {
+                match db::routes::image_settings(pool, &job.owner_id, &job.algorithm_id).await {
+                    Ok(settings) => {
+                        if let Err(error) = enqueue_chart_edit(
+                            pool,
+                            job,
+                            message_id,
+                            &body,
+                            &message.text,
+                            &message.entities,
+                            &settings,
+                        )
+                        .await
+                        {
+                            eprintln!(
+                                "[telegram-delivery] job={} code=edit_enqueue_failed error={}",
+                                job.id,
+                                setups_db::diagnostics::db_error_code(&error)
+                            );
+                        }
+                    }
+                    Err(_) => eprintln!(
+                        "[telegram-delivery] job={} code=edit_settings_unavailable",
+                        job.id
+                    ),
+                }
+            }
+            result
+        }
         Err(error) => DeliveryResult::Retry {
             code: error.code,
             after: None,
@@ -1873,6 +2029,280 @@ async fn send_v2_job_via(
             retry_outcome(job, code, after, chrono::Utc::now().timestamp())
         }
     })
+}
+
+fn edit_render_job(edit: &db::TelegramEditJob) -> TelegramJob {
+    TelegramJob {
+        channel_id: Some(edit.channel_id.clone()),
+        target: None,
+        waiting: false,
+        id: edit.id,
+        setup_id: edit.setup_id,
+        delivery_id: edit.delivery_id.clone(),
+        endpoint_url: edit.endpoint_url.clone(),
+        settings_revision: 0,
+        owner_id: edit.owner_id.clone(),
+        algorithm_id: edit.algorithm_id.clone(),
+        slot_id: edit.slot_id,
+        generation_id: edit.generation_id,
+        config_revision: edit.config_revision,
+        fixed_config: edit.fixed_config.clone(),
+        lease_token: edit.lease_token,
+        wire_version: 3,
+        raw_close_unix: edit.raw_close_unix,
+        expires_at_unix: edit.expires_at_unix,
+        attempts: edit.attempts,
+        payload: edit.payload.clone(),
+        request_body: None,
+    }
+}
+
+async fn send_edit(
+    pool: &PgPool,
+    worker: &str,
+    edit: &db::TelegramEditJob,
+    stopped: &AtomicBool,
+    access: &SecureRelayAccess,
+    market: &setups_mdclient::MarketDataClient,
+) -> Result<db::TelegramEditOutcome, WorkerError> {
+    use setups_db::telegram::TelegramEditOutcome as EditOutcome;
+    let now = chrono::Utc::now().timestamp();
+    if now > edit.expires_at_unix {
+        return Ok(EditOutcome::Failed { code: "expired" });
+    }
+    if stopped.load(Ordering::SeqCst) || !db::permitted_edit(pool, worker, edit).await? {
+        return Ok(EditOutcome::Failed { code: "delivery_fenced" });
+    }
+    let render_job = edit_render_job(edit);
+    let (png, _reason) = match build_real_images(
+        pool,
+        &render_job,
+        Some(&access.charts),
+        Some(market),
+        Some(&access.catalog),
+        &edit.settings,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            return Ok(EditOutcome::Retry {
+                delay_seconds: 5,
+                code: error.code,
+            })
+        }
+    };
+    let Some(png) = png else {
+        return Ok(EditOutcome::Failed {
+            code: "image_unavailable",
+        });
+    };
+    let entities: Vec<v2::TextEntity> = serde_json::from_value(edit.entities.clone())
+        .map_err(|_| WorkerError::Db(setups_db::DbError::Json("invalid edit entities".into())))?;
+    let attachment = v2::Attachment::from_png(&png).map_err(|error| {
+        eprintln!("[telegram-edit] job={} code={}", edit.id, error.code());
+        WorkerError::Db(setups_db::DbError::Json("invalid edit png".into()))
+    })?;
+    let message = v3::RelayEditMessage {
+        version: v3::VERSION,
+        id: edit.delivery_id.clone(),
+        original_id: edit.original_delivery_id.clone(),
+        channel_id: edit.channel_id.clone(),
+        original_hash: edit.original_body_hash.clone(),
+        text: edit.text.clone(),
+        entities,
+        attachment,
+        expires_at: edit.expires_at_unix,
+    };
+    let body = message.encode(now).map_err(|error| {
+        eprintln!("[telegram-edit] job={} code={}", edit.id, error.code());
+        WorkerError::Db(setups_db::DbError::Json("invalid edit message".into()))
+    })?;
+    let key = match access.key() {
+        Ok(key) => key,
+        Err(error) => {
+            return Ok(EditOutcome::Retry {
+                delay_seconds: 1,
+                code: error.code,
+            })
+        }
+    };
+    let session = match access.connect(&edit.endpoint_url, &key).await {
+        Ok(session) => session,
+        Err(error) => {
+            return Ok(EditOutcome::Retry {
+                delay_seconds: 1,
+                code: error.code,
+            })
+        }
+    };
+    let probe = match session.request(Method::GET, v3::STATUS_PATH, &[], None).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            return Ok(EditOutcome::Retry {
+                delay_seconds: 1,
+                code: error.code,
+            })
+        }
+    };
+    let status = if probe.status != 200 {
+        return Ok(EditOutcome::Retry {
+            delay_seconds: 1,
+            code: "relay_v3_unavailable",
+        });
+    } else {
+        match serde_json::from_slice::<v3::RelayStatus>(&probe.body) {
+            Ok(status) if status.validate().is_ok() => status,
+            _ => {
+                return Ok(EditOutcome::Retry {
+                    delay_seconds: 1,
+                    code: "relay_v3_unavailable",
+                })
+            }
+        }
+    };
+    if !status.telegram_ready
+        || !status.capabilities.iter().any(|value| value == "message_edit")
+        || !status.capabilities.iter().any(|value| value == "photo_png_tall")
+    {
+        return Ok(EditOutcome::Failed {
+            code: "relay_edit_unsupported",
+        });
+    }
+    if stopped.load(Ordering::SeqCst)
+        || !db::permitted_edit(pool, worker, edit).await?
+        || !db::renew_edit(pool, worker, edit).await?
+    {
+        return Ok(EditOutcome::Failed {
+            code: "delivery_fenced",
+        });
+    }
+    let reply = match session
+        .request(Method::POST, v3::EDIT_MESSAGES_PATH, &body, Some(edit.expires_at_unix))
+        .await
+    {
+        Ok(reply) => reply,
+        Err(error) => {
+            return Ok(EditOutcome::Retry {
+                delay_seconds: 1,
+                code: error.code,
+            })
+        }
+    };
+    if reply.status == 200 {
+        return Ok(
+            if serde_json::from_slice::<v3::RelayMessageResponse>(&reply.body).is_ok_and(|value| {
+                value.validate().is_ok()
+                    && value.id == edit.delivery_id
+                    && value.channel_id == edit.channel_id
+                    && value.telegram_message_id.is_some()
+            }) {
+                EditOutcome::Sent
+            } else {
+                EditOutcome::Retry {
+                    delay_seconds: 1,
+                    code: "invalid_relay_receipt",
+                }
+            },
+        );
+    }
+    let Ok(error) = serde_json::from_slice::<v3::RelayErrorResponse>(&reply.body) else {
+        return Ok(EditOutcome::Retry {
+            delay_seconds: 1,
+            code: "invalid_relay_response",
+        });
+    };
+    if error.validate().is_err() {
+        return Ok(EditOutcome::Retry {
+            delay_seconds: 1,
+            code: "invalid_relay_response",
+        });
+    }
+    let after = error.retry_after.unwrap_or(1);
+    Ok(match reply.status {
+        403 => EditOutcome::Failed {
+            code: "telegram_permission_denied",
+        },
+        400 | 401 | 413 | 422 => EditOutcome::Failed {
+            code: "relay_message_rejected",
+        },
+        429 => EditOutcome::Retry {
+            delay_seconds: i64::from(after),
+            code: "telegram_rate_limited",
+        },
+        _ => EditOutcome::Retry {
+            delay_seconds: i64::from(after),
+            code: "telegram_unavailable",
+        },
+    })
+}
+
+async fn process_edit_job(
+    pool: &PgPool,
+    worker: &str,
+    edit: db::TelegramEditJob,
+    stopped: &AtomicBool,
+    access: &SecureRelayAccess,
+    market: &setups_mdclient::MarketDataClient,
+) {
+    let started = std::time::Instant::now();
+    let outcome = match tokio::time::timeout(
+        Duration::from_secs(30),
+        send_edit(pool, worker, &edit, stopped, access, market),
+    )
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => db::TelegramEditOutcome::Retry {
+            delay_seconds: 1,
+            code: "delivery_database_error",
+        },
+        Err(_) => db::TelegramEditOutcome::Retry {
+            delay_seconds: 1,
+            code: "delivery_unconfirmed",
+        },
+    };
+    let code = match &outcome {
+        db::TelegramEditOutcome::Sent => "sent",
+        db::TelegramEditOutcome::Failed { code } => code,
+        db::TelegramEditOutcome::Retry { code, .. } => code,
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        db::finish_edit(pool, worker, &edit, outcome),
+    )
+    .await
+    {
+        Ok(Ok(true)) => eprintln!(
+            "[telegram-edit] job={} setup={} outcome={code} elapsed_ms={}",
+            edit.id,
+            edit.setup_id,
+            started.elapsed().as_millis()
+        ),
+        Ok(Ok(false)) => eprintln!("[telegram-edit] job={} outcome=lease_lost", edit.id),
+        _ => eprintln!("[telegram-edit] job={} code=finish_unconfirmed", edit.id),
+    }
+}
+
+async fn edit_loop(
+    pool: PgPool,
+    stopped: Arc<AtomicBool>,
+    market: setups_mdclient::MarketDataClient,
+    access: Arc<SecureRelayAccess>,
+) {
+    let worker = format!("telegram-edit-{}", std::process::id());
+    while !stopped.load(Ordering::SeqCst) {
+        match tokio::time::timeout(Duration::from_secs(3), db::claim_edit(&pool, &worker, 1)).await {
+            Ok(Ok(jobs)) => {
+                for edit in jobs {
+                    process_edit_job(&pool, &worker, edit, &stopped, &access, &market).await;
+                }
+            }
+            _ => eprintln!("[telegram-edit] code=claim_unavailable"),
+        }
+        let jitter = u64::from(rand::random::<u8>()) % 101;
+        tokio::time::sleep(Duration::from_millis(500 + jitter)).await;
+    }
 }
 
 async fn process_job(
@@ -1941,8 +2371,26 @@ async fn process_job(
 /// DNS answers, payload and bodies are bounded per job. Parsing, DB readback and
 /// transport can retain additional bounded copies; this is not a two-buffer peak.
 pub(crate) async fn run(pool: PgPool, stopped: Arc<AtomicBool>, notify: Arc<tokio::sync::Notify>,market:setups_mdclient::MarketDataClient) {
+    let access = Arc::new(SecureRelayAccess::with_market(market.clone()));
+    let edit_pool = pool.clone();
+    let edit_stopped = stopped.clone();
+    let edit_market = market.clone();
+    let edit_access = access.clone();
+    let edits = tokio::spawn(async move {
+        edit_loop(edit_pool, edit_stopped, edit_market, edit_access).await;
+    });
+    delivery_loop(pool, stopped, notify, access, market).await;
+    edits.abort();
+}
+
+async fn delivery_loop(
+    pool: PgPool,
+    stopped: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    access: Arc<SecureRelayAccess>,
+    market: setups_mdclient::MarketDataClient,
+) {
     let worker = format!("telegram-delivery-{}", std::process::id());
-    let access = SecureRelayAccess::with_market(market.clone());
     while !stopped.load(Ordering::SeqCst) {
         match tokio::time::timeout(Duration::from_secs(3), db::claim(&pool, &worker, 2)).await {
             Ok(Ok(jobs)) => {
@@ -1957,6 +2405,115 @@ pub(crate) async fn run(pool: PgPool, stopped: Arc<AtomicBool>, notify: Arc<toki
         let jitter = u64::from(rand::random::<u8>()) % 101;
         tokio::select! {_=notify.notified()=>{},_=tokio::time::sleep(Duration::from_millis(500+jitter))=>{}}
     }
+}
+
+/// Operator-only preview: build the same image the sender would attach for a
+/// saved setup, without a Telegram queue, relay call or delivery-status write.
+pub async fn preview_chart(
+    pool: &PgPool,
+    market: setups_mdclient::MarketDataClient,
+    setup_id: i64,
+    settings: &setups_domain::telegram_chart::TelegramImageSettings,
+) -> Result<Vec<u8>, String> {
+    let job = preview_job(pool, setup_id).await?;
+    let access = SecureRelayAccess::with_market(market);
+    let (png, reason) = build_real_images(
+        pool,
+        &job,
+        Some(&access.charts),
+        access.market.as_ref(),
+        Some(&access.catalog),
+        settings,
+    )
+    .await
+    .map_err(|error| error.code.to_string())?;
+    png.ok_or_else(|| reason.unwrap_or("png_unavailable").to_string())
+}
+
+async fn preview_job(pool: &PgPool, setup_id: i64) -> Result<TelegramJob, String> {
+    use setups_detector::{ResistanceShortSetup, triangles::TriangleSetup};
+    use setups_domain::{AlgorithmParams, SetupDetails, SpikeSetup};
+    let row = sqlx::query("select id,exchange_code,category,symbol,algorithm_id,algorithm_version,params,extract(epoch from close_time)::bigint close_unix,close_price,details,recommendation,external_name,adaptive_slot_id,adaptive_generation_id from live_setups where id=$1")
+        .bind(setup_id).fetch_optional(pool).await.map_err(|error| error.to_string())?
+        .ok_or_else(|| "setup_not_found".to_string())?;
+    let id: i64 = row.try_get("id").map_err(|error| error.to_string())?;
+    let exchange: String = row.try_get("exchange_code").map_err(|error| error.to_string())?;
+    let category: String = row.try_get("category").map_err(|error| error.to_string())?;
+    let symbol: String = row.try_get("symbol").map_err(|error| error.to_string())?;
+    let algorithm_id: String = row.try_get("algorithm_id").map_err(|error| error.to_string())?;
+    let algorithm_version: String = row.try_get("algorithm_version").map_err(|error| error.to_string())?;
+    let params: Value = row.try_get("params").map_err(|error| error.to_string())?;
+    let close_unix: i64 = row.try_get("close_unix").map_err(|error| error.to_string())?;
+    let close_price: String = row.try_get("close_price").map_err(|error| error.to_string())?;
+    let details: Option<Value> = row.try_get("details").map_err(|error| error.to_string())?;
+    let recommendation: Option<Value> = row.try_get("recommendation").map_err(|error| error.to_string())?;
+    let external_name: Option<String> = row.try_get("external_name").map_err(|error| error.to_string())?;
+    let slot_id: Option<i64> = row.try_get("adaptive_slot_id").map_err(|error| error.to_string())?;
+    let generation_id: Option<i64> = row.try_get("adaptive_generation_id").map_err(|error| error.to_string())?;
+    let raw = if algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+        let raw: ResistanceShortSetup = serde_json::from_value(
+            details
+                .as_ref()
+                .and_then(|value| value.pointer("/resistanceShort/raw"))
+                .cloned()
+                .ok_or_else(|| "resistance_raw_missing".to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        serde_json::to_value(raw).map_err(|error| error.to_string())?
+    } else if algorithm_id == "triangles_bullish" || algorithm_id == "triangles_bearish" {
+        let raw: TriangleSetup = serde_json::from_value(details.clone().ok_or_else(|| "triangle_raw_missing".to_string())?)
+            .map_err(|error| error.to_string())?;
+        serde_json::to_value(raw).map_err(|error| error.to_string())?
+    } else {
+        let params: AlgorithmParams = serde_json::from_value(params).map_err(|error| error.to_string())?;
+        let details: Option<SetupDetails> = details
+            .map(|value| serde_json::from_value(value).ok())
+            .unwrap_or(None);
+        let raw = SpikeSetup {
+            algorithm_id: algorithm_id.clone(),
+            algorithm_version: algorithm_version.clone(),
+            open_time_unix: close_unix - 60,
+            close_time_unix: close_unix,
+            close_price,
+            params,
+            details,
+        };
+        serde_json::to_value(raw).map_err(|error| error.to_string())?
+    };
+    let owner_id = recommendation
+        .as_ref()
+        .and_then(|value| value["ownerId"].as_str())
+        .unwrap_or("admin")
+        .to_owned();
+    let payload = json!({
+        "instrument":{"exchange":exchange,"category":category,"symbol":symbol},
+        "raw":raw,
+        "recommendation":recommendation.clone().unwrap_or(Value::Null),
+        "externalName":external_name.unwrap_or_else(|| algorithm_id.clone()),
+    });
+    Ok(TelegramJob {
+        channel_id: None,
+        target: None,
+        waiting: false,
+        id: 0,
+        setup_id: i64::from(id as i32),
+        delivery_id: format!("preview:{setup_id}"),
+        endpoint_url: String::new(),
+        settings_revision: 0,
+        owner_id,
+        algorithm_id,
+        slot_id,
+        generation_id,
+        config_revision: None,
+        fixed_config: None,
+        lease_token: 0,
+        wire_version: 3,
+        raw_close_unix: close_unix,
+        expires_at_unix: close_unix + 3600,
+        attempts: 0,
+        payload,
+        request_body: None,
+    })
 }
 
 #[cfg(test)]
