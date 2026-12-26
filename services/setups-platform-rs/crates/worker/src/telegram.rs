@@ -2476,7 +2476,7 @@ async fn preview_job(pool: &PgPool, setup_id: i64) -> Result<TelegramJob, String
     let row = sqlx::query("select id,exchange_code,category,symbol,algorithm_id,algorithm_version,params,extract(epoch from close_time)::bigint close_unix,close_price,details,recommendation,external_name,adaptive_slot_id,adaptive_generation_id from live_setups where id=$1")
         .bind(setup_id).fetch_optional(pool).await.map_err(|error| error.to_string())?
         .ok_or_else(|| "setup_not_found".to_string())?;
-    let id: i64 = row.try_get("id").map_err(|error| error.to_string())?;
+    let id: i32 = row.try_get("id").map_err(|error| error.to_string())?;
     let exchange: String = row.try_get("exchange_code").map_err(|error| error.to_string())?;
     let category: String = row.try_get("category").map_err(|error| error.to_string())?;
     let symbol: String = row.try_get("symbol").map_err(|error| error.to_string())?;
@@ -2536,7 +2536,7 @@ async fn preview_job(pool: &PgPool, setup_id: i64) -> Result<TelegramJob, String
         target: None,
         waiting: false,
         id: 0,
-        setup_id: i64::from(id as i32),
+        setup_id: i64::from(id),
         delivery_id: format!("preview:{setup_id}"),
         endpoint_url: String::new(),
         settings_revision: 0,
