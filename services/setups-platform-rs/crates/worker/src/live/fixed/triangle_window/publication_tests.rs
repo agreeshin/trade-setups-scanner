@@ -371,25 +371,31 @@ impl Market848 {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16 and loopback catalog, 848 instruments"]
 async fn shared_market_848_batch_live() {
-    batch_market(0, false, false).await;
+    batch_market(0, false, None).await;
 }
 
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16, 20 consecutive warm boundaries per direction"]
 async fn shared_market_848_batch_warm() {
-    batch_market(20, false, false).await;
+    batch_market(20, false, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "isolated PostgreSQL 16, concurrent LONG/SHORT on one budget"]
 async fn shared_market_848_batch_joint() {
-    batch_market(20, true, false).await;
+    batch_market(20, true, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "isolated PostgreSQL 16, joint 15m/30m/1h"]
 async fn shared_market_848_batch_joint_htf() {
-    batch_market(20, true, true).await;
+    batch_market(20, true, Some(figure_settings("2", "recognition"))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "isolated PostgreSQL 16, default V1 with competing CPU and memory leases"]
+async fn shared_market_848_batch_default_v1() {
+    batch_market(20, true, Some(json!({"enabled":true,"algorithmVersion":"1","params":{}}))).await;
 }
 
 fn htf_groups(frames: &[TriangleWarmupFrame], end: i64, at: i64) -> [VecDeque<TriangleFrameEvent>; 4] {
@@ -399,7 +405,7 @@ fn htf_groups(frames: &[TriangleWarmupFrame], end: i64, at: i64) -> [VecDeque<Tr
             let step = timeframe_seconds(&frame.timeframe).unwrap();
             let closes = frame.boundaries_until(at).unwrap();
             // Stagger the synthetic recognitions so each resolution exercises publication.
-            let base = match step { 900 if group < 2 => 12, 900 => -1, 1800 => 11, 3600 => 10, _ => unreachable!() };
+            let base = match step { 300 => 9, 900 if group < 2 => 12, 900 => -1, 1800 => 11, 3600 => 10, 14400 => 8, _ => unreachable!() };
             let stop = base + (at-end)/step;
             let n = closes.len() as i64;
             let bars = if group % 2 == 0 { figure_window::<true>(at,stop,n) } else { figure_window::<false>(at,stop,n) };
@@ -419,17 +425,19 @@ fn htf_groups(frames: &[TriangleWarmupFrame], end: i64, at: i64) -> [VecDeque<Tr
     })
 }
 
-async fn batch_market(steps: usize, joint: bool, htf: bool) {
+async fn batch_market(steps: usize, joint: bool, multi: Option<Value>) {
     use axum::{Json, Router, routing::get};
     use std::sync::atomic::AtomicUsize;
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
     let mut input = Market848::new();
-    if htf {
-        input.stored["params"]["timeframes"] = json!(["15m","30m","1h"]);
+    if let Some(stored) = multi {
+        input.stored = stored;
+        let v1 = input.stored["algorithmVersion"] == "1";
+        if !v1 { input.stored["params"]["timeframes"] = json!(["15m","30m","1h"]); }
         let params = super::super::triangle_frames::decode_params::<true>(&input.stored).unwrap().unwrap();
         let frames = params.indicator_params().warmup_frames(input.end).unwrap();
-        assert_eq!(frames.len(), 3);
+        assert_eq!(frames.len(), if v1 { 5 } else { 3 });
         input.groups = htf_groups(&frames, input.end, input.end);
         eprintln!("htf cold rows per instrument={}", input.groups[0].len());
     }
@@ -467,7 +475,12 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
     let end = input.end;
     let floor = end - 60;
     let bytes = window_bytes(&long, floor, input.items.len()).unwrap() + window_bytes(&short, floor, input.items.len()).unwrap();
-    let budget = setups_api::resources::ComputeBudget::new(1, 0, bytes);
+    let version = long.identity().version;
+    let v1 = version == "1";
+    let extra = if v1 { 64 << 20 } else { 0 };
+    let budget = setups_api::resources::ComputeBudget::new(1, if v1 { 512 << 20 } else { 0 }, bytes + extra);
+    let competitor = v1.then(|| budget.try_reserve_memory(extra).unwrap());
+    let cpu = competitor.as_ref().map(|lease| lease.try_reserved_cpu().unwrap());
     let clock = Arc::new(std::sync::atomic::AtomicI64::new(floor));
     let stop = Arc::new(AtomicBool::new(false));
     let wakes = [Arc::new(Notify::new()), Arc::new(Notify::new())];
@@ -485,16 +498,16 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
         let (long, short) = (long.clone(), short.clone());
         tokio::spawn(ROUTE_TIME.scope(clock.clone(), async move {
             if bullish {
-                Engine::new(pool.clone(), pool, long, ids[i], "2".into()).run(client, stop, wake, &reserve).await
+                Engine::new(pool.clone(), pool, long, ids[i], version.into()).run(client, stop, wake, &reserve).await
             } else {
-                Engine::new(pool.clone(), pool, short, ids[i], "2".into()).run(client, stop, wake, &reserve).await
+                Engine::new(pool.clone(), pool, short, ids[i], version.into()).run(client, stop, wake, &reserve).await
             }
         }))
     });
     let htf = long.indicator_params().timeframes.len() == 3;
     let step = if htf { 900 } else { 300 };
     for at in std::iter::once(floor).chain((end..=end+step*steps as i64).step_by(step as usize)) {
-        if at > end && htf {
+        if at > end && (htf || v1) {
             let frames = long.indicator_params().warmup_frames(at).unwrap();
             groups = htf_groups(&frames, end, at);
             let next = std::array::from_fn(|i| groups[i].iter().filter(|e| e.close_at == at).cloned().collect());
@@ -539,8 +552,8 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
         }
         for id in ids {
             let committed: i64 = sqlx::query_scalar("select count(*) from triangle_fixed_checkpoints
-                where algorithm_id=$1 and algorithm_version='2' and emit_from_open=$2 and next_open=$3")
-                .bind(id).bind(floor).bind(at).fetch_one(pool).await.unwrap();
+                where algorithm_id=$1 and algorithm_version=$4 and emit_from_open=$2 and next_open=$3")
+                .bind(id).bind(floor).bind(at).bind(version).fetch_one(pool).await.unwrap();
             assert_eq!(committed, 848);
         }
         if at == floor {
@@ -553,11 +566,14 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
     stop.store(true, Ordering::SeqCst);
     for wake in &wakes { wake.notify_one(); }
     for task in tasks { assert!(!task.await.unwrap().unwrap()); }
+    drop(cpu);
+    drop(competitor);
     assert_eq!(Arc::strong_count(&budget), 1);
+    if v1 { assert!(budget.try_reserve_memory(bytes + extra).is_some()); }
     for (i,id) in ids.iter().enumerate() {
         let count: i64 = sqlx::query_scalar("select count(*) from live_setups where algorithm_id=$1").bind(id).fetch_one(pool).await.unwrap();
         assert_eq!(count, verified[i]);
-        assert!(count > 212);
+        if !v1 { assert!(count > 212); }
     }
     times.sort_unstable();
     let rank = |p: usize| times[(p * steps).div_ceil(100) - 1];
