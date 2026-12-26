@@ -184,7 +184,7 @@ impl<const B: bool> Engine<B> {
         for (item, result) in batch.into_iter().zip(results) {
             let Ok(setups) = result else {
                 // Rotate past this key, but leave its durable cursor and pending ranges intact.
-                self.scan.evaluation_errors += 1;
+                self.scan.failed.insert(item.id);
                 continue;
             };
             let s = &self.states[&item.id];

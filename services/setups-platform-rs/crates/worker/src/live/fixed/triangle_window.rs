@@ -497,12 +497,13 @@ struct BatchOutcome {
     setups: Vec<(i64, TriangleSetup)>,
     recent: HashMap<i64, Vec<RecentSetup>>,
     late: usize,
-    skipped: usize,
 }
 
 #[derive(Default)]
 struct Scan {
-    evaluation_errors: usize,
+    failed: HashSet<i64>,
+    missing_floor: usize,
+    live_boundary: bool,
     pass: Option<(i64, Instant)>,
     http: usize,
     sql: usize,
@@ -510,7 +511,6 @@ struct Scan {
     recovery: Option<i64>,
     blocked: Option<&'static str>,
     late: usize,
-    skipped: usize,
 }
 
 /// One statement for every instrument of the boundary. `checkpoints` is bound
@@ -1258,6 +1258,9 @@ impl<const B: bool> Engine<B> {
         let frames = self.frames(target);
         let error = error.or_else(|| frames.is_err().then_some("frames"));
         for id in self.admitted.keys() {
+            if self.scan.failed.contains(id) {
+                waiting.insert(id);
+            }
             let Some(s) = self.states.get(id) else {
                 absent += 1;
                 waiting.insert(id);
@@ -1279,24 +1282,39 @@ impl<const B: bool> Engine<B> {
                 *counts.entry(&f.timeframe).or_insert(0usize) += 1;
             }
         }
-        let error = error.or_else(|| (absent > 0 && self.scan.blocked.is_none()).then_some("missing checkpoint state"));
         let blocked = self.scan.blocked;
+        let error = error.or_else(|| (absent > self.scan.missing_floor && blocked.is_none()).then_some("missing checkpoint state"));
+        let errors = self.scan.failed.len() + self.scan.missing_floor + usize::from(error.is_some());
         let ready = if error.is_some() || blocked.is_some() { 0 } else { total - waiting.len() };
-        let state = if error.is_some() { "error" } else if blocked.is_some() || pending + gaps > 0 {
+        let state = if error.is_some() || (errors > 0 && errors >= total) {
+            "error"
+        } else if errors > 0 || blocked.is_some() || pending + gaps > 0 {
             "lagging"
         } else if ready < total || total == 0 { "warming" } else { "ready" };
+        let recovery = self.scan.recovery.is_some();
+        let error = error.or_else(|| {
+            if !self.scan.failed.is_empty() {
+                Some(if recovery { "recovery_evaluation" } else { "evaluation" })
+            } else {
+                (self.scan.missing_floor > 0).then_some("missing checkpoint emission floor")
+            }
+        });
+        let elapsed = started.elapsed().as_millis() as u64;
         serde_json::json!({
             "state":state,"running":true,"algorithmVersion":self.version,"total":total,
-            "ready":ready,"waiting":total-ready,"deferred":total-ready,"errors":self.scan.evaluation_errors.max(usize::from(error.is_some())),
+            "ready":ready,"waiting":total-ready,"deferred":total-ready,"errors":errors,
+            "evaluationErrors":self.scan.failed.len(),"missingEmissionFloor":self.scan.missing_floor,
             "waitingFrames":waiting_frames,"waitingByTimeframe":waiting_frames,"readyFrames":ready_frames,
             "pendingFrameCloses":gaps,"pendingInstruments":pending,"waitingReason":blocked.or_else(|| {
                 if gaps > 0 { Some("missing_frame") } else if pending > 0 { Some("recovery") }
                 else if !waiting.is_empty() && error.is_none() { Some("warmup") } else { None }
             }),
-            "targetUnix":self.scan.recovery.unwrap_or(target),"boundaryMs":started.elapsed().as_millis() as u64,
-            "archiveLagMs":self.scan.archive_lag,"requests":self.scan.http+self.scan.sql,
+            "targetUnix":self.scan.recovery.unwrap_or(target),"boundaryMs":elapsed,
+            "liveBoundaryMs":self.scan.live_boundary.then_some(elapsed),
+            "archiveLagMs":self.scan.archive_lag.filter(|_| !recovery),
+            "recoveryArchiveLagMs":self.scan.archive_lag.filter(|_| recovery),"requests":self.scan.http+self.scan.sql,
             "httpRequests":self.scan.http,"sqlRequests":self.scan.sql,
-            "lateSetups":self.scan.late,"skippedLate":self.scan.skipped,"lastError":error,
+            "lateSetups":self.scan.late,"skippedLate":0,"lastError":error,
             "lastScanAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
         })
     }
@@ -1365,10 +1383,8 @@ impl<const B: bool> Engine<B> {
             let minute = self.live_minute();
             let started = Instant::now();
             self.scan.pass = Some((minute, started));
-            self.scan.evaluation_errors = 0;
-            self.scan.blocked = None;
-            self.scan.recovery = None;
-            self.scan.archive_lag = None;
+            // Only request counters span a failed status write.
+            self.scan = Scan { pass: self.scan.pass, http: self.scan.http, sql: self.scan.sql, ..Scan::default() };
             if polling.is_some_and(|(at, deadline)| Instant::now() >= deadline || at < minute) {
                 polling = None;
                 retry_target = None;
@@ -1466,6 +1482,7 @@ impl<const B: bool> Engine<B> {
                     self.states.iter().map(|(&id, s)| (id, s.generation)).collect()))
                     .await.unwrap();
             }
+            self.scan.missing_floor = selected.iter().filter(|i| !self.states.contains_key(&i.id)).count();
             if !self.boundary(target)?
                 || (target <= self.last_processed
                     && !changed
@@ -1485,8 +1502,6 @@ impl<const B: bool> Engine<B> {
                 if let Err(error) = result {
                     eprintln!("triangle recovery {} failed: {error}", self.algorithm_id);
                     self.report(target, started, Some("recovery")).await;
-                } else if self.scan.evaluation_errors > 0 {
-                    self.report(target, started, Some("recovery_evaluation")).await;
                 } else if changed || new_selection || self.scan.recovery.is_some() || self.scan.http > 0 {
                     self.report(target, started, None).await;
                 }
@@ -1494,6 +1509,7 @@ impl<const B: bool> Engine<B> {
                 continue;
             }
             let priority = setups_domain::live_priority::Guard::acquire();
+            self.scan.live_boundary = true;
             let frames = match self.frames(target) {
                 Ok(frames) => frames,
                 Err(_) => {
@@ -1516,10 +1532,10 @@ impl<const B: bool> Engine<B> {
             }
             let before = selected.len();
             selected.retain(|item| self.states.contains_key(&item.id));
-            let missing_floor = before - selected.len();
+            self.scan.missing_floor = before - selected.len();
             if selected.is_empty() {
                 drop(priority);
-                self.report(target, started, Some("missing checkpoint emission floor")).await;
+                self.report(target, started, None).await;
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             }
@@ -1617,12 +1633,10 @@ impl<const B: bool> Engine<B> {
                 setups: Vec::new(),
                 recent: HashMap::new(),
                 late: 0,
-                skipped: 0,
             };
-            let mut evaluation_errors = 0;
             for (item, result) in selected.iter().zip(evaluated) {
                 let Ok(setups) = result else {
-                    evaluation_errors += 1;
+                    self.scan.failed.insert(item.id);
                     continue;
                 };
                 let id = item.id;
@@ -1658,7 +1672,6 @@ impl<const B: bool> Engine<B> {
             }
             // Only successful evaluations stage recent, including those without setups.
             // Keep failed cursors untouched for retry and durable recovery.
-            self.scan.evaluation_errors = evaluation_errors;
             selected.retain(|item| outcome.recent.contains_key(&item.id));
             let result = if selected.is_empty() {
                 Ok(())
@@ -1688,23 +1701,15 @@ impl<const B: bool> Engine<B> {
             repaired.retain(|(id, _)| !committed.contains(id));
             retry_target = None;
             let deadline = polling.map_or(started + READINESS_MAX, |(_, deadline)| deadline);
-            polling = ((evaluation_errors > 0 || missing.iter().any(|(_, _, at)| *at == target)) && Instant::now() < deadline)
+            polling = ((!self.scan.failed.is_empty() || missing.iter().any(|(_, _, at)| *at == target)) && Instant::now() < deadline)
                 .then_some((target, deadline));
             self.last_processed = target;
             // After polling, durable cursors/pending ranges own the remaining retries.
             if polling.is_none() {
                 repaired.clear();
             }
-            let evaluation_error = if evaluation_errors > 0 {
-                Some("evaluation".to_owned())
-            } else {
-                (missing_floor > 0).then(|| format!(
-                    "missing triangle checkpoint emission floor for {missing_floor} instruments"
-                ))
-            };
             self.scan.late = outcome.late;
-            self.scan.skipped = outcome.skipped;
-            self.report(target, started, evaluation_error.as_deref()).await;
+            self.report(target, started, None).await;
             drop(priority);
             let delay = if polling.is_some() {
                 READINESS_POLL

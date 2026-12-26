@@ -63,7 +63,6 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         setups: vec![(2, setup)],
         recent: HashMap::from([(2, vec![recent])]),
         late: 0,
-        skipped: 0,
     };
     let stop = AtomicBool::new(false);
     let err = engine
@@ -899,7 +898,6 @@ async fn recognition<const B: bool>(pool: &PgPool) {
             setups: vec![(1, signals[0].clone())],
             recent: HashMap::new(),
             late: 0,
-            skipped: 0,
         };
         engine
             .persist(
@@ -1299,6 +1297,12 @@ async fn detector_failure_across_restart(recovery: bool) {
         assert!(!result.unwrap());
         assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), published, "{status}");
         assert_eq!(status["errors"], failed.len());
+        assert_eq!(status["evaluationErrors"], failed.len());
+        assert_eq!(status["liveBoundaryMs"].is_null(), recovery);
+        if failed.len() == 1 {
+            assert_eq!(status["state"], "lagging");
+            if !recovery { assert_eq!(status["ready"], 1); }
+        }
         if recovery {
             assert_eq!(status["targetUnix"], end);
             assert_eq!(status["lateSetups"], i64::from(published > 0));
@@ -1616,5 +1620,21 @@ async fn partial_boundary_retries_each_frame() {
     assert_eq!(status["ready"], 0);
     assert!(status["archiveLagMs"].is_null());
     assert_eq!(engine.scan.sql, 0);
+    engine.scan.recovery = Some(end - 300);
+    engine.scan.archive_lag = Some(1250);
+    engine.states.remove(&1);
+    engine.states.remove(&2);
+    engine.scan.missing_floor = 2;
+    let status = engine.status(end, Instant::now(), None);
+    assert_eq!(status["errors"], 2);
+    assert_eq!(status["missingEmissionFloor"], 2);
+    assert_eq!(status["state"], "lagging");
+    assert!(status["archiveLagMs"].is_null());
+    assert_eq!(status["recoveryArchiveLagMs"], 1250);
+    engine.scan = Scan::default();
+    engine.scan.blocked = Some("memory");
+    let status = engine.status(end, Instant::now(), None);
+    assert_eq!(status["errors"], 0);
+    assert_eq!(status["waitingReason"], "memory");
     db.close().await;
 }
