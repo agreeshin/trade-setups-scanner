@@ -9,10 +9,17 @@ pub(super) async fn send(pool:&PgPool,worker:&str,job:&TelegramJob,stopped:&Atom
     let retry=|code|retry_outcome(job,code,None,now);
     let Some(channel)=job.channel_id.as_deref() else{return Ok(fail("missing_channel"))};
     if stopped.load(Ordering::SeqCst)||!db::permitted(pool,worker,job).await?{return Ok(disabled("delivery_fenced"))}
+    let key=match access.key(){Ok(k)=>k,Err(e)=>return Ok(retry(e.code))};
+    let session=match access.connect(&job.endpoint_url,&key).await{Ok(v)=>v,Err(e)=>return Ok(retry(e.code))};
+    let probe=match session.request(Method::GET,v3::STATUS_PATH,&[],None).await {Ok(v)=>v,Err(e)=>return Ok(retry(e.code))};
+    let status=if probe.status!=200 {return Ok(retry("relay_v3_unavailable"))} else {match serde_json::from_slice::<v3::RelayStatus>(&probe.body){Ok(s) if s.validate().is_ok()=>s,_=>return Ok(retry("relay_v3_unavailable"))}};
+    if !status.telegram_ready{return Ok(retry("relay_v3_unavailable"))}
+    let photo_supported=status.capabilities.iter().any(|value|value=="photo_png");
+    let tall_supported=status.capabilities.iter().any(|value|value=="photo_png_tall");
     let body=if let Some(body)=&job.request_body {body.clone()} else {
         let mut content=match access.presentation(pool,job).await {Ok(v)=>v,Err(e)=>return Ok(fail(e.code))};
         if job.target.is_some() && let Err(e)=confirmed(&mut content,&job.payload["recommendation"]) {return Ok(fail(e.code))}
-        let rendered=match render_v2_message(job,now,content,true){Ok(v)=>v,Err(e)=>return Ok(fail(e.code))};
+        let rendered=match render_v2_message_with_tall(job,now,content,photo_supported,tall_supported){Ok(v)=>v,Err(e)=>return Ok(fail(e.code))};
         let mut value:Value=serde_json::from_slice(&rendered.body)?;
         value["version"]=json!(3);
         value["channelId"]=json!(channel);
@@ -22,10 +29,6 @@ pub(super) async fn send(pool:&PgPool,worker:&str,job:&TelegramJob,stopped:&Atom
         body
     };
     if !v3::RelayMessage::parse(&body,now).is_ok_and(|m|m.id==job.delivery_id && m.channel_id==channel && m.expires_at==job.expires_at_unix){return Ok(fail("invalid_frozen_message"))}
-    let key=match access.key(){Ok(k)=>k,Err(e)=>return Ok(retry(e.code))};
-    let session=match access.connect(&job.endpoint_url,&key).await{Ok(v)=>v,Err(e)=>return Ok(retry(e.code))};
-    let probe=match session.request(Method::GET,v3::STATUS_PATH,&[],None).await {Ok(v)=>v,Err(e)=>return Ok(retry(e.code))};
-    if probe.status!=200 || !serde_json::from_slice::<v3::RelayStatus>(&probe.body).is_ok_and(|s|s.validate().is_ok()&&s.telegram_ready){return Ok(retry("relay_v3_unavailable"))}
     if stopped.load(Ordering::SeqCst)||!db::permitted(pool,worker,job).await?||!db::renew(pool,worker,job).await?{return Ok(disabled("delivery_fenced"))}
     let reply=match session.request(Method::POST,v3::MESSAGES_PATH,&body,Some(job.expires_at_unix)).await{Ok(v)=>v,Err(e)=>return Ok(retry(e.code))};
     if reply.status==200 {
@@ -61,7 +64,7 @@ pub(super) async fn check(job:&TelegramJob,market:&MarketDataClient)->Option<boo
     Some(passes_price_change(original,close,direction,threshold.as_f64()?))
 }
 
-pub(super) fn triangle(job:&TelegramJob)->Result<TelegramV2Presentation,ClientFailure>{
+pub(super) fn triangle_text(job:&TelegramJob)->Result<TelegramV2Presentation,ClientFailure>{
     let bad=||ClientFailure::before("invalid_triangle_payload");
     let raw:setups_detector::triangles::TriangleSetup=serde_json::from_value(job.payload["raw"].clone()).map_err(|_|bad())?;
     let instrument=&job.payload["instrument"];
@@ -87,7 +90,7 @@ pub(super) fn triangle(job:&TelegramJob)->Result<TelegramV2Presentation,ClientFa
             text.push_str(&format!("\n⚠️ Заходить в сделку, если цена {} {threshold} USDT на момент входа",if long{"не выше"}else{"не ниже"}));
         }
     }
-    Ok(TelegramV2Presentation{text,entities:vec![],png:None,unavailable_reason:job.slot_id.is_some().then_some("png_native_contract_unavailable")})
+    Ok(TelegramV2Presentation{text,entities:vec![],png:None,unavailable_reason:None})
 }
 
 fn confirmed(content:&mut TelegramV2Presentation,r:&Value)->Result<(),ClientFailure>{

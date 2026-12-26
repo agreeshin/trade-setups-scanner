@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button } from "../components/ui/button";
 import { Checkbox } from "../components/ui/checkbox";
+import { Switch } from "../components/ui/switch";
 import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
+import { Select } from "../components/ui/select";
 import { channelAction, getDeliveries, getRegistry, saveChannel, saveRoute, telegramError,
-  type Channel, type Delivery, type Registry, type Route } from "../lib/telegram-api";
+  type Channel, type Delivery, type Registry, type Route, type TelegramImageSettings } from "../lib/telegram-api";
+import { CHART_TIMEFRAMES } from "../lib/chart-api";
 import { useRouteActive } from "./route-active";
 
 export function useTelegramRegistry(selected: boolean) {
@@ -127,10 +130,80 @@ export function inheritedChannels(data: Registry | null, algorithmId: string) {
   return data.channels.filter(channel => ids.includes(channel.id)).map(channel => channel.name).join(", ") || "Не настроено";
 }
 
+const defaultImage = (algorithmId: string): TelegramImageSettings => ({
+  expectancy: true, candles: false, timeframeMode: "fixed", timeframe: "1m", timeframeSource: null,
+  visibleIndicators: null, candleCount: 260, deliveryMode: "wait",
+});
+function emptyRoute(algorithmId: string): Route {
+  return { algorithmId, mode: "immediate", channelIds: [], image: defaultImage(algorithmId), availableIndicators: [] };
+}
+
+function ImageSettings({ route, onChange, disabled }: {
+  route: Route; onChange: (image: TelegramImageSettings) => void; disabled: boolean;
+}) {
+  const image = route.image;
+  const sources = route.availableIndicators.filter(indicator => indicator.canSourceTimeframe);
+  const allIds = route.availableIndicators.map(indicator => indicator.id);
+  const visible = image.visibleIndicators ?? allIds;
+  const setMode = (timeframeMode: "fixed" | "indicator") => onChange({
+    ...image, timeframeMode,
+    timeframeSource: timeframeMode === "indicator" ? (image.timeframeSource && sources.some(source => source.id === image.timeframeSource) ? image.timeframeSource : sources[0]?.id ?? null) : null,
+  });
+  const toggleIndicator = (id: string) => {
+    const next = visible.includes(id) ? visible.filter(value => value !== id) : [...visible, id];
+    onChange({ ...image, visibleIndicators: next.length === allIds.length ? null : next });
+  };
+  return <section aria-label="Изображения Telegram" className="grid gap-2 rounded-md border p-3">
+    <h5 className="font-medium">Изображения</h5>
+    <div className="flex flex-wrap gap-5">
+      <label className="flex items-center gap-2"><Switch checked={image.expectancy} disabled={disabled}
+        onCheckedChange={expectancy => onChange({ ...image, expectancy })} />График матожидания</label>
+      <label className="flex items-center gap-2"><Switch checked={image.candles} disabled={disabled}
+        onCheckedChange={candles => onChange({ ...image, candles })} />Свечной график</label>
+    </div>
+    <p className="text-muted-foreground">Если выбраны оба изображения, отправляется одна картинка: свечной график сверху, матожидание снизу. Если матожидание недоступно (например, у live-сканирования без исследования), отправится только выбранный свечной график или текст.</p>
+    {image.candles && <div className="grid gap-2">
+      <fieldset disabled={disabled} className="grid gap-1">
+        <legend className="font-medium">Таймфрейм свечного графика</legend>
+        <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-tf-${route.algorithmId}`} checked={image.timeframeMode === "fixed"} onChange={() => setMode("fixed")} />Задать явно</label>
+        <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-tf-${route.algorithmId}`} checked={image.timeframeMode === "indicator"} disabled={!sources.length} onChange={() => setMode("indicator")} />По индикатору{!sources.length && " (нет подходящего индикатора)"}</label>
+      </fieldset>
+      {image.timeframeMode === "fixed"
+        ? <Field label="Таймфрейм">{control => <Select {...control} value={image.timeframe} disabled={disabled}
+            onChange={event => onChange({ ...image, timeframe: event.target.value })}>
+            {CHART_TIMEFRAMES.map(timeframe => <option key={timeframe} value={timeframe}>{timeframe}</option>)}
+          </Select>}</Field>
+        : <Field label="Индикатор — источник таймфрейма" hint="Для треугольника берётся таймфрейм обнаруженной фигуры. Для имбаланса и дивергенции — таймфрейм активной зоны сетапа.">
+            {control => <Select {...control} value={image.timeframeSource ?? ""} disabled={disabled}
+              onChange={event => onChange({ ...image, timeframeSource: event.target.value || null })}>
+              {sources.map(source => <option key={source.id} value={source.id}>{source.label}</option>)}
+              {route.availableIndicators.filter(indicator => !indicator.canSourceTimeframe).map(indicator => <option key={indicator.id} value={indicator.id} disabled>{indicator.label} (нет таймфрейма)</option>)}
+            </Select>}
+          </Field>}
+      <fieldset disabled={disabled} className="grid gap-1">
+        <legend className="font-medium">Индикаторы на графике</legend>
+        {!route.availableIndicators.length && <p className="text-muted-foreground">У этого алгоритма нет отдельных индикаторов; график покажет только свечи и объёмы.</p>}
+        {route.availableIndicators.map(indicator => <label key={indicator.id} className="flex items-center gap-2">
+          <Checkbox checked={visible.includes(indicator.id)} onCheckedChange={() => toggleIndicator(indicator.id)} />{indicator.label}
+        </label>)}
+      </fieldset>
+      <Field label="Свечей слева" hint="От 60 до 1000. Справа всегда остаётся небольшая свободная полоса, как на странице «График».">
+        {control => <Input {...control} type="number" min={60} max={1000} step={1} value={image.candleCount} disabled={disabled}
+          onChange={event => onChange({ ...image, candleCount: Math.max(60, Math.min(1000, Number(event.target.value) || 260)) })} />}
+      </Field>
+    </div>}
+    <fieldset disabled={disabled} className="grid gap-1">
+      <legend className="font-medium">Когда добавлять график</legend>
+      <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-delivery-${route.algorithmId}`} checked={image.deliveryMode === "wait"} onChange={() => onChange({ ...image, deliveryMode: "wait" })} />Ждать подготовки графика</label>
+      <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-delivery-${route.algorithmId}`} checked={image.deliveryMode === "edit"} onChange={() => onChange({ ...image, deliveryMode: "edit" })} />Отправить текст сразу, затем добавить график редактированием</label>
+    </fieldset>
+  </section>;
+}
+
 export function AlgorithmTelegram({ state, algorithmId }: { state: Controller; algorithmId: string }) {
   const saved = state.data?.routes.find(route => route.algorithmId === algorithmId);
   const [draft, setDraft] = useState<Route | null>(null);
-  const route: Route = draft ?? saved ?? { algorithmId, mode: "immediate", channelIds: [] };
+  const route: Route = draft ?? saved ?? emptyRoute(algorithmId);
   return <section aria-label="Telegram" className="grid min-w-0 gap-2 rounded-md border p-3 text-sm">
     <h4 className="font-semibold">Telegram</h4>
     <p>Общие настройки для всех live-профилей алгоритма, включая постоянные, адаптивные и добавленные вручную. Без выбранных каналов отправок нет.</p>
@@ -149,10 +222,10 @@ export function AlgorithmTelegram({ state, algorithmId }: { state: Controller; a
         </label>)}
       </fieldset>
       <p>Без рекомендации, включая WATCH, сообщение приходит сразу в обоих режимах. При подтверждении запаса времени до входа нет. Если условие цены не выполнено, сообщения не будет.</p>
+      <ImageSettings route={route} disabled={state.busy}
+        onChange={image => setDraft({ ...route, image })} />
     </>}
-    <p className="text-muted-foreground">Прежний PNG сохраняется. Выбор матожидания, свечей, их сочетания, ТФ и индикаторов пока недоступен.</p>
     <div className="flex flex-wrap items-center gap-2">
-      <Button type="button" variant="outline" disabled>Настройки изображения</Button>
       <Button type="button" disabled={!state.data || !draft || state.busy} onClick={() => {
         void state.run(async signal => {
           const response = await saveRoute(route, signal);

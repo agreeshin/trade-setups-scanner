@@ -5,6 +5,7 @@ pub mod parameter_metadata;
 pub mod resistance;
 pub mod trend;
 pub mod live_priority;
+pub mod telegram_chart;
 pub mod triangles;
 pub use parameter_metadata::algorithm_fields;
 pub use resistance::{

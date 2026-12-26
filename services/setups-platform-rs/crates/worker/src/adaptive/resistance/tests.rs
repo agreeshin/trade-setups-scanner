@@ -962,7 +962,7 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
             "id":"fixture", "name":"Test", "telegramTitle":"Test", "maskedChatId":"***",
             "status":"ready", "isDefault":false
         }])).await.unwrap();
-        setups_db::telegram::routes::set_route(&pool, "admin", ALGORITHM, &["fixture".into()], "immediate").await.unwrap();
+        setups_db::telegram::routes::set_route(&pool, "admin", ALGORITHM, &["fixture".into()], "immediate", &Default::default()).await.unwrap();
         let id:i64=sqlx::query_scalar("select id from continuous_slots where algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap();
         // Preserve the real delivery age gates: all raw events are recent,
         // with a UTC 15m-aligned canonical origin and a nonzero warmup prefix.

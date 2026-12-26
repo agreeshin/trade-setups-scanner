@@ -19,10 +19,11 @@ pub const MESSAGES_PATH: &str = "/v3/messages";
 pub const CHANNELS_PATH: &str = "/v3/channels";
 pub const MAX_CHANNELS: usize = 128;
 pub const MAX_COMMAND_BYTES: usize = 4096;
-pub const CAPABILITIES: [&str; 4] = [
+pub const CAPABILITIES: [&str; 5] = [
     v2::CAPABILITY_TEXT,
     v2::CAPABILITY_TEXT_ENTITIES,
     v2::CAPABILITY_PHOTO_PNG,
+    v2::CAPABILITY_PHOTO_PNG_TALL,
     "channels",
 ];
 

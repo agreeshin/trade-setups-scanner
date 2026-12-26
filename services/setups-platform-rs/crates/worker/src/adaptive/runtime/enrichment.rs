@@ -2264,7 +2264,7 @@ pub(super) mod tests {
                 "id":"fixture", "name":"Test", "telegramTitle":"Test", "maskedChatId":"***",
                 "status":"ready", "isDefault":false
             }])).await.unwrap();
-            setups_db::telegram::routes::set_route(&pool, "admin", "price_volume_spike", &["fixture".into()], "immediate").await.unwrap();
+            setups_db::telegram::routes::set_route(&pool, "admin", "price_volume_spike", &["fixture".into()], "immediate", &Default::default()).await.unwrap();
             let identity:String=sqlx::query_scalar("select md5(spec::text||coalesce(result::text,'null')) from optimization_studies where id=$1")
                 .bind(slot.study_id).fetch_one(&pool).await.unwrap();
             let recommendation: setups_domain::AdaptiveRecommendationSnapshot=serde_json::from_value(first[0].recommendation.clone()).unwrap();

@@ -443,7 +443,7 @@ async fn current_admission_dispatch_owns_matching_png_and_caption_without_db_or_
     // No reachable DB and no ChartRenderLane: new dispatch is genuinely a
     // read of already admitted bytes, including delayed raw<C admissions.
     let pool=sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_millis(20)).connect_lazy("postgres://localhost:1/no_database").unwrap();
-    let content=saved_presentation_with_lane(&pool,&job,None).await.unwrap();
+    let content=saved_presentation_with_lane(&pool,&job, None, None, None).await.unwrap();
     assert_eq!(content.png.as_ref(),Some(&png));assert_eq!(content.unavailable_reason,None);
     assert!(content.text.contains("📈 Прогноз матожидания торговли: +0.42 R"));
     let footer=chrono::DateTime::from_timestamp(now-600,0).unwrap().format("%d.%m.%Y").to_string();
@@ -452,14 +452,14 @@ async fn current_admission_dispatch_owns_matching_png_and_caption_without_db_or_
     let message=v2::RelayMessage::parse(&rendered.body,now).unwrap();assert_eq!(message.expires_at,job.expires_at_unix);assert_eq!(message.attachment.unwrap().decode_png().unwrap(),png);
     // A new mutable current value is not consulted by this admitted payload.
     let mut later=job.clone();later.payload["studyPresentation"]["snapshot"]["selectedObjectiveR"]=json!(-0.8);
-    assert_ne!(saved_presentation_with_lane(&pool,&later,None).await.unwrap().text,message.text);
-    let repeated=render_v2_message(&job,now+1,saved_presentation_with_lane(&pool,&job,None).await.unwrap(),true).unwrap();
+    assert_ne!(saved_presentation_with_lane(&pool,&later, None, None, None).await.unwrap().text,message.text);
+    let repeated=render_v2_message(&job,now+1,saved_presentation_with_lane(&pool,&job, None, None, None).await.unwrap(),true).unwrap();
     assert_eq!(repeated.body,admitted);
     let mut corrupt=job.clone();corrupt.payload["studyPresentation"]["pngSha256"]=json!("0".repeat(64));
-    let fallback=saved_presentation_with_lane(&pool,&corrupt,None).await.unwrap();assert!(fallback.png.is_none());assert_eq!(fallback.unavailable_reason,Some("png_hash_mismatch"));
+    let fallback=saved_presentation_with_lane(&pool,&corrupt, None, None, None).await.unwrap();assert!(fallback.png.is_none());assert_eq!(fallback.unavailable_reason,Some("png_hash_mismatch"));
     let body=render_v2_message(&corrupt,now,fallback,true).unwrap();assert!(v2::RelayMessage::parse(&body.body,now).unwrap().attachment.is_none());
     let mut missing=job;missing.payload["studyPresentation"]=json!({"status":"unavailable","reason":"original_outcomes_missing"});
-    let fallback=saved_presentation_with_lane(&pool,&missing,None).await.unwrap();assert!(fallback.png.is_none());assert!(!fallback.text.contains("матожидания торговли"));
+    let fallback=saved_presentation_with_lane(&pool,&missing, None, None, None).await.unwrap();assert!(fallback.png.is_none());assert!(!fallback.text.contains("матожидания торговли"));
     pool.close().await;
 }
 
@@ -869,7 +869,7 @@ impl RelayAccess for LocalRelay {
         job: &TelegramJob,
     ) -> Result<TelegramV2Presentation, ClientFailure> {
         assert!(self.presentation_calls.fetch_add(1, Ordering::SeqCst) < 8);
-        let mut content = saved_presentation_with_lane(pool, job, Some(&self.charts)).await?;
+        let mut content = saved_presentation_with_lane(pool, job, Some(&self.charts), None, None).await?;
         if self.photo.load(Ordering::SeqCst) {
             content.png = Some(png_fixture());
         }
@@ -1066,7 +1066,7 @@ async fn empty_challenge_authenticates_before_any_text_and_test_has_one_post_no_
 
 pub(crate) async fn route_fixture(pool:&PgPool,algorithm:&str){
     db::routes::sync_channels(pool,"admin",&serde_json::json!([{"id":"fixture","name":"Fixture","telegramTitle":"Channel","maskedChatId":"***123","status":"ready","isDefault":true}])).await.unwrap();
-    db::routes::set_route(pool,"admin",algorithm,&["fixture".into()],"immediate").await.unwrap();
+    db::routes::set_route(pool,"admin",algorithm,&["fixture".into()],"immediate",&Default::default()).await.unwrap();
 }
 
 #[tokio::test]
@@ -2145,7 +2145,7 @@ async fn model_png_regression(
     );
     model_job.payload["recommendation"]["expectancy"] = serde_json::to_value(&saved).unwrap();
     let (relay, server) = local_relay(3).await;
-    let content = saved_presentation_with_lane(pool, &model_job, Some(&relay.charts))
+    let content = saved_presentation_with_lane(pool, &model_job, Some(&relay.charts), None, None)
         .await
         .unwrap();
     assert!(
@@ -2158,7 +2158,7 @@ async fn model_png_regression(
     let mut other = model_job.clone();
     other.payload["recommendation"]["expectancy"]["overlayKey"]["rawSignalAt"] =
         json!(model_job.raw_close_unix + 60);
-    let wrong = saved_presentation_with_lane(pool, &other, Some(&relay.charts))
+    let wrong = saved_presentation_with_lane(pool, &other, Some(&relay.charts), None, None)
         .await
         .unwrap();
     assert!(wrong.png.is_none());

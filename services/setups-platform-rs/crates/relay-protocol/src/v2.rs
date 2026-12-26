@@ -25,17 +25,26 @@ pub const MAX_RESPONSE_BODY_BYTES: usize = crate::MAX_BODY_BYTES;
 pub const MAX_PNG_BYTES: usize = 256 * 1024;
 pub const MAX_PNG_BASE64_BYTES: usize = MAX_PNG_BYTES.div_ceil(3) * 4;
 pub const PNG_WIDTH: u32 = 900;
+/// Legacy expectancy image. New Telegram image modes add 900x520 (candles) and
+/// 900x840 (stitched candles+expectancy); the old 900x320 contract is unchanged.
 pub const PNG_HEIGHT: u32 = 320;
-pub const MAX_PNG_DECODE_BYTES: usize = 2 * 1024 * 1024;
+pub const PNG_CANDLE_HEIGHT: u32 = 520;
+pub const PNG_STITCHED_HEIGHT: u32 = 840;
+pub const ALLOWED_PNG_HEIGHTS: [u32; 3] = [PNG_HEIGHT, PNG_CANDLE_HEIGHT, PNG_STITCHED_HEIGHT];
+pub const MAX_PNG_DECODE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ENTITIES: usize = 32;
 pub const MAX_CAPTION_UTF16_UNITS: usize = 1024;
 pub const MAX_TEXT_UTF16_UNITS: usize = 4096;
 pub const CAPABILITY_TEXT_ENTITIES: &str = "text_entities";
 pub const CAPABILITY_PHOTO_PNG: &str = "photo_png";
-pub const CAPABILITIES: [&str; 3] = [
+/// Advertised only by a relay that accepts the taller candle/stitched images.
+/// A sender must not attach a tall PNG without this capability.
+pub const CAPABILITY_PHOTO_PNG_TALL: &str = "photo_png_tall";
+pub const CAPABILITIES: [&str; 4] = [
     CAPABILITY_TEXT,
     CAPABILITY_TEXT_ENTITIES,
     CAPABILITY_PHOTO_PNG,
+    CAPABILITY_PHOTO_PNG_TALL,
 ];
 
 /// Common authentication/identity failures preserve their existing safe codes.
@@ -210,6 +219,34 @@ impl Attachment {
     pub fn validate(&self) -> Result<(), Error> {
         self.decode_png().map(|_| ())
     }
+
+    /// Header-only height of the encoded PNG, without decoding pixel data.
+    pub fn png_height(&self) -> Option<u32> {
+        match self {
+            Self::Png { data_base64 } if data_base64.len() >= 32 => {
+                let mut header = [0u8; 24];
+                if base64::engine::general_purpose::STANDARD
+                    .decode_slice(&data_base64.as_bytes()[..32], &mut header)
+                    .is_err()
+                {
+                    return None;
+                }
+                png_height(&header)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Bounded header-only height check used by a sender before choosing a tall
+/// attachment. Full structure/CRC validation still happens in `validate_png`.
+pub fn png_height(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || &bytes[8..12] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().expect("four width bytes"));
+    let height = u32::from_be_bytes(bytes[20..24].try_into().expect("four height bytes"));
+    (width == PNG_WIDTH && ALLOWED_PNG_HEIGHTS.contains(&height)).then_some(height)
 }
 
 /// Validate the complete static PNG, not just its magic bytes/IHDR. Chunk scanning
@@ -231,8 +268,9 @@ pub fn validate_png(bytes: &[u8]) -> Result<(), Error> {
     });
     let mut reader = decoder.read_info().map_err(|_| Error::InvalidPng)?;
     let info = reader.info();
+    let info_height = info.height;
     if info.width != PNG_WIDTH
-        || info.height != PNG_HEIGHT
+        || !ALLOWED_PNG_HEIGHTS.contains(&info_height)
         || info.bit_depth != png::BitDepth::Eight
         || !matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba)
         || info.animation_control.is_some()
@@ -244,7 +282,7 @@ pub fn validate_png(bytes: &[u8]) -> Result<(), Error> {
     } else {
         4
     };
-    let expected = PNG_WIDTH as usize * PNG_HEIGHT as usize * channels;
+    let expected = PNG_WIDTH as usize * info_height as usize * channels;
     if reader.output_buffer_size() != expected {
         return Err(Error::InvalidPng);
     }
@@ -253,7 +291,7 @@ pub fn validate_png(bytes: &[u8]) -> Result<(), Error> {
         .next_frame(&mut pixels)
         .map_err(|_| Error::InvalidPng)?;
     if output.width != PNG_WIDTH
-        || output.height != PNG_HEIGHT
+        || output.height != info_height
         || output.bit_depth != png::BitDepth::Eight
         || output.buffer_size() != expected
     {
@@ -298,7 +336,7 @@ fn check_png_structure(bytes: &[u8]) -> Result<(), Error> {
                 if seen_header
                     || length != 13
                     || data[..4] != PNG_WIDTH.to_be_bytes()
-                    || data[4..8] != PNG_HEIGHT.to_be_bytes()
+                    || !ALLOWED_PNG_HEIGHTS.iter().any(|height| data[4..8] == height.to_be_bytes())
                     || data[8] != 8
                     || !matches!(data[9], 2 | 6)
                     || data[10] != 0
@@ -1211,7 +1249,7 @@ mod tests {
         assert_eq!(status.validate(), Ok(()));
         assert_eq!(
             serde_json::to_string(&status).unwrap(),
-            r#"{"version":2,"capabilities":["text","text_entities","photo_png"],"telegramReady":true,"checkedAt":1000,"error":null}"#
+            r#"{"version":2,"capabilities":["text","text_entities","photo_png","photo_png_tall"],"telegramReady":true,"checkedAt":1000,"error":null}"#
         );
         for capabilities in [
             vec!["text".into()],

@@ -50,6 +50,7 @@ const TELEGRAM_ROUTES: &str = "0055_telegram_routes.sql";
 const TRIANGLE_BOUNDED_FRAME_CHECKPOINTS: &str = "0056_triangle_bounded_frame_checkpoints.sql";
 const TRIANGLE_FIXED_GEOMETRY: &str = "0056_triangle_fixed_geometry.sql";
 const FIXED_RECOMMENDATION: &str = "0057_fixed_recommendation.sql";
+const TELEGRAM_IMAGE_SETTINGS: &str = "0058_telegram_image_settings.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -103,6 +104,7 @@ const MIGRATIONS: &[&str] = &[
     TRIANGLE_BOUNDED_FRAME_CHECKPOINTS,
     TRIANGLE_FIXED_GEOMETRY,
     FIXED_RECOMMENDATION,
+    TELEGRAM_IMAGE_SETTINGS,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -161,6 +163,7 @@ fn migration_source(name: &str) -> &'static str {
         TELEGRAM_ROUTES => include_str!("../migrations/0055_telegram_routes.sql"),
         TRIANGLE_FIXED_GEOMETRY => include_str!("../migrations/0056_triangle_fixed_geometry.sql"),
         FIXED_RECOMMENDATION => include_str!("../migrations/0057_fixed_recommendation.sql"),
+        TELEGRAM_IMAGE_SETTINGS => include_str!("../migrations/0058_telegram_image_settings.sql"),
         TRIANGLE_BOUNDED_FRAME_CHECKPOINTS => include_str!(
             "../migrations/0056_triangle_bounded_frame_checkpoints.sql"
         ),

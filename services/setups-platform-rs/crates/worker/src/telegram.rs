@@ -8,6 +8,7 @@ use setups_db::telegram::{
 };
 use setups_relay_protocol::{v2,v3};
 mod addressed;
+mod candle;
 use setups_relay_protocol::{
     self as protocol, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP, HEADER_VERSION,
     MAX_BODY_BYTES, MESSAGES_PATH, ResponseAuth, SecretKey,
@@ -433,6 +434,16 @@ fn render_v2_message(
     presentation: TelegramV2Presentation,
     photo_supported: bool,
 ) -> Result<RenderedV2, ClientFailure> {
+    render_v2_message_with_tall(job, now, presentation, photo_supported, true)
+}
+
+fn render_v2_message_with_tall(
+    job: &TelegramJob,
+    now: i64,
+    presentation: TelegramV2Presentation,
+    photo_supported: bool,
+    tall_supported: bool,
+) -> Result<RenderedV2, ClientFailure> {
     // Validate full text/entities first. A bad PNG must not turn invalid text
     // into a successful fallback or silently remove required trading terms.
     let mut message = v2::RelayMessage {
@@ -458,6 +469,10 @@ fn render_v2_message(
     let mut unavailable = presentation.unavailable_reason.unwrap_or("png_unavailable");
     if let Some(png) = presentation.png {
         if !photo_supported {
+            unavailable = "relay_photo_unsupported";
+        } else if v2::png_height(&png).is_some_and(|height| height != v2::PNG_HEIGHT)
+            && !tall_supported
+        {
             unavailable = "relay_photo_unsupported";
         } else if v2::utf16_len(&message.text) > v2::MAX_CAPTION_UTF16_UNITS {
             unavailable = "caption_overflow";
@@ -533,67 +548,127 @@ async fn saved_presentation(
     pool: &PgPool,
     job: &TelegramJob,
 ) -> Result<TelegramV2Presentation, ClientFailure> {
-    saved_presentation_with_lane(pool, job, None).await
+    saved_presentation_with_lane(pool, job, None, None, None).await
 }
 
 async fn saved_presentation_with_lane(
     pool: &PgPool,
     job: &TelegramJob,
     charts: Option<&ChartRenderLane>,
+    market: Option<&setups_mdclient::MarketDataClient>,
+    catalog: Option<&candle::CatalogCache>,
 ) -> Result<TelegramV2Presentation, ClientFailure> {
-    if setups_domain::triangles::manual_triangle_identity(&job.algorithm_id).is_some(){
-        return addressed::triangle(job);
-    }
-    if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
+    let settings = db::routes::image_settings(pool, &job.owner_id, &job.algorithm_id)
+        .await
+        .unwrap_or_default();
+    let mut presentation = if setups_domain::triangles::manual_triangle_identity(&job.algorithm_id).is_some() {
+        addressed::triangle_text(job)?
+    } else if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
         || job.payload.get("rawKind").is_some()
     {
         let body = render_message(job, chrono::Utc::now().timestamp())?;
         let message = protocol::RelayMessage::parse(&body, chrono::Utc::now().timestamp())
             .map_err(|_| ClientFailure::before("invalid_saved_payload"))?;
-        // No SpikeSetup, legacy expectancy artifact, current-study lookup or
-        // pseudo chartPresentation is valid for this native carrier contract.
-        return Ok(TelegramV2Presentation {
-            text: message.text, entities: Vec::new(), png: None,
-            unavailable_reason: job.slot_id.is_some().then_some("png_native_contract_unavailable"),
-        });
-    }
-    // Validate saved identity/name/params using the unchanged v1 path too;
-    // rendering rich text must not weaken the original snapshot fence.
-    let body = render_message(job, chrono::Utc::now().timestamp())?;
-    let legacy = protocol::RelayMessage::parse(&body, chrono::Utc::now().timestamp())
-        .map_err(|_| ClientFailure::before("invalid_saved_payload"))?;
-    if job.slot_id.is_some() {
-        let instrument = serde_json::from_value(job.payload["instrument"].clone())
+        TelegramV2Presentation {
+            text: message.text,
+            entities: Vec::new(),
+            png: None,
+            unavailable_reason: None,
+        }
+    } else {
+        let body = render_message(job, chrono::Utc::now().timestamp())?;
+        let legacy = protocol::RelayMessage::parse(&body, chrono::Utc::now().timestamp())
             .map_err(|_| ClientFailure::before("invalid_saved_payload"))?;
-        let raw = serde_json::from_value(job.payload["raw"].clone())
+        if job.slot_id.is_some() {
+            let instrument = serde_json::from_value(job.payload["instrument"].clone())
+                .map_err(|_| ClientFailure::before("invalid_saved_payload"))?;
+            let raw = serde_json::from_value(job.payload["raw"].clone())
+                .map_err(|_| ClientFailure::before("invalid_saved_payload"))?;
+            let current = job.payload["chartPresentation"] == setups_db::study_presentation::PRESENTATION;
+            let caption = if current {
+                crate::adaptive::recommendation_current_telegram_caption(&instrument,&raw,&job.payload["recommendation"],&job.payload["studyPresentation"])
+            } else {
+                crate::adaptive::recommendation_telegram_caption(&instrument,&raw,&job.payload["recommendation"])
+            }
             .map_err(|_| ClientFailure::before("invalid_saved_payload"))?;
-        let current=job.payload["chartPresentation"]==setups_db::study_presentation::PRESENTATION;
-        let caption = if current {
-            crate::adaptive::recommendation_current_telegram_caption(&instrument,&raw,&job.payload["recommendation"],&job.payload["studyPresentation"])
-        }else{crate::adaptive::recommendation_telegram_caption(&instrument,&raw,&job.payload["recommendation"])}
-        .map_err(|_| ClientFailure::before("invalid_saved_payload"))?;
-        let chart = if caption.enrichment_unavailable_reason == Some("invalid_saved_enrichment") {
-            Err("png_identity_mismatch")
+            TelegramV2Presentation {
+                text: caption.text,
+                entities: caption.entities,
+                png: None,
+                unavailable_reason: None,
+            }
         } else {
-            saved_chart_png(pool, job, charts).await
-        };
-        let (png, unavailable_reason) = match chart {
-            Ok(png) => (png, None),
-            Err(code) => (None, Some(code)),
-        };
-        return Ok(TelegramV2Presentation {
-            text: caption.text,
-            entities: caption.entities,
-            png,
-            unavailable_reason,
-        });
+            TelegramV2Presentation {
+                text: legacy.text,
+                entities: Vec::new(),
+                png: None,
+                unavailable_reason: None,
+            }
+        }
+    };
+    let (png, reason) = build_images(pool, job, charts, market, catalog, &settings).await?;
+    presentation.png = png;
+    presentation.unavailable_reason = reason;
+    Ok(presentation)
+}
+
+async fn build_images(
+    pool: &PgPool,
+    job: &TelegramJob,
+    charts: Option<&ChartRenderLane>,
+    market: Option<&setups_mdclient::MarketDataClient>,
+    catalog: Option<&candle::CatalogCache>,
+    settings: &setups_domain::telegram_chart::TelegramImageSettings,
+) -> Result<(Option<Vec<u8>>, Option<&'static str>), ClientFailure> {
+    if !settings.expectancy && !settings.candles {
+        return Ok((None, None));
     }
-    Ok(TelegramV2Presentation {
-        text: legacy.text,
-        entities: Vec::new(),
-        png: None,
-        unavailable_reason: None,
-    })
+    let expectancy = if settings.expectancy {
+        match saved_chart_png(pool, job, charts).await {
+            Ok(png) => Ok(png),
+            Err(code) => Err(code),
+        }
+    } else {
+        Ok(None)
+    };
+    let candle = if settings.candles {
+        match (charts, market, catalog) {
+            (Some(charts), Some(market), Some(catalog)) => {
+                candle::render(pool, market, catalog, job, settings, charts)
+                    .await
+                    .map(Some)
+            }
+            _ => Err("candle_render_unavailable"),
+        }
+    } else {
+        Ok::<Option<Vec<u8>>, &'static str>(None)
+    };
+    match (expectancy, candle) {
+        (Ok(Some(expectancy)), Ok(Some(candle))) => {
+            match charts {
+                Some(charts) => charts
+                    .render(move || {
+                        setups_analytics::candle_chart::stitch_vertical(&candle, &expectancy)
+                            .map(Some)
+                            .map_err(|_| "stitch_unavailable")
+                    })
+                    .await
+                    .map(|png| (png, None))
+                    .map_err(ClientFailure::before),
+                None => Ok((Some(candle), Some("stitch_unavailable"))),
+            }
+        }
+        (Ok(expectancy), Ok(Some(candle))) => Ok((Some(candle), expectancy.is_none().then_some("png_unavailable"))),
+        (Ok(Some(expectancy)), Ok(None)) => {
+            Ok((Some(expectancy), settings.candles.then_some("candle_unavailable")))
+        }
+        (Ok(None), Ok(None)) => Ok((None, Some(if settings.candles { "candle_unavailable" } else { "png_unavailable" }))),
+        (Err(expectancy), Ok(Some(candle))) => Ok((Some(candle), None)),
+        (Err(expectancy), Ok(None)) => Ok((None, Some(expectancy))),
+        (Ok(Some(expectancy)), Err(_)) => Ok((Some(expectancy), Some("candle_unavailable"))),
+        (Ok(None), Err(candle)) => Ok((None, Some(candle))),
+        (Err(expectancy), Err(candle)) => Ok((None, Some(if settings.candles { candle } else { expectancy }))),
+    }
 }
 
 /// Read only the artifact named by this immutable recommendation. All decoded
@@ -1076,6 +1151,16 @@ impl ChartRenderLane {
 #[derive(Default)]
 struct SecureRelayAccess {
     charts: ChartRenderLane,
+    market: Option<setups_mdclient::MarketDataClient>,
+    catalog: Arc<candle::CatalogCache>,
+}
+impl SecureRelayAccess {
+    fn with_market(market: setups_mdclient::MarketDataClient) -> Self {
+        Self {
+            market: Some(market),
+            ..Self::default()
+        }
+    }
 }
 impl RelayAccess for SecureRelayAccess {
     fn key(&self) -> Result<SecretKey, ClientFailure> {
@@ -1093,7 +1178,14 @@ impl RelayAccess for SecureRelayAccess {
         pool: &PgPool,
         job: &TelegramJob,
     ) -> Result<TelegramV2Presentation, ClientFailure> {
-        saved_presentation_with_lane(pool, job, Some(&self.charts)).await
+        saved_presentation_with_lane(
+            pool,
+            job,
+            Some(&self.charts),
+            self.market.as_ref(),
+            Some(&self.catalog),
+        )
+        .await
     }
 }
 
@@ -1701,11 +1793,17 @@ async fn send_v2_job_via(
             .capabilities
             .iter()
             .any(|value| value == "photo_png");
-        match render_v2_message(
+        let tall_supported = authenticated
+            .status
+            .capabilities
+            .iter()
+            .any(|value| value == "photo_png_tall");
+        match render_v2_message_with_tall(
             job,
             chrono::Utc::now().timestamp(),
             content,
             photo_supported,
+            tall_supported,
         ) {
             Ok(rendered) => (rendered.body, rendered.diagnostic),
             Err(error) => {
@@ -1734,11 +1832,21 @@ async fn send_v2_job_via(
         }
     };
     if message.attachment.is_some()
-        && !authenticated
+        && (!authenticated
             .status
             .capabilities
             .iter()
             .any(|value| value == "photo_png")
+            || (message
+                .attachment
+                .as_ref()
+                .and_then(|attachment| attachment.png_height())
+                .is_some_and(|height| height != v2::PNG_HEIGHT)
+                && !authenticated
+                    .status
+                    .capabilities
+                    .iter()
+                    .any(|value| value == "photo_png_tall")))
     {
         return Ok(retry_outcome(job, "relay_photo_unsupported", None, now));
     }
@@ -1834,7 +1942,7 @@ async fn process_job(
 /// transport can retain additional bounded copies; this is not a two-buffer peak.
 pub(crate) async fn run(pool: PgPool, stopped: Arc<AtomicBool>, notify: Arc<tokio::sync::Notify>,market:setups_mdclient::MarketDataClient) {
     let worker = format!("telegram-delivery-{}", std::process::id());
-    let access = SecureRelayAccess::default();
+    let access = SecureRelayAccess::with_market(market.clone());
     while !stopped.load(Ordering::SeqCst) {
         match tokio::time::timeout(Duration::from_secs(3), db::claim(&pool, &worker, 2)).await {
             Ok(Ok(jobs)) => {

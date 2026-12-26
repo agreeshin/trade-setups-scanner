@@ -183,7 +183,7 @@ async fn native_delivery_saved_short_recommendation_is_text_only_without_chart_o
         .acquire_timeout(Duration::from_millis(20))
         .connect_lazy("postgres://127.0.0.1:1/unreachable_test")
         .unwrap();
-    let content = saved_presentation_with_lane(&pool, &job, None)
+    let content = saved_presentation_with_lane(&pool, &job, None, None, None)
         .await
         .unwrap();
     assert!(content.png.is_none());
@@ -221,7 +221,7 @@ async fn native_delivery_saved_short_recommendation_is_text_only_without_chart_o
     let repeated = render_v2_message(
         &job,
         job.raw_close_unix + 1,
-        saved_presentation_with_lane(&pool, &job, None)
+        saved_presentation_with_lane(&pool, &job, None, None, None)
             .await
             .unwrap(),
         false,
@@ -311,7 +311,7 @@ async fn native_delivery_fixed_v2_is_ordinary_text_not_an_adaptive_chart_fallbac
         .acquire_timeout(Duration::from_millis(20))
         .connect_lazy("postgres://127.0.0.1:1/unreachable_test")
         .unwrap();
-    let content = saved_presentation_with_lane(&pool, &job, None)
+    let content = saved_presentation_with_lane(&pool, &job, None, None, None)
         .await
         .unwrap();
     assert!(content.png.is_none());
@@ -389,7 +389,7 @@ async fn native_delivery_postgres_permission_freeze_and_stop_start_without_trans
             .bind(job.setup_id as i32).fetch_one(&pool).await.unwrap();
         assert_eq!(stored_push,job.fixed_config.clone().unwrap());
         assert!(db::permitted(&pool,"native-delivery-fixture",&job).await.unwrap());
-        let content = saved_presentation_with_lane(&pool,&job,None).await.unwrap();
+        let content = saved_presentation_with_lane(&pool,&job, None, None, None).await.unwrap();
         let body = render_v2_message(&job,job.raw_close_unix,content,true).unwrap().body;
         let mut value:serde_json::Value=serde_json::from_slice(&body).unwrap();
         value["version"]=json!(3);value["channelId"]=json!(job.channel_id);
