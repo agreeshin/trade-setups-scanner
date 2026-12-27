@@ -897,6 +897,44 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     } finally { await monitored.destroy(); }
   });
 
+  it.each(["large", "local", "owner"])("keeps fresh closes moving during window admission (%s)", async mode => {
+    await seed([BASE]);
+    await setCollectionTarget(db, id, true);
+    await worker(BASE + 60).pollOnce(64);
+    const other = await instrument();
+    await setCollectionTarget(db, other, true);
+    await sql`INSERT INTO candles(instrument_id,open_time,open,high,low,close,volume,quote_turnover)
+      SELECT ${other},to_timestamp(${BASE}::bigint-n*60),10,12,9,11,1,11 FROM generate_series(1,5040) n`.execute(db);
+    await createAggregationJob(db, { instrumentId: other, timeframes: ["1h"], fromUnix: BASE - 5040 * 60,
+      toUnix: BASE, idempotencyKey: `live-warmup:window:${randomUUID()}` });
+    const small = aggregationPageBudget(1000, 1).estimatedBytes, large = aggregationPageBudget(5000, 1).estimatedBytes;
+    const budget = mode === "local" ? small : large;
+    const memory = new HistoryPageMemory(() => (512 << 20) + budget);
+    const requests: number[] = [];
+    const fresh = new AggregationWorker(db, DEFAULT_AGGREGATION_LIMITS, () => BASE + 120, e => errors.push(e), { liveOnly: true }, memory);
+    const warm = new AggregationWorker(db, DEFAULT_AGGREGATION_LIMITS, () => BASE + 120, e => errors.push(e), {
+      catchupOnly: true, afterRead: async () => {
+        expect(memory.tryReserve(budget)).toBeUndefined();
+        await seed([BASE + 60]);
+        expect(await fresh.pollOnce(1)).toBe(1);
+      },
+    }, memory, { runPage: async (bytes, work) => {
+      requests.push(bytes);
+      if (mode === "owner" && bytes === large) return false;
+      await work();
+      return true;
+    } });
+    workers.push(warm, fresh);
+    await warm.pollOnce(1);
+    expect(errors).toEqual([]);
+    expect(requests).toEqual(mode === "large" ? [large] : mode === "local" ? [small] : [large, small]);
+    const cursor = async (instrumentId: number) => Number((await db.selectFrom("aggregation_jobs").select("cursor_unix")
+      .where("instrument_id", "=", instrumentId).executeTakeFirstOrThrow()).cursor_unix);
+    expect(await cursor(id)).toBe(BASE + 120);
+    expect(await cursor(other)).toBe(BASE - (mode === "large" ? 40 : 4040) * 60);
+    memory.tryReserve(budget)!();
+  });
+
   it("defers live catch-up under memory pressure without blocking fresh closes", async () => {
     await seed([BASE]);
     await setCollectionTarget(db, id, true);

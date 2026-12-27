@@ -273,31 +273,38 @@ export class AggregationWorker {
       try {
         if (job.kind === "history" || (job.kind === "live" && !job.fresh)) {
           const owner = job.kind === "history" ? this.historyOwner : undefined;
-          const { estimatedBytes } = aggregationPageBudget(this.limits.pageSize, job.timeframes.length);
-          release = this.historyMemory.tryReserve(estimatedBytes);
-          if (release && owner) {
+          const regular = this.limits.pageSize;
+          const expand = this.hooks.catchupOnly && job.kind === "history" && job.idempotency_key?.startsWith(WINDOW_WARMUP)
+            && job.timeframes.length === 1 && regular >= DEFAULT_AGGREGATION_LIMITS.pageSize && regular < 5000
+            && Number(job.effective_to_unix) - Number(job.cursor_unix) > regular * 60;
+          for (const pageSize of expand ? [5000, regular] : [regular]) {
+            const { estimatedBytes } = aggregationPageBudget(pageSize, job.timeframes.length);
+            release = this.historyMemory.tryReserve(estimatedBytes);
+            if (!release) continue;
+            if (!owner) return await this.step(job, pageSize);
             let started = false;
             let failure: { cause: unknown } | undefined;
             try {
               await owner.runPage(estimatedBytes, async () => {
                 started = true;
                 // Preserve step errors (including lease loss) independently of release errors.
-                try { await this.step(job); } catch (cause) { failure = { cause }; }
+                try { await this.step(job, pageSize); } catch (cause) { failure = { cause }; }
               });
             } catch (error) {
               this.onError(error);
+              if (!started) break;
             }
             if (failure) throw failure.cause;
             if (started) return;
+            release();
+            release = undefined;
           }
-          if (!release || owner) {
-            await this.db.updateTable("aggregation_jobs").set({ status: "queued", error: "waiting_history_memory",
-              lease_token: null, lease_until: null, updated_at: sql`now()`, not_before: sql`now() + interval '1 second'` })
-              .where("id", "=", job.id).where("status", "=", "running").where("lease_token", "=", job.lease_token).execute();
-            return;
-          }
+          await this.db.updateTable("aggregation_jobs").set({ status: "queued", error: "waiting_history_memory",
+            lease_token: null, lease_until: null, updated_at: sql`now()`, not_before: sql`now() + interval '1 second'` })
+            .where("id", "=", job.id).where("status", "=", "running").where("lease_token", "=", job.lease_token).execute();
+          return;
         }
-        await this.step(job);
+        await this.step(job, this.limits.pageSize);
       }
       catch(error) {
         if(error instanceof SourceChanged)await this.reset(job);
@@ -652,7 +659,7 @@ export class AggregationWorker {
         .where("id","=",job.id).where("lease_token","=",job.lease_token).returningAll().executeTakeFirstOrThrow());
     });
   }
-  private async step(input:Job):Promise<void> {
+  private async step(input:Job, pageSize:number):Promise<void> {
     let job=input;
     if(job.kind==="history") {
       const initialized=await this.initializeHistoryReuse(job);
@@ -683,7 +690,7 @@ export class AggregationWorker {
     // Tiny source pages need not turn sparse gaps into minute-sized work.
     // Even an arbitrarily long empty history owns at most this many buckets
     // per TF (+ one retained/open head) in RAM and in the publication payload.
-    const {bucketBudget}=aggregationPageBudget(this.limits.pageSize,tfs.length);
+    const {bucketBudget}=aggregationPageBudget(pageSize,tfs.length);
     // A requested monthly prefix is raw input for that month, not a request
     // for thousands of earlier 2m outputs. Budget and traverse each TF only
     // from its own admitted bucket interval. Live's original demand is a lower
@@ -695,7 +702,7 @@ export class AggregationWorker {
     const calendarEnd=calendarPageEnd(frames,cursor,end,bucketBudget);
     const probe=cursor<calendarEnd?await this.db.selectFrom("candles").select("open_time").where("instrument_id","=",job.instrument_id)
       .where("open_time",">=",new Date(cursor*1000)).where("open_time","<",new Date(calendarEnd*1000))
-      .orderBy("open_time").offset(this.limits.pageSize-1).limit(2).execute():[];
+      .orderBy("open_time").offset(pageSize-1).limit(2).execute():[];
     const readEnd=probe.length===2?probe[0]!.open_time.getTime()/1000+60:calendarEnd;
     const fenceEnd=job.kind==="repair"?Math.max(readEnd,cp.ackTo??readEnd):readEnd;
     // Repair ACK covers the whole requested dirty interval, so its dependency
@@ -725,7 +732,7 @@ export class AggregationWorker {
       }
       return fence.generation;
     });
-    const source=cursor<readEnd?await readCandles(this.db,{instrumentId:job.instrument_id,from:new Date(cursor*1000),to:new Date(readEnd*1000),limit:this.limits.pageSize})
+    const source=cursor<readEnd?await readCandles(this.db,{instrumentId:job.instrument_id,from:new Date(cursor*1000),to:new Date(readEnd*1000),limit:pageSize})
       :{candles:[],nextCursorUnix:null};
     await this.hooks.afterRead?.(job);
     const through=source.nextCursorUnix===null?readEnd:source.candles.at(-1)!.openTimeUnix+60;
