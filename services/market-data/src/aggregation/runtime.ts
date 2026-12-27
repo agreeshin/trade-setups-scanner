@@ -695,8 +695,8 @@ export class AggregationWorker {
     const calendarEnd=calendarPageEnd(frames,cursor,end,bucketBudget);
     const probe=cursor<calendarEnd?await this.db.selectFrom("candles").select("open_time").where("instrument_id","=",job.instrument_id)
       .where("open_time",">=",new Date(cursor*1000)).where("open_time","<",new Date(calendarEnd*1000))
-      .orderBy("open_time").limit(this.limits.pageSize+1).execute():[];
-    const readEnd=probe.length>this.limits.pageSize?probe[this.limits.pageSize-1]!.open_time.getTime()/1000+60:calendarEnd;
+      .orderBy("open_time").offset(this.limits.pageSize-1).limit(2).execute():[];
+    const readEnd=probe.length===2?probe[0]!.open_time.getTime()/1000+60:calendarEnd;
     const fenceEnd=job.kind==="repair"?Math.max(readEnd,cp.ackTo??readEnd):readEnd;
     // Repair ACK covers the whole requested dirty interval, so its dependency
     // fence retains already-published pages until ACK. History/live may trim
@@ -737,16 +737,13 @@ export class AggregationWorker {
     // Reuse this finite page's overlapping intervals instead of rescanning the
     // base table per minute. PostgreSQL owns the statement-lived, demand-driven
     // candidate tuplestore (work_mem, then spill); only page-sized flags leave it.
-    const markedMinutes=source.candles.length ? await sql<{at:string;marked:boolean}>`WITH points AS MATERIALIZED (
-      SELECT k.at,to_timestamp(k.at) ts
-      FROM jsonb_to_recordset(${JSON.stringify(source.candles.map((c)=>({at:c.openTimeUnix})))}::jsonb) k(at bigint)
-    ), candidates AS MATERIALIZED (
+    const markedMinutes=source.candles.length ? await sql<{at:string}>`WITH candidates AS MATERIALIZED (
       SELECT g.from_ts,g.to_ts FROM gap_verifications g
       WHERE g.instrument_id=${job.instrument_id} AND g.kind='no_trade'
-        AND g.from_ts<=(SELECT max(ts) FROM points) AND g.to_ts>=(SELECT min(ts) FROM points)
-    ) SELECT p.at::text,EXISTS(SELECT 1 FROM candidates g WHERE g.from_ts<=p.ts AND g.to_ts>=p.ts) marked
-      FROM points p`.execute(this.db):{rows:[]};
-    const marked=new Set(markedMinutes.rows.filter((m)=>m.marked).map((m)=>Number(m.at)));
+        AND g.from_ts<=to_timestamp(${source.candles.at(-1)!.openTimeUnix}) AND g.to_ts>=to_timestamp(${source.candles[0]!.openTimeUnix})
+    ) SELECT p.at::text FROM unnest(${source.candles.map(c=>c.openTimeUnix)}::bigint[]) p(at)
+      WHERE EXISTS(SELECT 1 FROM candidates g WHERE g.from_ts<=to_timestamp(p.at) AND g.to_ts>=to_timestamp(p.at))`.execute(this.db):{rows:[]};
+    const marked=new Set(markedMinutes.rows.map((m)=>Number(m.at)));
     const publish=(acc:Accumulator)=>{published.push(project(acc,now));markedByBucket.set(`${acc.timeframe}:${acc.openTimeUnix}`,states.markedReal?.[acc.timeframe]??0);};
     const relevant=(tf:Timeframe,open:number,bucketEnd:number)=> {
       if(job.kind==="live")return bucketEnd>(states.live!.floors[tf]??Number(job.from_unix));

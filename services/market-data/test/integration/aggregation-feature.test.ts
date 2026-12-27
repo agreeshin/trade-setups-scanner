@@ -126,7 +126,7 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
     const tracked=owned.withPlugin({
       transformQuery(args){
         const query=owned.getExecutor().compileQuery(args.node,args.queryId);
-        if(query.sql.includes("gap_verifications")&&query.sql.includes(") marked"))markedQuery=query;
+        if(query.sql.includes("gap_verifications")&&query.sql.includes("FROM candidates g"))markedQuery=query;
         return args.node;
       },
       transformResult(args){return Promise.resolve(args.result);},
