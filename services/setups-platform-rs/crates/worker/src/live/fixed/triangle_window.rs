@@ -1547,13 +1547,31 @@ impl<const B: bool> Engine<B> {
                     tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(READINESS_POLL)=>{} }
                     continue;
                 }
+                // Populate working windows only. Recovery owns historical evaluation and cursors.
+                let cold: Vec<_> = selected.iter().filter(|item| {
+                    self.states.get(&item.id).is_some_and(|s| !s.warmup_done)
+                }).cloned().collect();
+                if !cold.is_empty() {
+                    let frames = self.frames(minute)?;
+                    if let Err(error) = self.warmup(&cold, &frames, minute).await {
+                        eprintln!("triangle warmup {} failed: {error}", self.algorithm_id);
+                        self.report(minute, started, Some("warmup")).await;
+                        tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
+                        continue;
+                    }
+                    if stopped.load(Ordering::SeqCst) { return Ok(false); }
+                    if self.live_minute() != minute {
+                        self.report(minute, started, None).await;
+                        continue;
+                    }
+                }
                 let result = self
                     .recover(&selected, minute, &stored, &stopped, &mut after)
                     .await;
                 if let Err(error) = result {
                     eprintln!("triangle recovery {} failed: {error}", self.algorithm_id);
                     self.report(target, started, Some("recovery")).await;
-                } else if changed || new_selection || self.scan.recovery.is_some() || self.scan.http > 0 {
+                } else if changed || new_selection || !cold.is_empty() || self.scan.recovery.is_some() || self.scan.http > 0 {
                     self.report(target, started, None).await;
                 }
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }

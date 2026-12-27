@@ -1267,6 +1267,53 @@ async fn recovery_yields_then_isolates_detector_failure() {
     detector_failure_across_restart(true).await;
 }
 
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn cold_start_between_closes_warms_without_publication() {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let pool = &db.pool;
+    empty_aggregates(pool).await;
+    let stored = figure_settings("2", "recognition");
+    let params = super::super::triangle_frames::decode_params::<true>(&stored).unwrap().unwrap();
+    let id = params.identity().algorithm_id;
+    setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+    setups_db::settings_set(pool, &format!("algorithm:{id}"), &stored).await.unwrap();
+    let end = chrono::Utc::now().timestamp().div_euclid(300) * 300;
+    let minute = end + 120;
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
+    for event in figure_window::<true>(end, 12, engine.frames(minute).unwrap()[0].bars.into()) {
+        insert_event(pool, &event).await;
+    }
+    engine.catalog = Some((Instant::now(), vec![CatalogInstrument {
+        id: 201, exchange:"fixture".into(), category:"linear".into(), symbol:"T201".into(), status:"active".into()
+    }]));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    engine.timed_scan = Some((minute, Instant::now(), tx));
+    let stop = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let reserve: crate::live::FixedReserve = Arc::new(|_| Some(Box::new(|| Some(Box::new(())))));
+    let market = Arc::new(MarketDataClient::new("http://127.0.0.1:1", "fixture"));
+    let observe = async {
+        let (_, _, status) = rx.recv().await.unwrap();
+        stop.store(true, Ordering::SeqCst);
+        notify.notify_one();
+        status
+    };
+    let (result, status) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(engine.run(market, stop.clone(), notify.clone(), &reserve), observe)
+    }).await.unwrap();
+    let count = sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap();
+    db.close().await;
+    assert!(!result.unwrap());
+    assert_eq!(status["ready"], 1, "{status}");
+    assert_eq!(status["readyFrames"]["5m"], 1);
+    let state = &engine.states[&201];
+    assert_eq!(state.last_close, [end]);
+    assert_eq!((state.emit_from, state.committed_open, state.generation), (minute, minute, 1));
+    assert_eq!(count, 0);
+}
+
 async fn detector_failure_across_restart(recovery: bool) {
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
