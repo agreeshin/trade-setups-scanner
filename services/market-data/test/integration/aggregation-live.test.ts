@@ -876,6 +876,35 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(errors).toEqual([]);
   });
 
+  it("defers live catch-up under memory pressure without blocking fresh closes", async () => {
+    await seed([BASE]);
+    await setCollectionTarget(db, id, true);
+    const bytes = aggregationPageBudget(limits.pageSize, TIMEFRAMES.length).estimatedBytes;
+    const memory = new HistoryPageMemory(() => (512 << 20) + bytes);
+    const release = memory.tryReserve(bytes)!;
+    const lane = new AggregationWorker(db, limits, () => BASE + 60, error => errors.push(error), {}, memory);
+    workers.push(lane);
+    const live = () => db.selectFrom("aggregation_jobs").selectAll().where("kind", "=", "live").executeTakeFirstOrThrow();
+    await lane.pollOnce(1);
+    const waiting = await live();
+    expect(waiting).toMatchObject({ status: "queued", error: "waiting_history_memory", lease_token: null });
+    expect(Number(waiting.cursor_unix)).toBe(bucketBounds("1M", BASE).openTimeUnix);
+    await db.updateTable("aggregation_jobs").set({ not_before: sql`now()+interval '1 minute'` }).where("id", "=", waiting.id).execute();
+    expect(await lane.pollOnce(1)).toBe(0);
+    release();
+    await db.updateTable("aggregation_jobs").set({ not_before: new Date(0) }).where("id", "=", waiting.id).execute();
+    await lane.pollOnce(64);
+    expect(liveProgress((await live()).checkpoint)?.phase).toBe("fresh");
+    const hold = memory.tryReserve(bytes)!;
+    await seed([BASE + 60]);
+    const fresh = new AggregationWorker(db, limits, () => BASE + 120, error => errors.push(error), { liveOnly: true }, memory);
+    workers.push(fresh);
+    await fresh.pollOnce(1);
+    expect(Number((await live()).cursor_unix)).toBe(BASE + 120);
+    hold();
+    expect(errors).toEqual([]);
+  });
+
   it("prioritizes live warmup over older month work without starving admitted catch-up", async () => {
     const month = bucketBounds("1M", BASE).openTimeUnix;
     await seed([...Array.from({ length: 10 }, (_, n) => month + n * 60),

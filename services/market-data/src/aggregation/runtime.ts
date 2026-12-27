@@ -207,17 +207,18 @@ export class AggregationWorker {
     this.planAfterFresh();
     return n;
   }
-  private async runPage(job:Job):Promise<void> {
+  private async runPage(job:Job & {fresh:boolean}):Promise<void> {
       let release: (() => void) | undefined;
       try {
-        if (job.kind === "history") {
+        if (job.kind === "history" || (job.kind === "live" && !job.fresh)) {
+          const owner = job.kind === "history" ? this.historyOwner : undefined;
           const { estimatedBytes } = aggregationPageBudget(this.limits.pageSize, job.timeframes.length);
           release = this.historyMemory.tryReserve(estimatedBytes);
-          if (release && this.historyOwner) {
+          if (release && owner) {
             let started = false;
             let failure: { cause: unknown } | undefined;
             try {
-              await this.historyOwner.runPage(estimatedBytes, async () => {
+              await owner.runPage(estimatedBytes, async () => {
                 started = true;
                 // Preserve step errors (including lease loss) independently of release errors.
                 try { await this.step(job); } catch (cause) { failure = { cause }; }
@@ -228,7 +229,7 @@ export class AggregationWorker {
             if (failure) throw failure.cause;
             if (started) return;
           }
-          if (!release || this.historyOwner) {
+          if (!release || owner) {
             await this.db.updateTable("aggregation_jobs").set({ status: "queued", error: "waiting_history_memory",
               lease_token: null, lease_until: null, updated_at: sql`now()`, not_before: sql`now() + interval '1 second'` })
               .where("id", "=", job.id).where("status", "=", "running").where("lease_token", "=", job.lease_token).execute();
@@ -394,7 +395,8 @@ export class AggregationWorker {
       await timeout(tx,this.limits.statementTimeoutMs);
       const token=randomUUID();
       const result=await sql<Job & {fresh:boolean}>`WITH candidate AS (
-        SELECT j.id,(${this.freshLive()}) AS fresh FROM aggregation_jobs j WHERE ((status='queued' AND (not_before<=now() OR (kind='live' AND (
+        SELECT j.id,(${this.freshLive()}) AS fresh FROM aggregation_jobs j WHERE ((status='queued' AND (not_before<=now() OR (kind='live'
+          AND (j.error IS DISTINCT FROM 'waiting_history_memory' OR (${this.freshLive()})) AND (
           EXISTS(SELECT 1 FROM aggregation_dirty d WHERE d.instrument_id=j.instrument_id AND d.spans &&
             int8multirange(int8range(j.cursor_unix,greatest(j.cursor_unix,${Math.floor(this.now()/60)*60}::bigint),'[)')))
           OR EXISTS(SELECT 1 FROM aggregation_fences f WHERE f.job_id=j.id AND f.generation IS DISTINCT FROM j.source_generation)
