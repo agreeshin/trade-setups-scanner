@@ -772,13 +772,23 @@ export class AggregationWorker {
           sql<boolean>`(aggregated_candles.provenance - '{jobId,sourceGeneration,sourceThroughUnix}'::text[])
             is distinct from (excluded.provenance - '{jobId,sourceGeneration,sourceThroughUnix}'::text[])`,
         ]))).execute();
-      for(const row of rows.filter((r)=>Number(r.end_time_unix)>now)) {
-          const enabled=await tx.selectFrom("aggregation_targets").select("enabled").where("instrument_id","=",job.instrument_id).where("timeframe","=",row.timeframe).executeTakeFirst();
-          if(enabled?.enabled||job.kind==="history")await tx.insertInto("aggregation_heads").values(row).onConflict((oc)=>oc.columns(["instrument_id","timeframe"])
-            .doUpdateSet({...row,revision:sql`nextval('aggregation_generation_seq')`,computed_at:new Date()})
-            .where((eb)=>eb.or([eb("aggregation_heads.open_time_unix","<",row.open_time_unix),eb.and([
-              eb("aggregation_heads.open_time_unix","=",row.open_time_unix),sql<boolean>`coalesce((aggregation_heads.provenance->>'sourceThroughUnix')::bigint,0)<=${through}`])]))).execute();
+      let current=rows.filter((r)=>Number(r.end_time_unix)>now);
+      if(current.length && job.kind!=="history") {
+        const enabled=await tx.selectFrom("aggregation_targets").select("timeframe").where("instrument_id","=",job.instrument_id)
+          .where("enabled","=",true).execute();
+        current=current.filter((row)=>enabled.some((target)=>target.timeframe===row.timeframe));
       }
+      if(current.length)await tx.insertInto("aggregation_heads").values(current)
+        .onConflict((oc)=>oc.columns(["instrument_id","timeframe"]).doUpdateSet((eb)=>({
+          open_time_unix:eb.ref("excluded.open_time_unix"),end_time_unix:eb.ref("excluded.end_time_unix"),
+          open:eb.ref("excluded.open"),high:eb.ref("excluded.high"),low:eb.ref("excluded.low"),close:eb.ref("excluded.close"),
+          volume:eb.ref("excluded.volume"),quote_turnover:eb.ref("excluded.quote_turnover"),real_minutes:eb.ref("excluded.real_minutes"),
+          expected_minutes:eb.ref("excluded.expected_minutes"),data_through_unix:eb.ref("excluded.data_through_unix"),
+          max_minute_unix:eb.ref("excluded.max_minute_unix"),quality:eb.ref("excluded.quality"),provenance:eb.ref("excluded.provenance"),
+          revision:sql`nextval('aggregation_generation_seq')`,computed_at:new Date(),
+        })).where(sql<boolean>`aggregation_heads.open_time_unix < excluded.open_time_unix OR
+          (aggregation_heads.open_time_unix = excluded.open_time_unix AND
+           coalesce((aggregation_heads.provenance->>'sourceThroughUnix')::bigint,0)<=${through})`)).execute();
       if(job.kind==="live") {
         // Atomic rollover even with no new candle; don't let an expired mutable
         // head linger separately from the closed-by-time saved result.

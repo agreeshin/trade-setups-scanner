@@ -159,6 +159,15 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     await seed([BASE + 60]); await worker(BASE + 120).pollOnce(1);
     job = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", originalId).executeTakeFirstOrThrow();
     expect(Number(job.cursor_unix)).toBe(BASE + 120);
+    const updated = await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).execute();
+    expect(updated).toHaveLength(11);
+    for (const tf of TIMEFRAMES) {
+      const head = updated.find((row) => row.timeframe === tf)!;
+      const previous = heads.find((row) => row.timeframe === tf)!;
+      expect(BigInt(head.revision)).toBeGreaterThan(BigInt(previous.revision));
+      expect(head.open_time_unix).toBe(String(bucketBounds(tf, BASE + 120).openTimeUnix));
+    }
+    expect(updated.find((head) => head.timeframe === "1M")).toMatchObject({ real_minutes: 3, volume: "0.3" });
     const overview = await getLiveOverview(db, { instrumentId: id }, BASE + 120);
     expect(overview.items[0]!.timeframes.every((tf) => tf.state === "fresh")).toBe(true);
     expect(overview.items[0]!.timeframes.every((tf) => tf.head?.stale === false)).toBe(true);
