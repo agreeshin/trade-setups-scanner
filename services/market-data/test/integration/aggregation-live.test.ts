@@ -226,6 +226,32 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(errors).toEqual([]);
   });
 
+  it("rechecks raw intent after waiting on the live owner at publication", async () => {
+    await seed([BASE]); await setCollectionTarget(db, id, true);
+    await worker(BASE + 60).pollOnce(1);
+    await seed([BASE + 60]);
+    let locked!: () => void;
+    const ready = new Promise<void>(resolve => { locked = resolve; });
+    let toggle: Promise<void> | undefined;
+    await worker(BASE + 120, () => true, async job => {
+      toggle = db.transaction().execute(async tx => {
+        await tx.selectFrom("aggregation_jobs").select("id").where("id", "=", job.id).forUpdate().executeTakeFirstOrThrow();
+        // Isolate raw intent from lease invalidation so the owner check alone cannot pass this test.
+        await tx.updateTable("collection_targets").set({ enabled: false }).where("instrument_id", "=", id).execute();
+        locked();
+        await expect.poll(async () => (await sql<{ waiting: boolean }>`SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+          WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))) waiting`.execute(tx)).rows[0]!.waiting,
+        { timeout: 2000, interval: 20 }).toBe(true);
+      });
+      await Promise.race([ready, toggle]);
+    }).pollOnce(1);
+    expect(toggle).toBeDefined();
+    await toggle;
+    expect(await db.selectFrom("aggregation_jobs").select("cursor_unix").where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow()).toEqual({ cursor_unix: String(BASE + 60) });
+    expect(await db.selectFrom("aggregated_candles").select("timeframe").where("instrument_id", "=", id).where("open_time_unix", "=", String(BASE)).execute()).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
   it("raw disable invalidates an active page but retains heads, history and its checkpoint", async () => {
     await seed([BASE]); await setCollectionTarget(db, id, true);
     await worker(BASE + 60).pollOnce(1);
