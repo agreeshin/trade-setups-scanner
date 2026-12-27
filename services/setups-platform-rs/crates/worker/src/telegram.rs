@@ -336,7 +336,7 @@ impl<'key> RelaySession<'key> {
         expires_at: Option<i64>,
     ) -> Result<SignedReply, ClientFailure> {
         let is_v2 = matches!(path, v2::STATUS_PATH | v2::MESSAGES_PATH);
-        let is_v3 = matches!(path, v3::STATUS_PATH | v3::MESSAGES_PATH);
+        let is_v3 = matches!(path, v3::STATUS_PATH | v3::MESSAGES_PATH | v3::EDIT_MESSAGES_PATH);
         let body_limit = if is_v3 { v3::MAX_REQUEST_BODY_BYTES } else if is_v2 {
             v2::MAX_BODY_BYTES
         } else {
@@ -367,7 +367,10 @@ impl<'key> RelaySession<'key> {
         for (name, value) in auth.headers() {
             request = request.header(name, value);
         }
-        if path == MESSAGES_PATH || path == v2::MESSAGES_PATH || path==v3::MESSAGES_PATH {
+        if matches!(path, v2::STATUS_PATH | v3::STATUS_PATH) {
+            request = request.header(v2::IMAGE_PROBE, "1");
+        }
+        if matches!(path, MESSAGES_PATH | v2::MESSAGES_PATH | v3::MESSAGES_PATH | v3::EDIT_MESSAGES_PATH) {
             request = request
                 .header("content-type", "application/json")
                 .body(body.to_vec());

@@ -614,6 +614,7 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
     } else {
         1
     };
+    let images = one_header(request.headers(), protocol::v2::IMAGE_PROBE).as_deref() == Some("1");
     let Some(auth) = auth_headers(request.headers()) else {
         return unsigned_error(version, 401, "unauthorized");
     };
@@ -678,8 +679,8 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
             Ok(status) => {
                 let status = protocol::v3::RelayStatus {
                     version: protocol::v3::VERSION,
-                    capabilities: protocol::v3::CAPABILITIES
-                        .into_iter()
+                    capabilities: (if images { &protocol::v3::CAPABILITIES[..] } else { &protocol::v3::LEGACY_CAPABILITIES[..] })
+                        .iter().copied()
                         .map(str::to_owned)
                         .collect(),
                     telegram_ready: status.telegram_ready,
@@ -722,8 +723,8 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
                 // A v1 probe must never advertise v2 support to an old sender.
                 status.version = version;
                 if version == 2 {
-                    status.capabilities = protocol::v2::CAPABILITIES
-                        .into_iter()
+                    status.capabilities = (if images { &protocol::v2::CAPABILITIES[..] } else { &protocol::v2::LEGACY_CAPABILITIES[..] })
+                        .iter().copied()
                         .map(str::to_owned)
                         .collect();
                 }

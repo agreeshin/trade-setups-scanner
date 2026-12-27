@@ -40,6 +40,8 @@ pub const CAPABILITY_PHOTO_PNG: &str = "photo_png";
 /// Advertised only by a relay that accepts the taller candle/stitched images.
 /// A sender must not attach a tall PNG without this capability.
 pub const CAPABILITY_PHOTO_PNG_TALL: &str = "photo_png_tall";
+pub const IMAGE_PROBE: &str = "x-telegram-images";
+pub const LEGACY_CAPABILITIES: [&str; 3] = [CAPABILITY_TEXT, CAPABILITY_TEXT_ENTITIES, CAPABILITY_PHOTO_PNG];
 pub const CAPABILITIES: [&str; 4] = [
     CAPABILITY_TEXT,
     CAPABILITY_TEXT_ENTITIES,
@@ -496,7 +498,7 @@ pub struct RelayStatus {
 impl RelayStatus {
     pub fn validate(&self) -> Result<(), Error> {
         check_version(self.version)?;
-        if self.capabilities != CAPABILITIES || self.checked_at < 0 {
+        if (self.capabilities != CAPABILITIES && self.capabilities != LEGACY_CAPABILITIES) || self.checked_at < 0 {
             return Err(crate::ProtocolError::InvalidStatus.into());
         }
         if let Some(error) = &self.error {

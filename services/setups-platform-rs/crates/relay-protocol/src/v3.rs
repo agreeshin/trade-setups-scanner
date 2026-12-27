@@ -19,6 +19,7 @@ pub const MESSAGES_PATH: &str = "/v3/messages";
 pub const CHANNELS_PATH: &str = "/v3/channels";
 pub const MAX_CHANNELS: usize = 128;
 pub const MAX_COMMAND_BYTES: usize = 4096;
+pub const LEGACY_CAPABILITIES: [&str; 4] = [v2::CAPABILITY_TEXT, v2::CAPABILITY_TEXT_ENTITIES, v2::CAPABILITY_PHOTO_PNG, "channels"];
 pub const CAPABILITIES: [&str; 6] = [
     v2::CAPABILITY_TEXT,
     v2::CAPABILITY_TEXT_ENTITIES,
@@ -463,7 +464,7 @@ pub struct RelayStatus {
 impl RelayStatus {
     pub fn validate(&self) -> Result<(), Error> {
         check_version(self.version)?;
-        if self.capabilities != CAPABILITIES || self.checked_at < 0 {
+        if (self.capabilities != CAPABILITIES && self.capabilities != LEGACY_CAPABILITIES) || self.checked_at < 0 {
             return Err(ProtocolError::InvalidStatus.into());
         }
         if let Some(error) = &self.error {

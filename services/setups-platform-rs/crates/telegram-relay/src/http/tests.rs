@@ -1476,13 +1476,13 @@ async fn versioned_status_views_share_readiness_but_never_leak_v2_capabilities_t
         (
             protocol::v2::STATUS_PATH,
             2,
-            json!(["text", "text_entities", "photo_png", "photo_png_tall"]),
+            json!(protocol::v2::LEGACY_CAPABILITIES),
         ),
         (protocol::STATUS_PATH, 1, json!(["text"])),
         (
             protocol::v2::STATUS_PATH,
             2,
-            json!(["text", "text_entities", "photo_png", "photo_png_tall"]),
+            json!(protocol::v2::LEGACY_CAPABILITIES),
         ),
     ] {
         let (status, value) = execute(&f.app, request("GET", path, vec![], NOW, 7), true).await;
@@ -1490,6 +1490,14 @@ async fn versioned_status_views_share_readiness_but_never_leak_v2_capabilities_t
         assert_eq!(value["version"], version);
         assert_eq!(value["capabilities"], capabilities);
         assert_eq!(value["telegramReady"], true);
+    }
+    for (path, expected) in [(protocol::v2::STATUS_PATH, json!(protocol::v2::CAPABILITIES)),
+                             (protocol::v3::STATUS_PATH, json!(protocol::v3::CAPABILITIES))] {
+        let mut probe = request("GET", path, vec![], NOW, 7);
+        probe.headers_mut().insert(protocol::v2::IMAGE_PROBE, "1".parse().unwrap());
+        let (status, value) = execute(&f.app, probe, true).await;
+        assert_eq!(status, 200);
+        assert_eq!(value["capabilities"], expected);
     }
     assert_eq!(f.mock.calls("getChatMember"), 1);
     assert_eq!(f.mock.calls("sendMessage"), 0);
