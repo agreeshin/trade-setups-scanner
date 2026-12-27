@@ -1270,6 +1270,16 @@ async fn recovery_yields_then_isolates_detector_failure() {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16"]
 async fn cold_start_between_closes_warms_without_publication() {
+    check_between_closes(false).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn late_warmup_bar_before_admission_updates_ready_without_publication() {
+    check_between_closes(true).await;
+}
+
+async fn check_between_closes(late: bool) {
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
     let pool = &db.pool;
@@ -1282,8 +1292,12 @@ async fn cold_start_between_closes_warms_without_publication() {
     let end = chrono::Utc::now().timestamp().div_euclid(300) * 300;
     let minute = end + 120;
     let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
-    for event in figure_window::<true>(end, 12, engine.frames(minute).unwrap()[0].bars.into()) {
-        insert_event(pool, &event).await;
+    let events = figure_window::<true>(end, 12, engine.frames(minute).unwrap()[0].bars.into());
+    let delayed = &events[events.len() - 2];
+    for event in &events {
+        if !late || event.close_at != delayed.close_at {
+            insert_event(pool, event).await;
+        }
     }
     engine.catalog = Some((Instant::now(), vec![CatalogInstrument {
         id: 201, exchange:"fixture".into(), category:"linear".into(), symbol:"T201".into(), status:"active".into()
@@ -1295,6 +1309,15 @@ async fn cold_start_between_closes_warms_without_publication() {
     let reserve: crate::live::FixedReserve = Arc::new(|_| Some(Box::new(|| Some(Box::new(())))));
     let market = Arc::new(MarketDataClient::new("http://127.0.0.1:1", "fixture"));
     let observe = async {
+        if late {
+            let (_, recovery, initial) = rx.recv().await.unwrap();
+            assert_eq!(recovery, None);
+            assert_eq!(initial["ready"], 0);
+            assert_eq!(initial["waitingFrames"]["5m"], 1);
+            assert_eq!(initial["pendingInstruments"], 0);
+            insert_event(pool, delayed).await;
+            notify.notify_one();
+        }
         let (_, _, status) = rx.recv().await.unwrap();
         stop.store(true, Ordering::SeqCst);
         notify.notify_one();
@@ -1310,6 +1333,7 @@ async fn cold_start_between_closes_warms_without_publication() {
     assert_eq!(status["readyFrames"]["5m"], 1);
     let state = &engine.states[&201];
     assert_eq!(state.last_close, [end]);
+    assert!(state.windows[0].iter().any(|e| e.close_at == delayed.close_at && e.bar.is_some()));
     assert_eq!((state.emit_from, state.committed_open, state.generation), (minute, minute, 1));
     assert_eq!(count, 0);
 }

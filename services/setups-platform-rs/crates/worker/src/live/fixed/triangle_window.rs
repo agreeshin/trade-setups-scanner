@@ -211,6 +211,15 @@ struct InstrumentState {
 }
 
 impl InstrumentState {
+    fn frame_ready(frame: &TriangleWarmupFrame, window: &VecDeque<TriangleFrameEvent>) -> bool {
+        let mut bars = 0;
+        for event in window.iter().skip_while(|e| e.bar.is_none()) {
+            if event.bar.is_none() { return false; }
+            bars += 1;
+        }
+        bars >= frame.bars
+    }
+
     fn needs_replay(&self, close: i64) -> bool {
         self.windows.iter().any(|window| {
             let Some(last) = window.back().filter(|e| e.close_at == close) else {
@@ -1325,8 +1334,7 @@ impl<const B: bool> Engine<B> {
             for (f, w) in frames.iter().zip(&s.windows) {
                 let gap = w.back().is_some_and(|e| e.bar.is_none());
                 gaps += usize::from(gap);
-                let internal = w.iter().skip_while(|e| e.bar.is_none()).any(|e| e.bar.is_none());
-                let counts = if gap || internal || w.iter().filter(|e| e.bar.is_some()).count() < f.bars as usize {
+                let counts = if !InstrumentState::frame_ready(f, w) {
                     waiting.insert(id);
                     &mut waiting_frames
                 } else { &mut ready_frames };
@@ -1427,6 +1435,7 @@ impl<const B: bool> Engine<B> {
         let mut retry_target = None;
         let mut cpu_target = None;
         let mut after = (0, 0);
+        let mut warmup_offset = 0;
         loop {
             if stopped.load(Ordering::SeqCst) {
                 break;
@@ -1548,11 +1557,24 @@ impl<const B: bool> Engine<B> {
                     continue;
                 }
                 // Populate working windows only. Recovery owns historical evaluation and cursors.
-                let cold: Vec<_> = selected.iter().filter(|item| {
+                let frames = self.frames(minute)?;
+                let mut cold: Vec<_> = selected.iter().filter(|item| {
                     self.states.get(&item.id).is_some_and(|s| !s.warmup_done)
                 }).cloned().collect();
+                // Pre-admission gaps have no replay obligation. Rotate one read batch
+                // per idle pass so short histories cannot starve later instruments.
+                if cold.is_empty() {
+                    for _ in 0..selected.len() {
+                        let item = &selected[warmup_offset % selected.len()];
+                        warmup_offset = (warmup_offset + 1) % selected.len();
+                        if self.states.get(&item.id).is_some_and(|s| s.pending.is_empty()
+                            && frames.iter().zip(&s.windows).any(|(f, w)| !InstrumentState::frame_ready(f, w))) {
+                            cold.push(item.clone());
+                            if cold.len() == READ_BATCH { break; }
+                        }
+                    }
+                }
                 if !cold.is_empty() {
-                    let frames = self.frames(minute)?;
                     if let Err(error) = self.warmup(&cold, &frames, minute).await {
                         eprintln!("triangle warmup {} failed: {error}", self.algorithm_id);
                         self.report(minute, started, Some("warmup")).await;
