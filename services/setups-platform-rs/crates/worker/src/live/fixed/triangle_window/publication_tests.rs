@@ -1455,7 +1455,13 @@ async fn detector_failure_across_restart(recovery: bool) {
         run.timed_scan = Some((if recovery { end + 60 } else { end }, Instant::now(), tx));
         let stop = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
-        let reserve: crate::live::FixedReserve = Arc::new(|_| Some(Box::new(|| Some(Box::new(())))));
+        let reserve: crate::live::FixedReserve = Arc::new(move |_| {
+            let deny_once = AtomicBool::new(!recovery);
+            Some(Box::new(move || {
+                if deny_once.swap(false, Ordering::SeqCst) { return None; }
+                Some(Box::new(()))
+            }))
+        });
         let market = Arc::new(MarketDataClient::new("http://127.0.0.1:1", "fixture"));
         let priority = recovery.then(setups_domain::live_priority::Guard::acquire);
         let observe = async {
@@ -1477,6 +1483,15 @@ async fn detector_failure_across_restart(recovery: bool) {
         assert_eq!(status["errors"], failed.len());
         assert_eq!(status["evaluationErrors"], failed.len());
         assert_eq!(status["liveBoundaryMs"].is_null(), recovery);
+        for field in ["windowRefreshMs", "cpuRetryWaitMs", "batchEvaluationMs"] {
+            assert_eq!(status[field].is_null(), recovery, "{status}");
+        }
+        if !recovery {
+            let wait = status["cpuRetryWaitMs"].as_u64().unwrap();
+            assert!(wait >= 200);
+            assert!(wait + status["batchEvaluationMs"].as_u64().unwrap()
+                + status["windowRefreshMs"].as_u64().unwrap() <= status["liveBoundaryMs"].as_u64().unwrap());
+        }
         if failed.len() == 1 {
             assert_eq!(status["state"], "lagging");
             if !recovery { assert_eq!(status["ready"], 1); }

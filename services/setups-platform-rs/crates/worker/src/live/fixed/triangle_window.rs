@@ -544,6 +544,9 @@ impl PublicationLatency {
 
 #[derive(Default)]
 struct Scan {
+    refresh_time: Option<Duration>,
+    cpu_wait: Option<Duration>,
+    evaluation_time: Option<Duration>,
     #[cfg(test)]
     stamp_time: Duration,
     failed: HashSet<i64>,
@@ -1413,6 +1416,9 @@ impl<const B: bool> Engine<B> {
             }),
             "targetUnix":self.scan.recovery.unwrap_or(target),"boundaryMs":elapsed,
             "liveBoundaryMs":self.scan.live_boundary.then_some(elapsed),
+            "windowRefreshMs":self.scan.refresh_time.map(|d| d.as_millis() as u64),
+            "cpuRetryWaitMs":self.scan.cpu_wait.map(|d| d.as_millis() as u64),
+            "batchEvaluationMs":self.scan.evaluation_time.map(|d| d.as_millis() as u64),
             "publicationLatency":self.publication.status(),
             "archiveLagMs":self.scan.archive_lag.filter(|_| !recovery),
             "recoveryArchiveLagMs":self.scan.archive_lag.filter(|_| recovery),"requests":self.scan.http+self.scan.sql,
@@ -1708,7 +1714,6 @@ impl<const B: bool> Engine<B> {
                 }
             }
             // Read once. Never hold a ready frame behind a percentage gate.
-            #[cfg(test)]
             let refresh_start = Instant::now();
             if self
                 .refresh(&selected, &frames, target, &mut repaired)
@@ -1720,8 +1725,8 @@ impl<const B: bool> Engine<B> {
                 continue;
             }
             retry_target = Some(target);
-            #[cfg(test)]
             let refresh_time = refresh_start.elapsed();
+            self.scan.refresh_time = Some(refresh_time);
             let gaps = self.pending_frames(&selected, target);
             if polling.is_none() {
                 for item in &selected {
@@ -1770,15 +1775,21 @@ impl<const B: bool> Engine<B> {
                 let state = &states[&item.id];
                 evaluate_instrument(params, &state.windows, &target_closes[&item.id], state.emit_from)
             });
-            #[cfg(test)]
-            let eval_start = Instant::now();
+            let mut eval_start = Instant::now();
+            let mut cpu_wait = Duration::ZERO;
             let mut evaluated = evaluate()?;
             if evaluated.is_none() {
                 cpu_target = Some(target);
+                let wait_start = Instant::now();
                 if !self.retry_cpu(minute, &stopped, &notify).await {
                     continue;
                 }
+                cpu_wait = wait_start.elapsed();
+                eval_start = Instant::now();
                 evaluated = evaluate()?;
+            }
+            if !selected.is_empty() {
+                self.scan.cpu_wait = Some(cpu_wait);
             }
             let Some(evaluated) = evaluated else {
                 drop(priority);
@@ -1788,8 +1799,8 @@ impl<const B: bool> Engine<B> {
                 tokio::select! { _=notify.notified()=>{}, _=tokio::time::sleep(STATUS_POLL)=>{} }
                 continue;
             };
-            #[cfg(test)]
             let eval_time = eval_start.elapsed();
+            self.scan.evaluation_time = (!selected.is_empty()).then_some(eval_time);
             let mut outcome = BatchOutcome {
                 recovered: None,
                 setups: Vec::new(),
