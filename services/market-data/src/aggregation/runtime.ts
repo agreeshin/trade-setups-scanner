@@ -467,24 +467,35 @@ export class AggregationWorker {
     return this.db.transaction().execute(async(tx)=>{
       await timeout(tx,this.limits.statementTimeoutMs);
       const token=randomUUID();
-      const result=await sql<Job & {fresh:boolean}>`WITH candidate AS (
-        SELECT j.id,(${this.freshLive()}) AS fresh FROM aggregation_jobs j WHERE ((status='queued' AND (not_before<=now() OR (kind='live'
+      const eligible=sql`((status='queued' AND (not_before<=now() OR (kind='live'
           AND (j.error IS DISTINCT FROM 'waiting_history_memory' OR (${this.freshLive()})) AND (
           EXISTS(SELECT 1 FROM aggregation_dirty d WHERE d.instrument_id=j.instrument_id AND d.spans &&
             int8multirange(int8range(j.cursor_unix,greatest(j.cursor_unix,${Math.floor(this.now()/60)*60}::bigint),'[)')))
           OR EXISTS(SELECT 1 FROM aggregation_fences f WHERE f.job_id=j.id AND f.generation IS DISTINCT FROM j.source_generation)
           OR EXISTS(SELECT 1 FROM aggregation_heads h WHERE h.instrument_id=j.instrument_id AND h.timeframe=ANY(j.timeframes) AND h.end_time_unix<=${this.now()}::bigint)
-        )))) OR (status='running' AND lease_until<now()))
+        )))) OR (status='running' AND lease_until<now()))`;
+      // Fresh-only lanes have one priority. Sort cheap keys first and stop the
+      // correlated checks at the first eligible, unlocked row.
+      const candidate=freshOnly ? sql`
+        SELECT picked.id,true AS fresh FROM (
+          SELECT id FROM aggregation_jobs WHERE kind='live' AND (status='queued' OR (status='running' AND lease_until<now()))
+          ORDER BY updated_at,id OFFSET 0
+        ) ordered CROSS JOIN LATERAL (
+          SELECT j.id FROM aggregation_jobs j WHERE j.id=ordered.id AND ${eligible} AND (${this.freshLive()})
+            AND EXISTS(SELECT 1 FROM collection_targets c WHERE c.instrument_id=j.instrument_id AND c.enabled)
+          FOR UPDATE OF j SKIP LOCKED LIMIT 1
+        ) picked LIMIT 1` : sql`
+        SELECT j.id,(${this.freshLive()}) AS fresh FROM aggregation_jobs j WHERE ${eligible}
         AND ((${this.freshLive()}) OR (${this.historyAllowed} AND (kind<>'live' OR coalesce((checkpoint->'live'->>'admitted')::boolean,false))))
         AND (kind<>'history' OR NOT ${this.historyOwner?.isBusy ?? false})
         AND (kind<>'live' OR EXISTS(SELECT 1 FROM collection_targets c WHERE c.instrument_id=j.instrument_id AND c.enabled))
-        AND (NOT ${freshOnly} OR (${this.freshLive()}))
         AND (NOT ${backgroundOnly} OR NOT (${this.freshLive()}))
         AND (NOT ${catchupOnly} OR ((kind='live' AND NOT (${this.freshLive()}))
           OR (kind='history' AND idempotency_key LIKE 'live-warmup:%')))
         ORDER BY CASE WHEN (${this.freshLive()}) THEN 0
           WHEN ${catchupOnly} THEN CASE WHEN kind=${this.backgroundTurns===0?"history":"live"} THEN 1 ELSE 2 END
-          WHEN kind=${["history","live","live","repair"][this.backgroundTurns%4]} THEN 1 ELSE 2 END,j.updated_at,j.id FOR UPDATE SKIP LOCKED LIMIT 1
+          WHEN kind=${["history","live","live","repair"][this.backgroundTurns%4]} THEN 1 ELSE 2 END,j.updated_at,j.id FOR UPDATE SKIP LOCKED LIMIT 1`;
+      const result=await sql<Job & {fresh:boolean}>`WITH candidate AS (${candidate}
       ) UPDATE aggregation_jobs j SET status='running',lease_token=${token}::uuid,error=NULL,
         lease_until=now()+${this.limits.leaseMs}*interval '1 millisecond',updated_at=now()
         FROM candidate c WHERE j.id=c.id RETURNING j.*,c.fresh`.execute(tx);
