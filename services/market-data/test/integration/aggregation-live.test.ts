@@ -797,6 +797,29 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(await db.selectFrom("candle_insert_heads").select("revision").where("instrument_id", "=", b).executeTakeFirstOrThrow()).toEqual({ revision: "1" });
   }, 15_000);
 
+  it("prioritizes live warmup over older month work without starving admitted catch-up", async () => {
+    const month = bucketBounds("1M", BASE).openTimeUnix;
+    await seed([...Array.from({ length: 10 }, (_, n) => month + n * 60),
+      ...Array.from({ length: 10 }, (_, n) => BASE - 86400 + n * 60), BASE]);
+    await setCollectionTarget(db, id, true);
+    await worker(BASE + 60).pollOnce(1);
+    const live = () => db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    const before = await live();
+    expect(liveProgress(before.checkpoint)?.admitted).toBe(true);
+    const warmup = await createAggregationJob(db, { instrumentId: id, timeframes: ["15m", "30m", "1h"],
+      fromUnix: BASE - 86400, toUnix: BASE, idempotencyKey: `live-warmup:${randomUUID()}` }, limits);
+    const lane = new AggregationWorker(db, limits, () => BASE + 60, error => errors.push(error), { catchupOnly: true });
+    workers.push(lane);
+    await lane.pollOnce(1);
+    expect((await live()).cursor_unix).toBe(before.cursor_unix);
+    const progress = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", warmup.id).executeTakeFirstOrThrow();
+    expect(Number(progress.cursor_unix)).toBeGreaterThan(BASE - 86400);
+    expect(progress.status).toBe("queued");
+    await lane.pollOnce(1);
+    expect(Number((await live()).cursor_unix)).toBeGreaterThan(Number(before.cursor_unix));
+    expect(errors).toEqual([]);
+  });
+
   it("admits catch-up and advances history even when the planner keeps refilling the queue", async () => {
     const other = await instrument(), month = bucketBounds("1M", BASE).openTimeUnix;
     await seed([...Array.from({ length: 10 }, (_, n) => month + n * 60), BASE]);

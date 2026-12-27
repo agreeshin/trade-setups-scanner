@@ -144,6 +144,8 @@ export class AggregationWorker {
         let job=await this.claim(true,false,true);
         if(!job&&await this.admitLiveWork())job=await this.claim(true,false,true);
         if(!job) break;
+        // Give the other lane the next contested page, even across pollOnce(1) calls.
+        this.backgroundTurns=job.kind==="history"?1:0;
         await this.runPage(job);
         await new Promise<void>((resolve)=>setImmediate(resolve));
       }
@@ -395,8 +397,7 @@ export class AggregationWorker {
         AND (NOT ${catchupOnly} OR ((kind='live' AND NOT (${this.freshLive()}))
           OR (kind='history' AND idempotency_key LIKE 'live-warmup:%')))
         ORDER BY CASE WHEN (${this.freshLive()}) THEN 0
-          WHEN ${catchupOnly} AND kind='history' AND idempotency_key LIKE 'live-warmup:%' THEN 1
-          WHEN ${catchupOnly} AND kind='live' THEN 1
+          WHEN ${catchupOnly} THEN CASE WHEN kind=${this.backgroundTurns===0?"history":"live"} THEN 1 ELSE 2 END
           WHEN kind=${["history","live","live","repair"][this.backgroundTurns%4]} THEN 1 ELSE 2 END,j.updated_at,j.id FOR UPDATE SKIP LOCKED LIMIT 1
       ) UPDATE aggregation_jobs j SET status='running',lease_token=${token}::uuid,error=NULL,
         lease_until=now()+${this.limits.leaseMs}*interval '1 millisecond',updated_at=now()
