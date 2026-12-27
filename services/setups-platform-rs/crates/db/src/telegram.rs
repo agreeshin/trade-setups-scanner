@@ -486,7 +486,7 @@ async fn cleanup(tx: &mut Transaction<'_, Postgres>) -> Result<(), DbError> {
     .fetch_one(&mut **tx)
     .await?;
     if edit_table {
-        sqlx::query("delete from telegram_edit_outbox where expires_at<date_trunc('second',clock_timestamp()) or ((lease_owner is null or lease_until<=clock_timestamp()) and attempts>=5)").execute(&mut **tx).await?;
+        sqlx::query("delete from telegram_edit_outbox where id not in (select id from telegram_allowed_edits) or expires_at<date_trunc('second',clock_timestamp()) or ((lease_owner is null or lease_until<=clock_timestamp()) and attempts>=5)").execute(&mut **tx).await?;
     }
     sqlx::query("update telegram_relay_tests set in_flight_until=null where in_flight_until<date_trunc('second',clock_timestamp())").execute(&mut **tx).await?;
     sqlx::query(
@@ -638,6 +638,13 @@ pub async fn freeze_message_with_diagnostic(
     raw_body: &[u8],
     diagnostic: Option<&TelegramReason>,
 ) -> Result<Option<Vec<u8>>, DbError> {
+    freeze_delivery(pool, worker, job, raw_body, diagnostic, None).await
+}
+
+pub async fn freeze_delivery(
+    pool: &PgPool, worker: &str, job: &TelegramJob, raw_body: &[u8],
+    diagnostic: Option<&TelegramReason>, edit_settings: Option<&setups_domain::telegram_chart::TelegramImageSettings>,
+) -> Result<Option<Vec<u8>>, DbError> {
     valid_worker(worker)?;
     let mut tx = pool.begin().await?;
     let row=sqlx::query("select request_body,wire_version from telegram_delivery_outbox where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp()) for update")
@@ -656,6 +663,10 @@ pub async fn freeze_message_with_diagnostic(
     }
     validate_frozen_body(job, raw_body)?;
     if job.wire_version==3 {
+        if let Some(settings) = edit_settings {
+            sqlx::query("update telegram_delivery_outbox set edit_settings=$2 where setup_id=$1 and request_body is null")
+                .bind(job.setup_id).bind(json!(settings)).execute(&mut *tx).await?;
+        }
         let mut message:Value=serde_json::from_slice(raw_body).map_err(crate::json_error)?;
         for (id,delivery,channel) in sqlx::query_as::<_,(i64,String,String)>("select id,delivery_id,channel_id from telegram_delivery_outbox where setup_id=$1 and id<>$2 and request_body is null for update").bind(job.setup_id).bind(job.id).fetch_all(&mut *tx).await? {
             message["id"]=json!(delivery);
@@ -942,6 +953,7 @@ pub async fn fixed_triangle(tx:&mut Transaction<'_,Postgres>,setup_id:i32,algori
 
 #[derive(Debug, Clone)]
 pub struct TelegramEditJob {
+    pub request_body: Option<Vec<u8>>,
     pub id: i64,
     pub setup_id: i64,
     pub delivery_id: String,
@@ -966,7 +978,14 @@ pub struct TelegramEditJob {
     pub lease_token: i64,
 }
 
+pub async fn frozen_edit_settings(pool: &PgPool, job: &TelegramJob) -> Result<Option<setups_domain::telegram_chart::TelegramImageSettings>, DbError> {
+    let settings = sqlx::query_scalar::<_, Option<Value>>("select edit_settings from telegram_delivery_outbox where id=$1 and lease_token=$2 and not cancelled")
+        .bind(job.id).bind(job.lease_token).fetch_optional(pool).await?.flatten();
+    settings.map(serde_json::from_value).transpose().map_err(crate::json_error)
+}
+
 pub struct EditEnqueue<'a> {
+    pub settings_revision: i64,
     pub setup_id: i32,
     pub original_delivery_id: &'a str,
     pub delivery_id: &'a str,
@@ -1002,18 +1021,20 @@ pub async fn enqueue_edit(pool: &PgPool, source: EditEnqueue<'_>) -> Result<bool
         return Err(DbError::Json("invalid Telegram edit enqueue".into()));
     }
     let settings = serde_json::to_value(source.settings).map_err(crate::json_error)?;
-    let inserted = sqlx::query("insert into telegram_edit_outbox(setup_id,delivery_id,original_delivery_id,channel_id,message_id,original_body_hash,text,entities,payload,settings,algorithm_id,owner_id,endpoint_url,slot_id,generation_id,config_revision,fixed_config,raw_close_unix,expires_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,to_timestamp($19))")
+    let inserted = sqlx::query("insert into telegram_edit_outbox(setup_id,delivery_id,original_delivery_id,channel_id,message_id,original_body_hash,text,entities,payload,settings,algorithm_id,owner_id,endpoint_url,slot_id,generation_id,config_revision,fixed_config,raw_close_unix,expires_at,settings_revision) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,to_timestamp($19),$20)")
         .bind(source.setup_id).bind(source.delivery_id).bind(source.original_delivery_id).bind(source.channel_id)
         .bind(source.message_id).bind(source.original_body_hash).bind(source.text).bind(source.entities)
         .bind(source.payload).bind(&settings).bind(source.algorithm_id).bind(source.owner_id).bind(source.endpoint_url)
         .bind(source.slot_id).bind(source.generation_id).bind(source.config_revision).bind(source.fixed_config)
         .bind(source.raw_close_unix).bind(source.expires_at_unix as f64)
+        .bind(source.settings_revision)
         .execute(pool).await?.rows_affected() == 1;
     Ok(inserted)
 }
 
 fn edit_job(row: &sqlx::postgres::PgRow) -> Result<TelegramEditJob, DbError> {
     Ok(TelegramEditJob {
+        request_body: row.try_get("request_body")?,
         id: row.try_get("id")?,
         setup_id: i64::from(row.try_get::<i32, _>("setup_id")?),
         delivery_id: row.try_get("delivery_id")?,
@@ -1057,13 +1078,22 @@ pub async fn claim_edit(pool: &PgPool, worker: &str, limit: usize) -> Result<Vec
 
 pub async fn permitted_edit(pool: &PgPool, worker: &str, job: &TelegramEditJob) -> Result<bool, DbError> {
     valid_worker(worker)?;
-    Ok(sqlx::query_scalar("select exists(select 1 from telegram_edit_outbox where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp()))")
+    Ok(sqlx::query_scalar("select exists(select 1 from telegram_edit_outbox join telegram_allowed_edits using(id) where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp()))")
         .bind(job.id).bind(worker).bind(job.lease_token).fetch_one(pool).await?)
+}
+
+pub async fn freeze_edit(pool: &PgPool, worker: &str, job: &TelegramEditJob, body: &[u8]) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    lock_budget(&mut tx).await?;
+    let saved = sqlx::query("update telegram_edit_outbox set request_body=$4 where id=$1 and lease_owner=$2 and lease_token=$3 and request_body is null and lease_until>clock_timestamp() and id in (select id from telegram_allowed_edits)")
+        .bind(job.id).bind(worker).bind(job.lease_token).bind(body).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(saved.rows_affected() == 1)
 }
 
 pub async fn renew_edit(pool: &PgPool, worker: &str, job: &TelegramEditJob) -> Result<bool, DbError> {
     valid_worker(worker)?;
-    Ok(sqlx::query("update telegram_edit_outbox set lease_until=clock_timestamp()+$4::bigint*interval '1 second' where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp())")
+    Ok(sqlx::query("update telegram_edit_outbox set lease_until=clock_timestamp()+$4::bigint*interval '1 second' where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp()) and id in (select id from telegram_allowed_edits)")
         .bind(job.id).bind(worker).bind(job.lease_token).bind(LEASE_SECONDS).execute(pool).await?.rows_affected() == 1)
 }
 
@@ -1221,10 +1251,13 @@ mod tests {
             .unwrap();
         crate::migrate::ensure_migrations(&pool).await.unwrap();
         let setup = test_setup(&pool, "EDIT").await;
+        let revision = sqlx::query_scalar::<_,i64>("update telegram_relay_config set enabled=true,endpoint_url='https://relay.example/' where id=1 returning revision").fetch_one(&pool).await.unwrap();
+        sqlx::query("insert into telegram_routes(owner_id,algorithm_id,channel_ids,mode) values('admin','price_volume_spike','{fixture}','immediate')").execute(&pool).await.unwrap();
         let budget_before: i64 = sqlx::query_scalar("select pending_jobs from telegram_delivery_budget where id=1")
             .fetch_one(&pool).await.unwrap();
         let now = chrono::Utc::now().timestamp();
         let source = EditEnqueue {
+            settings_revision: revision,
             setup_id: setup,
             original_delivery_id: "live:1",
             delivery_id: "edit:test",
@@ -1256,6 +1289,12 @@ mod tests {
         assert_eq!(job.original_delivery_id, "live:1");
         assert_eq!(job.message_id, 42);
         assert_eq!(job.settings, TelegramImageSettings::default());
+        assert!(permitted_edit(&pool,"edit-worker",&job).await.unwrap());
+        assert!(freeze_edit(&pool,"edit-worker",&job,b"first").await.unwrap());
+        assert!(!freeze_edit(&pool,"edit-worker",&job,b"second").await.unwrap());
+        sqlx::query("update telegram_relay_config set enabled=false where id=1").execute(&pool).await.unwrap();
+        assert!(!permitted_edit(&pool,"edit-worker",&job).await.unwrap());
+        assert!(!renew_edit(&pool,"edit-worker",&job).await.unwrap());
         assert!(finish_edit(&pool, "edit-worker", &job, TelegramEditOutcome::Sent).await.unwrap());
         let remaining: i64 = sqlx::query_scalar("select count(*) from telegram_edit_outbox")
             .fetch_one(&pool).await.unwrap();

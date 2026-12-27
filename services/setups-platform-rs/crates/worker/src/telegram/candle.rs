@@ -168,6 +168,7 @@ async fn fetch_minutes(
             return Err("candle_window_too_large");
         }
         match page.next_cursor_unix {
+            Some(next) if next < from || after.is_some_and(|prev| next <= prev) => return Err("candle_cursor_stalled"),
             Some(next) if count > 0 && next < to => after = Some(next),
             _ => break,
         }

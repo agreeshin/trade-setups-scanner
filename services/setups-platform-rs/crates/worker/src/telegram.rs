@@ -423,6 +423,7 @@ impl AuthenticatedRelayV2<'_, '_> {
 /// attempt and are dropped after freeze/send; no global image or payload cache.
 #[derive(Clone)]
 pub struct TelegramV2Presentation {
+    edit_settings: Option<setups_domain::telegram_chart::TelegramImageSettings>,
     pub text: String,
     pub entities: Vec<v2::TextEntity>,
     pub png: Option<Vec<u8>>,
@@ -564,9 +565,13 @@ async fn saved_presentation_with_lane(
     market: Option<&setups_mdclient::MarketDataClient>,
     catalog: Option<&candle::CatalogCache>,
 ) -> Result<TelegramV2Presentation, ClientFailure> {
-    let settings = db::routes::image_settings(pool, &job.owner_id, &job.algorithm_id)
-        .await
-        .unwrap_or_default();
+    let settings = if job.wire_version == 3 {
+        db::routes::image_settings(pool, &job.owner_id, &job.algorithm_id)
+            .await.map_err(|_| ClientFailure::before("image_settings_unavailable"))?
+    } else {
+        // Legacy deliveries predate channel routes and carry their own presentation.
+        setups_domain::telegram_chart::TelegramImageSettings::default()
+    };
     let mut presentation = if setups_domain::triangles::manual_triangle_identity(&job.algorithm_id).is_some() {
         addressed::triangle_text(job)?
     } else if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
@@ -576,6 +581,7 @@ async fn saved_presentation_with_lane(
         let message = protocol::RelayMessage::parse(&body, chrono::Utc::now().timestamp())
             .map_err(|_| ClientFailure::before("invalid_saved_payload"))?;
         TelegramV2Presentation {
+            edit_settings: None,
             text: message.text,
             entities: Vec::new(),
             png: None,
@@ -598,6 +604,7 @@ async fn saved_presentation_with_lane(
             }
             .map_err(|_| ClientFailure::before("invalid_saved_payload"))?;
             TelegramV2Presentation {
+                edit_settings: None,
                 text: caption.text,
                 entities: caption.entities,
                 png: None,
@@ -605,6 +612,7 @@ async fn saved_presentation_with_lane(
             }
         } else {
             TelegramV2Presentation {
+                edit_settings: None,
                 text: legacy.text,
                 entities: Vec::new(),
                 png: None,
@@ -612,9 +620,20 @@ async fn saved_presentation_with_lane(
             }
         }
     };
-    let (png, reason) = build_images(pool, job, charts, market, catalog, &settings).await?;
+    let remaining = job.expires_at_unix.saturating_sub(chrono::Utc::now().timestamp());
+    let budget = Duration::from_secs(remaining.saturating_sub(4).clamp(0, 12) as u64);
+    let started = std::time::Instant::now();
+    let (png, reason) = match tokio::time::timeout(budget, build_images(pool, job, charts, market, catalog, &settings)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => (None, Some(error.code)),
+        Err(_) => (None, Some("chart_timeout")),
+    };
+    if settings.candles || reason == Some("chart_timeout") {
+        eprintln!("[telegram-chart] job={} remaining_s={} preparation_ms={} result={}", job.id, remaining, started.elapsed().as_millis(), reason.unwrap_or("ready"));
+    }
     presentation.png = png;
     presentation.unavailable_reason = reason;
+    presentation.edit_settings = is_edit_placeholder(&presentation).then_some(settings);
     Ok(presentation)
 }
 
@@ -643,6 +662,7 @@ async fn enqueue_chart_edit(
     db::enqueue_edit(
         pool,
         db::EditEnqueue {
+            settings_revision: job.settings_revision,
             setup_id: i32::try_from(job.setup_id)
                 .map_err(|_| setups_db::DbError::Json("Telegram setup id overflow".into()))?,
             original_delivery_id: &job.delivery_id,
@@ -2000,50 +2020,7 @@ async fn send_v2_job_via(
     }
     let result = match authenticated.post(&body, message.expires_at).await {
         Ok(reply) => {
-            let receipt = serde_json::from_slice::<v2::RelayMessageResponse>(&reply.body)
-                .ok()
-                .filter(|value| value.validate().is_ok() && value.id == job.delivery_id);
-            let result = classify_v2_reply(reply, &job.delivery_id);
-            if matches!(result, DeliveryResult::Sent)
-                && job.wire_version == 3
-                && job.channel_id.is_some()
-                && message.attachment.is_some()
-                && edit_supported
-                && tall_supported
-                && let Some(message_id) = receipt.and_then(|value| value.telegram_message_id)
-            {
-                match db::routes::image_settings(pool, &job.owner_id, &job.algorithm_id).await {
-                    Ok(settings) => {
-                        match enqueue_chart_edit(
-                            pool,
-                            job,
-                            message_id,
-                            &body,
-                            &message.text,
-                            &message.entities,
-                            &settings,
-                        )
-                        .await
-                        {
-                            Ok(true) => (),
-                            Ok(false) => eprintln!(
-                                "[telegram-delivery] job={} code=edit_capacity_skipped",
-                                job.id
-                            ),
-                            Err(error) => eprintln!(
-                                "[telegram-delivery] job={} code=edit_enqueue_failed error={}",
-                                job.id,
-                                setups_db::diagnostics::db_error_code(&error)
-                            ),
-                        }
-                    }
-                    Err(_) => eprintln!(
-                        "[telegram-delivery] job={} code=edit_settings_unavailable",
-                        job.id
-                    ),
-                }
-            }
-            result
+            classify_v2_reply(reply, &job.delivery_id)
         }
         Err(error) => DeliveryResult::Retry {
             code: error.code,
@@ -2104,6 +2081,9 @@ async fn send_edit(
     if stopped.load(Ordering::SeqCst) || !db::permitted_edit(pool, worker, edit).await? {
         return Ok(EditOutcome::Failed { code: "delivery_fenced" });
     }
+    let body = if let Some(saved) = &edit.request_body {
+        saved.clone()
+    } else {
     let render_job = edit_render_job(edit);
     let (png, _reason) = match build_real_images(
         pool,
@@ -2149,6 +2129,14 @@ async fn send_edit(
         eprintln!("[telegram-edit] job={} code={}", edit.id, error.code());
         WorkerError::Db(setups_db::DbError::Json("invalid edit message".into()))
     })?;
+    if !db::freeze_edit(pool, worker, edit, &body).await? {
+        return Ok(EditOutcome::Failed { code: "edit_freeze_rejected" });
+    }
+    body
+    };
+    if stopped.load(Ordering::SeqCst) || !db::permitted_edit(pool, worker, edit).await? {
+        return Ok(EditOutcome::Failed { code: "delivery_fenced" });
+    }
     let key = match access.key() {
         Ok(key) => key,
         Err(error) => {
@@ -2290,7 +2278,7 @@ async fn process_edit_job(
 ) {
     let started = std::time::Instant::now();
     let outcome = match tokio::time::timeout(
-        Duration::from_secs(30),
+        Duration::from_secs(24),
         send_edit(pool, worker, &edit, stopped, access, market),
     )
     .await
@@ -2336,11 +2324,13 @@ async fn edit_loop(
     let worker = format!("telegram-edit-{}", std::process::id());
     while !stopped.load(Ordering::SeqCst) {
         match tokio::time::timeout(Duration::from_secs(3), db::claim_edit(&pool, &worker, 1)).await {
-            Ok(Ok(jobs)) => {
+            Ok(Ok(jobs)) if !jobs.is_empty() => {
                 for edit in jobs {
                     process_edit_job(&pool, &worker, edit, &stopped, &access, &market).await;
                 }
+                continue;
             }
+            Ok(Ok(_)) => (),
             _ => eprintln!("[telegram-edit] code=claim_unavailable"),
         }
         let jitter = u64::from(rand::random::<u8>()) % 101;
@@ -2456,9 +2446,14 @@ pub async fn preview_chart(
     pool: &PgPool,
     market: setups_mdclient::MarketDataClient,
     setup_id: i64,
-    settings: &setups_domain::telegram_chart::TelegramImageSettings,
+    overrides: impl FnOnce(&mut setups_domain::telegram_chart::TelegramImageSettings),
 ) -> Result<Vec<u8>, String> {
     let job = preview_job(pool, setup_id).await?;
+    let mut settings = db::routes::image_settings(pool, &job.owner_id, &job.algorithm_id)
+        .await.map_err(|_| "image_settings_unavailable".to_owned())?;
+    overrides(&mut settings);
+    setups_domain::telegram_chart::validate_image_settings(&job.algorithm_id, &settings)
+        .map_err(|error| error.to_string())?;
     let access = SecureRelayAccess::with_market(market);
     let (png, reason) = build_real_images(
         pool,
@@ -2466,7 +2461,7 @@ pub async fn preview_chart(
         Some(&access.charts),
         access.market.as_ref(),
         Some(&access.catalog),
-        settings,
+        &settings,
     )
     .await
     .map_err(|error| error.code.to_string())?;

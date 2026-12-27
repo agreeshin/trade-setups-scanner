@@ -619,6 +619,7 @@ fn tall_candle_png_requires_the_tall_relay_capability() {
     let now = chrono::Utc::now().timestamp();
     let job = fixed_job(now);
     let presentation = TelegramV2Presentation {
+        edit_settings: None,
         text: "literal".into(),
         entities: Vec::new(),
         png: Some(png.clone()),
@@ -656,6 +657,7 @@ fn real_tall_candle_png_is_not_mistaken_for_an_edit_placeholder() {
     };
     let png = render_png(&chart).unwrap();
     let real = TelegramV2Presentation {
+        edit_settings: None,
         text: "literal".into(),
         entities: Vec::new(),
         png: Some(png.clone()),
@@ -721,6 +723,7 @@ async fn current_admission_dispatch_owns_matching_png_and_caption_without_db_or_
 
 fn presentation(text: &str, png: Option<Vec<u8>>) -> TelegramV2Presentation {
     TelegramV2Presentation {
+        edit_settings: None,
         text: text.into(),
         entities: Vec::new(),
         png,

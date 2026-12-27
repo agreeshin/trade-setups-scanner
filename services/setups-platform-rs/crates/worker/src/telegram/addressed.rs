@@ -18,19 +18,24 @@ pub(super) async fn send(pool:&PgPool,worker:&str,job:&TelegramJob,stopped:&Atom
     let tall_supported=status.capabilities.iter().any(|value|value=="photo_png_tall");
     let edit_supported=status.capabilities.iter().any(|value|value=="message_edit");
     let body=if let Some(body)=&job.request_body {body.clone()} else {
-        let mut content=match access.presentation(pool,job).await {Ok(v)=>v,Err(e)=>return Ok(fail(e.code))};
+        let mut content=match access.presentation(pool,job).await {
+            Ok(v)=>v,
+            Err(e) if e.code=="image_settings_unavailable"=>return Ok(retry(e.code)),
+            Err(e)=>return Ok(fail(e.code)),
+        };
         if !edit_supported && is_edit_placeholder(&content) {
             content.png=None;
             content.unavailable_reason=None;
         }
         if job.target.is_some() && let Err(e)=confirmed(&mut content,&job.payload["recommendation"]) {return Ok(fail(e.code))}
+        let edit_settings=content.edit_settings.take();
         let rendered=match render_v2_message_with_tall(job,now,content,photo_supported,tall_supported){Ok(v)=>v,Err(e)=>return Ok(fail(e.code))};
         let mut value:Value=serde_json::from_slice(&rendered.body)?;
         value["version"]=json!(3);
         value["channelId"]=json!(channel);
         let bytes=serde_json::to_vec(&value)?;
         if v3::RelayMessage::parse(&bytes,now).is_err(){return Ok(fail("invalid_v3_message"))}
-        let Some(body)=db::freeze_message_with_diagnostic(pool,worker,job,&bytes,rendered.diagnostic.as_ref()).await? else{return Ok(disabled("delivery_fenced"))};
+        let Some(body)=db::freeze_delivery(pool,worker,job,&bytes,rendered.diagnostic.as_ref(),edit_settings.as_ref()).await? else{return Ok(disabled("delivery_fenced"))};
         body
     };
     if !v3::RelayMessage::parse(&body,now).is_ok_and(|m|m.id==job.delivery_id && m.channel_id==channel && m.expires_at==job.expires_at_unix){return Ok(fail("invalid_frozen_message"))}
@@ -44,8 +49,9 @@ pub(super) async fn send(pool:&PgPool,worker:&str,job:&TelegramJob,stopped:&Atom
             && let Ok(sent)=v3::RelayMessage::parse(&body,now)
             && sent.attachment.is_some()
         {
-            match db::routes::image_settings(pool,&job.owner_id,&job.algorithm_id).await {
-                Ok(settings)=>{
+            match db::frozen_edit_settings(pool, job).await {
+                Ok(None) => (),
+                Ok(Some(settings))=>{
                     match enqueue_chart_edit(pool,job,message_id,&body,&sent.text,&sent.entities,&settings).await {
                         Ok(true)=>(),
                         Ok(false)=>eprintln!("[telegram-delivery] job={} code=edit_capacity_skipped",job.id),
@@ -119,7 +125,7 @@ pub(super) fn triangle_text(job:&TelegramJob)->Result<TelegramV2Presentation,Cli
             price_change_pct:saved["priceChangePct"].as_f64(),external_name:name,
             timeframe:&raw.figure.timeframe,study:None,
         }).map_err(|_|bad())?;
-        Ok(TelegramV2Presentation{text:caption.text,entities:caption.entities,png:None,unavailable_reason:None})
+        Ok(TelegramV2Presentation{text:caption.text,entities:caption.entities,png:None,unavailable_reason:None,edit_settings:None})
     } else if !r.is_null(){
         let saved:setups_domain::AdaptiveRecommendationSnapshot=serde_json::from_value(r.clone()).map_err(|_|bad())?;
         if saved.direction!=raw.direction || r["ownerId"]!=job.owner_id || r["generationId"].as_i64()!=job.generation_id || r["slotId"].as_i64()!=job.slot_id || r["rawSignalAt"]!=job.raw_close_unix {return Err(bad())}
@@ -134,12 +140,12 @@ pub(super) fn triangle_text(job:&TelegramJob)->Result<TelegramV2Presentation,Cli
             time_shift_minutes:saved.time_shift_minutes,price_change_pct:saved.price_change_pct,
             external_name:name,timeframe:&raw.figure.timeframe,study:Some((study_id,study_day)),
         }).map_err(|_|bad())?;
-        Ok(TelegramV2Presentation{text:caption.text,entities:caption.entities,png:None,unavailable_reason:None})
+        Ok(TelegramV2Presentation{text:caption.text,entities:caption.entities,png:None,unavailable_reason:None,edit_settings:None})
     } else {
         // Legacy row with neither a research recommendation nor fixed
         // analytics: no direction may be invented, so the neutral label stays.
         let text=format!("{symbol} · WATCH · {exchange}\nЦена: {} USDT\n\nАлгоритм: {name}\nТаймфрейм: {}",raw.close_price,raw.figure.timeframe);
-        Ok(TelegramV2Presentation{text,entities:vec![],png:None,unavailable_reason:None})
+        Ok(TelegramV2Presentation{text,entities:vec![],png:None,unavailable_reason:None,edit_settings:None})
     }
 }
 
