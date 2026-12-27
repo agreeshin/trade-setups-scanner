@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { HistoryOwner } from "../../src/aggregation/history-owner.js";
 import Fastify from "fastify";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { sql, type Kysely } from "kysely";
 import { createDb } from "../../src/db/db.js";
 import { createMigrator } from "../../src/db/migrator.js";
@@ -806,6 +807,34 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(await db.selectFrom("candle_insert_heads").select("revision").where("instrument_id", "=", b).executeTakeFirstOrThrow()).toEqual({ revision: "1" });
   }, 15_000);
 
+  it("leaves warmup queued while the shared history owner is busy and still advances live catch-up", async () => {
+    await seed(Array.from({ length: 10 }, (_, n) => BASE + n * 60));
+    await setCollectionTarget(db, id, true);
+    await worker(BASE + 600).pollOnce(1);
+    const job = await createAggregationJob(db, { instrumentId: id, timeframes: ["2m"], fromUnix: BASE, toUnix: BASE + 120,
+      idempotencyKey: `live-warmup:window:${randomUUID()}` }, limits);
+    const owner = new HistoryOwner({ epoch: () => Promise.resolve("1"), rotate: () => Promise.resolve("2"),
+      tryLock: () => Promise.resolve(() => Promise.resolve()), sync: () => Promise.resolve(true),
+      reserve: () => Promise.resolve(true), release: () => Promise.resolve(true) });
+    const lane = new AggregationWorker(db, limits, () => BASE + 600, e => errors.push(e), { catchupOnly: true }, undefined, owner);
+    workers.push(lane);
+    const saved = () => db.selectFrom("aggregation_jobs").selectAll().where("id", "=", job.id).executeTakeFirstOrThrow();
+    const cursor = async () => Number((await db.selectFrom("aggregation_jobs").select("cursor_unix").where("kind", "=", "live").executeTakeFirstOrThrow()).cursor_unix);
+    const before = await saved(), start = await cursor();
+    const attempts = vi.spyOn(owner, "runPage");
+    expect(await owner.runPage(1, async () => {
+      expect(await lane.pollOnce(1)).toBe(1);
+      expect(await cursor()).toBeGreaterThan(start);
+      expect(attempts).toHaveBeenCalledTimes(1); // Only the page holding the owner.
+      expect(await saved()).toEqual(before);
+    })).toBe(true);
+    await lane.pollOnce(2);
+    expect((await saved()).status).toBe("done");
+    expect(attempts).toHaveBeenCalledTimes(2);
+    attempts.mockRestore();
+    expect(errors).toEqual([]);
+  });
+
   it("shares the last history page across warmup workers and returns it after publication", async () => {
     const bytes = aggregationPageBudget(limits.pageSize, 1).estimatedBytes;
     const memory = new HistoryPageMemory(() => (512 << 20) + bytes);
@@ -918,7 +947,7 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
         await seed([BASE + 60]);
         expect(await fresh.pollOnce(1)).toBe(1);
       },
-    }, memory, { runPage: async (bytes, work) => {
+    }, memory, { isBusy: false, runPage: async (bytes, work) => {
       requests.push(bytes);
       if (mode === "owner" && bytes === large) return false;
       await work();

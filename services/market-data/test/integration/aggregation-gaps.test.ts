@@ -130,13 +130,13 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
   it("defers refused history and never repeats a published page after release fails", async () => {
     const bytes = aggregationPageBudget(LIMITS.pageSize, 1).estimatedBytes;
     const memory = new HistoryPageMemory(() => (512 << 20) + bytes);
-    const afterRead = vi.fn(async () => {});
+    const afterRead = vi.fn(() => Promise.resolve());
     const runPage = vi.fn(async (_bytes: number, work: () => Promise<void>): Promise<boolean> => {
       await work();
       throw new Error("release failed");
     }).mockResolvedValueOnce(false).mockRejectedValueOnce(new Error("offline"));
     const w = new AggregationWorker(db, LIMITS, () => BASE + 3600, error => errors.push(error),
-      { afterRead }, memory, { runPage });
+      { afterRead }, memory, { runPage, isBusy: false });
     workers.push(w);
     const job = await createAggregationJob(db, { instrumentId, timeframes: ["2m"],
       fromUnix: BASE, toUnix: BASE + 120, idempotencyKey: randomUUID() }, LIMITS);
@@ -169,9 +169,10 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     const memory = new HistoryPageMemory(() => free);
     let reads = 0;
     const w = new AggregationWorker(db, LIMITS, () => BASE + 3600, error => errors.push(error), {
-      afterRead: async () => {
+      afterRead: () => {
         expect(memory.tryReserve(bytes)).toBeUndefined();
-        if (++reads === 2) throw new Error("fixture page failure");
+        if (++reads === 2) return Promise.reject(new Error("fixture page failure"));
+        return Promise.resolve();
       },
     }, memory);
     workers.push(w);

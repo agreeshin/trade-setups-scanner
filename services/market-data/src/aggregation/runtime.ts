@@ -161,7 +161,7 @@ export class AggregationWorker {
     private readonly onError:(error:unknown)=>void=(error)=>console.error("aggregation worker failed",error),
     private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits; liveOnly?: boolean; catchupOnly?: boolean; catchupLane?: { capacity: CatchupCapacity; index: number } } = {},
     private readonly historyMemory = new HistoryPageMemory(),
-    private readonly historyOwner?: Pick<HistoryOwner, "runPage">) {}
+    private readonly historyOwner?: Pick<HistoryOwner, "runPage" | "isBusy">) {}
 
   start(): void {
     if(this.timer) return;
@@ -296,6 +296,7 @@ export class AggregationWorker {
             }
             if (failure) throw failure.cause;
             if (started) return;
+            if (owner.isBusy) break;
             release();
             release = undefined;
           }
@@ -471,6 +472,7 @@ export class AggregationWorker {
           OR EXISTS(SELECT 1 FROM aggregation_heads h WHERE h.instrument_id=j.instrument_id AND h.timeframe=ANY(j.timeframes) AND h.end_time_unix<=${this.now()}::bigint)
         )))) OR (status='running' AND lease_until<now()))
         AND ((${this.freshLive()}) OR (${this.historyAllowed} AND (kind<>'live' OR coalesce((checkpoint->'live'->>'admitted')::boolean,false))))
+        AND (kind<>'history' OR NOT ${this.historyOwner?.isBusy ?? false})
         AND (kind<>'live' OR EXISTS(SELECT 1 FROM collection_targets c WHERE c.instrument_id=j.instrument_id AND c.enabled))
         AND (NOT ${freshOnly} OR (${this.freshLive()}))
         AND (NOT ${backgroundOnly} OR NOT (${this.freshLive()}))

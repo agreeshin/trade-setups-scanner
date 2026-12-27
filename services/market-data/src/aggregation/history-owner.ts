@@ -24,6 +24,8 @@ export class HistoryOwner {
 
   constructor(private readonly io: HistoryHandshake) {}
 
+  get isBusy(): boolean { return this.busy; }
+
   private async releasePage(epoch: string) {
     try {
       if (await confirmed(() => this.io.release(epoch, 1))) return;
@@ -56,7 +58,7 @@ export class HistoryOwner {
       try {
         await this.releasePage(epoch);
       } catch (error) {
-        if (failure) throw new AggregateError([failure.cause, error], "History page and release failed");
+        if (failure) throw new AggregateError([failure.cause, error], "History page and release failed", { cause: error });
         throw error;
       }
       if (failure) throw failure.cause;
