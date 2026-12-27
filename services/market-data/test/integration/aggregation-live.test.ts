@@ -15,7 +15,7 @@ import { setCollectionTarget, setCollectionTargets } from "../../src/ingest/cont
 import { cancelBackfillRequest, DEFAULT_BACKFILL_ADMISSION_LIMITS, requestBackfill, runBackfillJobOnce } from "../../src/ingest/backfill.js";
 import type { BybitClient } from "../../src/ingest/bybit.js";
 import { ensureInstrument, ensureInstruments } from "../../src/storage/instruments.js";
-import { insertCandles, readCandles } from "../../src/storage/candles.js";
+import { insertCandleBatch, insertCandles, readCandles } from "../../src/storage/candles.js";
 
 const URL = process.env.AGGREGATION_LIVE_TEST_DATABASE_URL;
 const BASE = Date.parse("2024-05-31T12:00:00Z") / 1000;
@@ -95,6 +95,33 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(Number(job.cursor_unix)).toBe(BASE + 180);
     expect(await fresh.pollOnce(1)).toBe(0);
     expect(errors).toEqual([]);
+  });
+
+  it("repairs a late minute behind a repeatedly refreshed dirty prefix", async () => {
+    const tail = await instrument();
+    const batch = (at: number, targets = [id, tail]) => insertCandleBatch(db, targets.map(instrumentId => ({ instrumentId,
+      candle: { openTime: new Date(at * 1000), open: "10", high: "12", low: "9", close: "11", volume: "1", quoteTurnover: "11" } })));
+    await batch(BASE);
+    for (const instrumentId of [id, tail]) await createAggregationJob(db, { instrumentId, timeframes: ["2m"],
+      fromUnix: BASE, toUnix: BASE + 120, idempotencyKey: randomUUID() }, limits);
+    await worker().pollOnce(8);
+    const saved = () => db.selectFrom("aggregated_candles").select(["instrument_id", "real_minutes", "revision"])
+      .where("instrument_id", "in", [id, tail]).where("timeframe", "=", "2m").where("open_time_unix", "=", String(BASE)).orderBy("instrument_id").execute();
+    const before = await saved();
+    expect(before.map(row => row.real_minutes)).toEqual([1, 1]);
+    await batch(BASE + 60, [tail]);
+    const runner = worker(BASE + 600);
+    // One background turn per batch: sorting by the refreshed timestamp and ID
+    // would always spend that turn on the first instrument.
+    for (let minute = 3; minute <= 8; minute++) {
+      await batch(BASE + minute * 60);
+      await runner.pollOnce(1);
+    }
+    const during = await saved();
+    expect(errors).toEqual([]);
+    expect(during[0]).toEqual(before[0]);
+    expect(during[1]!.real_minutes).toBe(2);
+    expect(during[1]!.revision).not.toBe(before[1]!.revision);
   });
 
   it("repairs missing and null legacy extrema only in background", async () => {

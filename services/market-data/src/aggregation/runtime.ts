@@ -156,6 +156,7 @@ export class AggregationWorker {
   private backgroundTurns=0;
   private refillTurns=0;
   private liveReconcileAfter=0;
+  private repairAfter=0;
   private extremaCursor: {instrument_id:number;timeframe:string;lo:string}|undefined;
   constructor(private readonly db: Kysely<MarketDataDB>, private readonly limits: AggregationLimits=DEFAULT_AGGREGATION_LIMITS,
     private readonly now: ()=>number=()=>Math.floor(Date.now()/1000),
@@ -514,13 +515,16 @@ export class AggregationWorker {
     });
   }
   private async prepareRepair():Promise<boolean> {
+    // Each new batch refreshes updated_at even for outstanding late minutes.
+    // Rotate instruments, but keep the earliest dirty span first within each one.
     const nextDirty=()=>sql<{instrument_id:number;generation:string;lo:string;hi:string}>`SELECT d.instrument_id,d.generation::text,
       lower(r)::text lo,upper(r)::text hi FROM aggregation_dirty d CROSS JOIN LATERAL unnest(d.spans) r
       WHERE NOT EXISTS(SELECT 1 FROM aggregation_jobs j WHERE j.instrument_id=d.instrument_id AND j.kind='repair' AND j.status IN ('queued','running'))
-      ORDER BY d.updated_at,d.instrument_id,lower(r) LIMIT 1`.execute(this.db);
+      ORDER BY (d.instrument_id<=${this.repairAfter}),d.instrument_id,lower(r) LIMIT 1`.execute(this.db);
     let d=(await nextDirty()).rows[0];
     if(!d&&await this.enqueueExtremaRepair())d=(await nextDirty()).rows[0];
     if(!d)return false;
+    this.repairAfter=d.instrument_id;
     // Ownership is not a request to rebuild. It only identifies buckets to
     // inspect, including empty interiors with no OHLCV row. The actual repair
     // selector below is per timeframe AND bucket, not an unconditional fallback.
