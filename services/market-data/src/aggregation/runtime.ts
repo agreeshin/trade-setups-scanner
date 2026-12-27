@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { availableParallelism } from "node:os";
+import { performance } from "node:perf_hooks";
 import { sql, type Kysely, type Selectable } from "kysely";
 import type { AggregatedCandlesTable, MarketDataDB } from "../db/schema.js";
 import { readCandles } from "../storage/candles.js";
@@ -57,6 +59,39 @@ export function aggregationPageBudget(pageSize: number, frameCount: number) {
   return { bucketBudget, projections, estimatedBytes };
 }
 
+// Dedicated catch-up lanes only. Never preempt a claimed page or gate fresh claims.
+export class CatchupCapacity {
+  private sample = performance.eventLoopUtilization();
+  private sampledAt = performance.now();
+  private limit: number;
+  private increaseAfter: number;
+
+  constructor(private readonly maximum: number, cpus = availableParallelism()) {
+    this.limit = Math.min(maximum, Math.max(1, cpus - 1));
+    this.increaseAfter = this.sampledAt + 1000;
+  }
+
+  pressure(now = performance.now()): void {
+    this.limit = Math.min(this.maximum, 1);
+    this.increaseAfter = now + 2000;
+  }
+
+  allows(index: number, now = performance.now(), cpus = availableParallelism(),
+    sample = performance.eventLoopUtilization()): boolean {
+    if (now - this.sampledAt >= 1000) {
+      const active = sample.active - this.sample.active;
+      const elapsed = active + sample.idle - this.sample.idle;
+      this.sample = sample;
+      this.sampledAt = now;
+      const ceiling = Math.min(this.maximum, Math.max(1, cpus - 1));
+      if (elapsed <= 0 || active >= elapsed * 0.85) this.pressure(now);
+      else if (now >= this.increaseAfter && active < elapsed * 0.65) this.limit++;
+      this.limit = Math.min(this.limit, ceiling);
+    }
+    return index < this.limit;
+  }
+}
+
 export class HistoryPageMemory {
   private reserved = 0;
   constructor(private readonly available = () => process.availableMemory()) {}
@@ -101,7 +136,7 @@ export class AggregationWorker {
   constructor(private readonly db: Kysely<MarketDataDB>, private readonly limits: AggregationLimits=DEFAULT_AGGREGATION_LIMITS,
     private readonly now: ()=>number=()=>Math.floor(Date.now()/1000),
     private readonly onError:(error:unknown)=>void=(error)=>console.error("aggregation worker failed",error),
-    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits; liveOnly?: boolean; catchupOnly?: boolean } = {},
+    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits; liveOnly?: boolean; catchupOnly?: boolean; canRunCatchup?:()=>boolean } = {},
     private readonly historyMemory = new HistoryPageMemory(),
     private readonly historyOwner?: Pick<HistoryOwner, "runPage">) {}
 
@@ -139,6 +174,7 @@ export class AggregationWorker {
     if(this.hooks.catchupOnly) {
       let n=0;
       for(;n<maxPages&&!this.stopped;n++) {
+        if(this.hooks.canRunCatchup && !this.hooks.canRunCatchup()) break;
         await this.refreshHistoryAllowed();
         if(!this.historyAllowed) break;
         let job=await this.claim(true,false,true);

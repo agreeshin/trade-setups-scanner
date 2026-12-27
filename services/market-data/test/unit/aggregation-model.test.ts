@@ -1,9 +1,35 @@
 import { describe, expect, it } from "vitest";
-import { aggregationPageBudget } from "../../src/aggregation/runtime.js";
+import { aggregationPageBudget, CatchupCapacity } from "../../src/aggregation/runtime.js";
+import { performance } from "node:perf_hooks";
 import {
   TIMEFRAMES, AggregationInvariantError, addMinute, bucketBounds, createAccumulator, finalize, project,
   type Accumulator, type AggregationInvariantCode, type CandleValues, type MinuteCandle, type Timeframe,
 } from "../../src/aggregation/model.js";
+
+describe("dedicated catch-up capacity", () => {
+  it.each([1, 2, 8, 56, 112])("respects CPU and operator ceilings (%i CPUs)", cpus => {
+    const gate = new CatchupCapacity(12, cpus);
+    const allowed = Array.from({ length: 16 }, (_, index) => gate.allows(index)).filter(Boolean);
+    expect(allowed).toHaveLength(Math.min(12, Math.max(1, cpus - 1)));
+    expect(new CatchupCapacity(0, cpus).allows(0)).toBe(false);
+  });
+
+  it("backs off on DB or event-loop pressure and recovers once per sample", () => {
+    const gate = new CatchupCapacity(4, 8);
+    const start = performance.now();
+    const base = performance.eventLoopUtilization();
+    const count = (ms: number, busy: number, cpus = 8) => [0, 1, 2, 3].filter(index =>
+      gate.allows(index, start + ms, cpus, { active: base.active + busy, idle: base.idle + ms - busy, utilization: busy / ms })).length;
+    gate.pressure(start);
+    expect(count(1100, 100)).toBe(1);
+    expect(count(2200, 200)).toBe(2);
+    expect(count(3300, 300)).toBe(3);
+    expect(count(4400, 1350)).toBe(1);
+    expect(count(5500, 1450)).toBe(1);
+    expect(count(6600, 1550)).toBe(2);
+    expect(count(7700, 1650, 1)).toBe(1);
+  });
+});
 
 describe("aggregation page memory estimate", () => {
   it("reserves empty calendar buckets and a head even for one source row", () => {

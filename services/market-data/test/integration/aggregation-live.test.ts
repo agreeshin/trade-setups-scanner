@@ -7,7 +7,7 @@ import { createMigrator } from "../../src/db/migrator.js";
 import type { MarketDataDB } from "../../src/db/schema.js";
 import { createApiKeyGuard } from "../../src/auth.js";
 import { registerAggregationRoutes } from "../../src/routes/aggregation.js";
-import { AggregationWorker, HistoryPageMemory, aggregationPageBudget } from "../../src/aggregation/runtime.js";
+import { AggregationWorker, CatchupCapacity, HistoryPageMemory, aggregationPageBudget } from "../../src/aggregation/runtime.js";
 import { bucketBounds, createAccumulator, TIMEFRAMES } from "../../src/aggregation/model.js";
 import { DEFAULT_AGGREGATION_LIMITS, aggregationBudget, cancelAggregationJob, createAggregationJob, getLiveOverview, listAggregationTargets, liveProgress, reconcileCollectionTargets, recoverFailedLiveJob, type LiveOverview } from "../../src/aggregation/storage.js";
 import { setCollectionTarget, setCollectionTargets } from "../../src/ingest/continuous.js";
@@ -876,6 +876,18 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(errors).toEqual([]);
   });
 
+  it("reduces dedicated catch-up concurrency on a slow aggregation query", async () => {
+    const capacity = new CatchupCapacity(2, 8);
+    const monitored = createDb(scopedUrl, { max: 1, statementTimeoutMs: 5000, onQueryPressure: () => capacity.pressure() });
+    try {
+      await sql`select 1`.execute(monitored);
+      expect(capacity.allows(1)).toBe(true);
+      await sql`select pg_sleep(1.05)`.execute(monitored);
+      expect(capacity.allows(1)).toBe(false);
+      expect(capacity.allows(0)).toBe(true);
+    } finally { await monitored.destroy(); }
+  });
+
   it("defers live catch-up under memory pressure without blocking fresh closes", async () => {
     await seed([BASE]);
     await setCollectionTarget(db, id, true);
@@ -916,8 +928,13 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(liveProgress(before.checkpoint)?.admitted).toBe(true);
     const warmup = await createAggregationJob(db, { instrumentId: id, timeframes: ["15m", "30m", "1h"],
       fromUnix: BASE - 86400, toUnix: BASE, idempotencyKey: `live-warmup:${randomUUID()}` }, limits);
-    const lane = new AggregationWorker(db, limits, () => BASE + 60, error => errors.push(error), { catchupOnly: true });
+    let allowed = false;
+    const lane = new AggregationWorker(db, limits, () => BASE + 60, error => errors.push(error), {
+      catchupOnly: true, canRunCatchup: () => allowed,
+    });
     workers.push(lane);
+    expect(await lane.pollOnce(1)).toBe(0);
+    allowed = true;
     await lane.pollOnce(1);
     expect((await live()).cursor_unix).toBe(before.cursor_unix);
     const progress = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", warmup.id).executeTakeFirstOrThrow();

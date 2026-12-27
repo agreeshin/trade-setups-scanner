@@ -11,7 +11,7 @@ import { RealClock } from "./ingest/clock.js";
 import { FetchTransport } from "./ingest/transport.js";
 import { BackupManager } from "./backup/routes.js";
 import { startCoverageSummaryBuilder } from "./storage/coverage-summaries.js";
-import { AggregationWorker, HistoryPageMemory } from "./aggregation/runtime.js";
+import { AggregationWorker, CatchupCapacity, HistoryPageMemory } from "./aggregation/runtime.js";
 import { configuredHistoryOwner } from "./aggregation/history-socket.js";
 import { ChartLiveHub } from "./ingest/chart-live.js";
 
@@ -23,7 +23,9 @@ const db = createDb(config.databaseUrl);
 const aggregationLiveWorkers = Math.max(1, config.aggregation.liveWorkers);
 const aggregationCatchupWorkers = Math.max(0, config.aggregation.catchupWorkers);
 const aggregationConcurrency = aggregationLiveWorkers + aggregationCatchupWorkers;
-const aggregationDb = createDb(config.databaseUrl, {max:aggregationConcurrency,statementTimeoutMs:config.aggregation.statementTimeoutMs,applicationName:"market-data-aggregation"});
+const catchupCapacity = new CatchupCapacity(aggregationCatchupWorkers);
+const aggregationDb = createDb(config.databaseUrl, {max:aggregationConcurrency,statementTimeoutMs:config.aggregation.statementTimeoutMs,
+  applicationName:"market-data-aggregation", onQueryPressure: () => catchupCapacity.pressure()});
 const aggregationHistoryOwner = configuredHistoryOwner(process.env.HISTORY_DISPATCH_DIR);
 
 const migrator = createMigrator(db);
@@ -67,6 +69,7 @@ const aggregationWorkers = Array.from({length:aggregationConcurrency},(_,index)=
     canRunHistory:()=>ingestRuntime?.canRunHistory() ?? true,
     liveOnly:index>0 && index<aggregationLiveWorkers,
     catchupOnly:index>=aggregationLiveWorkers,
+    canRunCatchup:()=>catchupCapacity.allows(index-aggregationLiveWorkers),
   },
   historyMemory,
   aggregationHistoryOwner,
