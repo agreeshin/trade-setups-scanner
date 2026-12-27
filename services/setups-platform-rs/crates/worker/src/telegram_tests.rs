@@ -376,6 +376,177 @@ fn fixed_job(now: i64) -> TelegramJob {
     }
 }
 
+fn triangle_job(
+    now: i64,
+    algorithm: &str,
+    direction: &str,
+    recommendation: Value,
+    fixed: Value,
+    slot_id: Option<i64>,
+    generation_id: Option<i64>,
+    fixed_config: Option<Value>,
+) -> TelegramJob {
+    let long = direction == "long";
+    let raw = json!({
+        "openTimeUnix": now - 60,
+        "closeTimeUnix": now,
+        "closePrice": "0.2174",
+        "direction": direction,
+        "signalMode": "recognition",
+        "figure": {
+            "id": "tri:test", "timeframe": "1h", "kind": "ascending",
+            "direction": if long { "bullish" } else { "bearish" }, "state": "active",
+            "startAt": now - 3600, "availableAt": now, "endAt": now,
+            "upperStart": "0.22", "upperEnd": "0.21", "lowerStart": "0.20", "lowerEnd": "0.21",
+            "touches": [], "compressionPct": 20.0, "poleRatio": 1.0
+        }
+    });
+    TelegramJob {
+        channel_id: Some("channel".into()),
+        target: None,
+        waiting: false,
+        id: 1,
+        setup_id: 42,
+        delivery_id: "source:setup:42".into(),
+        endpoint_url: "https://relay.example".into(),
+        settings_revision: 1,
+        owner_id: "admin".into(),
+        algorithm_id: algorithm.into(),
+        slot_id,
+        generation_id,
+        config_revision: None,
+        fixed_config,
+        lease_token: 1,
+        wire_version: 3,
+        raw_close_unix: now,
+        expires_at_unix: now + 3600,
+        attempts: 1,
+        request_body: None,
+        payload: json!({
+            "instrument": {"exchange": "bybit", "category": "linear", "symbol": "MAGMAUSDT"},
+            "raw": raw,
+            "recommendation": recommendation,
+            "fixedRecommendation": fixed,
+            "externalName": "Бычьи треугольники"
+        }),
+    }
+}
+
+#[test]
+fn fixed_triangle_uses_saved_direction_even_without_tp_sl() {
+    let job = triangle_job(
+        1_797_000_000,
+        "triangles_bullish",
+        "long",
+        Value::Null,
+        json!({"direction": "long", "tpPct": null, "slPct": null, "timeShiftMinutes": 0, "priceChangePct": null}),
+        None,
+        None,
+        Some(json!({"params": {}})),
+    );
+    let presentation = addressed::triangle_text(&job).unwrap();
+    assert_eq!(
+        presentation.text,
+        "🟢 MAGMAUSDT · LONG · Bybit\nЦена: 0.2174 USDT\n\nАлгоритм: Бычьи треугольники"
+    );
+    assert!(!presentation.text.contains("WATCH"));
+    assert!(!presentation.text.contains("Условия сделки"));
+    assert!(!presentation.text.contains("Исследование"));
+}
+
+#[test]
+fn fixed_triangle_short_with_plan_uses_red_circle_and_conditions() {
+    let job = triangle_job(
+        1_797_000_000,
+        "triangles_bearish",
+        "short",
+        Value::Null,
+        json!({"direction": "short", "tpPct": 16, "slPct": 2, "timeShiftMinutes": 3, "priceChangePct": 1}),
+        None,
+        None,
+        Some(json!({"params": {}})),
+    );
+    let presentation = addressed::triangle_text(&job).unwrap();
+    assert!(presentation.text.starts_with("🔴 MAGMAUSDT · SHORT · Bybit\nЦена: 0.2174 USDT\n\n"));
+    assert!(presentation.text.contains("\n⏳ Рекомендуемое время входа: "));
+    assert!(presentation.text.contains("\n🎯 TP = 16%, SL = 2% (от фактической цены входа)"));
+    assert!(presentation.text.contains("\n⚠️ Заходить в сделку, если цена будет выше "));
+    assert!(!presentation.text.contains("Прогноз матожидания"));
+    assert!(!presentation.text.contains("Исследование"));
+}
+
+#[test]
+fn research_triangle_uses_saved_direction_conditions_and_study_footer() {
+    let now = 1_797_500_000;
+    let recommendation = json!({
+        "direction": "long", "tpPct": 16, "slPct": 2, "rawR": 1.0, "meanR": 0.5,
+        "robustScore": 0.7, "timeShiftMinutes": 0, "priceChangePct": null,
+        "clusterEnabled": false, "clusterGapMinutes": null,
+        "provenance": {
+            "algorithmId": "triangles_bullish", "algorithmVersion": "1",
+            "optimizerVersion": "fixture", "seed": 1, "snapshotHash": "fixture",
+            "capturedAt": "2026-12-17T00:00:00Z", "fromUnix": 0, "toUnix": 86400,
+            "observationCutoff": 1_797_465_600
+        },
+        "studyId": 155, "generationId": 3, "slotId": 7, "ownerId": "admin",
+        "externalName": "Бычьи треугольники", "rawSignalAt": now
+    });
+    let job = triangle_job(
+        now,
+        "triangles_bullish",
+        "long",
+        recommendation,
+        Value::Null,
+        Some(7),
+        Some(3),
+        None,
+    );
+    let presentation = addressed::triangle_text(&job).unwrap();
+    assert!(presentation.text.starts_with("🟢 MAGMAUSDT · LONG · Bybit\nЦена: 0.2174 USDT\n\n"));
+    assert!(presentation.text.contains("\nУсловия сделки:\n🎯 TP = 16%, SL = 2% (от фактической цены входа)"));
+    assert!(presentation.text.contains("\n\nАлгоритм: Бычьи треугольники"));
+    assert!(presentation.text.ends_with("\nИсследование №155 от 17.12.2026"));
+    // No expectancy snapshot was saved, so the forecast line is omitted.
+    assert!(!presentation.text.contains("Прогноз матожидания"));
+}
+
+#[test]
+fn confirmed_triangle_replaces_entry_time_with_immediately_and_keeps_study_footer() {
+    let now = 1_797_500_000;
+    let recommendation = json!({
+        "direction": "long", "tpPct": 16, "slPct": 2, "rawR": 1.0, "meanR": 0.5,
+        "robustScore": 0.7, "timeShiftMinutes": 10, "priceChangePct": 1,
+        "clusterEnabled": false, "clusterGapMinutes": null,
+        "provenance": {
+            "algorithmId": "triangles_bullish", "algorithmVersion": "1",
+            "optimizerVersion": "fixture", "seed": 1, "snapshotHash": "fixture",
+            "capturedAt": "2026-12-17T00:00:00Z", "fromUnix": 0, "toUnix": 86400,
+            "observationCutoff": 1_797_465_600
+        },
+        "studyId": 155, "generationId": 3, "slotId": 7, "ownerId": "admin",
+        "externalName": "Бычьи треугольники", "rawSignalAt": now
+    });
+    let job = triangle_job(
+        now,
+        "triangles_bullish",
+        "long",
+        recommendation,
+        Value::Null,
+        Some(7),
+        Some(3),
+        None,
+    );
+    let mut content = addressed::triangle_text(&job).unwrap();
+    assert!(content.text.contains("\n⏳ Рекомендуемое время входа: "));
+    assert!(content.text.contains("\n⚠️ Заходить в сделку, если цена будет ниже "));
+    addressed::confirmed(&mut content, &job.payload["recommendation"]).unwrap();
+    assert!(content.text.contains("\n⏳ Рекомендуемое время входа: сразу"));
+    assert!(!content.text.contains("\n⚠️"));
+    assert!(content.text.contains("\n🎯 TP = 16%, SL = 2% (от фактической цены входа)"));
+    assert!(content.text.ends_with("\nИсследование №155 от 17.12.2026"));
+    v2::validate_entities(&content.text, &content.entities).unwrap();
+}
+
 #[test]
 fn fixed_message_uses_frozen_terms_and_preserves_planless_watch() {
     let mut job = fixed_job(86_340);

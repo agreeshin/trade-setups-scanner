@@ -92,31 +92,57 @@ pub(super) fn triangle_text(job:&TelegramJob)->Result<TelegramV2Presentation,Cli
     let raw:setups_detector::triangles::TriangleSetup=serde_json::from_value(job.payload["raw"].clone()).map_err(|_|bad())?;
     let instrument=&job.payload["instrument"];
     let symbol=instrument["symbol"].as_str().ok_or_else(bad)?;
+    let exchange=instrument["exchange"].as_str().ok_or_else(bad)?;
     let name=job.payload["externalName"].as_str().ok_or_else(bad)?;
     let long=job.algorithm_id=="triangles_bullish";
     if raw.close_time_unix!=job.raw_close_unix || (raw.direction==setups_domain::RecommendationDirection::Long)!=long{return Err(bad())}
     let r=&job.payload["recommendation"];
     let fixed = r.is_null() && job.slot_id.is_none() && job.fixed_config.is_some();
-    let side=if r.is_null() && !(fixed && job.payload["fixedRecommendation"]["tpPct"].is_number()) {"WATCH"}else if long{"LONG"}else{"SHORT"};
-    let mut text=format!("{symbol} · {side} · {}\nЦена: {} USDT\nАлгоритм: {name}\nТаймфрейм: {}",instrument["exchange"].as_str().ok_or_else(bad)?,raw.close_price,raw.figure.timeframe);
     if fixed {
-        text = crate::adaptive::fixed_message(text, &job.payload, &job.algorithm_id, job.raw_close_unix, &raw.close_price.to_string())
-            .map_err(ClientFailure::before)?;
+        // Direction comes from the saved fixed analytics even when TP/SL are
+        // both empty. The old WATCH label was caused by gating the side on
+        // tpPct; a planless fixed setup is still a directional publication.
+        let saved=setups_domain::parameter_metadata::fixed_analytics(
+            &job.algorithm_id,
+            job.payload.get("fixedRecommendation").filter(|value| !value.is_null()),
+        ).map_err(|_|bad())?;
+        let direction=match saved["direction"].as_str() {
+            Some("long")=>setups_domain::RecommendationDirection::Long,
+            Some("short")=>setups_domain::RecommendationDirection::Short,
+            _=>return Err(bad()),
+        };
+        if (direction==setups_domain::RecommendationDirection::Long)!=long{return Err(bad())}
+        let caption=crate::adaptive::triangle_caption(&crate::adaptive::TriangleCaption{
+            symbol,exchange,direction,price:&raw.close_price.to_string(),close_unix:raw.close_time_unix,
+            expectancy_r:None,tp_pct:saved["tpPct"].as_f64(),sl_pct:saved["slPct"].as_f64(),
+            time_shift_minutes:saved["timeShiftMinutes"].as_i64().unwrap_or(0),
+            price_change_pct:saved["priceChangePct"].as_f64(),external_name:name,study:None,
+        }).map_err(|_|bad())?;
+        Ok(TelegramV2Presentation{text:caption.text,entities:caption.entities,png:None,unavailable_reason:None})
     } else if !r.is_null(){
         let saved:setups_domain::AdaptiveRecommendationSnapshot=serde_json::from_value(r.clone()).map_err(|_|bad())?;
         if saved.direction!=raw.direction || r["ownerId"]!=job.owner_id || r["generationId"].as_i64()!=job.generation_id || r["slotId"].as_i64()!=job.slot_id || r["rawSignalAt"]!=job.raw_close_unix {return Err(bad())}
-        let time=chrono::DateTime::from_timestamp(r["recommendedEntryAt"].as_i64().ok_or_else(bad)?,0).ok_or_else(bad)?;
-        text.push_str(&format!("\nИсследование №{}\n\nУсловия сделки:\n⏳ Рекомендуемое время входа: {} UTC\n🎯 TP = {}%, SL = {}% (от фактической цены входа)",r["studyId"],time.format("%H:%M:%S"),saved.tp_pct,saved.sl_pct));
-        if let Some(pct)=saved.price_change_pct {
-            let original=price(&job.payload["raw"]["closePrice"]).ok_or_else(bad)?;
-            let threshold=original*(1.+(if long{-pct}else{pct})/100.);
-            text.push_str(&format!("\n⚠️ Заходить в сделку, если цена {} {threshold} USDT на момент входа",if long{"не выше"}else{"не ниже"}));
-        }
+        let study_id=r["studyId"].as_i64().ok_or_else(bad)?;
+        let study_day=chrono::DateTime::<chrono::Utc>::from_timestamp(
+            r["provenance"]["observationCutoff"].as_i64().ok_or_else(bad)?,0)
+            .map(|at|at.format("%d.%m.%Y").to_string()).ok_or_else(bad)?;
+        let expectancy=crate::adaptive::recommendation_expectancy_r(r,raw.close_time_unix);
+        let caption=crate::adaptive::triangle_caption(&crate::adaptive::TriangleCaption{
+            symbol,exchange,direction:saved.direction,price:&raw.close_price.to_string(),close_unix:raw.close_time_unix,
+            expectancy_r:expectancy,tp_pct:Some(saved.tp_pct),sl_pct:Some(saved.sl_pct),
+            time_shift_minutes:saved.time_shift_minutes,price_change_pct:saved.price_change_pct,
+            external_name:name,study:Some((study_id,study_day)),
+        }).map_err(|_|bad())?;
+        Ok(TelegramV2Presentation{text:caption.text,entities:caption.entities,png:None,unavailable_reason:None})
+    } else {
+        // Legacy row with neither a research recommendation nor fixed
+        // analytics: no direction may be invented, so the neutral label stays.
+        let text=format!("{symbol} · WATCH · {exchange}\nЦена: {} USDT\n\nАлгоритм: {name}",raw.close_price);
+        Ok(TelegramV2Presentation{text,entities:vec![],png:None,unavailable_reason:None})
     }
-    Ok(TelegramV2Presentation{text,entities:vec![],png:None,unavailable_reason:None})
 }
 
-fn confirmed(content:&mut TelegramV2Presentation,r:&Value)->Result<(),ClientFailure>{
+pub(super) fn confirmed(content:&mut TelegramV2Presentation,r:&Value)->Result<(),ClientFailure>{
     let bad=||ClientFailure::before("invalid_confirmation_terms");
     let start=content.text.find("Условия сделки:\n").map(|i|i+"Условия сделки:\n".len()).or_else(||content.text.find("\n\nРекомендуемое время входа:").map(|i|i+2)).ok_or_else(bad)?;
     let tail=&content.text[start..];

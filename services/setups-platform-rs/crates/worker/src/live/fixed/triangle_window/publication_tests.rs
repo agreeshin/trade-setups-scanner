@@ -123,11 +123,12 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         .persist(&selected, end, &mut batch, &expected, &stop)
         .await
         .unwrap();
-    let rows=sqlx::query_as::<_,(Value,Value)>("select s.fixed_recommendation,o.payload->'fixedRecommendation' from live_setups s join telegram_delivery_outbox o on o.setup_id=s.id where s.algorithm_id=$1").bind(id).fetch_all(pool).await.unwrap();
+    let rows=sqlx::query_as::<_,(Value,Value,String)>("select s.fixed_recommendation,o.payload->'fixedRecommendation',o.payload->>'externalName' from live_setups s join telegram_delivery_outbox o on o.setup_id=s.id where s.algorithm_id=$1").bind(id).fetch_all(pool).await.unwrap();
     let fixed =
         setups_domain::parameter_metadata::fixed_analytics(id, stored.get("fixedAnalytics"))
             .unwrap();
-    assert_eq!(rows, vec![(fixed.clone(), fixed)]);
+    let expected_name = if B { "Бычьи треугольники" } else { "Медвежьи треугольники" };
+    assert_eq!(rows, vec![(fixed.clone(), fixed, expected_name.to_owned())]);
     sqlx::query("update triangle_fixed_checkpoints set next_open=next_open+60 where algorithm_id=$1 and instrument='linear:TWO'").bind(id).execute(pool).await.unwrap();
     let err = engine
         .persist(&selected, end, &mut batch, &expected, &stop)

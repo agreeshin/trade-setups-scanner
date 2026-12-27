@@ -173,6 +173,135 @@ pub fn recommendation_current_telegram_caption(
     Ok(caption)
 }
 
+/// The single optimizing objective of a saved research recommendation, if the
+/// expectancy snapshot is present and valid for this exact setup. A missing or
+/// stale snapshot returns None; the caller omits the whole forecast line rather
+/// than substituting a period mean or a current-profile value.
+pub fn recommendation_expectancy_r(recommendation: &Value, raw_close: i64) -> Option<f64> {
+    let envelope: RecommendationEnvelope = serde_json::from_value(recommendation.clone()).ok()?;
+    let value = recommendation.get("expectancy")?;
+    let saved: super::enrichment::AdaptiveExpectancySnapshot =
+        serde_json::from_value(value.clone()).ok()?;
+    saved.validate_for(&envelope, raw_close).ok()?;
+    match saved.objective.as_ref() {
+        Some(objective) => objective.decision_r.as_ref().copied(),
+        None => saved.forecast_r.as_ref().copied(),
+    }
+}
+
+/// Directional triangle Telegram presentation. It intentionally reuses the
+/// spike caption's rich layout and entity rules: symbol, price and the R value
+/// are monospace; the external name is a literal label; the study footer is
+/// present only for a research profile. Fixed live passes no expectancy and no
+/// study, but still passes the direction from its saved analytics.
+#[derive(Debug, Clone)]
+pub struct TriangleCaption<'a> {
+    pub symbol: &'a str,
+    pub exchange: &'a str,
+    pub direction: RecommendationDirection,
+    pub price: &'a str,
+    pub close_unix: i64,
+    pub expectancy_r: Option<f64>,
+    pub tp_pct: Option<f64>,
+    pub sl_pct: Option<f64>,
+    pub time_shift_minutes: i64,
+    pub price_change_pct: Option<f64>,
+    pub external_name: &'a str,
+    pub study: Option<(i64, String)>,
+}
+
+pub fn triangle_caption(value: &TriangleCaption<'_>) -> Result<AdaptiveTelegramCaption, WorkerError> {
+    validate_label(value.symbol)?;
+    validate_label(value.exchange)?;
+    validate_label(value.external_name)?;
+    if !(0..=43_200).contains(&value.time_shift_minutes) {
+        return Err(invalid("invalid triangle Telegram time shift"));
+    }
+    let (tp, sl) = match (value.tp_pct, value.sl_pct) {
+        (Some(tp), Some(sl)) => {
+            if !(0.0 < tp && tp <= 100.0) || !(0.0 < sl && sl <= 100.0) {
+                return Err(invalid("invalid triangle Telegram TP/SL"));
+            }
+            (Some(tp), Some(sl))
+        }
+        (None, None) => (None, None),
+        _ => return Err(invalid("invalid triangle Telegram TP/SL")),
+    };
+    if value
+        .price_change_pct
+        .is_some_and(|pct| !(-100.0..=1000.0).contains(&pct))
+    {
+        return Err(invalid("invalid triangle Telegram price change"));
+    }
+    let mut out = CaptionBuilder::default();
+    let short = value.direction == RecommendationDirection::Short;
+    out.plain(if short { "🔴 " } else { "🟢 " })?;
+    out.code(value.symbol)?;
+    out.plain(if short {
+        " · SHORT · "
+    } else {
+        " · LONG · "
+    })?;
+    out.label(if value.exchange == "bybit" {
+        "Bybit"
+    } else {
+        value.exchange
+    })?;
+    out.plain("\nЦена: ")?;
+    out.code(&super::text::display_decimal(value.price)?.replace(',', "."))?;
+    out.plain(" USDT\n\n")?;
+    if let Some(forecast) = value.expectancy_r {
+        out.plain(if forecast < 0.0 { "📉 " } else { "📈 " })?;
+        out.plain("Прогноз матожидания торговли: ")?;
+        out.code(&signed_r(forecast)?)?;
+        out.plain("\n\n")?;
+    }
+    if let (Some(tp), Some(sl)) = (tp, sl) {
+        out.plain("Условия сделки:")?;
+        if value.time_shift_minutes > 0 {
+            let target = value
+                .close_unix
+                .checked_add(
+                    value
+                        .time_shift_minutes
+                        .checked_mul(60)
+                        .ok_or_else(|| invalid("entry time overflow"))?,
+                )
+                .ok_or_else(|| invalid("entry time overflow"))?;
+            let time = DateTime::<Utc>::from_timestamp(target, 0)
+                .ok_or_else(|| invalid("invalid entry timestamp"))?;
+            out.plain("\n⏳ Рекомендуемое время входа: ")?;
+            out.code(&format!("{} UTC", time.format("%H:%M:%S")))?;
+        }
+        out.plain("\n🎯 TP = ")?;
+        out.code(&format!("{}%", tp))?;
+        out.plain(", SL = ")?;
+        out.code(&format!("{}%", sl))?;
+        out.plain(" (от фактической цены входа)")?;
+        if let Some(pct) = value.price_change_pct {
+            let threshold = super::text::price_threshold(value.price, pct, value.direction)?
+                .replace(',', ".");
+            out.plain(if short {
+                "\n⚠️ Заходить в сделку, если цена будет выше "
+            } else {
+                "\n⚠️ Заходить в сделку, если цена будет ниже "
+            })?;
+            out.code(&threshold)?;
+            out.plain(" USDT на момент входа")?;
+        }
+        out.plain("\n\n")?;
+    }
+    out.bold("Алгоритм")?;
+    out.plain(": ")?;
+    out.label(value.external_name)?;
+    if let Some((study_id, study_day)) = &value.study {
+        out.plain(&format!(
+            "\nИсследование №{study_id} от {study_day}"
+        ))?;
+    }
+    out.finish()
+}
+
 fn format_caption(
     instrument: &AdaptiveInstrument,
     raw: &SpikeSetup,
@@ -309,6 +438,115 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn triangle_caption_matches_the_rich_template_and_monospace_values() {
+        let caption = triangle_caption(&TriangleCaption {
+            symbol: "MAGMAUSDT",
+            exchange: "bybit",
+            direction: RecommendationDirection::Long,
+            price: "0.2174",
+            close_unix: 1_797_500_000,
+            expectancy_r: Some(1.41),
+            tp_pct: Some(16.0),
+            sl_pct: Some(2.0),
+            time_shift_minutes: 0,
+            price_change_pct: None,
+            external_name: "Бычьи треугольники",
+            study: Some((155, "17.12.2026".into())),
+        })
+        .unwrap();
+        assert_eq!(
+            caption.text,
+            "🟢 MAGMAUSDT · LONG · Bybit\n\
+             Цена: 0.2174 USDT\n\n\
+             📈 Прогноз матожидания торговли: +1.41 R\n\n\
+             Условия сделки:\n\
+             🎯 TP = 16%, SL = 2% (от фактической цены входа)\n\n\
+             Алгоритм: Бычьи треугольники\n\
+             Исследование №155 от 17.12.2026"
+        );
+        let code: Vec<_> = caption
+            .entities
+            .iter()
+            .filter(|entity| entity.kind == EntityKind::Code)
+            .map(|entity| entity_text(&caption, entity))
+            .collect();
+        assert_eq!(code, vec!["MAGMAUSDT", "0.2174", "+1.41 R", "16%", "2%"]);
+        let bold: Vec<_> = caption
+            .entities
+            .iter()
+            .filter(|entity| entity.kind == EntityKind::Bold)
+            .map(|entity| entity_text(&caption, entity))
+            .collect();
+        assert_eq!(bold, vec!["Алгоритм"]);
+    }
+
+    #[test]
+    fn triangle_caption_planless_fixed_keeps_direction_but_omits_conditions() {
+        let caption = triangle_caption(&TriangleCaption {
+            symbol: "MAGMAUSDT",
+            exchange: "bybit",
+            direction: RecommendationDirection::Long,
+            price: "0.2174",
+            close_unix: 1_797_500_000,
+            expectancy_r: None,
+            tp_pct: None,
+            sl_pct: None,
+            time_shift_minutes: 0,
+            price_change_pct: None,
+            external_name: "Бычьи треугольники",
+            study: None,
+        })
+        .unwrap();
+        assert_eq!(
+            caption.text,
+            "🟢 MAGMAUSDT · LONG · Bybit\nЦена: 0.2174 USDT\n\nАлгоритм: Бычьи треугольники"
+        );
+    }
+
+    #[test]
+    fn triangle_caption_negative_expectancy_uses_down_emoji() {
+        let caption = triangle_caption(&TriangleCaption {
+            symbol: "MAGMAUSDT",
+            exchange: "bybit",
+            direction: RecommendationDirection::Short,
+            price: "0.2174",
+            close_unix: 1_797_500_000,
+            expectancy_r: Some(-1.41),
+            tp_pct: Some(16.0),
+            sl_pct: Some(2.0),
+            time_shift_minutes: 0,
+            price_change_pct: None,
+            external_name: "Медвежьи треугольники",
+            study: Some((156, "18.12.2026".into())),
+        })
+        .unwrap();
+        assert!(caption.text.contains("📉 Прогноз матожидания торговли: -1.41 R"));
+        assert!(caption.text.starts_with("🔴 MAGMAUSDT · SHORT · Bybit"));
+    }
+
+    #[test]
+    fn recommendation_expectancy_r_reads_the_saved_objective_only_for_the_same_signal() {
+        let (_instrument, raw, value) = fixture();
+        let envelope: RecommendationEnvelope = serde_json::from_value(value.clone()).unwrap();
+        let saved = super::super::enrichment::freeze(&envelope, raw.close_time_unix, None).unwrap();
+        let expected = match saved.objective.as_ref() {
+            Some(objective) => objective.decision_r.as_ref().copied(),
+            None => saved.forecast_r.as_ref().copied(),
+        };
+        assert!(expected.is_some());
+        let mut value = value;
+        value["expectancy"] = serde_json::to_value(&saved).unwrap();
+        assert_eq!(
+            recommendation_expectancy_r(&value, raw.close_time_unix),
+            expected
+        );
+        assert_eq!(
+            recommendation_expectancy_r(&value, raw.close_time_unix + 60),
+            None
+        );
     }
 
     #[test]
