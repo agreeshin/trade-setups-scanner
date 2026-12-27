@@ -797,6 +797,28 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(await db.selectFrom("candle_insert_heads").select("revision").where("instrument_id", "=", b).executeTakeFirstOrThrow()).toEqual({ revision: "1" });
   }, 15_000);
 
+  it("stops automatic window work on disable without cancelling manual history", async () => {
+    const request = { instrumentId: id, timeframes: ["15m" as const], fromUnix: BASE, toUnix: BASE + 900 };
+    const warm = () => createAggregationJob(db, { ...request, idempotencyKey: `live-warmup:window:${randomUUID()}` }, limits);
+    await expect(warm()).rejects.toMatchObject({ code: "collection_disabled" });
+    await seed([BASE, BASE + 60]);
+    await setCollectionTarget(db, id, true);
+    const first = await warm(), second = await warm();
+    const manual = await createAggregationJob(db, { ...request, idempotencyKey: randomUUID() }, limits);
+    const lane = new AggregationWorker(db, limits, () => BASE + 900, error => errors.push(error), {
+      catchupOnly: true, afterRead: async () => { await setCollectionTarget(db, id, false); },
+    });
+    workers.push(lane);
+    expect(await lane.pollOnce(1)).toBe(1);
+    await expect(warm()).rejects.toMatchObject({ code: "collection_disabled" });
+    const jobs = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).execute();
+    for (const job of [first, second]) expect(jobs.find(j => j.id === job.id)).toMatchObject({ status: "cancelled", lease_token: null });
+    expect(jobs.find(j => j.id === manual.id)?.status).toBe("queued");
+    expect(await db.selectFrom("aggregation_fences").selectAll().where("instrument_id", "=", id).execute()).toEqual([]);
+    expect(await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id).execute()).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
   it("prioritizes live warmup over older month work without starving admitted catch-up", async () => {
     const month = bucketBounds("1M", BASE).openTimeUnix;
     await seed([...Array.from({ length: 10 }, (_, n) => month + n * 60),

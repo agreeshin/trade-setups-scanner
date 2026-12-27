@@ -44,10 +44,14 @@ export function liveProgress(checkpoint: unknown): LiveProgress | undefined {
   return value as LiveProgress;
 }
 
+const WINDOW_WARMUP = "live-warmup:window:";
+
 /** Caller holds the settings lock; mirror only actual raw outcomes, never user intent that lost an onlyMissing race. */
 export async function lockLiveTargetOwners(db: Kysely<MarketDataDB>, instrumentIds: number[]): Promise<void> {
   if (!instrumentIds.length) return;
-  const jobs = await db.selectFrom("aggregation_jobs").select("id").where("kind", "=", "live").where("instrument_id", "in", instrumentIds)
+  const jobs = await db.selectFrom("aggregation_jobs").select("id").where((eb) => eb.or([
+    eb("kind", "=", "live"), eb.and([eb("kind", "=", "history"), eb("idempotency_key", "like", `${WINDOW_WARMUP}%`)]),
+  ])).where("instrument_id", "in", instrumentIds)
     .where("status", "in", ["queued", "running"]).orderBy("instrument_id").orderBy("id").forUpdate().execute();
   if (jobs.length) await db.selectFrom("aggregation_fences").select("job_id").where("job_id", "in", jobs.map((job) => job.id))
     .orderBy("instrument_id").orderBy("job_id").forUpdate().execute();
@@ -61,9 +65,14 @@ export async function mirrorCollectionTargets(db: Kysely<MarketDataDB>, rows: { 
     revision: sql`nextval('aggregation_generation_seq')`, updated_at: new Date() })
     .where(sql<boolean>`aggregation_targets.enabled IS DISTINCT FROM excluded.enabled`)).returning("instrument_id").execute();
   const ids = [...new Set(changed.map((row) => row.instrument_id))];
-  if (!ids.length) return;
+  const disabled = rows.filter((row) => !row.enabled).map((row) => row.instrument_id);
+  if (!ids.length && !disabled.length) return;
   const jobs = await db.updateTable("aggregation_jobs").set({ status: "cancelled", lease_token: null, lease_until: null, updated_at: new Date() })
-    .where("kind", "=", "live").where("instrument_id", "in", ids).where("status", "in", ["queued", "running"]).returning("id").execute();
+    .where((eb) => eb.or([
+      ...(ids.length ? [eb.and([eb("kind", "=", "live"), eb("instrument_id", "in", ids)])] : []),
+      ...(disabled.length ? [eb.and([eb("kind", "=", "history"), eb("idempotency_key", "like", `${WINDOW_WARMUP}%`),
+        eb("instrument_id", "in", disabled)])] : []),
+    ])).where("status", "in", ["queued", "running"]).returning("id").execute();
   if (jobs.length) {
     const jobIds = jobs.map((job) => job.id);
     // Match the shipped canonical batch trigger's fence order, after job ownership.
@@ -295,6 +304,9 @@ export async function createAggregationJob(db: Kysely<MarketDataDB>, input: Hist
     }
     if (!(await tx.selectFrom("instruments").select("id").where("id","=",input.instrumentId).executeTakeFirst()))
       throw new AggregationError("instrument_not_found","Instrument not found",404);
+    if (input.idempotencyKey.startsWith(WINDOW_WARMUP) && !await tx.selectFrom("collection_targets").select("instrument_id")
+      .where("instrument_id", "=", input.instrumentId).where("enabled", "=", true).executeTakeFirst())
+      throw new AggregationError("collection_disabled", "Window warmup requires enabled live collection", 409);
     const b = await aggregationBudget(tx, limits);
     const minutes = (bounds.to-bounds.from)/60;
     // Both planners refill independently. Leave the last slot for delayed live work
