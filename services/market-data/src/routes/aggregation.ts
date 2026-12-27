@@ -55,10 +55,11 @@ export interface AggregationRouteOptions {
   db: Kysely<MarketDataDB>;
   requireApiKey: ApiKeyGuard;
   aggregationLimits?: AggregationLimits;
+  catchupCapacity?: import("../aggregation/runtime.js").CatchupCapacity;
 }
 
 /** HTTP is a bounded, saved-only facade. All execution/ownership belongs to storage/runtime. */
-export function registerAggregationRoutes(app: FastifyInstance, { db, requireApiKey, aggregationLimits }: AggregationRouteOptions): void {
+export function registerAggregationRoutes(app: FastifyInstance, { db, requireApiKey, aggregationLimits, catchupCapacity }: AggregationRouteOptions): void {
   // Keep producer errors typed and actionable without converting an unavailable
   // source into an empty successful page. The hook is scoped to these routes.
   app.register((routes, _options, done) => {
@@ -128,7 +129,7 @@ export function registerAggregationRoutes(app: FastifyInstance, { db, requireApi
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })) }, { additionalProperties: false }),
         description: "Bounded saved-state live readiness for all 11 periods. Raw intent, raw waiting, actual checkpoints, materialized heads and throttling are separate. Never launches work or scans raw history.",
       },
-    }, (request) => getLiveOverview(db, request.query));
+    }, async (request) => ({ ...await getLiveOverview(db, request.query), catchupCapacity: catchupCapacity?.snapshot() }));
 
     routes.post<{ Body: Static<typeof JobBody> }>("/v1/aggregates/jobs", {
       onRequest: [requireApiKey], schema: { body: JobBody, response: { 202: Type.Object({ job: Job }), ...errors },

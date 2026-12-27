@@ -117,7 +117,8 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
   it("rejects public legacy HTF writes and serves a bounded authorized saved-state overview", async () => {
     await setCollectionTarget(db, id, true);
     const other = await instrument(); await setCollectionTarget(db, other, false);
-    const app = Fastify(); registerAggregationRoutes(app, { db, requireApiKey: createApiKeyGuard(["live-test-key"]) });
+    const catchupCapacity = new CatchupCapacity(4, 3);
+    const app = Fastify(); registerAggregationRoutes(app, { db, catchupCapacity, requireApiKey: createApiKeyGuard(["live-test-key"]) });
     const headers = { "x-api-key": "live-test-key" };
     try {
       expect((await app.inject({ url: "/v1/aggregates/live" })).statusCode).toBe(401);
@@ -126,6 +127,7 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
       const page = await app.inject({ url: "/v1/aggregates/live?limit=1", headers });
       expect(page.statusCode, page.body).toBe(200);
       const value = page.json<LiveOverview>();
+      expect(value).toMatchObject({ catchupCapacity: { configured: 4, cpuCeiling: 2, limit: 2, busy: 0, lastClaimMs: null, limitedBy: "cpu" } });
       expect(value).toMatchObject({ version: 1, control: "collection_targets", nextAfterInstrumentId: id });
       expect(value.items).toHaveLength(1); expect(value.items[0]).toMatchObject({ instrumentId: id, rawEnabled: true, rawWaiting: true, job: null });
       expect(value.items[0]!.timeframes).toHaveLength(11);
@@ -928,14 +930,21 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(liveProgress(before.checkpoint)?.admitted).toBe(true);
     const warmup = await createAggregationJob(db, { instrumentId: id, timeframes: ["15m", "30m", "1h"],
       fromUnix: BASE - 86400, toUnix: BASE, idempotencyKey: `live-warmup:${randomUUID()}` }, limits);
-    let allowed = false;
+    const capacity = new CatchupCapacity(2, 8);
+    capacity.pressure();
+    const catchupLane = { capacity, index: 1 };
+    const busy: number[] = [];
     const lane = new AggregationWorker(db, limits, () => BASE + 60, error => errors.push(error), {
-      catchupOnly: true, canRunCatchup: () => allowed,
+      catchupOnly: true, catchupLane, afterRead: () => { busy.push(capacity.snapshot().busy); return Promise.resolve(); },
     });
     workers.push(lane);
     expect(await lane.pollOnce(1)).toBe(0);
-    allowed = true;
+    expect(capacity.snapshot()).toMatchObject({ busy: 0, limitedBy: "database", limit: 1 });
+    catchupLane.index = 0;
     await lane.pollOnce(1);
+    expect(busy).toEqual([1]);
+    expect(capacity.snapshot().busy).toBe(0);
+    expect(capacity.snapshot().lastClaimMs).toBeGreaterThanOrEqual(0);
     expect((await live()).cursor_unix).toBe(before.cursor_unix);
     const progress = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", warmup.id).executeTakeFirstOrThrow();
     expect(Number(progress.cursor_unix)).toBeGreaterThan(BASE - 86400);

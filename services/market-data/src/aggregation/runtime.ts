@@ -65,13 +65,19 @@ export class CatchupCapacity {
   private sampledAt = performance.now();
   private limit: number;
   private increaseAfter: number;
+  private ceiling: number;
+  private pressureSource: "database" | "event_loop" | null = null;
+  private busy = 0;
+  private lastClaimMs: number | null = null;
 
   constructor(private readonly maximum: number, cpus = availableParallelism()) {
     this.limit = Math.min(maximum, Math.max(1, cpus - 1));
+    this.ceiling = this.limit;
     this.increaseAfter = this.sampledAt + 1000;
   }
 
-  pressure(now = performance.now()): void {
+  pressure(now = performance.now(), source: "database" | "event_loop" = "database"): void {
+    this.pressureSource = source;
     this.limit = Math.min(this.maximum, 1);
     this.increaseAfter = now + 2000;
   }
@@ -83,12 +89,29 @@ export class CatchupCapacity {
       const elapsed = active + sample.idle - this.sample.idle;
       this.sample = sample;
       this.sampledAt = now;
-      const ceiling = Math.min(this.maximum, Math.max(1, cpus - 1));
-      if (elapsed <= 0 || active >= elapsed * 0.85) this.pressure(now);
+      this.ceiling = Math.min(this.maximum, Math.max(1, cpus - 1));
+      if (elapsed <= 0 || active >= elapsed * 0.85) this.pressure(now, "event_loop");
       else if (now >= this.increaseAfter && active < elapsed * 0.65) this.limit++;
-      this.limit = Math.min(this.limit, ceiling);
+      this.limit = Math.min(this.limit, this.ceiling);
     }
     return index < this.limit;
+  }
+
+  async trackClaim(work: () => Promise<void>): Promise<void> {
+    const start = performance.now();
+    this.busy++;
+    try { await work(); }
+    finally {
+      this.busy--;
+      this.lastClaimMs = Math.round(performance.now() - start);
+    }
+  }
+
+  snapshot() {
+    return { configured: this.maximum, cpuCeiling: this.ceiling, limit: this.limit, busy: this.busy,
+      lastClaimMs: this.lastClaimMs, limitedBy: this.maximum === 0 ? "disabled" : this.limit < this.ceiling
+        ? (performance.now() < this.increaseAfter && this.pressureSource ? this.pressureSource : "recovery")
+        : this.ceiling < this.maximum ? "cpu" : null };
   }
 }
 
@@ -136,7 +159,7 @@ export class AggregationWorker {
   constructor(private readonly db: Kysely<MarketDataDB>, private readonly limits: AggregationLimits=DEFAULT_AGGREGATION_LIMITS,
     private readonly now: ()=>number=()=>Math.floor(Date.now()/1000),
     private readonly onError:(error:unknown)=>void=(error)=>console.error("aggregation worker failed",error),
-    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits; liveOnly?: boolean; catchupOnly?: boolean; canRunCatchup?:()=>boolean } = {},
+    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits; liveOnly?: boolean; catchupOnly?: boolean; catchupLane?: { capacity: CatchupCapacity; index: number } } = {},
     private readonly historyMemory = new HistoryPageMemory(),
     private readonly historyOwner?: Pick<HistoryOwner, "runPage">) {}
 
@@ -174,7 +197,8 @@ export class AggregationWorker {
     if(this.hooks.catchupOnly) {
       let n=0;
       for(;n<maxPages&&!this.stopped;n++) {
-        if(this.hooks.canRunCatchup && !this.hooks.canRunCatchup()) break;
+        const lane = this.hooks.catchupLane;
+        if(lane && !lane.capacity.allows(lane.index)) break;
         await this.refreshHistoryAllowed();
         if(!this.historyAllowed) break;
         let job=await this.claim(true,false,true);
@@ -182,7 +206,8 @@ export class AggregationWorker {
         if(!job) break;
         // Give the other lane the next contested page, even across pollOnce(1) calls.
         this.backgroundTurns=job.kind==="history"?1:0;
-        await this.runPage(job);
+        if (lane) await lane.capacity.trackClaim(() => this.runPage(job));
+        else await this.runPage(job);
         await new Promise<void>((resolve)=>setImmediate(resolve));
       }
       return n;

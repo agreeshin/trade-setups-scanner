@@ -27,6 +27,7 @@ export interface AppOptions {
   backupManager?: BackupManager;
   exchangeListing?: () => Promise<string[]>;
   aggregationLimits?: AggregationLimits;
+  catchupCapacity?: import("./aggregation/runtime.js").CatchupCapacity;
   chartLive?: ChartLiveHub;
 }
 
@@ -141,6 +142,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       ...(options.exchangeListing ? { exchangeListing: options.exchangeListing } : {}),
     });
     registerAggregationRoutes(app, {db:options.db,requireApiKey,
+      ...(options.catchupCapacity ? {catchupCapacity:options.catchupCapacity} : {}),
       ...(options.aggregationLimits?{aggregationLimits:options.aggregationLimits}:{})});
   }
 

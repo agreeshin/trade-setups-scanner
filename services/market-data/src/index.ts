@@ -47,6 +47,7 @@ const app = await buildApp({
   apiKeys: config.apiKeys,
   backfillLimits: config.backfillLimits,
   aggregationLimits: config.aggregation,
+  catchupCapacity,
   backupManager: new BackupManager({
     scope: "market-data",
     databaseUrl: config.databaseUrl,
@@ -69,7 +70,7 @@ const aggregationWorkers = Array.from({length:aggregationConcurrency},(_,index)=
     canRunHistory:()=>ingestRuntime?.canRunHistory() ?? true,
     liveOnly:index>0 && index<aggregationLiveWorkers,
     catchupOnly:index>=aggregationLiveWorkers,
-    canRunCatchup:()=>catchupCapacity.allows(index-aggregationLiveWorkers),
+    catchupLane:{ capacity:catchupCapacity, index:index-aggregationLiveWorkers },
   },
   historyMemory,
   aggregationHistoryOwner,
