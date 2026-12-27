@@ -5,6 +5,8 @@ use super::*;
 struct Footprint {
     start: i64,
     end: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    breakout_open: Option<i64>,
     upper: [Fixed; 2],
     lower: [Fixed; 2],
 }
@@ -20,6 +22,13 @@ impl Footprint {
         if end <= start {
             return false;
         }
+        // Only a neutral figure first disclosed at breakout can still overlap
+        // its successor. Do not inflate that single bar with cross-TF padding.
+        let (left, right) = if self.breakout_open.is_some_and(|open| new.start >= open) {
+            (0, 0)
+        } else {
+            (left, right)
+        };
         let padded = end - start
             + left.min((self.start - new.start).abs())
             + right.min((self.end - new.end).abs());
@@ -78,6 +87,7 @@ impl<const B: bool> GeometrySelection<B> {
                     && q.iter().all(|f| {
                         f.start >= start
                             && f.start < f.end
+                            && f.breakout_open.is_none_or(|open| open > f.start && open < f.end && open % 60 == 0)
                             && last.is_some_and(|at| f.end <= at)
                             && f.start % 60 == 0
                             && f.end % 60 == 0
@@ -113,6 +123,7 @@ impl<const B: bool> GeometrySelection<B> {
                 Footprint {
                     start: g.touches.first().map_or(-1, |t| t.at),
                     end: at,
+                    breakout_open: None,
                     upper: [g.upper_start, g.upper_end],
                     lower: [g.lower_start, g.lower_end],
                 },
@@ -133,6 +144,10 @@ impl<const B: bool> GeometrySelection<B> {
                 Footprint {
                     start: f.start_at,
                     end: at,
+                    breakout_open: tracking.projection_at.map(|_| {
+                        bucket(timeframe(&f.timeframe).expect("validated frame"), at - 1)
+                            .expect("validated close").0
+                    }),
                     upper: [f.upper_start, f.upper_end],
                     lower: [f.lower_start, f.lower_end],
                 },
@@ -272,6 +287,21 @@ mod tests {
         fan.lower_start = Fixed::from_units(65 * Fixed::SCALE).unwrap();
         assert!(s.select(3660, vec![(0, fan)]).unwrap().is_empty());
         assert_eq!(s.select(3720, vec![(0, fit(0, 50, 80))]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shared_confirmation_bar_does_not_pad_a_successor_into_a_duplicate() {
+        let mut a = Footprint {
+            start: 0, end: 3600, breakout_open: None,
+            upper: [Fixed::from_units(120).unwrap(); 2],
+            lower: [Fixed::from_units(80).unwrap(); 2],
+        };
+        let mut b = Footprint { start: 3300, end: 6900, ..a.clone() };
+        assert!(a.duplicate(&b, 3600, 3600));
+        a.breakout_open = Some(3300);
+        assert!(!a.duplicate(&b, 3600, 3600));
+        b.start -= 60;
+        assert!(a.duplicate(&b, 3600, 3600));
     }
 
     #[test]

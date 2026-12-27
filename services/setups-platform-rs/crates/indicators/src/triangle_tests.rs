@@ -371,7 +371,8 @@ fn internal_pullback_separates_two_resistance_touches() {
         let t = &out[0];
         assert_eq!((t.kind, t.direction, t.available_at), (Ascending, Bullish, at(54)));
         assert_eq!(t.pole.as_ref().map(|p| (p.start_at, p.end_at)), Some((at(23), at(33))));
-        assert!((t.pole_ratio - 1.506804461560922).abs() < 1e-9);
+        assert_eq!(t.pole.unwrap().end_price, price(13423));
+        assert!((t.pole_ratio - 1.7500905985837791).abs() < 1e-9);
         assert_eq!(t.touches.iter().map(|t| t.at).collect::<Vec<_>>(), [33, 36, 38, 47, 51].map(at));
         assert_eq!(t.state, if i == 58 { BreakoutUp } else { Active });
         assert_eq!(t.end_at, at(i + 1));
@@ -442,16 +443,51 @@ fn pole_filters_are_independent_mirrored_and_use_first_figure_body() {
             }
             unreachable!()
         };
-        // Height 110 - 20 = 90, initial midpoint (120 + 76) / 2 = 98.
-        let depth = TriangleParams { require_pole_correction: true, max_pole_correction_pct: 13., ..params() };
-        let body = TriangleParams { require_counter_candle: true, max_counter_candle_pct: 20., ..params() };
+        // The first figure candle raises the peak from 110 to 120: height 100, midpoint 98.
+        let depth = TriangleParams { require_pole_correction: true, max_pole_correction_pct: 21., ..params() };
+        let body = TriangleParams { require_counter_candle: true, max_counter_candle_pct: 18., ..params() };
         assert_eq!(run(params(), 119, true), 1);
         assert_eq!(run(depth.clone(), 100, true), 0);
-        assert_eq!(run(TriangleParams { max_pole_correction_pct: 14., ..depth.clone() }, 119, true), 1);
+        assert_eq!(run(TriangleParams { max_pole_correction_pct: 22., ..depth.clone() }, 119, true), 1);
         assert_eq!(run(body.clone(), 118, true), 1);
         assert_eq!(run(body.clone(), 119, true), 0);
         assert_eq!(run(body, 100, false), 0);
         assert_eq!(run(depth, 100, false), 0);
+    }
+}
+
+#[test]
+fn confirmed_breakout_bar_can_start_the_next_triangle_after_restore() {
+    for bearish in [false, true] {
+        let p = TriangleParams { breakout_bars: 2, bullish: !bearish, bearish, ..params() };
+        let mut engine = TriangleEngine::directional(p.clone()).unwrap();
+        for i in 0..=22 {
+            let mut b = bar(if i < 13 { i } else { i - 11 }, Ascending);
+            b.open_at = i * 60;
+            if i == 12 {
+                b.high = f(126);
+                b.close = f(125);
+            } else if i >= 13 {
+                let shift = |v: Fixed| Fixed::from_units(v.units() + f(30).units()).unwrap();
+                (b.open, b.high, b.low, b.close) = (shift(b.open), shift(b.high), shift(b.low), shift(b.close));
+            }
+            if bearish {
+                let mirror = |v: Fixed| Fixed::from_units(f(200).units() - v.units()).unwrap();
+                (b.open, b.high, b.low, b.close) = (mirror(b.open), mirror(b.low), mirror(b.high), mirror(b.close));
+            }
+            let out = feed(&mut engine, i, b);
+            if i == 13 {
+                assert_eq!(out[0].state, if bearish { BreakoutDown } else { BreakoutUp });
+                let bytes = engine.encode_frames(&identity(), "shared", &[14]).unwrap();
+                engine = TriangleEngine::restore_frames(&bytes, &identity(), "shared", &p).unwrap().0;
+            }
+            if (13..22).contains(&i) {
+                assert_eq!(engine.0.streams[0].breakout_open, Some(13 * 60));
+            }
+            if i == 22 {
+                assert_eq!(out.last().map(|t| (t.start_at, t.state)), Some((13 * 60, Active)));
+            }
+        }
     }
 }
 

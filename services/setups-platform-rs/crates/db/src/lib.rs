@@ -140,11 +140,10 @@ pub fn module_replay_cache_key(
     effective_params.sort_all_objects();
     let payload = serde_json::to_vec(&(identity, instrument, range, effective_params))
         .expect("JSON replay key payload serializes");
-    // Directional triangles changed from the full canonical-prefix input to a
-    // bounded saved-aggregate contract. Old cache entries remain immutable but
-    // are not reusable evidence for the new input semantics.
+    // Both directional versions changed pole and successive-figure semantics.
+    // Keep old results immutable without changing public algorithm versions.
     let prefix = if matches!(identity.0, "triangles_bullish" | "triangles_bearish") {
-        "replay-json-v2:triangle-frame-v2"
+        "replay-json-v2:triangle-frame-v3"
     } else {
         "replay-json-v1"
     };
@@ -409,6 +408,22 @@ mod tests {
             replay_name(Some("Мой запуск"), setups_domain::SPIKE_ALGORITHM_ID),
             "Мой запуск"
         );
+    }
+
+    #[test]
+    fn directional_triangle_replay_namespace_tracks_computation_not_chart_version() {
+        let key = |id, version| module_replay_cache_key(
+            (id, version), ("fixture", "linear", "TEST"), (60, 120), serde_json::json!({}),
+        );
+        let mut keys = std::collections::BTreeSet::new();
+        for id in ["triangles_bullish", "triangles_bearish"] {
+            for version in ["1", "2"] {
+                let current = key(id, version);
+                assert!(current.starts_with("replay-json-v2:triangle-frame-v3:"));
+                assert!(keys.insert(current));
+            }
+        }
+        assert!(key("triangles", "1").starts_with("replay-json-v1:"));
     }
 
     #[test]

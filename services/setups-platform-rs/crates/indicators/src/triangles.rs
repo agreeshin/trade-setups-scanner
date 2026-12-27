@@ -461,6 +461,9 @@ struct Stream {
     pivots: VecDeque<TriangleTouch>,
     tracking: Option<Tracking>,
     reserved_to: Option<i64>,
+    // The retest tracker can disappear before the next pivot is confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    breakout_open: Option<i64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Run {
@@ -787,9 +790,9 @@ fn impulse(
     bars: &VecDeque<TriangleBar>, first: usize, p: &TriangleParams, atr: f64,
     upper: Line, lower: Line, kind: TriangleKind, measure_correction: bool,
 ) -> Option<(TriangleDirection, Option<TrianglePole>, f64, Option<f64>)> {
-    let start = bars[first].open_at;
     let mut direction = Neutral;
     let mut pole = None;
+    let mut peak_index = 0;
     let mut ratio = 0.;
     if first > 1 {
         let last = bars[first - 1].close;
@@ -800,14 +803,26 @@ fn impulse(
             }
         }
         let delta = last.units() - bars[origin].close.units();
-        ratio = delta.abs() as f64 / (upper.base - lower.base);
-        if delta != 0 && delta.abs() as f64 >= atr * p.min_wave_atr {
-            direction = if delta > 0 { Bullish } else { Bearish };
-            if ratio >= p.min_pole_ratio {
+        // Incoming closes determine the side, not a later swing inside the figure.
+        if delta != 0 {
+            let mut peak = origin + 1;
+            let price = |i: usize| if delta > 0 { bars[i].high } else { bars[i].low };
+            for i in origin + 2..=first {
+                if (delta > 0 && price(i) > price(peak)) || (delta < 0 && price(i) < price(peak)) {
+                    peak = i;
+                }
+            }
+            let size = (price(peak).units() - bars[origin].close.units()).abs() as f64;
+            ratio = size / (upper.base - lower.base);
+            if size >= atr * p.min_wave_atr {
+                direction = if delta > 0 { Bullish } else { Bearish };
+            }
+            if direction != Neutral && ratio >= p.min_pole_ratio {
                 pole = Some(TrianglePole {
-                    start_at: bars[origin + 1].open_at, end_at: start,
-                    start_price: bars[origin].close, end_price: last,
+                    start_at: bars[origin + 1].open_at, end_at: bars[(peak + 1).min(first)].open_at,
+                    start_price: bars[origin].close, end_price: price(peak),
                 });
+                peak_index = peak;
             }
         }
     }
@@ -817,21 +832,9 @@ fn impulse(
         let impulse = pole.as_ref()?;
         let sign = if direction == Bullish { 1. } else { -1. };
         let base = sign * impulse.start_price.units() as f64;
-        let mut extreme = base;
-        let mut largest_body = 0.0_f64;
-        // A new extreme starts a new pullback. Equal highs/lows keep the first one.
-        let begin = bars.partition_point(|b| b.open_at < impulse.start_at);
-        for b in bars.range(begin..) {
-            if b.open_at < start {
-                let price = if direction == Bullish { b.high } else { b.low };
-                let level = sign * price.units() as f64;
-                if level > extreme {
-                    extreme = level;
-                    largest_body = 0.;
-                }
-            }
-            largest_body = largest_body.max(sign * (b.open.units() - b.close.units()) as f64);
-        }
+        let extreme = sign * impulse.end_price.units() as f64;
+        let largest_body = bars.range(peak_index..)
+            .map(|b| sign * (b.open.units() - b.close.units()) as f64).fold(0., f64::max);
         let size = extreme - base;
         let correction = extreme - sign * (upper.base + lower.base) / 2.;
         if size <= 0.
@@ -936,6 +939,7 @@ impl TriangleEngine {
                 pivots: VecDeque::new(),
                 tracking: None,
                 reserved_to: None,
+                breakout_open: None,
             });
         }
         Ok(Self(Run {
@@ -988,6 +992,8 @@ impl TriangleEngine {
         }
         for (i, (s, tf)) in run.streams.iter().zip(&params.timeframes).enumerate() {
             if s.frame != timeframe(tf)?
+                || s.breakout_open.is_some_and(|open| bucket(s.frame, open).ok() != s.reserved_to.map(|end| (open, end))
+                    || s.tracking.as_ref().is_some_and(|t| t.figure.state == Active))
                 || !s.atr.valid(params.atr_period)
                 || s.bars.len() > params.max_bars + params.max_pole_bars
                 || s.pivots.len() > params.max_bars
@@ -1028,7 +1034,7 @@ impl TriangleEngine {
                         || !s.bars.iter().any(|b| s.frame.boundary_after(b.open_at, 1) == Ok(f.end_at))
                         || !s.through.is_some_and(|at| f.end_at <= at && (f.state != Active || f.end_at == at))
                         || (!neutral && s.reserved_to != Some(f.end_at))
-                        || (neutral && s.reserved_to.is_some_and(|at| at > f.start_at))
+                        || (neutral && s.breakout_open.or(s.reserved_to).is_some_and(|at| at > f.start_at))
                         || !(params.min_touches..=512).contains(&f.touches.len())
                         || f.touches.first().is_none_or(|pt| pt.at != f.start_at)
                         || f.touches.iter().any(|pt| pt.at < f.start_at || pt.at >= origin)
@@ -1087,13 +1093,13 @@ impl TriangleEngine {
             .iter()
             .enumerate()
             .filter_map(|(j, s)| {
-                s.reserved_to.map(|end| {
+                s.breakout_open.or_else(|| s.reserved_to.map(|end| {
                     end + if i == j {
                         0
                     } else {
                         60 * (i64::from(p.gap_left_minutes) + i64::from(p.gap_right_minutes))
                     }
-                })
+                }))
             })
             .max()
             .unwrap_or(i64::MIN);
@@ -1127,6 +1133,7 @@ impl TriangleEngine {
             let keep = t.advance(p, bar, close_at, atr);
             if active {
                 s.reserved_to = Some(t.figure.end_at);
+                s.breakout_open = matches!(t.figure.state, BreakoutUp | BreakoutDown).then_some(open);
             }
             if active || t.figure.retest_at.is_some() {
                 output.push(t.figure.clone());
@@ -1153,6 +1160,7 @@ impl TriangleEngine {
                 t.figure.available_at = close_at;
                 output.push(t.figure.clone());
                 s.reserved_to = Some(close_at);
+                s.breakout_open = Some(open);
                 s.tracking = Some(t);
                 return Ok(output);
             }
@@ -1164,6 +1172,7 @@ impl TriangleEngine {
         {
             if let Some(slot) = pending { *slot = None; }
             s.reserved_to = Some(close_at);
+            s.breakout_open = None;
             output.push(t.figure.clone());
             s.tracking = Some(t);
         }
