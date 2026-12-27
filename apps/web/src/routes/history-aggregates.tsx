@@ -143,7 +143,8 @@ function LiveTimeframes({ item }: { item: AggregateLiveOverview["items"][number]
         <TableCell>{savedTime(tf.floorUnix)}</TableCell>
         <TableCell>{tf.head ? <><p>{localTime(tf.head.openTimeUnix)} – {localTime(tf.head.endTimeUnix)}</p><p className="text-xs">Максимум минуты: {savedTime(tf.head.maxMinuteUnix)}</p></> : "Head не сохранён"}</TableCell>
         <TableCell>{tf.head ? <><p>{tf.head.realMinutes} / {tf.head.expectedMinutes} реальных минут</p><p className="text-xs">Непрерывно по: {tf.head.dataThroughUnix === null ? "нет непрерывного префикса" : localTime(tf.head.dataThroughUnix)} (граница исключена)</p></> : "Покрытие неизвестно"}</TableCell>
-        <TableCell>{tf.head ? <><p>{tf.head.stale ? "Сохранённый head устарел" : "Head не помечен устаревшим"}</p><p className="text-xs">Источник обработан по: {savedTime(tf.head.sourceThroughUnix)}</p><p className="text-xs">Рассчитано: {localTime(Date.parse(tf.head.computedAt) / 1000)}</p></> : "неизвестно"}</TableCell>
+        <TableCell>{tf.head ? <><p>{tf.head.stale ? "Сохранённый head устарел" : "Head не помечен устаревшим"}</p><p className="text-xs">Источник обработан по: {savedTime(tf.head.sourceThroughUnix)}</p><p className="text-xs">Рассчитано: {localTime(Date.parse(tf.head.computedAt) / 1000)}</p>
+          {tf.head.registrationToHeadMs != null && <p className="text-xs">От регистрации минуты до расчёта: {tf.head.registrationToHeadMs} мс</p>}</> : "неизвестно"}</TableCell>
       </TableRow>)}</TableBody>
     </Table></div>
   </section>;
@@ -173,7 +174,8 @@ function CollectionLivePage({ after, revision, onPage }: { after: number; revisi
         const ready = item.timeframes.filter((tf) => tf.state === "fresh").length;
         return <TableRow key={item.instrumentId}>
           <TableCell><p className="font-medium">{item.symbol}</p><Badge variant={item.rawEnabled ? "info" : "neutral"}>{item.rawEnabled ? "Raw-сбор включён" : "Raw-сбор выключен"}</Badge>{item.rawWaiting && <p className="text-xs">Raw ожидает закрытые минуты</p>}</TableCell>
-          <TableCell><p>{savedTime(item.rawLatestOpenTimeUnix)}</p><p className="text-xs">Ожидается: {localTime(item.expectedRawOpenTimeUnix)}</p></TableCell>
+          <TableCell><p>{savedTime(item.rawLatestOpenTimeUnix)}</p><p className="text-xs">Ожидается: {localTime(item.expectedRawOpenTimeUnix)}</p>
+            {item.rawRegistrationLagMs != null && <p className="text-xs">От закрытия до регистрации в БД: {item.rawRegistrationLagMs} мс</p>}</TableCell>
           <TableCell><p className="font-medium">Актуальны {ready} из {page.timeframes.length} периодов</p>{(Object.keys(LIVE_STATE_LABELS) as LiveReadiness[]).filter((status) => status !== "fresh").map((status) => {
             const count = item.timeframes.filter((tf) => tf.state === status).length;
             return count > 0 ? <p className="text-xs" key={status}>{LIVE_STATE_LABELS[status]}: {count}</p> : null;

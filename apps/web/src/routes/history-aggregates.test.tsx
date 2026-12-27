@@ -227,6 +227,8 @@ it("separates raw waiting, per-TF work states and partial freshness, retaining o
   const states: LiveReadiness[] = ["waiting_raw", "throttled", "warming", "catching_up", "fresh", "failed", "disabled", "pending"];
   const items = states.map((state, index) => liveItem(index + 1, state, state === "warming" ? { job: { ...liveItem(index + 1).job!, phase: "bootstrap" } }
     : state === "pending" ? { job: null, timeframes: liveItem(index + 1).timeframes.map((tf) => ({ ...tf, floorUnix: null, head: null })) } : {}));
+  items[4]!.rawRegistrationLagMs = 420;
+  items[4]!.timeframes[0]!.head!.registrationToHeadMs = 330;
   const { mutations } = liveFixture({ payload: livePage(items) }); render(<CollectionLiveOverview active revision={0} />);
   expect(await screen.findByText(/На этой странице инструментов: 8; все 11 периодов актуальны: 1/)).toBeInTheDocument();
   expect(screen.getByText(/Это не итог по всем целям/)).toBeInTheDocument();
@@ -255,6 +257,8 @@ it("separates raw waiting, per-TF work states and partial freshness, retaining o
   expect(row(7).getByText(/Checkpoint:/)).not.toHaveTextContent("неизвестно");
   await userEvent.click(row(5).getByRole("button", { name: "Периоды LIVE5" }));
   detail = screen.getByRole("region", { name: "Периоды LIVE5" });
+  expect(row(5).getByText(/От закрытия до регистрации в БД: 420 мс/)).toBeVisible();
+  expect(within(detail).getByText(/От регистрации минуты до расчёта: 330 мс/)).toBeVisible();
   expect(within(detail).getAllByText("Актуально", { exact: true })).toHaveLength(11);
   expect(within(detail).getAllByText("1 / 60 реальных минут")).toHaveLength(11);
   expect(within(detail).queryByText("Догоняет")).not.toBeInTheDocument();

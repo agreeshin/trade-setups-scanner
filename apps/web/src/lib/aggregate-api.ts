@@ -33,11 +33,12 @@ export interface AggregateLiveOverview {
   version: 1; control: "collection_targets"; checkedAt: string; timeframes: AggregateTimeframe[];
   items: {
     instrumentId: number; symbol: string; rawEnabled: boolean; rawLatestOpenTimeUnix: number | null; expectedRawOpenTimeUnix: number; rawWaiting: boolean;
+    rawRegistrationLagMs?: number | null;
     job: null | { id: string; status: string; phase: null | "bootstrap" | "catchup" | "fresh"; cursorUnix: number; goalUnix: number | null; admitted: boolean; error: string | null; updatedAt: string };
     timeframes: {
       timeframe: AggregateTimeframe; enabled: boolean; state: LiveReadiness; floorUnix: number | null;
       head: null | { openTimeUnix: number; endTimeUnix: number; realMinutes: number; expectedMinutes: number; dataThroughUnix: number | null;
-        maxMinuteUnix: number | null; sourceThroughUnix: number | null; computedAt: string; stale: boolean };
+        maxMinuteUnix: number | null; sourceThroughUnix: number | null; computedAt: string; stale: boolean; registrationToHeadMs?: number | null };
     }[];
   }[];
   nextAfterInstrumentId: number | null;
@@ -65,12 +66,14 @@ export function parseAggregateLiveOverview(value: unknown): AggregateLiveOvervie
     && frames(value.timeframes) && nullableInteger(value.nextAfterInstrumentId) && Array.isArray(value.items) && value.items.length <= 100
     && value.items.every((item: unknown) => record(item) && integer(item.instrumentId) && item.instrumentId > 0 && typeof item.symbol === "string"
       && typeof item.rawEnabled === "boolean" && typeof item.rawWaiting === "boolean" && nullableInteger(item.rawLatestOpenTimeUnix) && integer(item.expectedRawOpenTimeUnix)
+      && (item.rawRegistrationLagMs == null || count(item.rawRegistrationLagMs))
       && (item.job === null || (record(item.job) && typeof item.job.id === "string" && typeof item.job.status === "string"
         && (item.job.phase === null || (typeof item.job.phase === "string" && ["bootstrap", "catchup", "fresh"].includes(item.job.phase))) && integer(item.job.cursorUnix)
         && nullableInteger(item.job.goalUnix) && typeof item.job.admitted === "boolean" && nullableText(item.job.error) && date(item.job.updatedAt)))
       && Array.isArray(item.timeframes) && frames(item.timeframes.map((tf: unknown) => record(tf) ? tf.timeframe : null))
       && item.timeframes.every((tf: unknown) => record(tf) && typeof tf.enabled === "boolean" && typeof tf.state === "string" && readiness.includes(tf.state) && nullableInteger(tf.floorUnix)
         && (tf.head === null || (record(tf.head) && integer(tf.head.openTimeUnix) && integer(tf.head.endTimeUnix)
+          && (tf.head.registrationToHeadMs == null || count(tf.head.registrationToHeadMs))
           && integer(tf.head.realMinutes) && integer(tf.head.expectedMinutes) && nullableInteger(tf.head.dataThroughUnix)
           && nullableInteger(tf.head.maxMinuteUnix) && nullableInteger(tf.head.sourceThroughUnix) && date(tf.head.computedAt) && typeof tf.head.stale === "boolean"))));
   if (!valid) throw new Error("Неподдерживаемый формат обзора live: актуальность неизвестна.");

@@ -190,7 +190,7 @@ export function getLiveOverview(db: Kysely<MarketDataDB>, input: LiveOverviewInp
 async function readLiveOverview(db: Kysely<MarketDataDB>, input: LiveOverviewInput, now: number) {
   const limit = Math.max(1, Math.min(input.limit ?? 50, 100));
   let selection = db.selectFrom("instruments as i").leftJoin("collection_targets as c", "c.instrument_id", "i.id")
-    .leftJoin("instrument_watermarks as w", "w.instrument_id", "i.id").select(["i.id", "i.symbol", "c.enabled", "w.latest_open_time"])
+    .leftJoin("instrument_watermarks as w", "w.instrument_id", "i.id").select(["i.id", "i.symbol", "c.enabled", "w.latest_open_time", "w.latest_received_at"])
     .where("i.id", ">", input.afterInstrumentId ?? 0).orderBy("i.id").limit(limit + 1);
   if (input.instrumentId !== undefined) selection = selection.where("i.id", "=", input.instrumentId);
   else selection = selection.where((eb) => eb.or([eb("c.instrument_id", "is not", null), eb.exists(
@@ -211,6 +211,9 @@ async function readLiveOverview(db: Kysely<MarketDataDB>, input: LiveOverviewInp
   const items = page.map((row) => {
     const job = jobs.rows.find((candidate) => candidate.instrument_id === row.id), progress = liveProgress(job?.checkpoint);
     const rawLatest = row.latest_open_time ? row.latest_open_time.getTime() / 1000 : null;
+    const registered = row.latest_received_at?.getTime();
+    const rawClose = rawLatest === null ? null : (rawLatest + 60) * 1000;
+    const rawRegistrationLagMs = registered !== undefined && rawClose !== null && registered >= rawClose ? registered - rawClose : null;
     const cursor = job ? Number(job.cursor_unix) : null, rawEnabled = row.enabled ?? false;
     const timeframes = TIMEFRAMES.map((timeframe) => {
       const head = heads.find((candidate) => candidate.instrument_id === row.id && candidate.timeframe === timeframe);
@@ -232,6 +235,9 @@ async function readLiveOverview(db: Kysely<MarketDataDB>, input: LiveOverviewInp
       else if (job) state = "catching_up";
       return { timeframe, enabled, state, floorUnix: progress?.floors[timeframe] ?? null,
         head: head ? { openTimeUnix: Number(head.open_time_unix), endTimeUnix: Number(head.end_time_unix), realMinutes: head.real_minutes,
+          registrationToHeadMs: state === "fresh" && registered !== undefined && rawRegistrationLagMs !== null
+            && head.max_minute_unix !== null && Number(head.max_minute_unix) === rawLatest && head.computed_at.getTime() >= registered
+            ? head.computed_at.getTime() - registered : null,
           expectedMinutes: head.expected_minutes, dataThroughUnix: head.data_through_unix === null ? null : Number(head.data_through_unix),
           maxMinuteUnix: head.max_minute_unix === null ? null : Number(head.max_minute_unix), sourceThroughUnix: sourceThrough,
           // Freshness of materialization is independent of real-minute completeness.
@@ -239,7 +245,7 @@ async function readLiveOverview(db: Kysely<MarketDataDB>, input: LiveOverviewInp
           computedAt: head.computed_at.toISOString(), stale: state !== "fresh" } : null };
     });
     return { instrumentId: row.id, symbol: row.symbol, rawEnabled, rawLatestOpenTimeUnix: rawLatest, expectedRawOpenTimeUnix: expectedRaw,
-      rawWaiting: rawEnabled && (rawLatest === null || rawLatest < expectedRaw),
+      rawWaiting: rawEnabled && (rawLatest === null || rawLatest < expectedRaw), rawRegistrationLagMs,
       job: job ? { id: job.id, status: job.status, phase: progress?.phase ?? null, cursorUnix: cursor!, goalUnix: progress?.started ? progress.goalUnix : null,
         admitted: progress?.admitted ?? false, error: job.error, updatedAt: job.updated_at.toISOString() } : null, timeframes };
   });

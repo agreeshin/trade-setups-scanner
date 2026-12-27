@@ -170,7 +170,14 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
       expect(head.open_time_unix).toBe(String(bucketBounds(tf, BASE + 120).openTimeUnix));
     }
     expect(updated.find((head) => head.timeframe === "1M")).toMatchObject({ real_minutes: 3, volume: "0.3" });
+    const closeMs = (BASE + 120) * 1000;
+    await db.updateTable("instrument_watermarks").set({ latest_received_at: new Date(closeMs + 420) }).where("instrument_id", "=", id).execute();
+    await db.updateTable("aggregation_heads").set({ computed_at: new Date(closeMs + 750) }).where("instrument_id", "=", id).execute();
     const overview = await getLiveOverview(db, { instrumentId: id }, BASE + 120);
+    expect(overview.items[0]!.rawRegistrationLagMs).toBe(420);
+    const periods = overview.items[0]!.timeframes;
+    expect(periods.find(tf => tf.timeframe === "1M")?.head?.registrationToHeadMs).toBe(330);
+    expect(periods.find(tf => tf.timeframe === "2m")?.head?.registrationToHeadMs).toBeNull();
     expect(overview.items[0]!.timeframes.every((tf) => tf.state === "fresh")).toBe(true);
     expect(overview.items[0]!.timeframes.every((tf) => tf.head?.stale === false)).toBe(true);
     expect(errors).toEqual([]);
