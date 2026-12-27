@@ -44,7 +44,7 @@ export function liveProgress(checkpoint: unknown): LiveProgress | undefined {
   return value as LiveProgress;
 }
 
-const WINDOW_WARMUP = "live-warmup:window:";
+export const WINDOW_WARMUP = "live-warmup:window:";
 
 /** Caller holds the settings lock; mirror only actual raw outcomes, never user intent that lost an onlyMissing race. */
 export async function lockLiveTargetOwners(db: Kysely<MarketDataDB>, instrumentIds: number[]): Promise<void> {

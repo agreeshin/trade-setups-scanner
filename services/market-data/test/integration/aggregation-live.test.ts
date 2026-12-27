@@ -797,6 +797,36 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(await db.selectFrom("candle_insert_heads").select("revision").where("instrument_id", "=", b).executeTakeFirstOrThrow()).toEqual({ revision: "1" });
   }, 15_000);
 
+  it.each([false, true])("retries timed-out window work in place unless disabled (disable=%s)", async (disable) => {
+    await seed([BASE, BASE + 60]);
+    await setCollectionTarget(db, id, true);
+    const request = { instrumentId: id, timeframes: ["2m" as const], fromUnix: BASE, toUnix: BASE + 120,
+      idempotencyKey: `live-warmup:window:${randomUUID()}` };
+    const job = await createAggregationJob(db, request, limits);
+    const failure = Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    let attempts = 0;
+    const lane = new AggregationWorker(db, limits, () => BASE + 120, error => errors.push(error), {
+      catchupOnly: true, afterRead: () => ++attempts === 1 ? Promise.reject(failure) : Promise.resolve(),
+    });
+    workers.push(lane);
+    expect(await lane.pollOnce(3)).toBe(1);
+    const saved = () => db.selectFrom("aggregation_jobs").selectAll().where("id", "=", job.id).executeTakeFirstOrThrow();
+    const retry = await saved();
+    expect(retry).toMatchObject({ status: "queued", error: failure.message, lease_token: null, cursor_unix: String(BASE) });
+    expect(retry.not_before.getTime() - retry.updated_at.getTime()).toBe(30_000);
+    expect((await createAggregationJob(db, request, limits)).id).toBe(job.id);
+    expect(await db.selectFrom("aggregation_fences").selectAll().where("job_id", "=", job.id).execute()).toHaveLength(1);
+    if (disable) await setCollectionTarget(db, id, false);
+    await db.updateTable("aggregation_jobs").set({ not_before: new Date(0) }).where("id", "=", job.id).execute();
+    await lane.pollOnce(1);
+    expect((await saved()).status).toBe(disable ? "cancelled" : "done");
+    expect(attempts).toBe(disable ? 1 : 2);
+    expect(await db.selectFrom("aggregation_fences").selectAll().where("job_id", "=", job.id).execute()).toEqual([]);
+    expect(await db.selectFrom("aggregated_candles").select("real_minutes").where("instrument_id", "=", id).execute())
+      .toEqual(disable ? [] : [{ real_minutes: 2 }]);
+    expect(errors).toEqual([failure]);
+  });
+
   it("stops automatic window work on disable without cancelling manual history", async () => {
     const request = { instrumentId: id, timeframes: ["15m" as const], fromUnix: BASE, toUnix: BASE + 900 };
     const warm = () => createAggregationJob(db, { ...request, idempotencyKey: `live-warmup:window:${randomUUID()}` }, limits);

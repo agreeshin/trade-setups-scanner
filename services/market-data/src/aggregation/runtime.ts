@@ -3,7 +3,7 @@ import { sql, type Kysely, type Selectable } from "kysely";
 import type { AggregatedCandlesTable, MarketDataDB } from "../db/schema.js";
 import { readCandles } from "../storage/candles.js";
 import { TIMEFRAMES, addMinute, bucketBounds, createAccumulator, project, type Accumulator, type AggregateProjection, type Timeframe } from "./model.js";
-import { DEFAULT_AGGREGATION_LIMITS, aggregationBudget, effectiveBounds, liveProgress, reconcileCollectionTargets, validateTimeframes, type AggregationLimits, type LiveProgress } from "./storage.js";
+import { DEFAULT_AGGREGATION_LIMITS, WINDOW_WARMUP, aggregationBudget, effectiveBounds, liveProgress, reconcileCollectionTargets, validateTimeframes, type AggregationLimits, type LiveProgress } from "./storage.js";
 import { topUpBackfillPlans } from "../ingest/plans.js";
 import type { BackfillAdmissionLimits } from "../ingest/backfill.js";
 import type { HistoryOwner } from "./history-owner.js";
@@ -240,6 +240,16 @@ export class AggregationWorker {
       catch(error) {
         if(error instanceof SourceChanged)await this.reset(job);
         else if(!(error instanceof OwnershipLost)) {
+          const code=error instanceof Error && "code" in error ? error.code : undefined;
+          if(job.kind==="history" && job.idempotency_key?.startsWith(WINDOW_WARMUP) && error instanceof Error &&
+            (code==="40001" || code==="40P01" || (code==="57014" && error.message.includes("statement timeout")))) {
+            // Keep the source fence: a late minute during the delay must invalidate the saved prefix.
+            await this.db.updateTable("aggregation_jobs").set({status:"queued",error:error.message.slice(0,1000),
+              lease_token:null,lease_until:null,updated_at:sql`now()`,not_before:sql`now()+interval '30 seconds'`})
+              .where("id","=",job.id).where("status","=","running").where("lease_token","=",job.lease_token).execute();
+            this.onError(error);
+            return;
+          }
           await this.db.transaction().execute(async(tx)=>{
             const failed=await tx.updateTable("aggregation_jobs").set({status:"failed",error:String(error instanceof Error?error.message:error).slice(0,1000),
               lease_token:null,lease_until:null,updated_at:new Date()}).where("id","=",job.id).where("lease_token","=",job.lease_token).returning("id").execute();
