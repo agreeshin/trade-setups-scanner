@@ -639,6 +639,7 @@ async fn load(
     setups_db::runs::push_live_setup_filters(
         &mut query,
         &setups_db::runs::LiveSetupFilter {
+            one_per_instrument_minute: false,
             algorithm_id: Some(source.spec.algorithm_id.clone()),
             from_unix: filter.from_unix,
             to_unix: filter.to_unix,

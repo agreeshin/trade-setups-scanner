@@ -192,11 +192,13 @@ export async function fetchSetupsAnalytics(
   signal?: AbortSignal,
   q = "",
   method: "GET" | "POST" = "POST",
+  onePerInstrumentMinute = false,
 ): Promise<SetupsAnalyticsResult> {
   const params = new URLSearchParams({ algorithmId, fromUnix: String(fromUnix), toUnix: String(toUnix) });
   if (algorithmId === ALL_ALGORITHMS) params.delete("algorithmId");
   if (q !== "") params.set("q", q);
   if (studies !== null) params.set("studies", studies.join(","));
+  if (onePerInstrumentMinute) params.set("onePerInstrumentMinute", "true");
   const response = await apiFetch(`/v1/setups/analytics?${params}`, { method, ...(signal === undefined ? {} : { signal }) });
   const body = await readBody(response);
   if (!isRecord(body) || !isTotals(body.totals) || !Array.isArray(body.studies) || !Array.isArray(body.setups)
@@ -218,6 +220,7 @@ export interface SetupHistoryFilter {
   studies: readonly number[] | null;
   q: string;
   hideGateFailed: boolean;
+  onePerInstrumentMinute?: boolean;
 }
 export interface SetupHistoryPage { setups: SetupRow[]; total: number; offset: number; limit: number; snapshotId: number }
 export interface TelegramTextEntity { type: "bold" | "code"; offset: number; length: number }
@@ -239,6 +242,7 @@ export async function fetchSetupHistory(filter: SetupHistoryFilter, offset: numb
   const params = new URLSearchParams({ algorithmId: filter.algorithmId, fromUnix: String(filter.fromUnix), toUnix: String(filter.toUnix),
     q: filter.q, hideGateFailed: String(filter.hideGateFailed), offset: String(offset), limit: "25" });
   if (filter.algorithmId === ALL_ALGORITHMS) params.delete("algorithmId");
+  if (filter.onePerInstrumentMinute) params.set("onePerInstrumentMinute", "true");
   if (filter.studies !== null) params.set("studies", filter.studies.join(","));
   if (snapshotId !== undefined) params.set("snapshotId", String(snapshotId));
   const response = await apiFetch(`/v1/setups?${params}`, { signal });

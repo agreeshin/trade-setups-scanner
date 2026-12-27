@@ -18,8 +18,12 @@ pub(super) fn snapshot(
     rows: &[(AnalyticsSetupRow, ParsedRecommendation)],
     outcomes: &[Option<SetupOutcome>],
     cutoff: i64,
+    selection_bound: Option<i64>,
 ) -> Snapshot {
     let mut hash = Sha256::new();
+    if let Some(id) = selection_bound {
+        hash.update(id.to_be_bytes());
+    }
     hash.update(cutoff.to_be_bytes());
     for ((row, _), outcome) in rows.iter().zip(outcomes) {
         let bytes = serde_json::to_vec(&json!([
@@ -38,7 +42,7 @@ pub(super) fn snapshot(
         hash.update(bytes);
     }
     Snapshot {
-        snapshot_id: rows.iter().map(|(row, _)| row.id).max().unwrap_or(0),
+        snapshot_id: selection_bound.unwrap_or_else(|| rows.iter().map(|(row, _)| row.id).max().unwrap_or(0)),
         observation_cutoff: cutoff,
         fingerprint: format!("{:x}", hash.finalize()),
     }
@@ -457,6 +461,7 @@ fn projection_identity(
         studies.dedup();
     }
     let identity = json!({"version":1,"snapshot":request.snapshot,"algorithmId":filter.algorithm_id,
+        "onePerInstrumentMinute":filter.one_per_instrument_minute,
         "fromUnix":filter.from_unix,"toUnix":filter.to_unix,"q":filter.q,"studies":studies,
         "forecast":request.forecast,"trendMode":request.trend_mode,
         "trendBlendLambda":if request.trend_mode == TrendMode::Blend {Some(request.trend_blend_lambda)} else {None},
@@ -502,16 +507,7 @@ pub(super) async fn handle(
     let Ok(rows_permit) = workspace.try_acquire_owned() else {
         return error_response(StatusCode::TOO_MANY_REQUESTS, "forecast_busy");
     };
-    let rows = match load_setup_rows(
-        &state.pool,
-        filter.algorithm_id.as_deref(),
-        filter.from_unix,
-        filter.to_unix,
-        filter.studies.as_deref(),
-        true,
-        filter.q.as_deref(),
-        Some(request.snapshot.snapshot_id),
-    )
+    let rows = match load_setup_rows(&state.pool, &filter, Some(request.snapshot.snapshot_id))
     .await
     {
         Ok(rows) => rows,
@@ -538,7 +534,8 @@ pub(super) async fn handle(
         parsed.push((row, rec));
         outcomes.push(Some(outcome));
     }
-    if snapshot(&parsed, &outcomes, request.snapshot.observation_cutoff) != request.snapshot {
+    let selection_bound = filter.one_per_instrument_minute.then_some(request.snapshot.snapshot_id);
+    if snapshot(&parsed, &outcomes, request.snapshot.observation_cutoff, selection_bound) != request.snapshot {
         return error_response(StatusCode::CONFLICT, "setups_analytics_snapshot_changed");
     }
     let entries: Vec<_> = outcomes
@@ -652,8 +649,11 @@ mod tests {
         let first = vec![outcome("tp", BASE + 60, Some(2.0))];
         let second = vec![outcome("sl", BASE + 60, Some(-1.0))];
         let cutoff = BASE + DAY;
-        let first_snapshot = snapshot(&parsed, &first, cutoff);
-        let second_snapshot = snapshot(&parsed, &second, cutoff);
+        let first_snapshot = snapshot(&parsed, &first, cutoff, None);
+        let second_snapshot = snapshot(&parsed, &second, cutoff, None);
+        let bounded = snapshot(&parsed, &first, cutoff, Some(first_snapshot.snapshot_id + 1));
+        assert_eq!(bounded.snapshot_id, first_snapshot.snapshot_id + 1);
+        assert_ne!(bounded.fingerprint, first_snapshot.fingerprint);
         assert_eq!(first_snapshot.snapshot_id, second_snapshot.snapshot_id);
         assert_ne!(first_snapshot.fingerprint, second_snapshot.fingerprint);
     }
@@ -684,7 +684,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let cutoff = BASE + 3 * DAY;
-        let snapshot = snapshot(&parsed, &outcomes, cutoff);
+        let snapshot = snapshot(&parsed, &outcomes, cutoff, None);
         let view = compute(
             request(
                 snapshot,
@@ -707,7 +707,7 @@ mod tests {
         assert_eq!(view.model.target, "daily_sum_r");
         assert_eq!(view.closed, 5);
         let sum_view = compute(
-            request(super::snapshot(&parsed, &outcomes, cutoff), ForecastRecipe::TrendSumR {
+            request(super::snapshot(&parsed, &outcomes, cutoff, None), ForecastRecipe::TrendSumR {
                 version: FORECAST_RECIPE_VERSION, bend_days: TrendBendDays::Linear,
             }, TrendMode::Forecast), &parsed, &outcomes, &calendar, cutoff + 60, "fixture".into(),
         ).unwrap();

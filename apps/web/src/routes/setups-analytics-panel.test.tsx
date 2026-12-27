@@ -109,10 +109,14 @@ beforeEach(() => {
   applyInterfaceSettings({ ...DEFAULT_INTERFACE_SETTINGS, timezone: "UTC" });
   Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: vi.fn(() => "blob:expectancy-png") });
   Object.defineProperty(URL, "revokeObjectURL", { configurable: true, writable: true, value: vi.fn() });
+  let uiSettings = { value: {} };
   vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
     requests.push(path);
     if (path === "/v1/algorithms") return Promise.resolve(json({ algorithms: [{ id: "price_volume_spike", name: "Рост цены и объёма", version: "1", description: "", enabled: true, params: {}, fields: [{ key: "spike_mult", label: "Множитель объёма", type: "decimal", min: 1, max: 20, unit: "×" }, { key: "min_quote_vol", label: "Мин. объём котировки", type: "decimal", min: 0, max: 1000000000, unit: "USDT" }] }] }));
-    if (path === "/v1/settings/ui") return Promise.resolve(json({ value: {} }));
+    if (path === "/v1/settings/ui") {
+      if (init?.body) uiSettings = JSON.parse(String(init.body));
+      return Promise.resolve(json(uiSettings));
+    }
     if (path === "/v1/settings/web-analytics") return Promise.resolve(settingsResponse(init));
     if (path.startsWith("/v1/setups?")) return Promise.resolve(json({ setups: [], offset: Number(new URL(path, "http://fixture").searchParams.get("offset")), limit: 25, total: 0, snapshotId: 0 }));
     if (path.startsWith("/v1/setups/analytics/studies")) return Promise.resolve(metadataResponse());
@@ -679,6 +683,30 @@ function enableSnapshotForecast() {
   projectionResponse = (init) => json(forecastViewFixture({ ...forecastBody(init), expectedSelected: 5 }));
   return snapshot;
 }
+
+it("persists minute selection and recalculates history, analytics and model together", async () => {
+  enableSnapshotForecast();
+  const panel = <SetupsAnalyticsPanel initialLoad={{ loadedAtUnix: Math.floor(Date.now() / 1000), interfaceReady: true, ready: true }} />;
+  const toggle = () => screen.getByRole("switch", { name: /Один сетап/ });
+  const flush = async () => { await settle(); await act(async () => { await vi.advanceTimersByTimeAsync(300); }); };
+  const view = render(panel);
+  await flush();
+  expect(toggle()).not.toBeChecked();
+  fireEvent.click(toggle());
+  await flush();
+  expect(analyticsCalls()).toHaveLength(2);
+  expect(projectionCalls()).toHaveLength(2);
+  for (const prefix of ["/v1/setups?", "/v1/setups/analytics?", "/v1/setups/analytics/forecast-view?"]) {
+    expect(requests.filter(path => path.startsWith(prefix)).at(-1)).toContain("onePerInstrumentMinute=true");
+  }
+  view.unmount();
+  render(panel);
+  await flush();
+  expect(toggle()).toBeChecked();
+  fireEvent.click(toggle());
+  await flush();
+  expect(analyticsCalls().at(-1)).not.toContain("onePerInstrumentMinute");
+});
 
 it("renders the server M/F/B projection from the full calculated snapshot independently of empty visible history, without changing End or refreshing outcomes", async () => {
   const snapshot = enableSnapshotForecast();

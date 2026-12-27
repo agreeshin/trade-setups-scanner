@@ -112,7 +112,7 @@ interface CalculatedResult extends SetupsAnalyticsResult {
   calculatedAtUnix: number;
   outcomesRevision: number;
   studyMetadata: SetupsAnalyticsStudyMeta[];
-  calculationFilter: { algorithmId: string; studies: number[] | null; q: string };
+  calculationFilter: { algorithmId: string; studies: number[] | null; q: string; onePerInstrumentMinute: boolean };
 }
 
 function dailyOutcomes(setups: readonly SetupsAnalyticsSetup[], dayStart: (unix: number) => number = zonedDayStart): DailyOutcome[] {
@@ -447,6 +447,7 @@ export function SetupsAnalyticsPanel({ initialLoad, refreshControl, outcomesRevi
   const [modelState, setModelState] = useState<{ key: string; value: SetupsProjection | null; error: string | null } | null>(null);
   const [runningRequest, setRunningRequest] = useState<string | null>(null);
   const [hideGateFailed, setHideGateFailed] = useState(true);
+  const [onePerInstrumentMinute, setOnePerInstrumentMinute] = useState(false);
   const [observedMetric, setObservedMetric] = useState<ObservedMetric>("mean");
   const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
   const calculateRef = useRef<AbortController | null>(null);
@@ -479,8 +480,9 @@ export function SetupsAnalyticsPanel({ initialLoad, refreshControl, outcomesRevi
   useEffect(() => {
     if (!unified) return;
     const controller = new AbortController();
-    void fetchPlatform<{ value: { setupFilter?: string } }>("/v1/settings/ui", controller.signal).then((value) => {
+    void fetchPlatform<{ value: { setupFilter?: string; onePerInstrumentMinute?: boolean } }>("/v1/settings/ui", controller.signal).then((value) => {
       if (controller.signal.aborted) return;
+      if (value.kind === "ready") setOnePerInstrumentMinute(value.data.value.onePerInstrumentMinute === true);
       if (value.kind === "ready" && typeof value.data.value.setupFilter === "string") setSearch(value.data.value.setupFilter.slice(0, 200));
       if (value.kind === "unreachable") setStudiesError(`Сохранённый поиск недоступен (${value.detail})`);
       setPreferencesReady(true);
@@ -528,7 +530,7 @@ export function SetupsAnalyticsPanel({ initialLoad, refreshControl, outcomesRevi
   const optionsKey = JSON.stringify([algorithmId, committedFrom, committedTo, search]);
   const selectedStudyIds = selectedStudies === null || studiesMeta.length === 0 || studiesMeta.every((study) => selectedStudies.has(study.studyId))
     ? null : [...selectedStudies].sort((a, b) => a - b);
-  const requestKey = JSON.stringify([algorithmId, range.value?.fromUnix, range.value?.toUnix, selectedStudyIds, search, timezoneDirty]);
+  const requestKey = JSON.stringify([algorithmId, range.value?.fromUnix, range.value?.toUnix, selectedStudyIds, search, timezoneDirty, onePerInstrumentMinute]);
   const running = runningRequest === requestKey;
   const error = failure?.key === requestKey ? failure.message : null;
   const currentRequest = useRef(requestKey);
@@ -648,8 +650,8 @@ export function SetupsAnalyticsPanel({ initialLoad, refreshControl, outcomesRevi
       const studies = selectedStudyIds;
       const requestedRange = { ...range.value };
       const requestedKey = requestKey;
-      const data = await fetchSetupsAnalytics(algorithmId, requestedRange.fromUnix, requestedRange.toUnix, studies, controller.signal, search);
-      if (!controller.signal.aborted && currentRequest.current === requestedKey) setResult({ ...data, range: requestedRange, calculatedAtUnix: Math.floor(Date.now() / 1000), outcomesRevision, studyMetadata: studiesMeta, calculationFilter: { algorithmId, studies, q: search } });
+      const data = await fetchSetupsAnalytics(algorithmId, requestedRange.fromUnix, requestedRange.toUnix, studies, controller.signal, search, "POST", onePerInstrumentMinute);
+      if (!controller.signal.aborted && currentRequest.current === requestedKey) setResult({ ...data, range: requestedRange, calculatedAtUnix: Math.floor(Date.now() / 1000), outcomesRevision, studyMetadata: studiesMeta, calculationFilter: { algorithmId, studies, q: search, onePerInstrumentMinute } });
     } catch (cause) {
       if (!controller.signal.aborted) setFailure({ key: requestKey, message: errorText(cause) });
     } finally {
@@ -665,7 +667,7 @@ export function SetupsAnalyticsPanel({ initialLoad, refreshControl, outcomesRevi
     : `${selectedStudies.size} из ${studiesMeta.length}`;
   const detailMeta = detailStudyId === null ? undefined : studiesMeta.find((study) => study.studyId === detailStudyId);
   const historyFilter = queriesReady && algorithmId !== "" && committedRange !== null ? {
-    algorithmId, ...committedRange, studies: selectedStudyIds, q: search, hideGateFailed,
+    algorithmId, ...committedRange, studies: selectedStudyIds, q: search, hideGateFailed, onePerInstrumentMinute,
   } : null;
   const settingsStatus = shared.status;
   const modelMode = shared.settings?.trendMode;
@@ -728,12 +730,24 @@ export function SetupsAnalyticsPanel({ initialLoad, refreshControl, outcomesRevi
           {(control) => <Input {...control} disabled={!initialized} type="datetime-local" value={toInput} onBlur={commitDates} onChange={(event) => { automaticEnd.current = null; setToInput(endOfRangeDateChange(toInput, event.target.value)); setResult(null); }} />}
         </Field>
         <Button variant="outline" disabled={studiesMeta.length === 0} onClick={openPicker}>Исследования: {studiesLabel}</Button>
+        {unified && <label className="flex items-center gap-2 text-sm" title="Оставлять сетап с максимальным прогнозом МО исследования, без прогнозов — первый в списке">
+          <Switch checked={onePerInstrumentMinute} disabled={!preferencesReady || savingSearch} onCheckedChange={(checked) => {
+            setOnePerInstrumentMinute(checked);
+            setResult(null);
+            autoAttempted.current = false;
+            setSavingSearch(true);
+            setSearchMessage(null);
+            void savePreference("onePerInstrumentMinute", checked)
+              .catch((cause) => setSearchMessage(`Не удалось сохранить переключатель: ${errorText(cause)}`))
+              .finally(() => setSavingSearch(false));
+          }} /> Один сетап на инструмент в минуту
+        </label>}
         <Button disabled={running || algorithmId === "" || range.value === null || !queriesReady || (unified && (draftDates || !initialLoad?.ready || studiesIdentity !== optionsKey))} onClick={() => { void run(); }}>{running ? "Расчёт…" : "Рассчитать"}</Button>
         {unified && <>
           {refreshControl}
           <Button variant="outline" disabled={savingSearch || !preferencesReady} onClick={() => { setSavingSearch(true); void savePreference("setupFilter", search).then(() => setSearchMessage("Фильтр сохранён в базе сигналов.")).catch((cause) => setSearchMessage(errorText(cause))).finally(() => setSavingSearch(false)); }}>Сохранить фильтр</Button>
           <Button asChild variant="outline"><a href={`${PLATFORM_URL}/v1/export/setups.csv`}>Экспорт CSV (без фильтра)</a></Button>
-          <p className="w-full text-xs text-muted-foreground">Численная оценка — только пригодные адаптивные рекомендации, не все строки истории. CSV всегда содержит всю сохранённую live-историю без фильтров экрана. Снимок фиксирован; новый расчёт запускается вручную.</p>
+          <p className="w-full text-xs text-muted-foreground">В расчёт входят только пригодные сетапы. Переключатель оставляет максимальный прогноз МО за минуту и запускает пересчёт. Если прогнозов нет, остаётся первый сетап. CSV содержит всю историю без фильтров экрана.</p>
         </>}
         {studiesStatus === "loading" && <Spinner label="Загрузка исследований…" />}
         <p className="w-full text-xs text-muted-foreground">Время: {localTimezoneLabel()}. Смена даты сбрасывает время к полуночи в выбранном часовом поясе (для «Конец» сегодняшняя дата подставляет текущее время); список исследований обновляется при потере фокуса полей дат, после обновления выбраны все. По нажатию кнопки используются сохранённые исходы и рассчитываются только недостающие.</p>

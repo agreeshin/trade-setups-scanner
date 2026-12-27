@@ -569,7 +569,12 @@ pub(crate) fn parse_setup_filter(params: &HashMap<String, String>) -> Result<Liv
         return Err(invalid());
     }
     let studies = crate::setups_analytics::parse_studies(params.get("studies").map(String::as_str))?;
-    Ok(LiveSetupFilter { q, algorithm_id, from_unix, to_unix, studies })
+    let one_per_instrument_minute = match params.get("onePerInstrumentMinute").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => return Err(error_response(StatusCode::BAD_REQUEST, "invalid_one_per_instrument_minute")),
+    };
+    Ok(LiveSetupFilter { q, algorithm_id, from_unix, to_unix, studies, one_per_instrument_minute })
 }
 
 fn live_setup_dto(row: &LiveSetupFull) -> Value {

@@ -882,6 +882,7 @@ pub async fn live_setups_search(
 /// study list is an explicit empty selection; None means all, including WATCH.
 #[derive(Debug, Default, Clone)]
 pub struct LiveSetupFilter {
+    pub one_per_instrument_minute: bool,
     pub q: Option<String>,
     pub algorithm_id: Option<String>,
     pub from_unix: Option<i64>,
@@ -917,18 +918,34 @@ pub fn push_live_setup_filters(query: &mut sqlx::QueryBuilder<'_, sqlx::Postgres
     }
 }
 
+// Pick before outcome visibility and numerical eligibility, never from a single page.
+pub fn push_live_selection(query: &mut sqlx::QueryBuilder<'_, sqlx::Postgres>, filter: &LiveSetupFilter, snapshot_id: Option<i64>) {
+    if filter.one_per_instrument_minute {
+        query.push(" and id in (select distinct on (exchange_code, category, symbol, date_trunc('minute', close_time)) id from live_setups where true");
+    }
+    if let Some(id) = snapshot_id {
+        query.push(" and id <= ").push_bind(id as i32);
+    }
+    push_live_setup_filters(query, filter);
+    if filter.one_per_instrument_minute {
+        query.push(" order by exchange_code, category, symbol, date_trunc('minute', close_time),
+            case when recommendation #>> '{expectancy,forecastR,status}' = 'available'
+                 and jsonb_typeof(recommendation #> '{expectancy,forecastR,value}') = 'number'
+                 then (recommendation #>> '{expectancy,forecastR,value}')::numeric end desc nulls last,
+            close_time desc, id desc)");
+    }
+}
+
 const LIVE_SETUP_COLUMNS: &str = "id, exchange_code, category, symbol, algorithm_id, algorithm_version, open_time, close_time, close_price, params, details, adaptive_slot_id, coalesce(adaptive_generation_id,(adaptive_generation_archive->>'generationId')::bigint) as adaptive_generation_id, recommendation, fixed_recommendation, trade_outcome, external_name";
 
 pub async fn live_setups_search_filtered(pool: &PgPool, snapshot_id: i64, offset: i64, limit: i64,
     hide_gate_failed: bool, filter: &LiveSetupFilter) -> Result<(i64, Vec<LiveSetupFull>), DbError> {
-    let mut count = sqlx::QueryBuilder::new("select count(*)::bigint from live_setups where id <= ");
-    count.push_bind(snapshot_id as i32);
-    push_live_setup_filters(&mut count, filter);
+    let mut count = sqlx::QueryBuilder::new("select count(*)::bigint from live_setups where true");
+    push_live_selection(&mut count, filter, Some(snapshot_id));
     if hide_gate_failed { count.push(" and trade_outcome->>'status' is distinct from 'gate_failed'"); }
     let total = count.build_query_scalar::<i64>().fetch_one(pool).await?;
-    let mut page = sqlx::QueryBuilder::new(format!("select {LIVE_SETUP_COLUMNS} from live_setups where id <= "));
-    page.push_bind(snapshot_id as i32);
-    push_live_setup_filters(&mut page, filter);
+    let mut page = sqlx::QueryBuilder::new(format!("select {LIVE_SETUP_COLUMNS} from live_setups where true"));
+    push_live_selection(&mut page, filter, Some(snapshot_id));
     if hide_gate_failed { page.push(" and trade_outcome->>'status' is distinct from 'gate_failed'"); }
     page.push(" order by close_time desc, id desc offset ").push_bind(offset).push(" limit ").push_bind(limit);
     let rows = page.build().fetch_all(pool).await?;

@@ -12,6 +12,7 @@ export interface SetupsProjectionRequest {
   fromUnix: number;
   toUnix: number;
   studies: number[] | null;
+  onePerInstrumentMinute?: boolean;
   q: string;
   expectedSelected: number;
   timeZone: string;
@@ -54,6 +55,7 @@ export async function fetchSetupsProjection(request: SetupsProjectionRequest, si
   const query = new URLSearchParams({ algorithmId: request.algorithmId, fromUnix: String(request.fromUnix), toUnix: String(request.toUnix) });
   if (request.algorithmId === ALL_ALGORITHMS) query.delete("algorithmId");
   if (request.studies !== null) query.set("studies", request.studies.join(","));
+  if (request.onePerInstrumentMinute) query.set("onePerInstrumentMinute", "true");
   if (request.q !== "") query.set("q", request.q);
   const response = await apiFetch(`/v1/setups/analytics/forecast-view?${query}`, { method: "POST", signal,
     headers: { "Content-Type": "application/json" }, body: JSON.stringify({ snapshot: request.snapshot,

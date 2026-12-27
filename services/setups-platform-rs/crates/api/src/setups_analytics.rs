@@ -219,12 +219,7 @@ fn eligible_setups_sql() -> String {
 
 async fn load_setup_rows(
     pool: &sqlx::PgPool,
-    algorithm_id: Option<&str>,
-    from_unix: Option<i64>,
-    to_unix: Option<i64>,
-    studies: Option<&[i64]>,
-    with_bounds: bool,
-    q: Option<&str>,
+    filter: &setups_db::runs::LiveSetupFilter,
     snapshot_id: Option<i64>,
 ) -> Result<Vec<AnalyticsSetupRow>, Response> {
     let mut query = sqlx::QueryBuilder::new(
@@ -234,20 +229,7 @@ async fn load_setup_rows(
          expectancy_artifact_id as artifact_id, coalesce(recommendation,fixed_recommendation) as recommendation, trade_outcome from live_setups l where ",
     );
     query.push(eligible_setups_sql());
-    debug_assert!(!with_bounds || (from_unix.is_some() && to_unix.is_some()));
-    setups_db::runs::push_live_setup_filters(
-        &mut query,
-        &setups_db::runs::LiveSetupFilter {
-            algorithm_id: algorithm_id.map(str::to_owned),
-            from_unix,
-            to_unix,
-            studies: studies.map(<[i64]>::to_vec),
-            q: q.map(str::to_owned),
-        },
-    );
-    if let Some(snapshot_id) = snapshot_id {
-        query.push(" and id <= ").push_bind(snapshot_id as i32);
-    }
+    setups_db::runs::push_live_selection(&mut query, filter, snapshot_id);
     query
         .push(" order by close_time desc, id desc limit ")
         .push_bind(MAX_ANALYTICS_SETUPS + 1);
@@ -346,7 +328,9 @@ pub(crate) async fn verify_directional_setups(pool: &sqlx::PgPool) {
         (DirectionalTrianglesParams::<true>::IDENTITY, "long"),
         (DirectionalTrianglesParams::<false>::IDENTITY, "short"),
     ] {
-        let rows = load_setup_rows(pool, Some(identity.algorithm_id), None, None, None, false, None, None)
+        let rows = load_setup_rows(pool, &setups_db::runs::LiveSetupFilter {
+            algorithm_id: Some(identity.algorithm_id.to_owned()), ..Default::default()
+        }, None)
             .await
             .unwrap_or_else(|_| panic!("analytics reader rejected {} setups", identity.algorithm_id));
         assert!(!rows.is_empty(), "analytics reader returned no {} setups", identity.algorithm_id);
@@ -468,18 +452,16 @@ async fn analytics_request(
         Ok(filter) => filter,
         Err(response) => return response,
     };
-    let rows = match load_setup_rows(
-        &state.pool,
-        filter.algorithm_id.as_deref(),
-        filter.from_unix,
-        filter.to_unix,
-        filter.studies.as_deref(),
-        true,
-        filter.q.as_deref(),
-        None,
-    )
-    .await
-    {
+    // A minute winner excluded from numerical analysis can still suppress an older row.
+    let selection_bound = if filter.one_per_instrument_minute {
+        match setups_db::runs::live_setups_snapshot(&state.pool).await {
+            Ok(id) => Some(id),
+            Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "setups_analytics_read_failed"),
+        }
+    } else {
+        None
+    };
+    let rows = match load_setup_rows(&state.pool, &filter, selection_bound).await {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -511,7 +493,7 @@ async fn analytics_request(
         Ok(outcomes) => outcomes,
         Err(response) => return response,
     };
-    analytics_result(&parsed, &studies, &outcomes, cutoff)
+    analytics_result(&parsed, &studies, &outcomes, cutoff, selection_bound)
 }
 
 fn market_read_error(symbol: &str, cause: &str) -> Response {
@@ -1017,6 +999,7 @@ fn analytics_result(
     studies: &HashMap<i64, i64>,
     outcomes: &[Option<SetupOutcome>],
     cutoff: i64,
+    selection_bound: Option<i64>,
 ) -> Response {
     let mut order: Vec<usize> = (0..parsed.len()).collect();
     order.sort_by(|left, right| {
@@ -1077,7 +1060,7 @@ fn analytics_result(
         })
         .collect();
     Json(json!({
-        "snapshot": forecast_view::snapshot(parsed, outcomes, cutoff),
+        "snapshot": forecast_view::snapshot(parsed, outcomes, cutoff, selection_bound),
         "totals": agg_json(&totals),
         "studies": per_study
             .iter()
@@ -1911,6 +1894,7 @@ mod tests {
             &HashMap::new(),
             &outcomes,
             chrono::Utc::now().timestamp().div_euclid(60) * 60,
+            None,
         );
         let body = axum::body::to_bytes(response.into_body(), 16_384)
             .await
