@@ -914,6 +914,24 @@ export class AggregationWorker {
         if(job.kind==="repair")await tx.deleteFrom("aggregation_jobs").where("id","=",job.id).execute();
       } else {
         const nextFrom=job.kind==="repair"?Number(job.effective_from_unix):Math.min(through,...Object.values(states.accumulators).map((a)=>a.openTimeUnix));
+        if(job.kind==="live") {
+          const notBefore=finished?new Date(Date.now()+(60-this.now()%60)*1000):new Date(0);
+          // Both rows are locked above. RETURNING orders the writes before dirty cleanup.
+          const result=await sql<{id:string}>`WITH moved AS (
+            UPDATE aggregation_fences SET from_unix=${nextFrom},to_unix=${through}
+            WHERE job_id=${job.id} RETURNING job_id
+          ), queued AS (
+            UPDATE aggregation_jobs SET status='queued',cursor_unix=${through},checkpoint=${states}::jsonb,
+              lease_token=NULL,lease_until=NULL,error=${liveError},not_before=${notBefore},
+              source_generation=${generation},updated_at=${new Date()}
+            WHERE id=(SELECT job_id FROM moved) RETURNING id,instrument_id
+          ), cleaned AS (
+            DELETE FROM aggregation_dirty WHERE instrument_id=(SELECT instrument_id FROM queued)
+              AND spans='{}'::int8multirange
+          ) SELECT id FROM queued`.execute(tx);
+          if(!result.rows.length)throw new OwnershipLost();
+          return;
+        }
         await tx.updateTable("aggregation_fences").set({from_unix:String(nextFrom),to_unix:String(job.kind==="repair"?Math.max(through,cp.ackTo??through):through)}).where("job_id","=",job.id).execute();
         await tx.updateTable("aggregation_jobs").set({status:"queued",cursor_unix:String(through),checkpoint:states,lease_token:null,lease_until:null,error:liveError,
           not_before:finished?new Date(Date.now()+(60-this.now()%60)*1000):new Date(0),source_generation:generation,updated_at:new Date()}).where("id","=",job.id).execute();
