@@ -1456,6 +1456,10 @@ async fn physical_polling_then_recovery() {
                 assert_eq!(at, end);
                 assert_eq!(status["lateSetups"], 1);
                 assert_eq!(status["sqlRequests"], 1);
+                assert_eq!(status["ready"], 1, "{status}");
+                assert_eq!(status["readyFrames"]["5m"], 1);
+                assert_eq!(status["pendingFrameCloses"], 0);
+                assert_eq!(status["pendingInstruments"], 0);
                 eprintln!("live polls={} last={:?} recovery={elapsed:?}", times.len(), times.last());
                 break;
             }
@@ -1476,6 +1480,8 @@ async fn physical_polling_then_recovery() {
     server.abort();
     let rows = sqlx::query_as::<_, (i64, Value)>("select extract(epoch from close_time)::bigint,details from live_setups").fetch_all(pool).await.unwrap();
     assert_eq!(rows, vec![(end, json!(expected[0]))]);
+    assert_eq!(engine.states[&201].windows[0].back().unwrap().bar, last.bar);
+    assert!(engine.states[&201].versions[&0].contains_key(&end));
     assert_eq!(engine.states[&201].committed_open, end);
     assert!(engine.states[&201].pending.is_empty());
     db.close().await;

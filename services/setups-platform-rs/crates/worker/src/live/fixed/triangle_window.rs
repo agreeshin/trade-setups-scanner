@@ -1568,6 +1568,8 @@ impl<const B: bool> Engine<B> {
                         let item = &selected[warmup_offset % selected.len()];
                         warmup_offset = (warmup_offset + 1) % selected.len();
                         if self.states.get(&item.id).is_some_and(|s| s.pending.is_empty()
+                            // A missing live close can still be ahead of the durable cursor.
+                            && s.last_close.iter().all(|&at| at <= s.committed_open)
                             && frames.iter().zip(&s.windows).any(|(f, w)| !InstrumentState::frame_ready(f, w))) {
                             cold.push(item.clone());
                             if cold.len() == READ_BATCH { break; }

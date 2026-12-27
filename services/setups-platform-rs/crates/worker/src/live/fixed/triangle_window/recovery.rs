@@ -216,6 +216,25 @@ impl<const B: bool> Engine<B> {
         if !changed.is_empty() {
             self.persist(&changed, at, &mut outcome, stored, stop)
                 .await?;
+            // Only fill overlapping holes after commit. A historical batch can
+            // end before the live tail and must never replace the whole window.
+            for item in &changed {
+                let live = self.states.get_mut(&item.id).unwrap();
+                let source = &history.states[&item.id];
+                for (index, window) in live.windows.iter_mut().enumerate() {
+                    let past = &source.windows[index];
+                    for slot in window.iter_mut().filter(|e| e.bar.is_none() && e.close_at <= at) {
+                        let Ok(pos) = past.binary_search_by_key(&slot.close_at, |e| e.close_at) else {
+                            continue;
+                        };
+                        if past[pos].bar.is_some() {
+                            let stamp = source.versions[&index][&slot.close_at];
+                            live.versions.entry(index).or_default().insert(slot.close_at, stamp);
+                            *slot = past[pos].clone();
+                        }
+                    }
+                }
+            }
             self.scan.late = outcome.setups.len();
         }
         *after = (at, last);
