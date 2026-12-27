@@ -1,6 +1,21 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn publication_latency_includes_late_closes_and_evicts_old_samples() {
+    let mut latency = PublicationLatency::default();
+    assert!(latency.status().is_none());
+    latency.committed((1..=20).collect(), 20_250, Duration::from_millis(32));
+    assert_eq!(latency.status().unwrap(), json!({"samples":20,"invalid":0,
+        "closeToCommitP95Ms":18250,"lastCloseToCommitMs":250,"lastBatchWriteMs":32}));
+    latency.committed(VecDeque::from([21]), 20_250, Duration::ZERO);
+    assert!(latency.status().unwrap()["closeToCommitP95Ms"].is_null());
+    latency.committed(vec![22; PUBLICATION_SAMPLES].into(), 22_500, Duration::ZERO);
+    let status = latency.status().unwrap();
+    assert_eq!(status["samples"], PUBLICATION_SAMPLES);
+    assert_eq!(status["closeToCommitP95Ms"], 500);
+}
+
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16"]
 async fn atomic_fixed_publication() {
@@ -90,6 +105,7 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("reject_fixture"), "{err}");
+    assert!(engine.publication.status().is_none());
     assert_eq!(engine.states[&2].generation, 0);
     assert!(engine.states[&2].recent.is_empty());
     assert_eq!(
@@ -119,10 +135,14 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         .await
         .unwrap();
     assert_eq!(engine.states[&2].recent.len(), 1);
+    let latency = engine.status(end, Instant::now(), None)["publicationLatency"].clone();
+    assert_eq!(latency["samples"], 1);
+    assert!(latency["closeToCommitP95Ms"].is_u64());
     engine
         .persist(&selected, end, &mut batch, &expected, &stop)
         .await
         .unwrap();
+    assert_eq!(engine.publication.status().unwrap(), latency);
     let rows=sqlx::query_as::<_,(Value,Value,String)>("select s.fixed_recommendation,o.payload->'fixedRecommendation',o.payload->>'externalName' from live_setups s join telegram_delivery_outbox o on o.setup_id=s.id where s.algorithm_id=$1").bind(id).fetch_all(pool).await.unwrap();
     let fixed =
         setups_domain::parameter_metadata::fixed_analytics(id, stored.get("fixedAnalytics"))

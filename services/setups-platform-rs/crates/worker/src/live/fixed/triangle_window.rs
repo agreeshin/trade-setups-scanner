@@ -508,6 +508,40 @@ struct BatchOutcome {
     late: usize,
 }
 
+const PUBLICATION_SAMPLES: usize = 1024;
+
+#[derive(Default)]
+struct PublicationLatency {
+    samples: VecDeque<Option<i64>>,
+    last_write_ms: u64,
+}
+
+impl PublicationLatency {
+    fn committed(&mut self, closes: VecDeque<i64>, at_ms: i64, write: Duration) {
+        for close in closes {
+            if self.samples.len() == PUBLICATION_SAMPLES {
+                self.samples.pop_front();
+            }
+            let delay = close.checked_mul(1000).and_then(|ms| at_ms.checked_sub(ms));
+            self.samples.push_back(delay.filter(|ms| *ms >= 0));
+            self.last_write_ms = write.as_millis() as u64;
+        }
+    }
+
+    fn status(&self) -> Option<Value> {
+        let last = self.samples.back()?;
+        let mut valid: Vec<_> = self.samples.iter().flatten().copied().collect();
+        let invalid = self.samples.len() - valid.len();
+        // A clock mismatch must not turn into a deceptively fast percentile.
+        let p95 = (invalid == 0).then(|| {
+            let rank = (valid.len() * 95).div_ceil(100);
+            *valid.select_nth_unstable(rank - 1).1
+        });
+        Some(serde_json::json!({"samples":self.samples.len(),"invalid":invalid,
+            "closeToCommitP95Ms":p95,"lastCloseToCommitMs":last,"lastBatchWriteMs":self.last_write_ms}))
+    }
+}
+
 #[derive(Default)]
 struct Scan {
     #[cfg(test)]
@@ -608,6 +642,7 @@ struct Engine<const B: bool> {
     /// status poll during the boundary minute and rewrite every checkpoint.
     last_processed: i64,
     recovery_resume: Option<Instant>,
+    publication: PublicationLatency,
     // Drop after states. CPU grants never cross an await.
     lease: Option<(crate::live::FixedMemory, u64)>,
     #[cfg(test)]
@@ -639,6 +674,7 @@ impl<const B: bool> Engine<B> {
             admitted: HashMap::new(),
             last_processed: 0,
             recovery_resume: None,
+            publication: PublicationLatency::default(),
             lease: None,
             #[cfg(test)]
             fail_evaluation: HashSet::new(),
@@ -1092,6 +1128,8 @@ impl<const B: bool> Engine<B> {
         {
             return Err(invalid("invalid triangle selection"));
         }
+        let write_started = Instant::now();
+        let mut inserted = VecDeque::new();
         let mut tx = self.pool.begin().await?;
         sqlx::query("set local statement_timeout='30s'")
             .execute(&mut *tx)
@@ -1166,6 +1204,10 @@ impl<const B: bool> Engine<B> {
             .bind(setup.close_price.to_string()).bind(&details).bind(&fixed)
             .fetch_optional(&mut *tx).await?;
             let Some(id) = id else { continue };
+            if inserted.len() == PUBLICATION_SAMPLES {
+                inserted.pop_front();
+            }
+            inserted.push_back(setup.close_time_unix);
             setups_db::telegram::fixed_triangle(
                 &mut tx,
                 id,
@@ -1178,6 +1220,7 @@ impl<const B: bool> Engine<B> {
         }
         check_stop()?;
         tx.commit().await?;
+        self.publication.committed(inserted, chrono::Utc::now().timestamp_millis(), write_started.elapsed());
         for (item, (cursor, pending)) in selected.iter().zip(next_opens) {
             let state = self.states.get_mut(&item.id).unwrap();
             state.pending = pending;
@@ -1370,6 +1413,7 @@ impl<const B: bool> Engine<B> {
             }),
             "targetUnix":self.scan.recovery.unwrap_or(target),"boundaryMs":elapsed,
             "liveBoundaryMs":self.scan.live_boundary.then_some(elapsed),
+            "publicationLatency":self.publication.status(),
             "archiveLagMs":self.scan.archive_lag.filter(|_| !recovery),
             "recoveryArchiveLagMs":self.scan.archive_lag.filter(|_| recovery),"requests":self.scan.http+self.scan.sql,
             "httpRequests":self.scan.http,"sqlRequests":self.scan.sql,
