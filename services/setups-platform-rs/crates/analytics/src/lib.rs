@@ -1,3 +1,4 @@
+pub mod candle_chart;
 pub mod expectancy_chart;
 pub mod live_outcomes;
 pub mod manual_trend;

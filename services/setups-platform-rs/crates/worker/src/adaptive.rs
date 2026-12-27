@@ -18,7 +18,10 @@ pub use state::{AdaptiveRuntime, AdaptiveRuntimeLimits};
 pub(crate) use runtime::{adaptive_live_loop, recommendation_message};
 pub use runtime::fixed_message;
 pub use runtime::{AdaptiveLiveBootstrap, AdaptiveLiveRuntime, PgAdaptiveStore, adaptive_live_tick};
-pub use runtime::{AdaptiveTelegramCaption, recommendation_telegram_caption,recommendation_current_telegram_caption};
+pub use runtime::{
+    AdaptiveTelegramCaption, TriangleCaption, recommendation_expectancy_r,
+    recommendation_telegram_caption, recommendation_current_telegram_caption, triangle_caption,
+};
 pub use runtime::{AdaptiveExpectancySnapshot, ExpectancyOverlayKey};
 
 /// Reporting a technical failure can itself lose its fence. Keep that outcome

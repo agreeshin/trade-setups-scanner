@@ -181,7 +181,7 @@ pub async fn set_config(
         }));
     }
     if old_endpoint != endpoint {
-        let busy:bool=sqlx::query_scalar("select exists(select 1 from telegram_delivery_outbox where lease_owner is not null or attempts>0) or exists(select 1 from telegram_relay_tests where in_flight_until>=date_trunc('second',clock_timestamp()))").fetch_one(&mut *tx).await?;
+        let busy:bool=sqlx::query_scalar("select exists(select 1 from telegram_delivery_outbox where lease_owner is not null or attempts>0) or exists(select 1 from telegram_edit_outbox where lease_owner is not null or attempts>0) or exists(select 1 from telegram_relay_tests where in_flight_until>=date_trunc('second',clock_timestamp()))").fetch_one(&mut *tx).await?;
         if busy {
             return Ok(ConfigUpdate::EndpointBusy);
         }
@@ -480,6 +480,14 @@ async fn cleanup(tx: &mut Transaction<'_, Postgres>) -> Result<(), DbError> {
     // Expired jobs never receive a new TTL or target, including on idle ticks.
     sqlx::query("with terminal as (delete from telegram_delivery_outbox o using telegram_relay_config c where c.id=1 and (not o.sending or o.lease_until<=clock_timestamp()) and (o.cancelled or not c.enabled or o.settings_revision<>c.revision or o.expires_at<date_trunc('second',clock_timestamp()) or ((o.lease_owner is null or o.lease_until<=clock_timestamp()) and o.attempts>=5)) returning o.setup_id,o.channel_id,case when o.expires_at<date_trunc('second',clock_timestamp()) then 'expired' when not c.enabled or o.settings_revision<>c.revision then 'disabled' else 'failed' end status) update live_setups s set telegram_delivery_status=t.status,telegram_delivery_updated_at=clock_timestamp() from terminal t where s.id=t.setup_id and t.channel_id is null")
         .execute(&mut **tx).await?;
+    let edit_table: bool = sqlx::query_scalar(
+        "select to_regclass('public.telegram_edit_outbox') is not null",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if edit_table {
+        sqlx::query("delete from telegram_edit_outbox where expires_at<date_trunc('second',clock_timestamp()) or ((lease_owner is null or lease_until<=clock_timestamp()) and attempts>=5)").execute(&mut **tx).await?;
+    }
     sqlx::query("update telegram_relay_tests set in_flight_until=null where in_flight_until<date_trunc('second',clock_timestamp())").execute(&mut **tx).await?;
     sqlx::query(
         "delete from telegram_relay_tests where created_at<clock_timestamp()-interval '24 hours'",
@@ -923,8 +931,175 @@ pub async fn confirm(pool:&PgPool,worker:&str,job:&TelegramJob,passed:Option<boo
 
 pub async fn fixed_triangle(tx:&mut Transaction<'_,Postgres>,setup_id:i32,algorithm:&str,params:&Value,close:i64,raw:Value)->Result<(),DbError>{
     let expiry=crate::continuous::outbox::notification_expiry(tx,close).await?;
-    let payload:Value=sqlx::query_scalar("select jsonb_build_object('instrument',jsonb_build_object('exchange',exchange_code,'category',category,'symbol',symbol),'raw',$2::jsonb,'recommendation',null,'fixedRecommendation',fixed_recommendation,'externalName',coalesce((select value->>'externalName' from settings where key='algorithm:'||algorithm_id),algorithm_id)) from live_setups where id=$1").bind(setup_id).bind(raw).fetch_one(&mut **tx).await?;
+    let (exchange,category,symbol,fixed_recommendation):(String,String,String,Option<Value>)=sqlx::query_as("select exchange_code,category,symbol,fixed_recommendation from live_setups where id=$1").bind(setup_id).fetch_one(&mut **tx).await?;
+    let external_name=sqlx::query_scalar::<_,Option<String>>("select value->>'externalName' from settings where key=$1").bind(format!("algorithm:{algorithm}")).fetch_optional(&mut **tx).await?.flatten().filter(|name| !name.is_empty()).unwrap_or_else(|| crate::algorithm_name(algorithm));
+    if external_name.is_empty() || external_name.chars().count()>120 || external_name.len()>480 || external_name.chars().any(char::is_control) {
+        return Err(DbError::Json("invalid fixed setup external name".into()));
+    }
+    let payload=json!({"instrument":{"exchange":exchange,"category":category,"symbol":symbol},"raw":raw,"recommendation":null,"fixedRecommendation":fixed_recommendation,"externalName":external_name});
     enqueue(tx,Enqueue{setup_id,owner_id:"admin",algorithm_id:algorithm,slot_id:None,generation_id:None,config_revision:None,fixed_config:Some(&json!({"params":params})),raw_close_unix:close,expires_at_unix:expiry,payload:&payload}).await
+}
+
+#[derive(Debug, Clone)]
+pub struct TelegramEditJob {
+    pub id: i64,
+    pub setup_id: i64,
+    pub delivery_id: String,
+    pub original_delivery_id: String,
+    pub channel_id: String,
+    pub message_id: i64,
+    pub original_body_hash: String,
+    pub text: String,
+    pub entities: Value,
+    pub payload: Value,
+    pub settings: setups_domain::telegram_chart::TelegramImageSettings,
+    pub algorithm_id: String,
+    pub owner_id: String,
+    pub endpoint_url: String,
+    pub slot_id: Option<i64>,
+    pub generation_id: Option<i64>,
+    pub config_revision: Option<i64>,
+    pub fixed_config: Option<Value>,
+    pub raw_close_unix: i64,
+    pub expires_at_unix: i64,
+    pub attempts: i32,
+    pub lease_token: i64,
+}
+
+pub struct EditEnqueue<'a> {
+    pub setup_id: i32,
+    pub original_delivery_id: &'a str,
+    pub delivery_id: &'a str,
+    pub channel_id: &'a str,
+    pub message_id: i64,
+    pub original_body_hash: &'a str,
+    pub text: &'a str,
+    pub entities: &'a Value,
+    pub payload: &'a Value,
+    pub settings: &'a setups_domain::telegram_chart::TelegramImageSettings,
+    pub algorithm_id: &'a str,
+    pub owner_id: &'a str,
+    pub endpoint_url: &'a str,
+    pub slot_id: Option<i64>,
+    pub generation_id: Option<i64>,
+    pub config_revision: Option<i64>,
+    pub fixed_config: Option<&'a Value>,
+    pub raw_close_unix: i64,
+    pub expires_at_unix: i64,
+}
+
+/// Enqueue one bounded follow-up edit. A full Telegram budget returns false:
+/// the already sent text remains, and no unbounded secondary queue is created.
+pub async fn enqueue_edit(pool: &PgPool, source: EditEnqueue<'_>) -> Result<bool, DbError> {
+    if source.text.len() > 16384
+        || serde_json::to_vec(source.payload).map_err(crate::json_error)?.len() > 32768
+        || serde_json::to_vec(source.settings).map_err(crate::json_error)?.len() > 4096
+        || source.delivery_id.is_empty()
+        || source.delivery_id.len() > 128
+        || source.original_body_hash.len() != 64
+        || source.message_id <= 0
+    {
+        return Err(DbError::Json("invalid Telegram edit enqueue".into()));
+    }
+    let settings = serde_json::to_value(source.settings).map_err(crate::json_error)?;
+    let inserted = sqlx::query("insert into telegram_edit_outbox(setup_id,delivery_id,original_delivery_id,channel_id,message_id,original_body_hash,text,entities,payload,settings,algorithm_id,owner_id,endpoint_url,slot_id,generation_id,config_revision,fixed_config,raw_close_unix,expires_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,to_timestamp($19))")
+        .bind(source.setup_id).bind(source.delivery_id).bind(source.original_delivery_id).bind(source.channel_id)
+        .bind(source.message_id).bind(source.original_body_hash).bind(source.text).bind(source.entities)
+        .bind(source.payload).bind(&settings).bind(source.algorithm_id).bind(source.owner_id).bind(source.endpoint_url)
+        .bind(source.slot_id).bind(source.generation_id).bind(source.config_revision).bind(source.fixed_config)
+        .bind(source.raw_close_unix).bind(source.expires_at_unix as f64)
+        .execute(pool).await?.rows_affected() == 1;
+    Ok(inserted)
+}
+
+fn edit_job(row: &sqlx::postgres::PgRow) -> Result<TelegramEditJob, DbError> {
+    Ok(TelegramEditJob {
+        id: row.try_get("id")?,
+        setup_id: i64::from(row.try_get::<i32, _>("setup_id")?),
+        delivery_id: row.try_get("delivery_id")?,
+        original_delivery_id: row.try_get("original_delivery_id")?,
+        channel_id: row.try_get("channel_id")?,
+        message_id: row.try_get("message_id")?,
+        original_body_hash: row.try_get("original_body_hash")?,
+        text: row.try_get("text")?,
+        entities: row.try_get("entities")?,
+        payload: row.try_get("payload")?,
+        settings: serde_json::from_value(row.try_get::<Value, _>("settings")?)
+            .map_err(crate::json_error)?,
+        algorithm_id: row.try_get("algorithm_id")?,
+        owner_id: row.try_get("owner_id")?,
+        endpoint_url: row.try_get("endpoint_url")?,
+        slot_id: row.try_get("slot_id")?,
+        generation_id: row.try_get("generation_id")?,
+        config_revision: row.try_get("config_revision")?,
+        fixed_config: row.try_get("fixed_config")?,
+        raw_close_unix: row.try_get("raw_close_unix")?,
+        expires_at_unix: row.try_get("expires_at_unix")?,
+        attempts: row.try_get("attempts")?,
+        lease_token: row.try_get("lease_token")?,
+    })
+}
+
+pub async fn claim_edit(pool: &PgPool, worker: &str, limit: usize) -> Result<Vec<TelegramEditJob>, DbError> {
+    valid_worker(worker)?;
+    if !(1..=8).contains(&limit) {
+        return Err(DbError::Json("Telegram edit claim batch must be 1..=8".into()));
+    }
+    let mut tx = pool.begin().await?;
+    lock_budget(&mut tx).await?;
+    cleanup(&mut tx).await?;
+    let rows = sqlx::query("with due as (select id from telegram_edit_outbox where not_before<=clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp()) and attempts<5 and (lease_owner is null or lease_until<=clock_timestamp()) order by not_before,id for update skip locked limit $1), claimed as (update telegram_edit_outbox o set lease_owner=$2,lease_token=lease_token+1,lease_until=clock_timestamp()+$3::bigint*interval '1 second',attempts=attempts+1 from due where o.id=due.id returning o.*) select o.*,extract(epoch from o.expires_at)::bigint expires_at_unix from claimed o order by o.id")
+        .bind(limit as i64).bind(worker).bind(LEASE_SECONDS).fetch_all(&mut *tx).await?;
+    let jobs = rows.iter().map(edit_job).collect::<Result<Vec<_>, _>>()?;
+    tx.commit().await?;
+    Ok(jobs)
+}
+
+pub async fn permitted_edit(pool: &PgPool, worker: &str, job: &TelegramEditJob) -> Result<bool, DbError> {
+    valid_worker(worker)?;
+    Ok(sqlx::query_scalar("select exists(select 1 from telegram_edit_outbox where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp()))")
+        .bind(job.id).bind(worker).bind(job.lease_token).fetch_one(pool).await?)
+}
+
+pub async fn renew_edit(pool: &PgPool, worker: &str, job: &TelegramEditJob) -> Result<bool, DbError> {
+    valid_worker(worker)?;
+    Ok(sqlx::query("update telegram_edit_outbox set lease_until=clock_timestamp()+$4::bigint*interval '1 second' where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp())")
+        .bind(job.id).bind(worker).bind(job.lease_token).bind(LEASE_SECONDS).execute(pool).await?.rows_affected() == 1)
+}
+
+#[derive(Debug, Clone)]
+pub enum TelegramEditOutcome {
+    Sent,
+    Failed { code: &'static str },
+    Retry { delay_seconds: i64, code: &'static str },
+}
+
+pub async fn finish_edit(pool: &PgPool, worker: &str, job: &TelegramEditJob, outcome: TelegramEditOutcome) -> Result<bool, DbError> {
+    valid_worker(worker)?;
+    match outcome {
+        TelegramEditOutcome::Sent => Ok(sqlx::query("delete from telegram_edit_outbox where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp()")
+            .bind(job.id).bind(worker).bind(job.lease_token).execute(pool).await?.rows_affected() == 1),
+        TelegramEditOutcome::Failed { code } => {
+            eprintln!("[telegram-edit] job={} setup={} code={code}", job.id, job.setup_id);
+            Ok(sqlx::query("delete from telegram_edit_outbox where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp()")
+                .bind(job.id).bind(worker).bind(job.lease_token).execute(pool).await?.rows_affected() == 1)
+        }
+        TelegramEditOutcome::Retry { delay_seconds, code } => {
+            if !(1..=86400).contains(&delay_seconds) {
+                return Err(DbError::Json("invalid Telegram edit retry delay".into()));
+            }
+            let error = json!({"code": code, "message": "Telegram chart edit could not be completed."});
+            let changed = sqlx::query("update telegram_edit_outbox set lease_owner=null,lease_until=null,not_before=clock_timestamp()+$4::bigint*interval '1 second',last_error=$5 where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp()) and attempts<5")
+                .bind(job.id).bind(worker).bind(job.lease_token).bind(delay_seconds).bind(&error)
+                .execute(pool).await?.rows_affected();
+            if changed == 1 {
+                return Ok(true);
+            }
+            let expired = sqlx::query("delete from telegram_edit_outbox where id=$1 and lease_owner=$2 and lease_token=$3")
+                .bind(job.id).bind(worker).bind(job.lease_token).execute(pool).await?.rows_affected() == 1;
+            Ok(expired)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -947,6 +1122,152 @@ mod tests {
     async fn test_setup(pool: &PgPool, symbol: &str) -> i32 {
         sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details) values('bybit','linear',$1,'price_volume_spike','1.1.1','{}',to_timestamp(0),to_timestamp(60),'100','{}') returning id")
             .bind(symbol).fetch_one(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn telegram_route_image_settings_round_trip() {
+        use setups_domain::telegram_chart::{
+            DeliveryMode, TelegramImageSettings, TimeframeMode,
+        };
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL absent; image settings test skipped");
+            return;
+        };
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        assert!(options.get_database().unwrap_or("").ends_with("_test"));
+        let name = format!("telegram_image_{}_test", std::process::id());
+        let mut admin = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        sqlx::query(&format!("create database {name}"))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options.database(&name))
+            .await
+            .unwrap();
+        crate::migrate::ensure_migrations(&pool).await.unwrap();
+        crate::telegram::routes::sync_channels(
+            &pool,
+            "admin",
+            &json!([{"id":"fixture","name":"Fixture","telegramTitle":"Channel","maskedChatId":"***123","status":"ready","isDefault":true}]),
+        )
+        .await
+        .unwrap();
+        let settings = TelegramImageSettings {
+            expectancy: false,
+            candles: true,
+            timeframe_mode: TimeframeMode::Indicator,
+            timeframe: "1h".into(),
+            timeframe_source: Some("imbalance".into()),
+            visible_indicators: Some(vec!["imbalance".into(), "rsi-divergence".into()]),
+            candle_count: 300,
+            delivery_mode: DeliveryMode::Edit,
+        };
+        crate::telegram::routes::set_route(
+            &pool,
+            "admin",
+            "resistance_short",
+            &["fixture".into()],
+            "confirmed",
+            &settings,
+        )
+        .await
+        .unwrap();
+        let read = crate::telegram::routes::image_settings(&pool, "admin", "resistance_short")
+            .await
+            .unwrap();
+        assert_eq!(read, settings);
+        let value = crate::telegram::routes::settings(&pool, "admin").await.unwrap();
+        let route = value["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|route| route["algorithmId"] == "resistance_short")
+            .unwrap();
+        assert_eq!(route["image"]["candles"], true);
+        assert_eq!(route["image"]["timeframeSource"], "imbalance");
+        assert_eq!(
+            route["image"]["visibleIndicators"],
+            json!(["imbalance", "rsi-divergence"])
+        );
+        assert_eq!(route["availableIndicators"].as_array().unwrap().len(), 3);
+        pool.close().await;
+        sqlx::query(&format!("drop database {name}"))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn telegram_edit_queue_round_trip_and_budget() {
+        use setups_domain::telegram_chart::TelegramImageSettings;
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL absent; edit queue test skipped");
+            return;
+        };
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        assert!(options.get_database().unwrap_or("").ends_with("_test"));
+        let name = format!("telegram_edit_{}_test", std::process::id());
+        let mut admin = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        sqlx::query(&format!("create database {name}"))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options.database(&name))
+            .await
+            .unwrap();
+        crate::migrate::ensure_migrations(&pool).await.unwrap();
+        let setup = test_setup(&pool, "EDIT").await;
+        let budget_before: i64 = sqlx::query_scalar("select pending_jobs from telegram_delivery_budget where id=1")
+            .fetch_one(&pool).await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let source = EditEnqueue {
+            setup_id: setup,
+            original_delivery_id: "live:1",
+            delivery_id: "edit:test",
+            channel_id: "fixture",
+            message_id: 42,
+            original_body_hash: &"0".repeat(64),
+            text: "caption",
+            entities: &json!([]),
+            payload: &json!({}),
+            settings: &TelegramImageSettings::default(),
+            algorithm_id: "price_volume_spike",
+            owner_id: "admin",
+            endpoint_url: "https://relay.example/",
+            slot_id: None,
+            generation_id: None,
+            config_revision: None,
+            fixed_config: None,
+            raw_close_unix: now,
+            expires_at_unix: now + 3600,
+        };
+        assert!(enqueue_edit(&pool, source).await.unwrap());
+        let budget_after: i64 = sqlx::query_scalar("select pending_jobs from telegram_delivery_budget where id=1")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(budget_after, budget_before + 1);
+        let mut jobs = claim_edit(&pool, "edit-worker", 1).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        let job = jobs.remove(0);
+        assert_eq!(job.delivery_id, "edit:test");
+        assert_eq!(job.original_delivery_id, "live:1");
+        assert_eq!(job.message_id, 42);
+        assert_eq!(job.settings, TelegramImageSettings::default());
+        assert!(finish_edit(&pool, "edit-worker", &job, TelegramEditOutcome::Sent).await.unwrap());
+        let remaining: i64 = sqlx::query_scalar("select count(*) from telegram_edit_outbox")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(remaining, 0);
+        let budget_final: i64 = sqlx::query_scalar("select pending_jobs from telegram_delivery_budget where id=1")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(budget_final, budget_before);
+        pool.close().await;
+        sqlx::query(&format!("drop database {name}"))
+            .execute(&mut admin)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

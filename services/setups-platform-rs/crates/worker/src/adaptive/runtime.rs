@@ -29,7 +29,10 @@ use profile::{LiveProfile,RecommendationEnvelope};
 pub use store::PgAdaptiveStore;
 pub use text::recommendation_message;
 pub use text::fixed_message;
-pub use caption::{AdaptiveTelegramCaption, recommendation_telegram_caption};
+pub use caption::{
+    AdaptiveTelegramCaption, TriangleCaption, recommendation_expectancy_r,
+    recommendation_telegram_caption, triangle_caption,
+};
 pub use enrichment::{AdaptiveExpectancySnapshot, ExpectancyOverlayKey};
 pub use caption::recommendation_current_telegram_caption;
 

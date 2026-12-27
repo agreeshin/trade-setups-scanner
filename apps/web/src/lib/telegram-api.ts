@@ -6,7 +6,16 @@ export interface Channel {
   topicId?: number;
   status: "ready" | "unknown" | "error"; algorithmIds: string[];
 }
-export interface Route { algorithmId: string; channelIds: string[]; mode: "immediate" | "confirmed" }
+export interface TelegramImageSettings {
+  expectancy: boolean; candles: boolean; timeframeMode: "fixed" | "indicator"; timeframe: string;
+  timeframeSource: string | null; visibleIndicators: string[] | null; candleCount: number;
+  deliveryMode: "wait" | "edit";
+}
+export interface ChartIndicator { id: string; label: string; canSourceTimeframe: boolean }
+export interface Route {
+  algorithmId: string; channelIds: string[]; mode: "immediate" | "confirmed";
+  image: TelegramImageSettings; availableIndicators: ChartIndicator[];
+}
 export interface Registry { channels: Channel[]; routes: Route[] }
 export interface Delivery { channelId: string; name: string; status: string }
 
@@ -29,9 +38,11 @@ async function request(path: string, signal: AbortSignal, method = "GET", body?:
 }
 
 export async function getRegistry(signal: AbortSignal): Promise<Registry> {
-  const { channels, routes }: Registry = await (await request("channels", signal)).json();
+  const payload = await (await request("channels", signal)).json() as unknown;
   const strings = (ids: string[]) => Array.isArray(ids) && ids.every(id => typeof id === "string");
   const invalid = new TelegramError("Некорректный ответ реестра Telegram.");
+  if (!payload || typeof payload !== "object") throw invalid;
+  const { channels, routes } = payload as Registry;
   if (!Array.isArray(channels) || !Array.isArray(routes)) throw invalid;
   return {
     channels: channels.map(({ id, name, telegramTitle, maskedChatId, topicId, status, algorithmIds }) => {
@@ -40,9 +51,27 @@ export async function getRegistry(signal: AbortSignal): Promise<Registry> {
         || !["ready", "unknown", "error"].includes(status)) throw invalid;
       return { id, name, telegramTitle, maskedChatId, ...(topicId !== undefined && { topicId }), status, algorithmIds };
     }),
-    routes: routes.map(({ algorithmId, mode, channelIds }) => {
-      if (typeof algorithmId !== "string" || !strings(channelIds) || !["immediate", "confirmed"].includes(mode)) throw invalid;
-      return { algorithmId, mode, channelIds: [...new Set(channelIds)] };
+    routes: routes.map(({ algorithmId, mode, channelIds, image, availableIndicators }) => {
+      if (typeof algorithmId !== "string" || !strings(channelIds) || !["immediate", "confirmed"].includes(mode)
+        || !image || typeof image !== "object" || !["fixed", "indicator"].includes(image.timeframeMode)
+        || !["wait", "edit"].includes(image.deliveryMode) || typeof image.timeframe !== "string"
+        || !Number.isInteger(image.candleCount) || image.candleCount < 60 || image.candleCount > 1000
+        || (image.timeframeSource !== null && typeof image.timeframeSource !== "string")
+        || (image.visibleIndicators !== null && (!Array.isArray(image.visibleIndicators)
+          || !image.visibleIndicators.every(indicator => typeof indicator === "string")))
+        || !Array.isArray(availableIndicators) || availableIndicators.some(indicator =>
+          !indicator || typeof indicator.id !== "string" || typeof indicator.label !== "string"
+          || typeof indicator.canSourceTimeframe !== "boolean")) throw invalid;
+      return {
+        algorithmId, mode, channelIds: [...new Set(channelIds)],
+        image: {
+          expectancy: image.expectancy === true, candles: image.candles === true,
+          timeframeMode: image.timeframeMode, timeframe: image.timeframe,
+          timeframeSource: image.timeframeSource, visibleIndicators: image.visibleIndicators,
+          candleCount: image.candleCount, deliveryMode: image.deliveryMode,
+        },
+        availableIndicators,
+      };
     }),
   };
 }
@@ -55,11 +84,14 @@ export function channelAction(id: string, action: "probe" | "test" | "delete", s
   const path = `channels/${encodeURIComponent(id)}`;
   return action === "delete" ? request(path, signal, "DELETE") : request(`${path}/${action}`, signal, "POST", { requestId: randomRequestId() });
 }
-export function saveRoute({ algorithmId, mode, channelIds }: Route, signal: AbortSignal) {
-  return request(`routes/${encodeURIComponent(algorithmId)}`, signal, "PUT", { mode, channelIds });
+export function saveRoute({ algorithmId, mode, channelIds, image }: Route, signal: AbortSignal) {
+  return request(`routes/${encodeURIComponent(algorithmId)}`, signal, "PUT", { mode, channelIds, image });
 }
 export async function getDeliveries(setupId: number, signal: AbortSignal): Promise<Delivery[]> {
-  const { deliveries }: { deliveries: Delivery[] } = await (await request(`setups/${setupId}`, signal)).json();
+  const payload = await (await request(`setups/${setupId}`, signal)).json() as unknown;
+  if (!payload || typeof payload !== "object") throw new TelegramError("Некорректный ответ об отправках Telegram.");
+  const { deliveries } = payload as { deliveries: Delivery[] };
+  if (!Array.isArray(deliveries)) throw new TelegramError("Некорректный ответ об отправках Telegram.");
   return deliveries.map(({ channelId, name, status }) => {
     if (![channelId, name, status].every(value => typeof value === "string")) throw new TelegramError("Некорректный ответ об отправках Telegram.");
     return { channelId, name, status };

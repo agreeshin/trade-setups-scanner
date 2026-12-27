@@ -50,12 +50,13 @@ impl From<sqlx::Error> for DbError {
 }
 
 pub fn algorithm_name(algorithm_id: &str) -> String {
-    if algorithm_id == setups_domain::SPIKE_ALGORITHM_ID {
-        "Всплеск цены и оборота".to_string()
-    } else if algorithm_id == setups_domain::SPIKE_DROP_ALGORITHM_ID {
-        "Падение цены и всплеск оборота".to_string()
-    } else {
-        algorithm_id.to_string()
+    match algorithm_id {
+        setups_domain::SPIKE_ALGORITHM_ID => "Всплеск цены и оборота".to_string(),
+        setups_domain::SPIKE_DROP_ALGORITHM_ID => "Падение цены и всплеск оборота".to_string(),
+        "resistance_short" => "Подход к сопротивлению".to_string(),
+        "triangles_bullish" => "Бычьи треугольники".to_string(),
+        "triangles_bearish" => "Медвежьи треугольники".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -399,6 +400,9 @@ mod tests {
                 replay_name(name, setups_domain::SPIKE_DROP_ALGORITHM_ID),
                 "Падение цены и всплеск оборота"
             );
+            assert_eq!(replay_name(name, "resistance_short"), "Подход к сопротивлению");
+            assert_eq!(replay_name(name, "triangles_bullish"), "Бычьи треугольники");
+            assert_eq!(replay_name(name, "triangles_bearish"), "Медвежьи треугольники");
             assert_eq!(replay_name(name, "retired_algorithm"), "retired_algorithm");
         }
         assert_eq!(

@@ -162,6 +162,39 @@ impl Telegram {
         };
         message_id(value)
     }
+    /// Replace the media of an already sent photo message while keeping its
+    /// caption. Telegram does not allow turning a text-only message into a
+    /// photo; the sender first publishes a photo placeholder with the caption.
+    pub async fn edit_media(
+        &self,
+        Destination { chat_id, .. }: Destination,
+        target_message_id: i64,
+        text: &str,
+        entities: &[setups_relay_protocol::v2::TextEntity],
+        png: Vec<u8>,
+    ) -> Result<i64, TelegramError> {
+        let entities: serde_json::Value =
+            serde_json::to_value(entities).map_err(|_| TelegramError::InvalidResponse)?;
+        let media = json!({
+            "type": "photo",
+            "media": "attach://photo",
+            "caption": text,
+            "caption_entities": entities,
+        });
+        let photo = reqwest::multipart::Part::bytes(png)
+            .file_name("chart.png")
+            .mime_str("image/png")
+            .map_err(|_| TelegramError::InvalidResponse)?;
+        let form = reqwest::multipart::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("message_id", target_message_id.to_string())
+            .text("media", media.to_string())
+            .part("photo", photo);
+        let value = self
+            .response(self.request("editMessageMedia").multipart(form))
+            .await?;
+        message_id(value)
+    }
     pub async fn permission(&self) -> Result<(), TelegramError> {
         self.permission_for(self.chat_id, None).await
     }

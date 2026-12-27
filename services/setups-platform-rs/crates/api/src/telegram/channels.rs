@@ -39,6 +39,7 @@ struct CommandBody {
 struct RouteBody {
     mode: String,
     channel_ids: Vec<String>,
+    image: setups_domain::telegram_chart::TelegramImageSettings,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -401,7 +402,7 @@ async fn route(
         .into_iter()
         .filter(|id| seen.insert(id.clone()))
         .collect::<Vec<_>>();
-    match routes::set_route(&state.pool, ADMIN_OWNER, &algorithm, &ids, &body.mode).await {
+    match routes::set_route(&state.pool, ADMIN_OWNER, &algorithm, &ids, &body.mode, &body.image).await {
         Ok(value) => json_response(value),
         Err(DbError::Json(_)) => error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_telegram_route"),
         Err(value) => internal(value),

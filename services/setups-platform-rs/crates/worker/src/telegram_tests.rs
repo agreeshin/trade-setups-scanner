@@ -376,6 +376,179 @@ fn fixed_job(now: i64) -> TelegramJob {
     }
 }
 
+fn triangle_job(
+    now: i64,
+    algorithm: &str,
+    direction: &str,
+    recommendation: Value,
+    fixed: Value,
+    slot_id: Option<i64>,
+    generation_id: Option<i64>,
+    fixed_config: Option<Value>,
+) -> TelegramJob {
+    let long = direction == "long";
+    let raw = json!({
+        "openTimeUnix": now - 60,
+        "closeTimeUnix": now,
+        "closePrice": "0.2174",
+        "direction": direction,
+        "signalMode": "recognition",
+        "figure": {
+            "id": "tri:test", "timeframe": "1h", "kind": "ascending",
+            "direction": if long { "bullish" } else { "bearish" }, "state": "active",
+            "startAt": now - 3600, "availableAt": now, "endAt": now,
+            "upperStart": "0.22", "upperEnd": "0.21", "lowerStart": "0.20", "lowerEnd": "0.21",
+            "touches": [], "compressionPct": 20.0, "poleRatio": 1.0
+        }
+    });
+    TelegramJob {
+        channel_id: Some("channel".into()),
+        target: None,
+        waiting: false,
+        id: 1,
+        setup_id: 42,
+        delivery_id: "source:setup:42".into(),
+        endpoint_url: "https://relay.example".into(),
+        settings_revision: 1,
+        owner_id: "admin".into(),
+        algorithm_id: algorithm.into(),
+        slot_id,
+        generation_id,
+        config_revision: None,
+        fixed_config,
+        lease_token: 1,
+        wire_version: 3,
+        raw_close_unix: now,
+        expires_at_unix: now + 3600,
+        attempts: 1,
+        request_body: None,
+        payload: json!({
+            "instrument": {"exchange": "bybit", "category": "linear", "symbol": "MAGMAUSDT"},
+            "raw": raw,
+            "recommendation": recommendation,
+            "fixedRecommendation": fixed,
+            "externalName": "Бычьи треугольники"
+        }),
+    }
+}
+
+#[test]
+fn fixed_triangle_uses_saved_direction_even_without_tp_sl() {
+    let job = triangle_job(
+        1_797_000_000,
+        "triangles_bullish",
+        "long",
+        Value::Null,
+        json!({"direction": "long", "tpPct": null, "slPct": null, "timeShiftMinutes": 0, "priceChangePct": null}),
+        None,
+        None,
+        Some(json!({"params": {}})),
+    );
+    let presentation = addressed::triangle_text(&job).unwrap();
+    assert_eq!(
+        presentation.text,
+        "🟢 MAGMAUSDT · LONG · Bybit\nЦена: 0.2174 USDT\n\nАлгоритм: Бычьи треугольники\nТаймфрейм: 1h"
+    );
+    assert!(!presentation.text.contains("WATCH"));
+    assert!(!presentation.text.contains("Условия сделки"));
+    assert!(!presentation.text.contains("Исследование"));
+}
+
+#[test]
+fn fixed_triangle_short_with_plan_uses_red_circle_and_conditions() {
+    let job = triangle_job(
+        1_797_000_000,
+        "triangles_bearish",
+        "short",
+        Value::Null,
+        json!({"direction": "short", "tpPct": 16, "slPct": 2, "timeShiftMinutes": 3, "priceChangePct": 1}),
+        None,
+        None,
+        Some(json!({"params": {}})),
+    );
+    let presentation = addressed::triangle_text(&job).unwrap();
+    assert!(presentation.text.starts_with("🔴 MAGMAUSDT · SHORT · Bybit\nЦена: 0.2174 USDT\n\n"));
+    assert!(presentation.text.contains("\n⏳ Рекомендуемое время входа: "));
+    assert!(presentation.text.contains("\n🎯 TP = 16%, SL = 2% (от фактической цены входа)"));
+    assert!(presentation.text.contains("\n⚠️ Заходить в сделку, если цена будет выше "));
+    assert!(presentation.text.ends_with("\n\nАлгоритм: Бычьи треугольники\nТаймфрейм: 1h"));
+    assert!(!presentation.text.contains("Прогноз матожидания"));
+    assert!(!presentation.text.contains("Исследование"));
+}
+
+#[test]
+fn research_triangle_uses_saved_direction_conditions_and_study_footer() {
+    let now = 1_797_500_000;
+    let recommendation = json!({
+        "direction": "long", "tpPct": 16, "slPct": 2, "rawR": 1.0, "meanR": 0.5,
+        "robustScore": 0.7, "timeShiftMinutes": 0, "priceChangePct": null,
+        "clusterEnabled": false, "clusterGapMinutes": null,
+        "provenance": {
+            "algorithmId": "triangles_bullish", "algorithmVersion": "1",
+            "optimizerVersion": "fixture", "seed": 1, "snapshotHash": "fixture",
+            "capturedAt": "2026-12-17T00:00:00Z", "fromUnix": 0, "toUnix": 86400,
+            "observationCutoff": 1_797_465_600
+        },
+        "studyId": 155, "generationId": 3, "slotId": 7, "ownerId": "admin",
+        "externalName": "Бычьи треугольники", "rawSignalAt": now
+    });
+    let job = triangle_job(
+        now,
+        "triangles_bullish",
+        "long",
+        recommendation,
+        Value::Null,
+        Some(7),
+        Some(3),
+        None,
+    );
+    let presentation = addressed::triangle_text(&job).unwrap();
+    assert!(presentation.text.starts_with("🟢 MAGMAUSDT · LONG · Bybit\nЦена: 0.2174 USDT\n\n"));
+    assert!(presentation.text.contains("\nУсловия сделки:\n🎯 TP = 16%, SL = 2% (от фактической цены входа)"));
+    assert!(presentation.text.ends_with(
+        "\n\nАлгоритм: Бычьи треугольники\nТаймфрейм: 1h\nИсследование №155 от 17.12.2026"
+    ));
+    // No expectancy snapshot was saved, so the forecast line is omitted.
+    assert!(!presentation.text.contains("Прогноз матожидания"));
+}
+
+#[test]
+fn confirmed_triangle_replaces_entry_time_with_immediately_and_keeps_study_footer() {
+    let now = 1_797_500_000;
+    let recommendation = json!({
+        "direction": "long", "tpPct": 16, "slPct": 2, "rawR": 1.0, "meanR": 0.5,
+        "robustScore": 0.7, "timeShiftMinutes": 10, "priceChangePct": 1,
+        "clusterEnabled": false, "clusterGapMinutes": null,
+        "provenance": {
+            "algorithmId": "triangles_bullish", "algorithmVersion": "1",
+            "optimizerVersion": "fixture", "seed": 1, "snapshotHash": "fixture",
+            "capturedAt": "2026-12-17T00:00:00Z", "fromUnix": 0, "toUnix": 86400,
+            "observationCutoff": 1_797_465_600
+        },
+        "studyId": 155, "generationId": 3, "slotId": 7, "ownerId": "admin",
+        "externalName": "Бычьи треугольники", "rawSignalAt": now
+    });
+    let job = triangle_job(
+        now,
+        "triangles_bullish",
+        "long",
+        recommendation,
+        Value::Null,
+        Some(7),
+        Some(3),
+        None,
+    );
+    let mut content = addressed::triangle_text(&job).unwrap();
+    assert!(content.text.contains("\n⏳ Рекомендуемое время входа: "));
+    assert!(content.text.contains("\n⚠️ Заходить в сделку, если цена будет ниже "));
+    addressed::confirmed(&mut content, &job.payload["recommendation"]).unwrap();
+    assert!(content.text.contains("\n⏳ Рекомендуемое время входа: сразу"));
+    assert!(!content.text.contains("\n⚠️"));
+    assert!(content.text.contains("\n🎯 TP = 16%, SL = 2% (от фактической цены входа)"));
+    assert!(content.text.ends_with("\nИсследование №155 от 17.12.2026"));
+    v2::validate_entities(&content.text, &content.entities).unwrap();
+}
+
 #[test]
 fn fixed_message_uses_frozen_terms_and_preserves_planless_watch() {
     let mut job = fixed_job(86_340);
@@ -419,6 +592,89 @@ fn png_fixture() -> Vec<u8> {
     png
 }
 
+#[test]
+fn tall_candle_png_requires_the_tall_relay_capability() {
+    use setups_analytics::candle_chart::{Candle, CandleChart, render_png};
+    let chart = CandleChart {
+        symbol: "BTCUSDT".into(),
+        timeframe: "1m".into(),
+        candles: (0..12)
+            .map(|index| Candle {
+                open_at: index * 60,
+                close_at: index * 60 + 60,
+                open: 100.0 + index as f64,
+                high: 101.0 + index as f64,
+                low: 99.0 + index as f64,
+                close: 100.5 + index as f64,
+                volume: 10.0,
+            })
+            .collect(),
+        rays: Vec::new(),
+        imbalances: Vec::new(),
+        divergences: Vec::new(),
+        triangles: Vec::new(),
+    };
+    let png = render_png(&chart).unwrap();
+    assert_eq!(v2::png_height(&png), Some(v2::PNG_CANDLE_HEIGHT));
+    let now = chrono::Utc::now().timestamp();
+    let job = fixed_job(now);
+    let presentation = TelegramV2Presentation {
+        text: "literal".into(),
+        entities: Vec::new(),
+        png: Some(png.clone()),
+        unavailable_reason: None,
+    };
+    let old = render_v2_message_with_tall(&job, now, presentation.clone(), true, false).unwrap();
+    assert_eq!(old.diagnostic.unwrap().code, "relay_photo_unsupported");
+    assert!(v2::RelayMessage::parse(&old.body, now).unwrap().attachment.is_none());
+    let tall = render_v2_message_with_tall(&job, now, presentation, true, true).unwrap();
+    assert!(tall.diagnostic.is_none());
+    assert!(v2::RelayMessage::parse(&tall.body, now).unwrap().attachment.is_some());
+}
+
+#[test]
+fn real_tall_candle_png_is_not_mistaken_for_an_edit_placeholder() {
+    use setups_analytics::candle_chart::{Candle, CandleChart, render_png};
+    let chart = CandleChart {
+        symbol: "BTCUSDT".into(),
+        timeframe: "1m".into(),
+        candles: (0..12)
+            .map(|index| Candle {
+                open_at: index * 60,
+                close_at: index * 60 + 60,
+                open: 100.0 + index as f64,
+                high: 101.0 + index as f64,
+                low: 99.0 + index as f64,
+                close: 100.5 + index as f64,
+                volume: 10.0,
+            })
+            .collect(),
+        rays: Vec::new(),
+        imbalances: Vec::new(),
+        divergences: Vec::new(),
+        triangles: Vec::new(),
+    };
+    let png = render_png(&chart).unwrap();
+    let real = TelegramV2Presentation {
+        text: "literal".into(),
+        entities: Vec::new(),
+        png: Some(png.clone()),
+        unavailable_reason: None,
+    };
+    assert!(!is_edit_placeholder(&real));
+    let placeholder = TelegramV2Presentation {
+        unavailable_reason: Some("edit_placeholder"),
+        ..real.clone()
+    };
+    assert!(is_edit_placeholder(&placeholder));
+    let missing = TelegramV2Presentation {
+        unavailable_reason: Some("edit_placeholder"),
+        png: None,
+        ..real
+    };
+    assert!(!is_edit_placeholder(&missing));
+}
+
 #[tokio::test]
 async fn current_admission_dispatch_owns_matching_png_and_caption_without_db_or_render_lane() {
     use base64::{Engine as _,engine::general_purpose::STANDARD};
@@ -443,7 +699,7 @@ async fn current_admission_dispatch_owns_matching_png_and_caption_without_db_or_
     // No reachable DB and no ChartRenderLane: new dispatch is genuinely a
     // read of already admitted bytes, including delayed raw<C admissions.
     let pool=sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_millis(20)).connect_lazy("postgres://localhost:1/no_database").unwrap();
-    let content=saved_presentation_with_lane(&pool,&job,None).await.unwrap();
+    let content=saved_presentation_with_lane(&pool,&job, None, None, None).await.unwrap();
     assert_eq!(content.png.as_ref(),Some(&png));assert_eq!(content.unavailable_reason,None);
     assert!(content.text.contains("📈 Прогноз матожидания торговли: +0.42 R"));
     let footer=chrono::DateTime::from_timestamp(now-600,0).unwrap().format("%d.%m.%Y").to_string();
@@ -452,14 +708,14 @@ async fn current_admission_dispatch_owns_matching_png_and_caption_without_db_or_
     let message=v2::RelayMessage::parse(&rendered.body,now).unwrap();assert_eq!(message.expires_at,job.expires_at_unix);assert_eq!(message.attachment.unwrap().decode_png().unwrap(),png);
     // A new mutable current value is not consulted by this admitted payload.
     let mut later=job.clone();later.payload["studyPresentation"]["snapshot"]["selectedObjectiveR"]=json!(-0.8);
-    assert_ne!(saved_presentation_with_lane(&pool,&later,None).await.unwrap().text,message.text);
-    let repeated=render_v2_message(&job,now+1,saved_presentation_with_lane(&pool,&job,None).await.unwrap(),true).unwrap();
+    assert_ne!(saved_presentation_with_lane(&pool,&later, None, None, None).await.unwrap().text,message.text);
+    let repeated=render_v2_message(&job,now+1,saved_presentation_with_lane(&pool,&job, None, None, None).await.unwrap(),true).unwrap();
     assert_eq!(repeated.body,admitted);
     let mut corrupt=job.clone();corrupt.payload["studyPresentation"]["pngSha256"]=json!("0".repeat(64));
-    let fallback=saved_presentation_with_lane(&pool,&corrupt,None).await.unwrap();assert!(fallback.png.is_none());assert_eq!(fallback.unavailable_reason,Some("png_hash_mismatch"));
+    let fallback=saved_presentation_with_lane(&pool,&corrupt, None, None, None).await.unwrap();assert!(fallback.png.is_none());assert_eq!(fallback.unavailable_reason,Some("png_hash_mismatch"));
     let body=render_v2_message(&corrupt,now,fallback,true).unwrap();assert!(v2::RelayMessage::parse(&body.body,now).unwrap().attachment.is_none());
     let mut missing=job;missing.payload["studyPresentation"]=json!({"status":"unavailable","reason":"original_outcomes_missing"});
-    let fallback=saved_presentation_with_lane(&pool,&missing,None).await.unwrap();assert!(fallback.png.is_none());assert!(!fallback.text.contains("матожидания торговли"));
+    let fallback=saved_presentation_with_lane(&pool,&missing, None, None, None).await.unwrap();assert!(fallback.png.is_none());assert!(!fallback.text.contains("матожидания торговли"));
     pool.close().await;
 }
 
@@ -869,7 +1125,7 @@ impl RelayAccess for LocalRelay {
         job: &TelegramJob,
     ) -> Result<TelegramV2Presentation, ClientFailure> {
         assert!(self.presentation_calls.fetch_add(1, Ordering::SeqCst) < 8);
-        let mut content = saved_presentation_with_lane(pool, job, Some(&self.charts)).await?;
+        let mut content = saved_presentation_with_lane(pool, job, Some(&self.charts), None, None).await?;
         if self.photo.load(Ordering::SeqCst) {
             content.png = Some(png_fixture());
         }
@@ -950,7 +1206,7 @@ async fn local_relay(mode: u8) -> (LocalRelay, tokio::task::JoinHandle<()>) {
                 200,
                 serde_json::to_vec(&serde_json::json!({
                     "version": if is_v2 {2}else{1},
-                    "capabilities":if is_v2 {vec!["text","text_entities","photo_png"]}else{vec!["text"]},
+                    "capabilities":if is_v2 {vec!["text","text_entities","photo_png","photo_png_tall"]}else{vec!["text"]},
                     "telegramReady":mode != 2,
                     "checkedAt":chrono::Utc::now().timestamp(),
                     "error":null,
@@ -1066,7 +1322,7 @@ async fn empty_challenge_authenticates_before_any_text_and_test_has_one_post_no_
 
 pub(crate) async fn route_fixture(pool:&PgPool,algorithm:&str){
     db::routes::sync_channels(pool,"admin",&serde_json::json!([{"id":"fixture","name":"Fixture","telegramTitle":"Channel","maskedChatId":"***123","status":"ready","isDefault":true}])).await.unwrap();
-    db::routes::set_route(pool,"admin",algorithm,&["fixture".into()],"immediate").await.unwrap();
+    db::routes::set_route(pool,"admin",algorithm,&["fixture".into()],"immediate",&Default::default()).await.unwrap();
 }
 
 #[tokio::test]
@@ -2145,7 +2401,7 @@ async fn model_png_regression(
     );
     model_job.payload["recommendation"]["expectancy"] = serde_json::to_value(&saved).unwrap();
     let (relay, server) = local_relay(3).await;
-    let content = saved_presentation_with_lane(pool, &model_job, Some(&relay.charts))
+    let content = saved_presentation_with_lane(pool, &model_job, Some(&relay.charts), None, None)
         .await
         .unwrap();
     assert!(
@@ -2158,7 +2414,7 @@ async fn model_png_regression(
     let mut other = model_job.clone();
     other.payload["recommendation"]["expectancy"]["overlayKey"]["rawSignalAt"] =
         json!(model_job.raw_close_unix + 60);
-    let wrong = saved_presentation_with_lane(pool, &other, Some(&relay.charts))
+    let wrong = saved_presentation_with_lane(pool, &other, Some(&relay.charts), None, None)
         .await
         .unwrap();
     assert!(wrong.png.is_none());
