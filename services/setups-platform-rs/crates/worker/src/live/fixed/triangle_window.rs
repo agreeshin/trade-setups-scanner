@@ -556,6 +556,7 @@ struct Scan {
     http: usize,
     sql: usize,
     archive_lag: Option<i64>,
+    evaluation_started_ms: Option<i64>,
     recovery: Option<i64>,
     blocked: Option<&'static str>,
     late: usize,
@@ -1405,6 +1406,11 @@ impl<const B: bool> Engine<B> {
             }
         });
         let elapsed = started.elapsed().as_millis() as u64;
+        // Same boundary as lag_ms in refresh. This interval overlaps reads and CPU retries.
+        let archive_to_evaluation = self.scan.evaluation_started_ms.and_then(|start| {
+            let computed = target.checked_mul(1000)?.checked_add(self.scan.archive_lag?)?;
+            start.checked_sub(computed).filter(|ms| *ms >= 0 && !recovery)
+        });
         serde_json::json!({
             "state":state,"running":true,"algorithmVersion":self.version,"total":total,
             "ready":ready,"waiting":total-ready,"deferred":total-ready,"errors":errors,
@@ -1421,6 +1427,7 @@ impl<const B: bool> Engine<B> {
             "batchEvaluationMs":self.scan.evaluation_time.map(|d| d.as_millis() as u64),
             "publicationLatency":self.publication.status(),
             "archiveLagMs":self.scan.archive_lag.filter(|_| !recovery),
+            "archiveToEvaluationMs":archive_to_evaluation,
             "recoveryArchiveLagMs":self.scan.archive_lag.filter(|_| recovery),"requests":self.scan.http+self.scan.sql,
             "httpRequests":self.scan.http,"sqlRequests":self.scan.sql,
             "lateSetups":self.scan.late,"skippedLate":0,"lastError":error,
@@ -1775,6 +1782,7 @@ impl<const B: bool> Engine<B> {
                 let state = &states[&item.id];
                 evaluate_instrument(params, &state.windows, &target_closes[&item.id], state.emit_from)
             });
+            let mut eval_start_ms = chrono::Utc::now().timestamp_millis();
             let mut eval_start = Instant::now();
             let mut cpu_wait = Duration::ZERO;
             let mut evaluated = evaluate()?;
@@ -1785,6 +1793,7 @@ impl<const B: bool> Engine<B> {
                     continue;
                 }
                 cpu_wait = wait_start.elapsed();
+                eval_start_ms = chrono::Utc::now().timestamp_millis();
                 eval_start = Instant::now();
                 evaluated = evaluate()?;
             }
@@ -1801,6 +1810,7 @@ impl<const B: bool> Engine<B> {
             };
             let eval_time = eval_start.elapsed();
             self.scan.evaluation_time = (!selected.is_empty()).then_some(eval_time);
+            self.scan.evaluation_started_ms = (!selected.is_empty()).then_some(eval_start_ms);
             let mut outcome = BatchOutcome {
                 recovered: None,
                 setups: Vec::new(),

@@ -789,6 +789,7 @@ describe("platform screens", () => {
       enabled: true, running: true, lastScanAt: null, lastError: null,
       directional: { triangles_bearish: { algorithmVersion: "2", state: "warming", ready: 2, total: 5, waiting: 3, errors: 0,
         liveBoundaryMs: 480, windowRefreshMs: 110, cpuRetryWaitMs: 201, batchEvaluationMs: 0,
+        archiveLagMs: 1250, archiveToEvaluationMs: 325,
         publicationLatency: { samples: 42, invalid: 0, closeToCommitP95Ms: 5100, lastCloseToCommitMs: 900, lastBatchWriteMs: 32 } } },
     })) : original(path, init)));
     render(<SettingsPage />);
@@ -797,6 +798,7 @@ describe("platform screens", () => {
     expect(screen.getByText(/Состояние: Прогревается/)).toHaveTextContent("готовы 2 из 5");
     expect(screen.getByText(/p95 5100 мс/)).toHaveTextContent("сигналов: 42");
     expect(screen.getByText(/Последний сигнал: 900 мс/)).toHaveTextContent("Запись последней партии: 32 мс");
+    expect(screen.getByText(/максимум 1250 мс/)).toHaveTextContent("до начала оценки пакета: 325 мс (включая ожидание CPU)");
     expect(screen.getByText(/Обработка границы свечи: 480 мс/)).toHaveTextContent(
       "Обновление окон: 110 мс. Ожидание CPU: 201 мс. Расчёт пакета: 0 мс.");
   });

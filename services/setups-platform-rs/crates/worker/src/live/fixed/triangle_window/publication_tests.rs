@@ -1697,6 +1697,11 @@ async fn partial_boundary_retries_each_frame() {
         let status = engine.status(end, Instant::now(), None);
         assert_eq!(status["requests"], expected);
         assert_eq!(status["archiveLagMs"], 1250);
+        engine.scan.evaluation_started_ms = Some(end * 1000 + 1575);
+        assert_eq!(engine.status(end, Instant::now(), None)["archiveToEvaluationMs"], 325);
+        engine.scan.evaluation_started_ms = Some(end * 1000 + 1249);
+        assert!(engine.status(end, Instant::now(), None)["archiveToEvaluationMs"].is_null());
+        engine.scan.evaluation_started_ms = None;
         assert_eq!(status["pendingFrameCloses"], remaining);
         assert_eq!(status["waitingFrames"]["5m"], 10);
         assert_eq!(status["waitingFrames"], status["waitingByTimeframe"]);
@@ -1830,6 +1835,7 @@ async fn partial_boundary_retries_each_frame() {
     assert_eq!(status["state"], "lagging");
     assert!(status["archiveLagMs"].is_null());
     assert_eq!(status["recoveryArchiveLagMs"], 1250);
+    assert!(status["archiveToEvaluationMs"].is_null());
     engine.scan = Scan::default();
     engine.scan.blocked = Some("memory");
     let status = engine.status(end, Instant::now(), None);

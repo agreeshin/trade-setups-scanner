@@ -4,6 +4,8 @@ export interface DirectionalLiveStatus {
   warmupFrames?: { timeframe: string; requiredBars: number; startUnix: number }[];
   waitingFrames?: Record<string, number>; readyFrames?: Record<string, number>;
   liveBoundaryMs?: number | null;
+  archiveLagMs?: number | null;
+  archiveToEvaluationMs?: number | null;
   windowRefreshMs?: number | null;
   cpuRetryWaitMs?: number | null;
   batchEvaluationMs?: number | null;
@@ -20,6 +22,10 @@ export function TriangleLatency({ status }: { status: DirectionalLiveStatus }) {
       {latency.invalid > 0 && <p>Некорректные отметки времени: {latency.invalid}. Проверьте часы сервера.</p>}
       <p className="text-muted-foreground">Последний сигнал: {ms(latency.lastCloseToCommitMs)}. Запись последней партии: {ms(latency.lastBatchWriteMs)}.</p>
     </> : <p className="text-muted-foreground">Задержка публикации: нет измерений.</p>}
+    {status.liveBoundaryMs != null && status.archiveLagMs != null && <p className="text-muted-foreground">
+      От закрытия до расчёта старших свечей: максимум {ms(status.archiveLagMs)} среди прочитанных из архива.
+      {status.archiveToEvaluationMs != null && ` От этой отметки до начала оценки пакета: ${ms(status.archiveToEvaluationMs)} (включая ожидание CPU).`}
+    </p>}
     {status.liveBoundaryMs != null && <p className="text-muted-foreground">Обработка границы свечи: {ms(status.liveBoundaryMs)}.
       {status.windowRefreshMs != null && ` Обновление окон: ${ms(status.windowRefreshMs)}.`}
       {status.cpuRetryWaitMs != null && ` Ожидание CPU: ${ms(status.cpuRetryWaitMs)}.`}
