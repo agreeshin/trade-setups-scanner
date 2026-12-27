@@ -66,6 +66,18 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+it("shows the same registered topic in the registry and algorithm picker", async () => {
+  const { AlgorithmTelegram, useTelegramRegistry } = await import("./telegram-channels");
+  function Picker() {
+    return <AlgorithmTelegram state={useTelegramRegistry(true)} algorithmId="triangle" />;
+  }
+  vi.mocked(globalThis.fetch).mockImplementation((url, init) => requestPath(url) === channelsPath
+    ? Promise.resolve(json({ channels: [{ ...channels[1], topicId: 42 }], routes: [] })) : fetchRelay(url, init));
+  render(<><TelegramRelaySettingsSection active /><Picker /></>); await tick();
+  expect(screen.getAllByText(/Топик 42/)).toHaveLength(2);
+  expect(screen.getByRole("checkbox", { name: /Топик 42/ })).toBeEnabled();
+});
+
 it("registers a group topic separately and clears the address after submit", async () => {
   render(<TelegramRelaySettingsSection active />); await tick();
   expect(screen.queryByLabelText("Topic ID")).toBeNull();

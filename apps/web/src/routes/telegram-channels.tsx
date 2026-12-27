@@ -80,8 +80,12 @@ export function TelegramChannels({ disabled }: { disabled: boolean }) {
     const chatId = address.value.trim();
     const topicId = form.querySelector<HTMLInputElement>('input[name="topicId"]')?.valueAsNumber;
     address.value = "";
-    void state.run(signal => saveChannel(editing?.id ?? null, label, chatId, signal, topicId), "Адресат сохранён.");
-    form.reset(); edit(null);
+    setHasChat(false);
+    void state.run(async signal => {
+      const response = await saveChannel(editing?.id ?? null, label, chatId, signal, topicId);
+      if (!signal.aborted) { form.reset(); edit(null); }
+      return response;
+    }, "Адресат сохранён.");
   }
   return <section aria-label="Реестр Telegram-каналов" className="grid min-w-0 gap-3 text-sm">
     <h3 className="font-semibold">Каналы и топики Telegram</h3>
