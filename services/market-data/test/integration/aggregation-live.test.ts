@@ -451,6 +451,45 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     "collection_targets", "aggregation_targets", "aggregation_jobs", "aggregation_fences", "aggregation_heads", "aggregated_candles",
   ] as const).map((table) => db.selectFrom(table).selectAll().where("instrument_id", "in", ids).execute()));
 
+  it("recreates a previously failed live owner after restart without toggling raw collection", async () => {
+    const { failed, failure } = await recoverable();
+    await sql`UPDATE aggregation_jobs SET updated_at=now()-interval '2 days', not_before=now()-interval '1 day'
+      WHERE id=${failed.id}`.execute(db);
+    const raw = await db.selectFrom("collection_targets").selectAll().where("instrument_id", "=", id).executeTakeFirstOrThrow();
+    await Promise.all([worker(BASE + 120).pollOnce(3), worker(BASE + 120).pollOnce(3)]);
+    const jobs = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").execute();
+    const active = jobs.filter((job) => job.status === "queued" || job.status === "running");
+    expect(active).toHaveLength(1);
+    expect(active[0]!.id).not.toBe(failed.id);
+    expect(jobs.find((job) => job.id === failed.id)).toMatchObject({ status: "failed", error: failure.message });
+    expect(await db.selectFrom("collection_targets").selectAll().where("instrument_id", "=", id).executeTakeFirstOrThrow()).toEqual(raw);
+    expect(await db.selectFrom("aggregated_candles").select(["real_minutes", "volume"]).where("instrument_id", "=", id)
+      .where("timeframe", "=", "2m").where("open_time_unix", "=", String(BASE)).execute()).toEqual([{ real_minutes: 2, volume: "0.2" }]);
+    expect(errors).toEqual([failure]);
+  });
+
+  it("bounds recurring failures, observes cooldown and stops retrying after raw disable", async () => {
+    const { failed, failure } = await recoverable();
+    const jobs = () => db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").execute();
+    const age = (jobId: string, minutes: number) => sql`UPDATE aggregation_jobs SET updated_at=now()-${minutes}*interval '1 minute',
+      not_before=now()-interval '1 minute' WHERE id=${jobId}`.execute(db);
+    await age(failed.id, 10);
+    const fail = () => worker(BASE + 120, () => true, () => Promise.reject(failure)).pollOnce(1);
+    await fail();
+    const retry = (await jobs()).find((job) => job.id !== failed.id)!;
+    expect(retry.status).toBe("failed");
+    await worker(BASE + 120).pollOnce(1);
+    expect(await jobs()).toContainEqual(retry);
+    await age(retry.id, 2);
+    await fail();
+    expect(errors).toEqual([failure, failure, failure]);
+    expect(await jobs()).toHaveLength(2);
+    await age(retry.id, 1);
+    await setCollectionTarget(db, id, false);
+    await worker(BASE + 120).pollOnce(3);
+    expect((await jobs()).map((job) => job.status)).toEqual(["failed", "failed"]);
+  });
+
   it("authorizes exactly one concurrent addressed recovery and preserves raw/failure evidence through a new live owner", async () => {
     const { failed, input } = await recoverable();
     const before = await recoverySnapshot();

@@ -96,6 +96,7 @@ export class AggregationWorker {
   private liveStreak=0;
   private backgroundTurns=0;
   private refillTurns=0;
+  private liveReconcileAfter=0;
   private extremaCursor: {instrument_id:number;timeframe:string;lo:string}|undefined;
   constructor(private readonly db: Kysely<MarketDataDB>, private readonly limits: AggregationLimits=DEFAULT_AGGREGATION_LIMITS,
     private readonly now: ()=>number=()=>Math.floor(Date.now()/1000),
@@ -259,14 +260,20 @@ export class AggregationWorker {
       .finally(()=>{this.planning=undefined;});
   }
   private async ensureLiveJobs():Promise<void> {
-    const rows=await sql<{instrument_id:number;timeframes:string[];generation:string}>`WITH intents AS (
+    const rows=await sql<{instrument_id:number;timeframes:string[];generation:string;failed_id:string|null;failed_stamp:string|null}>`WITH intents AS (
       SELECT instrument_id,array_agg(timeframe ORDER BY timeframe) timeframes,max(revision)::text generation
       FROM aggregation_targets t WHERE enabled AND EXISTS(SELECT 1 FROM collection_targets c WHERE c.instrument_id=t.instrument_id AND c.enabled)
       GROUP BY instrument_id)
-      SELECT * FROM intents i WHERE NOT EXISTS (SELECT 1 FROM aggregation_jobs j WHERE j.instrument_id=i.instrument_id AND j.kind='live'
-        AND (j.status IN ('queued','running') OR (j.status='failed' AND j.request_hash='live-intent:'||i.generation)))
-      ORDER BY instrument_id LIMIT 128`.execute(this.db);
+      SELECT i.*,f.id failed_id,f.updated_at::text failed_stamp FROM intents i LEFT JOIN LATERAL (
+        SELECT id,updated_at,not_before FROM aggregation_jobs WHERE instrument_id=i.instrument_id AND kind='live'
+          AND status='failed' AND request_hash='live-intent:'||i.generation ORDER BY updated_at DESC LIMIT 1
+      ) f ON true WHERE NOT EXISTS (SELECT 1 FROM aggregation_jobs j WHERE j.instrument_id=i.instrument_id AND j.kind='live'
+        AND j.status IN ('queued','running'))
+        AND (f.id IS NULL OR (f.updated_at <= now()-interval '30 seconds' AND f.not_before<=now()))
+      ORDER BY (i.instrument_id<=${this.liveReconcileAfter}),i.instrument_id LIMIT 128`.execute(this.db);
     for(const row of rows.rows) {
+      // Rotate even past incompatible checkpoints so one bad page cannot starve the next.
+      this.liveReconcileAfter=row.instrument_id;
       const timeframes=row.timeframes;
       validateTimeframes(timeframes);
       const current=Math.floor(this.now()/60)*60;
@@ -277,14 +284,20 @@ export class AggregationWorker {
         const tfs=await tx.selectFrom("aggregation_targets").select(["timeframe","revision"]).where("instrument_id","=",row.instrument_id).where("enabled","=",true).execute();
         if(!tfs.length||JSON.stringify(tfs.map((t)=>t.timeframe).sort())!==JSON.stringify([...timeframes].sort()))return;
         const intent=`live-intent:${tfs.reduce((largest,t)=>BigInt(t.revision)>BigInt(largest)?t.revision:largest,"0")}`;
-        if(await tx.selectFrom("aggregation_jobs").select("id").where("instrument_id","=",row.instrument_id).where("kind","=","live")
-          .where((eb)=>eb.or([eb("status","in",["queued","running"]),eb.and([eb("status","=","failed"),eb("request_hash","=",intent)])])).executeTakeFirst())return;
+        if(intent!==`live-intent:${row.generation}` || await tx.selectFrom("aggregation_jobs").select("id").where("instrument_id","=",row.instrument_id).where("kind","=","live")
+          .where("status","in",["queued","running"]).executeTakeFirst())return;
         // Re-enable catches up the saved disabled interval, rebuilding the
         // containing buckets from canonical minutes rather than trusting the
         // cancelled accumulator's prefix. New settings still don't enable raw.
-        const previous=await tx.selectFrom("aggregation_jobs").selectAll()
-          .where("instrument_id","=",row.instrument_id).where("kind","=","live").where("status","in",["cancelled","failed"]).orderBy("updated_at","desc").limit(1).executeTakeFirst();
+        const [previous,older]=await tx.selectFrom("aggregation_jobs").selectAll().select([sql<string>`updated_at::text`.as("stamp"),
+          sql<boolean>`updated_at<=now()-interval '30 seconds' AND not_before<=now()`.as("retry_due")])
+          .where("instrument_id","=",row.instrument_id).where("kind","=","live").where("status","in",["cancelled","failed"]).orderBy("updated_at","desc").limit(2).forUpdate().execute();
         const epoch=await tx.selectFrom("candle_source_identity").select("epoch").where("id","=",1).executeTakeFirstOrThrow();
+        const retry=previous?.status==="failed" && previous.request_hash===intent;
+        if((retry ? previous.id : null)!==row.failed_id)return;
+        if(retry && (!previous.retry_due || previous.stamp!==row.failed_stamp || previous.source_epoch!==epoch.epoch || previous.lease_token || previous.lease_until || previous.stamp===older?.stamp
+          || timeframes.length!==TIMEFRAMES.length || !liveProgress(previous.checkpoint)
+          || await tx.selectFrom("aggregation_fences").select("job_id").where("job_id","=",previous.id).executeTakeFirst()))return;
         const prior=previous?checkpoint(previous.checkpoint):undefined;
         const floors:LiveProgress["floors"]={};
         let resumed=false;
@@ -299,11 +312,20 @@ export class AggregationWorker {
         const from=Math.min(current,...Object.values(floors)),to=current+60;
         const progress:LiveProgress={version:1,floors,phase:resumed?"catchup":"bootstrap",goalUnix:0,admitted:false,started:false};
         const bounds={from,to:effectiveBounds(timeframes,current,to).to};
-        await tx.insertInto("aggregation_jobs").values({id:randomUUID(),instrument_id:row.instrument_id,kind:"live",idempotency_key:null,
+        const replacement={instrument_id:row.instrument_id,kind:"live" as const,idempotency_key:null,
           request_hash:intent,timeframes,from_unix:String(from),to_unix:String(to),effective_from_unix:String(bounds.from),
           effective_to_unix:String(bounds.to),cursor_unix:String(bounds.from),checkpoint:{version:1,accumulators:{},live:progress},
-          source_epoch:epoch.epoch,source_generation:null,lease_token:null,lease_until:null,error:"waiting_live_admission"})
-          .onConflict((oc)=>oc.doNothing()).execute();
+          source_epoch:epoch.epoch,source_generation:null,lease_token:null,lease_until:null,error:"waiting_live_admission"};
+        // Keep the original failure as evidence. Reuse its successor on recurring failures of the same intent.
+        if(retry && older?.status==="failed" && older.request_hash===intent) {
+          await tx.updateTable("aggregation_jobs").set({...replacement,status:"queued",updated_at:sql`now()`,not_before:sql`now()`})
+            .where("id","=",previous.id).where("status","=","failed").execute();
+        } else {
+          await tx.insertInto("aggregation_jobs").values({...replacement,id:randomUUID()}).onConflict((oc)=>oc.doNothing()).execute();
+        }
+      }).catch((cause:unknown)=>{
+        if(!row.failed_id)throw cause;
+        this.onError(new Error(`Live recovery rejected for instrument ${row.instrument_id}`,{cause}));
       });
     }
   }
