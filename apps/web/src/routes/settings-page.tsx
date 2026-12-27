@@ -20,7 +20,7 @@ import { PushSettings } from "../components/push-settings";
 import { TelegramRelaySettingsSection } from "./telegram-relay-settings";
 import { BackupSettings } from "./backup-settings";
 
-interface DirectionalLiveStatus { algorithmVersion: "1" | "2"; state: string; running?: boolean; total?: number; ready?: number; waiting?: number; errors?: number; deferred?: number; targetUnix?: number; lastScanAt?: string; warmupFrames?: { timeframe: string; requiredBars: number; startUnix: number }[]; waitingFrames?: Record<string, number>; readyFrames?: Record<string, number> }
+import { TriangleLatency, type DirectionalLiveStatus } from "./triangle-latency";
 interface LiveStatus { enabled: boolean; running: boolean; lastScanAt: string | null; lastError: string | null; stale?: boolean; scanned?: number; setupCount?: number; instruments?: { symbol: string; state: string; lastClosedUnix?: number; error?: string }[]; directional?: Record<string, DirectionalLiveStatus> }
 const instrumentStateLabels: Record<string, string> = { ready: "Готов", waiting_data: "Ожидание данных", insufficient_history: "Недостаточно истории", stale: "Устаревшие данные", error: "Ошибка" };
 const directionalStateLabel = (state: string) => state === "disabled" ? "Алгоритм выключен" : state === "live_disabled" ? "Live выключен" : state === "warming" ? "Прогревается" : state === "ready" ? "Готов" : state === "lagging" ? "Отстаёт" : state === "error" ? "Ошибка" : state;
@@ -60,6 +60,7 @@ function LiveSettings() {
             {status.waitingFrames && Object.keys(status.waitingFrames).length ? <p className="text-muted-foreground">Ожидают по ТФ: {Object.entries(status.waitingFrames).map(([timeframe, count]) => `${timeframe} — ${count}`).join(", ")}.</p> : null}
             {status.readyFrames && Object.keys(status.readyFrames).length ? <p className="text-muted-foreground">Готовы по ТФ: {Object.entries(status.readyFrames).map(([timeframe, count]) => `${timeframe} — ${count}`).join(", ")}.</p> : null}
             {status.warmupFrames?.length ? <p className="text-muted-foreground">Прогрев: {status.warmupFrames.map((frame) => `${frame.timeframe} ${frame.requiredBars}`).join(", ")} свечей</p> : null}
+            <TriangleLatency status={status} />
             {status.lastScanAt ? <p className="text-muted-foreground">Последний проход: {formatIsoDateTime(status.lastScanAt)}</p> : null}
           </div>)}</div>
         </details>}

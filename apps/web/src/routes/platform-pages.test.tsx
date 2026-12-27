@@ -787,12 +787,16 @@ describe("platform screens", () => {
     const original = globalThis.fetch;
     vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => path === "/v1/live/status" ? Promise.resolve(Response.json({
       enabled: true, running: true, lastScanAt: null, lastError: null,
-      directional: { triangles_bearish: { algorithmVersion: "2", state: "warming", ready: 2, total: 5, waiting: 3, errors: 0 } },
+      directional: { triangles_bearish: { algorithmVersion: "2", state: "warming", ready: 2, total: 5, waiting: 3, errors: 0,
+        liveBoundaryMs: 180, publicationLatency: { samples: 42, invalid: 0, closeToCommitP95Ms: 5100, lastCloseToCommitMs: 900, lastBatchWriteMs: 32 } } },
     })) : original(path, init)));
     render(<SettingsPage />);
     await userEvent.click(await screen.findByText("Статус треугольников"));
     expect(screen.getByText("triangles_bearish · активная версия v2")).toBeVisible();
     expect(screen.getByText(/Состояние: Прогревается/)).toHaveTextContent("готовы 2 из 5");
+    expect(screen.getByText(/p95 5100 мс/)).toHaveTextContent("сигналов: 42");
+    expect(screen.getByText(/Последний сигнал: 900 мс/)).toHaveTextContent("Запись последней партии: 32 мс");
+    expect(screen.getByText(/Обработка границы свечи: 180 мс/)).toBeVisible();
   });
 
   it.each([

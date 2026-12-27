@@ -1,0 +1,22 @@
+export interface DirectionalLiveStatus {
+  algorithmVersion: "1" | "2"; state: string; running?: boolean; total?: number; ready?: number;
+  waiting?: number; errors?: number; deferred?: number; targetUnix?: number; lastScanAt?: string;
+  warmupFrames?: { timeframe: string; requiredBars: number; startUnix: number }[];
+  waitingFrames?: Record<string, number>; readyFrames?: Record<string, number>;
+  liveBoundaryMs?: number | null;
+  publicationLatency?: null | { samples: number; invalid: number; closeToCommitP95Ms: number | null;
+    lastCloseToCommitMs: number | null; lastBatchWriteMs: number };
+}
+
+export function TriangleLatency({ status }: { status: DirectionalLiveStatus }) {
+  const latency = status.publicationLatency;
+  const ms = (value: number | null) => value === null ? "нет данных" : `${value} мс`;
+  return <>
+    {latency && latency.samples > 0 ? <>
+      <p>От закрытия свечи до записи сигнала: p95 {ms(latency.closeToCommitP95Ms)} · цель ≤ 5 с · сигналов: {latency.samples}</p>
+      {latency.invalid > 0 && <p>Некорректные отметки времени: {latency.invalid}. Проверьте часы сервера.</p>}
+      <p className="text-muted-foreground">Последний сигнал: {ms(latency.lastCloseToCommitMs)}. Запись последней партии: {ms(latency.lastBatchWriteMs)}.</p>
+    </> : <p className="text-muted-foreground">Задержка публикации: нет измерений.</p>}
+    {status.liveBoundaryMs != null && <p className="text-muted-foreground">Обработка границы свечи: {ms(status.liveBoundaryMs)}.</p>}
+  </>;
+}

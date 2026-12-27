@@ -347,6 +347,7 @@ it("keeps directional readiness tied to the active server version while another 
   render(<AlgorithmsPage />);
   expect(await screen.findByText("Статус bounded-прогрева · активная версия v2")).toBeVisible();
   expect(screen.getByText("Статус относится к активной v2; сейчас для редактирования выбрана v1.")).toBeVisible();
+  expect(screen.getByText("Задержка публикации: нет измерений.")).toBeVisible();
   expect(screen.getByLabelText("Версия треугольников")).toHaveValue("1");
 });
 
