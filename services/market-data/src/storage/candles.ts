@@ -180,11 +180,14 @@ export interface ReadCandlesPage {
   nextCursorUnix: number | null;
 }
 
+export const WINDOW_PAGE_MINUTES = 192 * 60;
+
 export async function readCandles(
   db: Kysely<MarketDataDB>,
   query: ReadCandlesQuery,
+  purpose?: "window-warmup",
 ): Promise<ReadCandlesPage> {
-  const limit = Math.min(query.limit ?? 1000, 5000);
+  const limit = Math.min(query.limit ?? 1000, purpose === "window-warmup" ? WINDOW_PAGE_MINUTES : 5000);
   const after = query.afterUnix !== undefined ? new Date(query.afterUnix * 1000) : null;
 
   const rows = await db

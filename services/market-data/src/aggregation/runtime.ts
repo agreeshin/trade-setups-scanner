@@ -3,7 +3,7 @@ import { availableParallelism } from "node:os";
 import { performance } from "node:perf_hooks";
 import { sql, type Kysely, type Selectable } from "kysely";
 import type { AggregatedCandlesTable, MarketDataDB } from "../db/schema.js";
-import { readCandles } from "../storage/candles.js";
+import { readCandles, WINDOW_PAGE_MINUTES } from "../storage/candles.js";
 import { TIMEFRAMES, addMinute, bucketBounds, createAccumulator, project, type Accumulator, type AggregateProjection, type Timeframe } from "./model.js";
 import { DEFAULT_AGGREGATION_LIMITS, WINDOW_WARMUP, aggregationBudget, effectiveBounds, liveProgress, reconcileCollectionTargets, validateTimeframes, type AggregationLimits, type LiveProgress } from "./storage.js";
 import { topUpBackfillPlans } from "../ingest/plans.js";
@@ -274,10 +274,14 @@ export class AggregationWorker {
         if (job.kind === "history" || (job.kind === "live" && !job.fresh)) {
           const owner = job.kind === "history" ? this.historyOwner : undefined;
           const regular = this.limits.pageSize;
-          const expand = this.hooks.catchupOnly && job.kind === "history" && job.idempotency_key?.startsWith(WINDOW_WARMUP)
-            && job.timeframes.length === 1 && regular >= DEFAULT_AGGREGATION_LIMITS.pageSize && regular < 5000
-            && Number(job.effective_to_unix) - Number(job.cursor_unix) > regular * 60;
-          for (const pageSize of expand ? [5000, regular] : [regular]) {
+          const sizes = [regular];
+          if (this.hooks.catchupOnly && job.kind === "history" && job.idempotency_key?.startsWith(WINDOW_WARMUP)
+            && job.timeframes.length === 1 && regular >= DEFAULT_AGGREGATION_LIMITS.pageSize) {
+            const remaining = (Number(job.effective_to_unix) - Number(job.cursor_unix)) / 60;
+            if (remaining > regular && regular < 5000) sizes.unshift(5000);
+            if (remaining > 5000) sizes.unshift(Math.min(remaining, WINDOW_PAGE_MINUTES));
+          }
+          for (const pageSize of sizes) {
             const { estimatedBytes } = aggregationPageBudget(pageSize, job.timeframes.length);
             release = this.historyMemory.tryReserve(estimatedBytes);
             if (!release) continue;
@@ -734,7 +738,8 @@ export class AggregationWorker {
       }
       return fence.generation;
     });
-    const source=cursor<readEnd?await readCandles(this.db,{instrumentId:job.instrument_id,from:new Date(cursor*1000),to:new Date(readEnd*1000),limit:pageSize})
+    const source=cursor<readEnd?await readCandles(this.db,{instrumentId:job.instrument_id,from:new Date(cursor*1000),to:new Date(readEnd*1000),limit:pageSize},
+      pageSize>5000?"window-warmup":undefined)
       :{candles:[],nextCursorUnix:null};
     await this.hooks.afterRead?.(job);
     const through=source.nextCursorUnix===null?readEnd:source.candles.at(-1)!.openTimeUnix+60;
