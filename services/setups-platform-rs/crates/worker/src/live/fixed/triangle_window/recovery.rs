@@ -4,23 +4,35 @@ type Gap = (i64, String, i64, i64);
 
 impl<const B: bool> Engine<B> {
     pub(super) fn warmup_gaps(&self, items: &[CatalogInstrument], frames: &[TriangleWarmupFrame],
-        minute: i64, offset: &mut usize) -> Vec<Gap> {
+        minute: i64, offset: &mut (usize, usize)) -> Vec<Gap> {
         let mut gaps = Vec::new();
         let count = items.len() * frames.len();
         for _ in 0..count {
-            let pos = *offset % count;
-            *offset = (pos + 1) % count;
+            let pos = offset.0 % count;
+            let skip = offset.1;
+            *offset = ((pos + 1) % count, 0);
             let id = items[pos / frames.len()].id;
             let index = pos % frames.len();
             let Some(state) = self.states.get(&id) else { continue };
             let window = &state.windows[index];
             let frame = &frames[index];
             if InstrumentState::frame_ready(frame, window) { continue; }
-            let mut missing = window.iter().rev().filter(|e| e.close_at <= minute).skip_while(|e| e.bar.is_some());
-            let Some(last) = missing.next() else { continue };
-            let first = missing.take_while(|e| e.bar.is_none()).last().unwrap_or(last);
-            gaps.push((id, frame.timeframe.clone(), first.open_at, last.close_at));
-            if gaps.len() == 64 { break; }
+            let mut events = window.iter().rev().filter(|e| e.close_at <= minute).skip(skip).peekable();
+            let mut consumed = skip;
+            while let Some(last) = events.next() {
+                consumed += 1;
+                if last.bar.is_some() { continue; }
+                let mut from = last.open_at;
+                while let Some(earlier) = events.next_if(|e| e.bar.is_none()) {
+                    from = earlier.open_at;
+                    consumed += 1;
+                }
+                gaps.push((id, frame.timeframe.clone(), from, last.close_at));
+                if gaps.len() == 64 {
+                    if events.peek().is_some() { *offset = (pos, consumed); }
+                    return gaps;
+                }
+            }
         }
         gaps
     }

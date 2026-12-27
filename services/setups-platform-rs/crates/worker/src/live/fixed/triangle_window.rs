@@ -1437,7 +1437,7 @@ impl<const B: bool> Engine<B> {
         let mut after = (0, 0);
         let mut warmup_offset = 0;
         let mut requests = tokio::task::JoinSet::new();
-        let mut request_offset = 0;
+        let mut request_offset = (0, 0);
         let mut request_after = Instant::now();
         loop {
             if stopped.load(Ordering::SeqCst) {

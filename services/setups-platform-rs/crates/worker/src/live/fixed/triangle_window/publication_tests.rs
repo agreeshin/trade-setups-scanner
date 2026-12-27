@@ -1279,6 +1279,57 @@ async fn late_warmup_bar_before_admission_updates_ready_without_publication() {
     check_between_closes(true).await;
 }
 
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn window_gap_rotation_and_reenable() {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let pool = &db.pool;
+    let params = super::super::triangle_frames::decode_params::<true>(&figure_settings("2", "recognition")).unwrap().unwrap();
+    let id = params.identity().algorithm_id;
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
+    let items = [CatalogInstrument { id:201, exchange:"fixture".into(), category:"linear".into(), symbol:"T201".into(), status:"active".into() }];
+    let end = 1_800_000_000;
+    let frames = engine.frames(end).unwrap();
+    let mut state = InstrumentState::new(1, end, engine.config_hash.clone());
+    state.windows[0] = figure_window::<true>(end, 12, 130);
+    for event in state.windows[0].iter_mut().rev().step_by(2) { event.bar = None; }
+    engine.states.insert(201, state);
+    let mut cursor = (0, 0);
+    let gaps = engine.warmup_gaps(&items, &frames, end, &mut cursor);
+    assert_eq!(gaps.len(), 64);
+    assert_eq!(engine.warmup_gaps(&items, &frames, end, &mut cursor),
+        vec![(201, "5m".into(), end - 129*300, end - 128*300)]);
+    assert_eq!(cursor, (0, 0));
+    sqlx::raw_sql("create table aggregation_targets(instrument_id int,timeframe text,enabled boolean,revision bigint);
+        create table instrument_watermarks(instrument_id int,latest_open_time timestamptz);
+        create table aggregation_jobs(idempotency_key text unique,status text);
+        insert into aggregation_targets values(201,'5m',true,7);
+        insert into instrument_watermarks values(201,to_timestamp(1799999400));
+        insert into aggregation_jobs values('live-warmup:window:201:5m:1799999100:1799999400:7','done'),
+            ('live-warmup:window:201:5m:1799998500:1799998800:7','failed')").execute(pool).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let app = axum::Router::new().route("/v1/aggregates/jobs", axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+        tx.send(body).await.unwrap();
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let market = Arc::new(MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture"));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let send = || recovery::request_windows(pool.clone(), market.clone(), gaps[..4].to_vec());
+    send().await.unwrap();
+    assert_eq!(rx.try_recv().unwrap()["fromUnix"], end - 2100);
+    assert!(rx.try_recv().is_err());
+    sqlx::query("update aggregation_targets set enabled=false,revision=8").execute(pool).await.unwrap();
+    send().await.unwrap();
+    assert!(rx.try_recv().is_err());
+    sqlx::query("update aggregation_targets set enabled=true,revision=9").execute(pool).await.unwrap();
+    send().await.unwrap();
+    assert_eq!(rx.len(), 3);
+    while let Ok(body) = rx.try_recv() { assert!(body["idempotencyKey"].as_str().unwrap().ends_with(":9")); }
+    server.abort();
+    db.close().await;
+}
+
 async fn check_between_closes(late: bool) {
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
