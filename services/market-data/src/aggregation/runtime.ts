@@ -41,9 +41,10 @@ function checkpoint(value: unknown): Checkpoint {
   for(const acc of Object.values(cp.accumulators)) project(acc, Math.max(acc.endTimeUnix, acc.lastMinuteOpenTimeUnix===null?0:acc.lastMinuteOpenTimeUnix+60));
   return cp;
 }
-async function timeout(db: Kysely<MarketDataDB>, ms: number) {
+async function timeout(db: Kysely<MarketDataDB>, ms: number, disableJit=false) {
   await sql`SELECT set_config('statement_timeout',${String(ms)},true),set_config('lock_timeout',${String(ms)},true),
-    set_config('idle_in_transaction_session_timeout',${String(ms)},true)`.execute(db);
+    set_config('idle_in_transaction_session_timeout',${String(ms)},true)
+    ${disableJit ? sql`,set_config('jit','off',true)` : sql``}`.execute(db);
 }
 
 /** Estimated incremental JS/driver working set, not RSS or PostgreSQL work_mem. */
@@ -469,7 +470,8 @@ export class AggregationWorker {
   }
   private async claim(backgroundOnly=false,freshOnly=false,catchupOnly=false):Promise<(Job & {fresh:boolean})|undefined> {
     return this.db.transaction().execute(async(tx)=>{
-      await timeout(tx,this.limits.statementTimeoutMs);
+      // Compiling the mixed queue predicates can cost more than the claim itself.
+      await timeout(tx,this.limits.statementTimeoutMs,!freshOnly);
       const token=randomUUID();
       const eligible=sql`((status='queued' AND (not_before<=now() OR (kind='live'
           AND (j.error IS DISTINCT FROM 'waiting_history_memory' OR (${this.freshLive()})) AND (
