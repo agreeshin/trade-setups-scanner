@@ -1436,6 +1436,9 @@ impl<const B: bool> Engine<B> {
         let mut cpu_target = None;
         let mut after = (0, 0);
         let mut warmup_offset = 0;
+        let mut requests = tokio::task::JoinSet::new();
+        let mut request_offset = 0;
+        let mut request_after = Instant::now();
         loop {
             if stopped.load(Ordering::SeqCst) {
                 break;
@@ -1587,6 +1590,20 @@ impl<const B: bool> Engine<B> {
                     if self.live_minute() != minute {
                         self.report(minute, started, None).await;
                         continue;
+                    }
+                }
+                if let Some(result) = requests.try_join_next() {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => eprintln!("triangle warmup admission failed: {error}"),
+                        Err(error) => eprintln!("triangle warmup task failed: {error}"),
+                    }
+                }
+                if requests.is_empty() && Instant::now() >= request_after {
+                    request_after = Instant::now() + STATUS_POLL;
+                    let gaps = self.warmup_gaps(&selected, &frames, minute, &mut request_offset);
+                    if !gaps.is_empty() {
+                        requests.spawn(recovery::request_windows(self.market.clone(), market.clone(), gaps));
                     }
                 }
                 let result = self

@@ -1,5 +1,57 @@
 use super::*;
 
+type Gap = (i64, String, i64, i64);
+
+impl<const B: bool> Engine<B> {
+    pub(super) fn warmup_gaps(&self, items: &[CatalogInstrument], frames: &[TriangleWarmupFrame],
+        minute: i64, offset: &mut usize) -> Vec<Gap> {
+        let mut gaps = Vec::new();
+        let count = items.len() * frames.len();
+        for _ in 0..count {
+            let pos = *offset % count;
+            *offset = (pos + 1) % count;
+            let id = items[pos / frames.len()].id;
+            let index = pos % frames.len();
+            let Some(state) = self.states.get(&id) else { continue };
+            let window = &state.windows[index];
+            let frame = &frames[index];
+            if InstrumentState::frame_ready(frame, window) { continue; }
+            let mut missing = window.iter().rev().filter(|e| e.close_at <= minute).skip_while(|e| e.bar.is_some());
+            let Some(last) = missing.next() else { continue };
+            let first = missing.take_while(|e| e.bar.is_none()).last().unwrap_or(last);
+            gaps.push((id, frame.timeframe.clone(), first.open_at, last.close_at));
+            if gaps.len() == 64 { break; }
+        }
+        gaps
+    }
+}
+
+// One bounded batch per engine. Dropping the run's JoinSet cancels outstanding I/O.
+pub(super) async fn request_windows(pool: PgPool, market: Arc<MarketDataClient>, gaps: Vec<Gap>) -> Result<(), sqlx::Error> {
+    use futures::{stream, StreamExt};
+    let rows = sqlx::query_as::<_, (i64, String, i64, i64, String)>(
+        "with wanted as (select g.id,g.tf,g.lo,g.hi,
+          concat('live-warmup:window:',g.id,':',g.tf,':',g.lo,':',g.hi,':',t.revision) as key
+          from unnest($1::bigint[],$2::text[],$3::bigint[],$4::bigint[]) g(id,tf,lo,hi)
+          join aggregation_targets t on t.instrument_id=g.id and t.timeframe=g.tf and t.enabled
+          join instrument_watermarks w on w.instrument_id=g.id and w.latest_open_time >= to_timestamp(g.hi-60))
+         select * from wanted where not exists(select 1 from aggregation_jobs j where j.idempotency_key=wanted.key)")
+        .bind(gaps.iter().map(|g| g.0).collect::<Vec<_>>())
+        .bind(gaps.iter().map(|g| g.1.as_str()).collect::<Vec<_>>())
+        .bind(gaps.iter().map(|g| g.2).collect::<Vec<_>>())
+        .bind(gaps.iter().map(|g| g.3).collect::<Vec<_>>())
+        .fetch_all(&pool).await?;
+    let rejected = stream::iter(rows).map(|(id, tf, from, to, key)| {
+        let market = market.clone();
+        async move {
+            if setups_domain::live_priority::active() { return 0usize; }
+            usize::from(market.create_aggregation_job(id, &[tf], from, to, &key, Duration::from_secs(5)).await.is_err())
+        }
+    }).buffer_unordered(4).fold(0, |sum, n| async move { sum + n }).await;
+    if rejected > 0 { eprintln!("triangle warmup requests not admitted: {rejected}"); }
+    Ok(())
+}
+
 // Store ranges rather than expanding a long outage into one entry per close.
 fn next<const B: bool>(
     params: &VersionedTrianglesParams<B>,

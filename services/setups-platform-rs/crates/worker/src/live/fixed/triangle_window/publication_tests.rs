@@ -1304,10 +1304,22 @@ async fn check_between_closes(late: bool) {
     }]));
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     engine.timed_scan = Some((minute, Instant::now(), tx));
+    sqlx::raw_sql("create table aggregation_targets(instrument_id int,timeframe text,enabled boolean,revision bigint);
+        create table instrument_watermarks(instrument_id int,latest_open_time timestamptz);
+        create table aggregation_jobs(idempotency_key text unique);
+        insert into aggregation_targets values(201,'5m',true,7)").execute(pool).await.unwrap();
+    sqlx::query("insert into instrument_watermarks values(201,to_timestamp($1))").bind(end as f64).execute(pool).await.unwrap();
+    let (sent, mut received) = tokio::sync::mpsc::channel(2);
+    let app = axum::Router::new().route("/v1/aggregates/jobs", axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+        sent.send(body).await.unwrap();
+        std::future::pending::<()>().await
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let market = Arc::new(MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture"));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let stop = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(Notify::new());
     let reserve: crate::live::FixedReserve = Arc::new(|_| Some(Box::new(|| Some(Box::new(())))));
-    let market = Arc::new(MarketDataClient::new("http://127.0.0.1:1", "fixture"));
     let observe = async {
         if late {
             let (_, recovery, initial) = rx.recv().await.unwrap();
@@ -1315,6 +1327,9 @@ async fn check_between_closes(late: bool) {
             assert_eq!(initial["ready"], 0);
             assert_eq!(initial["waitingFrames"]["5m"], 1);
             assert_eq!(initial["pendingInstruments"], 0);
+            let request = received.recv().await.unwrap();
+            assert_eq!(request, json!({"instrumentId":201,"timeframes":["5m"],"fromUnix":delayed.open_at,
+                "toUnix":delayed.close_at,"idempotencyKey":format!("live-warmup:window:201:5m:{}:{}:7", delayed.open_at, delayed.close_at)}));
             insert_event(pool, delayed).await;
             notify.notify_one();
         }
@@ -1326,6 +1341,7 @@ async fn check_between_closes(late: bool) {
     let (result, status) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(engine.run(market, stop.clone(), notify.clone(), &reserve), observe)
     }).await.unwrap();
+    server.abort();
     let count = sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap();
     db.close().await;
     assert!(!result.unwrap());
