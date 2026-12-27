@@ -151,7 +151,7 @@ interface Decimal { readonly units: bigint; readonly scale: number }
 type ParsedValues = { readonly [K in keyof CandleValues]: Decimal };
 
 function decimal(value: string, field: keyof CandleValues, maxLength: number): Decimal {
-  requireInvariant(typeof value === "string" && value.length <= maxLength && /^\d+(?:\.\d+)?$/.exec(value)?.[0] === value,
+  requireInvariant(typeof value === "string" && value.length <= maxLength && /^\d+(?:\.\d+)?$/.test(value),
     "invalid_decimal", `invalid ${field}`);
   const point = value.indexOf(".");
   return point < 0 ? { units: BigInt(value), scale: 0 }
@@ -159,6 +159,7 @@ function decimal(value: string, field: keyof CandleValues, maxLength: number): D
 }
 
 function scaledUnits(value: Decimal, scale: number): bigint {
+  if (scale === value.scale) return value.units;
   return value.units * 10n ** BigInt(scale - value.scale);
 }
 
@@ -269,8 +270,8 @@ export function addMinute(state: Accumulator, candle: MinuteCandle): Accumulator
   const replacesLow = previous === null || compare(previous.low, incoming.low) > 0;
   const values: CandleValues = {
     open: previous ? state.candle!.open : render(incoming.open),
-    high: previous && compare(previous.high, incoming.high) >= 0 ? state.candle!.high : render(incoming.high),
-    low: previous && compare(previous.low, incoming.low) <= 0 ? state.candle!.low : render(incoming.low),
+    high: replacesHigh ? render(incoming.high) : state.candle!.high,
+    low: replacesLow ? render(incoming.low) : state.candle!.low,
     close: render(incoming.close),
     volume: previous ? sum(previous.volume, incoming.volume) : render(incoming.volume),
     quoteTurnover: previous ? sum(previous.quoteTurnover, incoming.quoteTurnover) : render(incoming.quoteTurnover),
