@@ -191,9 +191,10 @@ pub fn recommendation_expectancy_r(recommendation: &Value, raw_close: i64) -> Op
 
 /// Directional triangle Telegram presentation. It intentionally reuses the
 /// spike caption's rich layout and entity rules: symbol, price and the R value
-/// are monospace; the external name is a literal label; the study footer is
-/// present only for a research profile. Fixed live passes no expectancy and no
-/// study, but still passes the direction from its saved analytics.
+/// are monospace; the external name is a literal label; the detected figure's
+/// timeframe is a plain line right under the algorithm name; the study footer
+/// is present only for a research profile. Fixed live passes no expectancy and
+/// no study, but still passes the direction from its saved analytics.
 #[derive(Debug, Clone)]
 pub struct TriangleCaption<'a> {
     pub symbol: &'a str,
@@ -207,6 +208,8 @@ pub struct TriangleCaption<'a> {
     pub time_shift_minutes: i64,
     pub price_change_pct: Option<f64>,
     pub external_name: &'a str,
+    /// `figure.timeframe` of the saved raw setup, e.g. `15m`.
+    pub timeframe: &'a str,
     pub study: Option<(i64, String)>,
 }
 
@@ -214,6 +217,7 @@ pub fn triangle_caption(value: &TriangleCaption<'_>) -> Result<AdaptiveTelegramC
     validate_label(value.symbol)?;
     validate_label(value.exchange)?;
     validate_label(value.external_name)?;
+    validate_label(value.timeframe)?;
     if !(0..=43_200).contains(&value.time_shift_minutes) {
         return Err(invalid("invalid triangle Telegram time shift"));
     }
@@ -294,6 +298,8 @@ pub fn triangle_caption(value: &TriangleCaption<'_>) -> Result<AdaptiveTelegramC
     out.bold("Алгоритм")?;
     out.plain(": ")?;
     out.label(value.external_name)?;
+    out.plain("\nТаймфрейм: ")?;
+    out.plain(value.timeframe)?;
     if let Some((study_id, study_day)) = &value.study {
         out.plain(&format!(
             "\nИсследование №{study_id} от {study_day}"
@@ -454,6 +460,7 @@ mod tests {
             time_shift_minutes: 0,
             price_change_pct: None,
             external_name: "Бычьи треугольники",
+            timeframe: "15m",
             study: Some((155, "17.12.2026".into())),
         })
         .unwrap();
@@ -465,8 +472,10 @@ mod tests {
              Условия сделки:\n\
              🎯 TP = 16%, SL = 2% (от фактической цены входа)\n\n\
              Алгоритм: Бычьи треугольники\n\
+             Таймфрейм: 15m\n\
              Исследование №155 от 17.12.2026"
         );
+        // The timeframe stays a plain label, outside the monospace values.
         let code: Vec<_> = caption
             .entities
             .iter()
@@ -497,12 +506,13 @@ mod tests {
             time_shift_minutes: 0,
             price_change_pct: None,
             external_name: "Бычьи треугольники",
+            timeframe: "15m",
             study: None,
         })
         .unwrap();
         assert_eq!(
             caption.text,
-            "🟢 MAGMAUSDT · LONG · Bybit\nЦена: 0.2174 USDT\n\nАлгоритм: Бычьи треугольники"
+            "🟢 MAGMAUSDT · LONG · Bybit\nЦена: 0.2174 USDT\n\nАлгоритм: Бычьи треугольники\nТаймфрейм: 15m"
         );
     }
 
@@ -520,11 +530,34 @@ mod tests {
             time_shift_minutes: 0,
             price_change_pct: None,
             external_name: "Медвежьи треугольники",
+            timeframe: "1h",
             study: Some((156, "18.12.2026".into())),
         })
         .unwrap();
         assert!(caption.text.contains("📉 Прогноз матожидания торговли: -1.41 R"));
         assert!(caption.text.starts_with("🔴 MAGMAUSDT · SHORT · Bybit"));
+        assert!(caption.text.contains("\nАлгоритм: Медвежьи треугольники\nТаймфрейм: 1h\nИсследование №156 от 18.12.2026"));
+    }
+
+    #[test]
+    fn triangle_caption_rejects_missing_timeframe() {
+        let error = triangle_caption(&TriangleCaption {
+            symbol: "MAGMAUSDT",
+            exchange: "bybit",
+            direction: RecommendationDirection::Long,
+            price: "0.2174",
+            close_unix: 1_797_500_000,
+            expectancy_r: None,
+            tp_pct: None,
+            sl_pct: None,
+            time_shift_minutes: 0,
+            price_change_pct: None,
+            external_name: "Бычьи треугольники",
+            timeframe: " ",
+            study: None,
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("invalid adaptive Telegram label"));
     }
 
     #[test]

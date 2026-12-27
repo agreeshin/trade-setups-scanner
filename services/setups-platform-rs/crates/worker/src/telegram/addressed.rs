@@ -116,7 +116,8 @@ pub(super) fn triangle_text(job:&TelegramJob)->Result<TelegramV2Presentation,Cli
             symbol,exchange,direction,price:&raw.close_price.to_string(),close_unix:raw.close_time_unix,
             expectancy_r:None,tp_pct:saved["tpPct"].as_f64(),sl_pct:saved["slPct"].as_f64(),
             time_shift_minutes:saved["timeShiftMinutes"].as_i64().unwrap_or(0),
-            price_change_pct:saved["priceChangePct"].as_f64(),external_name:name,study:None,
+            price_change_pct:saved["priceChangePct"].as_f64(),external_name:name,
+            timeframe:&raw.figure.timeframe,study:None,
         }).map_err(|_|bad())?;
         Ok(TelegramV2Presentation{text:caption.text,entities:caption.entities,png:None,unavailable_reason:None})
     } else if !r.is_null(){
@@ -131,13 +132,13 @@ pub(super) fn triangle_text(job:&TelegramJob)->Result<TelegramV2Presentation,Cli
             symbol,exchange,direction:saved.direction,price:&raw.close_price.to_string(),close_unix:raw.close_time_unix,
             expectancy_r:expectancy,tp_pct:Some(saved.tp_pct),sl_pct:Some(saved.sl_pct),
             time_shift_minutes:saved.time_shift_minutes,price_change_pct:saved.price_change_pct,
-            external_name:name,study:Some((study_id,study_day)),
+            external_name:name,timeframe:&raw.figure.timeframe,study:Some((study_id,study_day)),
         }).map_err(|_|bad())?;
         Ok(TelegramV2Presentation{text:caption.text,entities:caption.entities,png:None,unavailable_reason:None})
     } else {
         // Legacy row with neither a research recommendation nor fixed
         // analytics: no direction may be invented, so the neutral label stays.
-        let text=format!("{symbol} · WATCH · {exchange}\nЦена: {} USDT\n\nАлгоритм: {name}",raw.close_price);
+        let text=format!("{symbol} · WATCH · {exchange}\nЦена: {} USDT\n\nАлгоритм: {name}\nТаймфрейм: {}",raw.close_price,raw.figure.timeframe);
         Ok(TelegramV2Presentation{text,entities:vec![],png:None,unavailable_reason:None})
     }
 }

@@ -447,7 +447,7 @@ fn fixed_triangle_uses_saved_direction_even_without_tp_sl() {
     let presentation = addressed::triangle_text(&job).unwrap();
     assert_eq!(
         presentation.text,
-        "🟢 MAGMAUSDT · LONG · Bybit\nЦена: 0.2174 USDT\n\nАлгоритм: Бычьи треугольники"
+        "🟢 MAGMAUSDT · LONG · Bybit\nЦена: 0.2174 USDT\n\nАлгоритм: Бычьи треугольники\nТаймфрейм: 1h"
     );
     assert!(!presentation.text.contains("WATCH"));
     assert!(!presentation.text.contains("Условия сделки"));
@@ -471,6 +471,7 @@ fn fixed_triangle_short_with_plan_uses_red_circle_and_conditions() {
     assert!(presentation.text.contains("\n⏳ Рекомендуемое время входа: "));
     assert!(presentation.text.contains("\n🎯 TP = 16%, SL = 2% (от фактической цены входа)"));
     assert!(presentation.text.contains("\n⚠️ Заходить в сделку, если цена будет выше "));
+    assert!(presentation.text.ends_with("\n\nАлгоритм: Бычьи треугольники\nТаймфрейм: 1h"));
     assert!(!presentation.text.contains("Прогноз матожидания"));
     assert!(!presentation.text.contains("Исследование"));
 }
@@ -504,8 +505,9 @@ fn research_triangle_uses_saved_direction_conditions_and_study_footer() {
     let presentation = addressed::triangle_text(&job).unwrap();
     assert!(presentation.text.starts_with("🟢 MAGMAUSDT · LONG · Bybit\nЦена: 0.2174 USDT\n\n"));
     assert!(presentation.text.contains("\nУсловия сделки:\n🎯 TP = 16%, SL = 2% (от фактической цены входа)"));
-    assert!(presentation.text.contains("\n\nАлгоритм: Бычьи треугольники"));
-    assert!(presentation.text.ends_with("\nИсследование №155 от 17.12.2026"));
+    assert!(presentation.text.ends_with(
+        "\n\nАлгоритм: Бычьи треугольники\nТаймфрейм: 1h\nИсследование №155 от 17.12.2026"
+    ));
     // No expectancy snapshot was saved, so the forecast line is omitted.
     assert!(!presentation.text.contains("Прогноз матожидания"));
 }
