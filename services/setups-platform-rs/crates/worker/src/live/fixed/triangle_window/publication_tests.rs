@@ -557,20 +557,24 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
         let (a,b) = tokio::join!(wait(ids[0]), wait(ids[1]));
         let elapsed = started.elapsed();
         let http = hits.swap(0, Ordering::Relaxed);
+        if at == floor { eprintln!("pre-close ready={}/{}", a.0["ready"], b.0["ready"]); }
         eprintln!("joint at={at} elapsed={elapsed:?} sql={}/{} http={http} boundaryMs={}/{}", a.1,b.1,a.0["boundaryMs"],b.0["boundaryMs"]);
         if at > end { times.push(elapsed); }
         for (s, sql) in [a,b] {
             assert_eq!(s["errors"], 0, "{s}");
             assert_eq!(s["total"], 848);
             assert_ne!(s["waitingReason"], "memory", "{s}");
+            // Cold reads combine stamps and bars. At the first common close every
+            // warmed timeframe reads stamps and then its new archive bars.
+            if at <= end {
+                let passes = if at == floor { 1 } else { 2 };
+                assert_eq!(sql as usize, passes * input.items.len().div_ceil(READ_BATCH) * long.indicator_params().timeframes.len());
+            } else { assert!(sql >= 10); }
             if at >= end {
                 assert_eq!(s["ready"], 848, "{s}");
                 if htf {
                     for tf in ["15m","30m","1h"] { assert_eq!(s["readyFrames"][tf], 848, "{s}"); }
                 }
-                if at == end {
-                    assert_eq!(sql as usize, input.items.len().div_ceil(READ_BATCH) * long.indicator_params().timeframes.len());
-                } else { assert!(sql >= 10); }
             }
         }
         for id in ids {
@@ -660,7 +664,7 @@ async fn batch_side<const B: bool>(pool: &PgPool, input: &Market848, client: Arc
             assert_eq!(status["total"], 848);
             assert_ne!(status["waitingReason"], "memory", "{status}");
             assert_eq!(status["httpRequests"], http);
-            let passes = if at == floor { 0 } else if at == end { 1 } else { 2 };
+            let passes = if at == floor { 1 } else { 2 };
             assert_eq!(status["sqlRequests"], passes * input.items.len().div_ceil(READ_BATCH));
             if at >= end {
                 assert_eq!(status["ready"], 848, "{status}");
