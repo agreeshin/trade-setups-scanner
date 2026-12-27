@@ -11,7 +11,7 @@ import { RealClock } from "./ingest/clock.js";
 import { FetchTransport } from "./ingest/transport.js";
 import { BackupManager } from "./backup/routes.js";
 import { startCoverageSummaryBuilder } from "./storage/coverage-summaries.js";
-import { AggregationWorker } from "./aggregation/runtime.js";
+import { AggregationWorker, HistoryPageMemory } from "./aggregation/runtime.js";
 import { configuredHistoryOwner } from "./aggregation/history-socket.js";
 import { ChartLiveHub } from "./ingest/chart-live.js";
 
@@ -19,10 +19,11 @@ const config = loadConfig();
 const db = createDb(config.databaseUrl);
 // Aggregation shares the service/database, not the raw/API connection budget.
 // The first worker owns history/repair plus fresh live; the remaining bounded
-// owners are fresh-live only. DB claims/fences prevent duplicate page work.
+// live workers serve fresh only, followed by dedicated catch-up workers.
 const aggregationLiveWorkers = Math.max(1, config.aggregation.liveWorkers);
 const aggregationCatchupWorkers = Math.max(0, config.aggregation.catchupWorkers);
-const aggregationDb = createDb(config.databaseUrl, {max:aggregationLiveWorkers+aggregationCatchupWorkers,statementTimeoutMs:config.aggregation.statementTimeoutMs,applicationName:"market-data-aggregation"});
+const aggregationConcurrency = aggregationLiveWorkers + aggregationCatchupWorkers;
+const aggregationDb = createDb(config.databaseUrl, {max:aggregationConcurrency,statementTimeoutMs:config.aggregation.statementTimeoutMs,applicationName:"market-data-aggregation"});
 const aggregationHistoryOwner = configuredHistoryOwner(process.env.HISTORY_DISPATCH_DIR);
 
 const migrator = createMigrator(db);
@@ -55,7 +56,8 @@ const app = await buildApp({
 const summaryBuilder = startCoverageSummaryBuilder(db, (error, instrumentId) => {
   app.log.error({ err: error, instrumentId }, "coverage summary page failed; retrying with backoff");
 });
-const aggregationWorkers = Array.from({length:aggregationLiveWorkers},(_,index)=>new AggregationWorker(
+const historyMemory = new HistoryPageMemory();
+const aggregationWorkers = Array.from({length:aggregationConcurrency},(_,index)=>new AggregationWorker(
   aggregationDb,
   config.aggregation,
   undefined,
@@ -63,25 +65,13 @@ const aggregationWorkers = Array.from({length:aggregationLiveWorkers},(_,index)=
   {
     backfillLimits:config.backfillLimits,
     canRunHistory:()=>ingestRuntime?.canRunHistory() ?? true,
-    liveOnly:index>0,
+    liveOnly:index>0 && index<aggregationLiveWorkers,
+    catchupOnly:index>=aggregationLiveWorkers,
   },
-  undefined,
+  historyMemory,
   aggregationHistoryOwner,
 ));
-const catchupWorkers = Array.from({length:aggregationCatchupWorkers},()=>new AggregationWorker(
-  aggregationDb,
-  config.aggregation,
-  undefined,
-  (error)=>app.log.error({err:error},"market-data aggregation"),
-  {
-    backfillLimits:config.backfillLimits,
-    canRunHistory:()=>ingestRuntime?.canRunHistory() ?? true,
-    catchupOnly:true,
-  },
-  undefined,
-  aggregationHistoryOwner,
-));
-for(const worker of [...aggregationWorkers,...catchupWorkers]) worker.start();
+for(const worker of aggregationWorkers) worker.start();
 
 if (process.env.BYBIT_INGEST_ENABLED === "1") {
   ingestRuntime = await startIngestRuntime({ db, databaseUrl: config.databaseUrl, client: bybit,

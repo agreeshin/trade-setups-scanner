@@ -7,7 +7,7 @@ import { createMigrator } from "../../src/db/migrator.js";
 import type { MarketDataDB } from "../../src/db/schema.js";
 import { createApiKeyGuard } from "../../src/auth.js";
 import { registerAggregationRoutes } from "../../src/routes/aggregation.js";
-import { AggregationWorker } from "../../src/aggregation/runtime.js";
+import { AggregationWorker, HistoryPageMemory, aggregationPageBudget } from "../../src/aggregation/runtime.js";
 import { bucketBounds, createAccumulator, TIMEFRAMES } from "../../src/aggregation/model.js";
 import { DEFAULT_AGGREGATION_LIMITS, aggregationBudget, cancelAggregationJob, createAggregationJob, getLiveOverview, listAggregationTargets, liveProgress, reconcileCollectionTargets, recoverFailedLiveJob, type LiveOverview } from "../../src/aggregation/storage.js";
 import { setCollectionTarget, setCollectionTargets } from "../../src/ingest/continuous.js";
@@ -796,6 +796,33 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(await db.selectFrom("aggregation_fences").select("job_id").where("job_id", "in", [jobA, jobB]).execute()).toEqual([]);
     expect(await db.selectFrom("candle_insert_heads").select("revision").where("instrument_id", "=", b).executeTakeFirstOrThrow()).toEqual({ revision: "1" });
   }, 15_000);
+
+  it("shares the last history page across warmup workers and returns it after publication", async () => {
+    const bytes = aggregationPageBudget(limits.pageSize, 1).estimatedBytes;
+    const memory = new HistoryPageMemory(() => (512 << 20) + bytes);
+    for (const instrumentId of [id, await instrument()]) {
+      await setCollectionTarget(db, instrumentId, true);
+      await createAggregationJob(db, { instrumentId, timeframes: ["2m"], fromUnix: BASE, toUnix: BASE + 120,
+        idempotencyKey: `live-warmup:window:${randomUUID()}` }, limits);
+    }
+    let reads = 0;
+    const second = new AggregationWorker(db, limits, () => BASE + 120, e => errors.push(e), {
+      catchupOnly: true, afterRead: () => { reads++; return Promise.resolve(); },
+    }, memory);
+    const first = new AggregationWorker(db, limits, () => BASE + 120, e => errors.push(e), {
+      catchupOnly: true, afterRead: async () => { await second.pollOnce(1); },
+    }, memory);
+    workers.push(first, second);
+    await first.pollOnce(1);
+    expect(reads).toBe(0);
+    const waiting = await db.updateTable("aggregation_jobs").set({ not_before: new Date(0) })
+      .where("error", "=", "waiting_history_memory").returning("id").execute();
+    expect(waiting).toHaveLength(1);
+    await second.pollOnce(1);
+    expect(reads).toBe(1);
+    expect(await db.selectFrom("aggregation_jobs").select("id").where("status", "=", "done").execute()).toHaveLength(2);
+    expect(errors).toEqual([]);
+  });
 
   it.each([false, true])("retries timed-out window work in place unless disabled (disable=%s)", async (disable) => {
     await seed([BASE, BASE + 60]);
