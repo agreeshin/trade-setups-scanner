@@ -116,7 +116,13 @@ const LIVE_WAIT_LABELS: Record<string, string> = {
   waiting_live_capacity: "Ожидание свободной ёмкости фоновой live-обработки.",
   waiting_raw_reserve_or_fresh_backpressure: "Фоновая обработка уступает raw-сбору и свежим данным.",
   waiting_database_bytes: "Ожидание доступного бюджета БД.",
+  waiting_history_memory: "Для догрузки пока не хватает свободной памяти.",
 };
+const CAPACITY_REASONS = new Map([
+  ["database", "нагрузка на PostgreSQL"], ["event_loop", "высокая занятость Node.js"],
+  ["cpu", "число доступных процессоров"], ["recovery", "постепенное восстановление после нагрузки"],
+  ["disabled", "выделенные обработчики отключены"],
+]);
 const savedTime = (value: number | null) => value === null ? "неизвестно" : localTime(value);
 
 function LiveJobNotice({ job }: { job: NonNullable<AggregateLiveOverview["items"][number]["job"]> }) {
@@ -152,7 +158,13 @@ function CollectionLivePage({ after, revision, onPage }: { after: number; revisi
   try { page = parseAggregateLiveOverview(state.data); }
   catch (cause) { return <Alert variant="destructive" role="alert">Актуальность HTF неизвестна: {errorText(cause)} Обычное управление raw-сбором не отключено.</Alert>; }
   const selected = page.items.find((item) => item.instrumentId === selectedId);
+  const capacity = page.catchupCapacity;
   return <>
+    {capacity && <section aria-label="Фоновая догрузка" className="grid gap-1 text-sm">
+      <p><strong>Фоновая догрузка по всем инструментам.</strong> Занято обработчиков: {capacity.busy}. Лимит для новых порций: {capacity.limit}. Настроено: {capacity.configured}, доступно по CPU: {capacity.cpuCeiling}.</p>
+      <p className="text-xs text-muted-foreground">{capacity.limitedBy !== null && `Причина ограничения: ${CAPACITY_REASONS.get(capacity.limitedBy) ?? "неизвестна"}. `}
+        {capacity.lastClaimMs === null ? "Время обработки пока неизвестно." : `Последняя порция: ${capacity.lastClaimMs} мс без ожидания в очереди.`}</p>
+    </section>}
     <p role="status" className="text-sm">На этой странице инструментов: {page.items.length}; все 11 периодов актуальны: {page.items.filter((item) => item.timeframes.every((tf) => tf.state === "fresh")).length}. Это не итог по всем целям.</p>
     <p className="text-xs text-muted-foreground">Проверено: {localTime(Date.parse(page.checkedAt) / 1000)} ({localTimezoneLabel()}). Только серверное состояние «Актуально» подтверждает свежесть периода; включённость или фаза задания её не доказывают. Частичный head не обязательно означает отставание.</p>
     <div className="max-h-96 min-w-0 overflow-auto"><Table>

@@ -29,6 +29,7 @@ export interface AggregateReadSelection {
 }
 export type LiveReadiness = "disabled" | "pending" | "warming" | "catching_up" | "waiting_raw" | "throttled" | "fresh" | "failed";
 export interface AggregateLiveOverview {
+  catchupCapacity?: { configured: number; cpuCeiling: number; limit: number; busy: number; lastClaimMs: number | null; limitedBy: string | null };
   version: 1; control: "collection_targets"; checkedAt: string; timeframes: AggregateTimeframe[];
   items: {
     instrumentId: number; symbol: string; rawEnabled: boolean; rawLatestOpenTimeUnix: number | null; expectedRawOpenTimeUnix: number; rawWaiting: boolean;
@@ -51,12 +52,16 @@ export function parseAggregateLiveOverview(value: unknown): AggregateLiveOvervie
   const record = (input: unknown): input is Record<string, unknown> => input !== null && typeof input === "object";
   const integer = (input: unknown): input is number => typeof input === "number" && Number.isSafeInteger(input);
   const nullableInteger = (input: unknown) => input === null || integer(input);
+  const count = (input: unknown) => integer(input) && input >= 0;
   const nullableText = (input: unknown) => input === null || typeof input === "string";
   const date = (input: unknown) => typeof input === "string" && Number.isFinite(Date.parse(input));
   const frames = (input: unknown): input is AggregateTimeframe[] => Array.isArray(input) && input.length === AGGREGATE_TIMEFRAMES.length
     && new Set(input).size === AGGREGATE_TIMEFRAMES.length && input.every((tf: unknown) => typeof tf === "string" && (AGGREGATE_TIMEFRAMES as readonly string[]).includes(tf));
   const readiness = ["disabled", "pending", "warming", "catching_up", "waiting_raw", "throttled", "fresh", "failed"];
   const valid = record(value) && value.version === 1 && value.control === "collection_targets" && date(value.checkedAt)
+    && (value.catchupCapacity === undefined || (record(value.catchupCapacity) && count(value.catchupCapacity.configured)
+      && count(value.catchupCapacity.cpuCeiling) && count(value.catchupCapacity.limit) && count(value.catchupCapacity.busy)
+      && (value.catchupCapacity.lastClaimMs === null || count(value.catchupCapacity.lastClaimMs)) && nullableText(value.catchupCapacity.limitedBy)))
     && frames(value.timeframes) && nullableInteger(value.nextAfterInstrumentId) && Array.isArray(value.items) && value.items.length <= 100
     && value.items.every((item: unknown) => record(item) && integer(item.instrumentId) && item.instrumentId > 0 && typeof item.symbol === "string"
       && typeof item.rawEnabled === "boolean" && typeof item.rawWaiting === "boolean" && nullableInteger(item.rawLatestOpenTimeUnix) && integer(item.expectedRawOpenTimeUnix)

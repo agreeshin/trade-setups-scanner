@@ -189,6 +189,21 @@ function liveFixture(options: { status?: number; payload?: unknown; pages?: Reco
   vi.stubGlobal("fetch", fetch); return { fetch, mutations };
 }
 
+it("separates shared throttling from a job waiting for memory while older pages finish", async () => {
+  const item = liveItem(1, "throttled");
+  item.job!.error = "waiting_history_memory";
+  const { mutations } = liveFixture({ payload: { ...livePage([item]), catchupCapacity: {
+    configured: 4, cpuCeiling: 3, limit: 1, busy: 2, lastClaimMs: 325, limitedBy: "database",
+  } } });
+  render(<CollectionLiveOverview active revision={0} />);
+  const summary = await screen.findByRole("region", { name: "Фоновая догрузка" });
+  expect(summary).toHaveTextContent("Занято обработчиков: 2. Лимит для новых порций: 1.");
+  expect(summary).toHaveTextContent("нагрузка на PostgreSQL");
+  expect(summary).toHaveTextContent("325 мс без ожидания в очереди");
+  expect(screen.getByText(/не хватает свободной памяти/)).toBeInTheDocument();
+  expect(mutations).toEqual([]);
+});
+
 it("starts live overview as unknown and rejects an unsupported producer, without issuing commands", async () => {
   let settle!: (response: Response) => void;
   const fetch = vi.fn(() => new Promise<Response>((resolve) => { settle = resolve; })); vi.stubGlobal("fetch", fetch);

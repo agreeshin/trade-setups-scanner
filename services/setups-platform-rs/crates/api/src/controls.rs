@@ -1594,7 +1594,9 @@ mod tests {
             assert_eq!(uri.path(), "/v1/aggregates/live");
             assert_eq!(headers.get("x-api-key").unwrap(), "market-fixture-key");
             match uri.query().unwrap() {
-                "limit=100&afterInstrumentId=100&instrumentId=101" => (StatusCode::OK, Json(json!({"version":1,"control":"collection_targets","items":[{"instrumentId":101,"rawEnabled":false,"timeframes":[{"timeframe":"1M","state":"disabled","head":{"stale":true,"realMinutes":1}}]}],"nextAfterInstrumentId":101}))),
+                "limit=100&afterInstrumentId=100&instrumentId=101" => (StatusCode::OK, Json(json!({"version":1,"control":"collection_targets",
+                    "catchupCapacity":{"configured":4,"cpuCeiling":3,"limit":1,"busy":2,"lastClaimMs":325,"limitedBy":"database"},
+                    "items":[{"instrumentId":101,"rawEnabled":false,"timeframes":[{"timeframe":"1M","state":"disabled","head":{"stale":true,"realMinutes":1}}]}],"nextAfterInstrumentId":101}))),
                 "limit=101" => (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_aggregation_request","message":"limit must be <=100"}))),
                 "limit=100" => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"live_overview_unavailable","message":"Readiness unknown"}))),
                 query => panic!("unexpected query: {query}"),
@@ -1615,6 +1617,7 @@ mod tests {
         assert_eq!(response.headers()["cache-control"], "no-store");
         let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["control"], "collection_targets");
+        assert_eq!(body["catchupCapacity"], json!({"configured":4,"cpuCeiling":3,"limit":1,"busy":2,"lastClaimMs":325,"limitedBy":"database"}));
         assert_eq!(body["items"][0]["timeframes"][0]["head"]["stale"], true);
         assert_eq!(body["nextAfterInstrumentId"], 101);
         for (query, status, error) in [("limit=101", StatusCode::BAD_REQUEST, "invalid_aggregation_request"), ("limit=100", StatusCode::SERVICE_UNAVAILABLE, "live_overview_unavailable")] {
