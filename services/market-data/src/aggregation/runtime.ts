@@ -477,6 +477,11 @@ export class AggregationWorker {
           AND (j.error IS DISTINCT FROM 'waiting_history_memory' OR (${this.freshLive()})) AND (
           EXISTS(SELECT 1 FROM aggregation_dirty d WHERE d.instrument_id=j.instrument_id AND d.spans &&
             int8multirange(int8range(j.cursor_unix,greatest(j.cursor_unix,${Math.floor(this.now()/60)*60}::bigint),'[)')))
+          -- Repair can acknowledge the dirty span before live consumes the minute.
+          OR (j.error IS NULL AND j.checkpoint->'live'->>'phase'='fresh'
+            AND j.cursor_unix<${Math.floor(this.now()/60)*60}::bigint
+            AND EXISTS(SELECT 1 FROM instrument_watermarks w WHERE w.instrument_id=j.instrument_id
+              AND w.latest_open_time>=to_timestamp(j.cursor_unix)))
           OR EXISTS(SELECT 1 FROM aggregation_fences f WHERE f.job_id=j.id AND f.generation IS DISTINCT FROM j.source_generation)
           OR EXISTS(SELECT 1 FROM aggregation_heads h WHERE h.instrument_id=j.instrument_id AND h.timeframe=ANY(j.timeframes) AND h.end_time_unix<=${this.now()}::bigint)
         )))) OR (status='running' AND lease_until<now()))`;

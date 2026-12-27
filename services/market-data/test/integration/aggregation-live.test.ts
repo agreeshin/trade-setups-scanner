@@ -72,6 +72,31 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
   };
   const seed = (times: number[]) => insertCandles(db, id, times.map((time) => ({ openTime: new Date(time * 1000), open: "10", high: "12", low: "9", close: "11", volume: "0.1", quoteTurnover: "1.1" })));
 
+  it.each([false, true])("consumes an intermediate minute without waiting for the timer (repair first: %s)", async (repairFirst) => {
+    await seed([BASE, BASE + 60]);
+    await setCollectionTarget(db, id, true);
+    await worker(BASE + 120).pollOnce(16);
+    const now = BASE + 181;
+    const fresh = new AggregationWorker(db, limits, () => now, e => errors.push(e), { liveOnly: true });
+    workers.push(fresh);
+    // The timer fired before the source committed, so live went back to sleep.
+    await sql`UPDATE aggregation_jobs SET not_before=now() WHERE kind='live' AND instrument_id=${id}`.execute(db);
+    expect(await fresh.pollOnce(1)).toBe(1);
+    expect(await fresh.pollOnce(1)).toBe(0);
+    await seed([BASE + 120]);
+    if (repairFirst) await db.transaction().execute(async tx => {
+      await sql`SELECT id FROM aggregation_jobs WHERE kind='live' AND instrument_id=${id} FOR UPDATE`.execute(tx);
+      await worker(now).pollOnce(8);
+      expect(await db.selectFrom("aggregation_dirty").select("instrument_id").where("instrument_id", "=", id).execute()).toEqual([]);
+    });
+    expect(await fresh.pollOnce(1)).toBe(1);
+    const job = await db.selectFrom("aggregation_jobs").select("cursor_unix").where("kind", "=", "live")
+      .where("instrument_id", "=", id).executeTakeFirstOrThrow();
+    expect(Number(job.cursor_unix)).toBe(BASE + 180);
+    expect(await fresh.pollOnce(1)).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
   it("repairs missing and null legacy extrema only in background", async () => {
     await seed([BASE, BASE + 60]);
     await createAggregationJob(db, { instrumentId: id, timeframes: ["2m"], fromUnix: BASE,
