@@ -165,11 +165,15 @@ export class AggregationWorker {
 
   start(): void {
     if(this.timer) return;
-    this.timer=setInterval(()=>{void this.pollOnce().catch(this.onError);},this.limits.tickMs);
+    const tick=()=>{
+      // Dedicated fresh lanes yield after each page and stop at the first empty claim.
+      if(!this.active)void this.pollOnce(this.hooks.liveOnly ? Infinity : undefined).catch(this.onError);
+    };
+    this.timer=setInterval(tick,this.limits.tickMs);
     this.timer.unref();
     // Startup schedules only previously requested/saved work; no history job or
     // exchange fetch is implicitly created by migration/service startup.
-    void this.pollOnce().catch(this.onError);
+    tick();
   }
   async stop(): Promise<void> {
     this.stopped=true;if(this.timer)clearInterval(this.timer);this.timer=undefined;

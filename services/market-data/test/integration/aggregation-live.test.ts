@@ -21,6 +21,23 @@ const URL = process.env.AGGREGATION_LIVE_TEST_DATABASE_URL;
 const BASE = Date.parse("2024-05-31T12:00:00Z") / 1000;
 const limits = { ...DEFAULT_AGGREGATION_LIMITS, pageSize: 3, rawReserveBytes: 0 };
 
+it("drains a fresh burst past 64 pages on startup but keeps manual polls bounded", async () => {
+  const worker = new AggregationWorker({} as Kysely<MarketDataDB>, { ...limits, tickMs: 60000 },
+    undefined, undefined, { liveOnly: true });
+  let pending = 129;
+  const lane = worker as unknown as { claim(): Promise<unknown>; runPage(): Promise<void> };
+  const claim = vi.spyOn(lane, "claim").mockImplementation(() => Promise.resolve(pending ? { fresh: true } : undefined));
+  vi.spyOn(lane, "runPage").mockImplementation(() => { pending--; return Promise.resolve(); });
+  try {
+    expect(await worker.pollOnce()).toBe(64);
+    worker.start();
+    // Join the automatic poll before it yields its first page.
+    expect(await worker.pollOnce()).toBe(65);
+    expect(claim).toHaveBeenCalledTimes(130);
+  } finally { await worker.stop(); }
+  expect(await worker.pollOnce()).toBe(0);
+});
+
 describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
   const schema = `aggregation_live_${randomUUID().replaceAll("-", "")}`;
   let root: Kysely<MarketDataDB>, db: Kysely<MarketDataDB>;
