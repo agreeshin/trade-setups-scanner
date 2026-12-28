@@ -565,6 +565,39 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn live_rewind() -> Result<(), Error> {
+    use market_data::storage::aggregation::{
+        LiveLane::*, PageError, claim_live, publish_live_page, run_live_once,
+    };
+    with_connections(async |db,other| {
+        let at=|n|minute(n).timestamp();
+        sqlx::raw_sql("INSERT INTO collection_targets(instrument_id,enabled) VALUES(1,true) ON CONFLICT(instrument_id) DO UPDATE SET enabled=true;
+            INSERT INTO aggregation_targets(instrument_id,timeframe,enabled) VALUES(1,'5m',true)").execute(&mut *db).await?;
+        let cp=json!({"version":1,"accumulators":{},"live":{"version":1,"floors":{"5m":at(1)},"phase":"fresh","goalUnix":0,"admitted":false,"started":true}});
+        sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,checkpoint)
+            SELECT gen_random_uuid(),1,'live','test',ARRAY['5m'],$1,$2,$1,$2,$1,epoch,$3 FROM candle_source_identity WHERE id=1").bind(at(1)).bind(at(6)).bind(cp).execute(&mut *db).await?;
+        insert_candle_batch(other,&[bar(1,2,"102")],None).await?;
+        assert!(run_live_once(db,Fresh,30000,10,at(3)).await.unwrap());
+        insert_candle_batch(other,&[Observation{open:"101".into(),..bar(1,1,"101")}],None).await?;
+        assert!(run_live_once(db,Fresh,30000,10,at(3)).await.unwrap());
+        assert!(sqlx::query_scalar::<_,bool>("SELECT cursor_unix=$1 AND status='queued' AND source_generation IS NULL AND checkpoint->'accumulators'='{}' AND checkpoint#>>'{live,phase}'='catchup' AND checkpoint#>>'{live,admitted}'='false' AND (checkpoint#>>'{live,floors,5m}')::bigint=$1 AND NOT EXISTS(SELECT FROM aggregation_fences) FROM aggregation_jobs").bind(at(1)).fetch_one(&mut *other).await?);
+        let lane=||Catchup{history_allowed:true};
+        assert!(!run_live_once(db,lane(),30000,10,at(3)).await.unwrap());
+        sqlx::query("UPDATE aggregation_jobs SET checkpoint=jsonb_set(checkpoint,'{live,admitted}','true')").execute(&mut *db).await?;
+        let stale=claim_live(db,lane(),30000,10,at(3)).await?.unwrap();
+        sqlx::query("UPDATE aggregation_jobs SET lease_until=now()-interval '1 second'").execute(&mut *other).await?;
+        assert!(run_live_once(other,lane(),30000,10,at(3)).await.unwrap());
+        assert!(matches!(publish_live_page(db,&stale,at(3),10).await,Err(PageError::OwnershipLost)));
+        assert!(sqlx::query_scalar::<_,bool>("SELECT real_minutes=2 AND open=101 AND close=102 FROM aggregation_heads").fetch_one(&mut *db).await?);
+        sqlx::query("UPDATE aggregation_jobs SET source_epoch=gen_random_uuid(),not_before=now()").execute(&mut *db).await?;
+        assert!(matches!(run_live_once(db,Fresh,30000,10,at(3)).await,Err(PageError::EpochChanged)));
+        assert!(sqlx::query_scalar::<_,bool>("SELECT status='failed' AND lease_token IS NULL AND NOT EXISTS(SELECT FROM aggregation_fences) FROM aggregation_jobs").fetch_one(other).await?);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn live_page() -> Result<(), Error> {
     use market_data::storage::aggregation::{LiveLane::*, PageError, claim_live, read_live_page};
     with_connections(async |db,other| {

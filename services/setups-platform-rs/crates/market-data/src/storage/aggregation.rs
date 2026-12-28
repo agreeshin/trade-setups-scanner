@@ -320,6 +320,29 @@ pub async fn run_history_once(
         return Ok(false);
     };
     let result = process_history(db, &job, page_size, now).await;
+    finish_page(db, &job, result, None).await
+}
+
+pub async fn run_live_once(
+    db: &mut PgConnection,
+    lane: LiveLane,
+    lease_ms: i32,
+    page_size: i64,
+    now: i64,
+) -> Result<bool, PageError> {
+    let Some(job) = claim_live(db, lane, lease_ms, page_size, now).await? else {
+        return Ok(false);
+    };
+    let result = publish_live_page(db, &job, now, page_size).await;
+    finish_page(db, &job, result, Some(now - now % 60)).await
+}
+
+async fn finish_page(
+    db: &mut PgConnection,
+    job: &sqlx::postgres::PgRow,
+    result: Result<(), PageError>,
+    live_goal: Option<i64>,
+) -> Result<bool, PageError> {
     let error = match result {
         Ok(()) | Err(PageError::OwnershipLost) => return Ok(true),
         Err(e) => e,
@@ -327,13 +350,24 @@ pub async fn run_history_once(
     let id = job.try_get::<String, _>("id")?;
     let token = job.try_get::<String, _>("lease_token")?;
     let reset = matches!(error, PageError::SourceChanged);
-    let retry = job
-        .try_get::<Option<String>, _>("idempotency_key")?
-        .is_some_and(|k| k.starts_with("live-warmup:window:"))
+    let retry = live_goal.is_none()
+        && job
+            .try_get::<Option<String>, _>("idempotency_key")?
+            .is_some_and(|k| k.starts_with("live-warmup:window:"))
         && matches!(&error,PageError::Database(Error::Database(e)) if match e.code().as_deref(){
             Some("40001"|"40P01")=>true,Some("57014")=>e.message().contains("statement timeout"),_=>false});
     let mut tx = db.begin().await?;
-    let updated = if reset {
+    let updated = if reset && let Some(goal) = live_goal {
+        // A late minute invalidates every retained prefix, but not the per-frame floors.
+        sqlx::query("UPDATE aggregation_jobs SET status='queued',cursor_unix=least(cursor_unix,
+            (SELECT min((value->>'openTimeUnix')::bigint) FROM jsonb_each(checkpoint->'accumulators'))),
+            checkpoint=checkpoint || '{\"accumulators\":{},\"markedReal\":{}}'::jsonb ||
+              CASE WHEN checkpoint ? 'live' THEN jsonb_build_object('live',(checkpoint->'live') ||
+                jsonb_build_object('phase','catchup','admitted',false,'goalUnix',$3::bigint)) ELSE '{}'::jsonb END,
+            source_generation=NULL,lease_token=NULL,lease_until=NULL,not_before=to_timestamp(0),updated_at=now()
+            WHERE id=$1::text::uuid AND kind='live' AND status='running' AND lease_token=$2::text::uuid")
+            .bind(&id).bind(token).bind(goal).execute(&mut *tx).await?
+    } else if reset {
         // Rewind only unfinished dependencies, retaining any verified reuse floors.
         sqlx::query("UPDATE aggregation_jobs j SET status='queued',cursor_unix=least(
             coalesce((SELECT min(value::bigint) FROM jsonb_each_text(checkpoint->'historyFloors')
