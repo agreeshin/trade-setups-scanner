@@ -890,9 +890,15 @@ async fn background_aggregation() -> Result<(), Error> {
         sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch)
             SELECT gen_random_uuid(),1,'history','test',ARRAY['5m'],$1,$2,$1,$2,$1,epoch FROM candle_source_identity WHERE id=1").bind(minute(1).timestamp()).bind(minute(6).timestamp()).execute(&mut *db).await?;
         let (stop,rx)=tokio::sync::watch::channel(());
-        let worker=history_worker(&pool,Limits{page_size:1,..Limits::default()},30000,10000,5000,rx);
+        let worker=history_worker(&pool,Limits{page_size:1,..Limits::default()},30000,50,5000,rx);
         let observe=async {
-            while !sqlx::query_scalar::<_,bool>("SELECT status='done' AND EXISTS(SELECT FROM aggregated_candles WHERE real_minutes=2) FROM aggregation_jobs").fetch_one(&mut *db).await? {
+            while !sqlx::query_scalar::<_,bool>("SELECT status='done' AND EXISTS(SELECT FROM aggregated_candles WHERE real_minutes=2) FROM aggregation_jobs WHERE kind='history'").fetch_one(&mut *db).await? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            insert_candle_batch(db,&[bar(1,4,"104")],None).await?;
+            while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM aggregated_candles WHERE real_minutes=3 AND close=104)
+                AND NOT EXISTS(SELECT FROM aggregation_dirty) AND NOT EXISTS(SELECT FROM aggregation_fences)
+                AND NOT EXISTS(SELECT FROM aggregation_jobs WHERE kind='repair')").fetch_one(&mut *db).await? {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             drop(stop);

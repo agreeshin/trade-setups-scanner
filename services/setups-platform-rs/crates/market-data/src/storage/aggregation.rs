@@ -512,7 +512,7 @@ pub async fn live_worker(
     }
 }
 
-/// A single history lane shares the service pool and bounds memory to one page.
+/// History and repair share one connection and retain at most one page.
 pub async fn history_worker(
     pool: &sqlx::PgPool,
     limits: Limits,
@@ -521,6 +521,8 @@ pub async fn history_worker(
     statement_ms: i32,
     mut stop: tokio::sync::watch::Receiver<()>,
 ) {
+    let mut repair_after = 0;
+    let mut history_pages = 0;
     loop {
         let drain = async {
             let mut db =
@@ -536,17 +538,37 @@ pub async fn history_worker(
                 if !matches!(stop.has_changed(), Ok(false)) {
                     break;
                 }
-                if !run_history_once(
-                    &mut db,
-                    allowed,
-                    lease_ms,
-                    limits.page_size,
-                    chrono::Utc::now().timestamp(),
-                )
-                .await?
-                {
-                    tokio::select! {biased; _=stop.changed()=>break, _=tokio::time::sleep(std::time::Duration::from_millis(tick_ms as u64))=>{}}
+                if allowed {
+                    let now = chrono::Utc::now().timestamp();
+                    // Reserve every fourth turn for repairs even during a long backfill.
+                    if history_pages < 3
+                        && run_history_once(&mut db, true, lease_ms, limits.page_size, now).await?
+                    {
+                        history_pages += 1;
+                        continue;
+                    }
+                    let yielded = history_pages == 3;
+                    history_pages = 0;
+                    if !matches!(stop.has_changed(), Ok(false)) {
+                        break;
+                    }
+                    if run_repair_once(&mut db, true, lease_ms, limits.page_size, now).await? {
+                        continue;
+                    }
+                    if !matches!(stop.has_changed(), Ok(false)) {
+                        break;
+                    }
+                    if let Some(plan) = plan_repair(&mut db, repair_after, now).await? {
+                        repair_after = plan.instrument;
+                        if plan.enqueue(&mut db, limits).await? {
+                            continue;
+                        }
+                    }
+                    if yielded {
+                        continue;
+                    }
                 }
+                tokio::select! {biased; _=stop.changed()=>break, _=tokio::time::sleep(std::time::Duration::from_millis(tick_ms as u64))=>{}}
             }
             Ok::<_, PageError>(())
         };
