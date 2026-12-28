@@ -20,6 +20,7 @@ pub struct TailQuery {
 pub enum TailError {
     Invalid,
     TooLarge,
+    TooManyItems,
     Database(Error),
     Encoding(serde_json::Error),
 }
@@ -115,7 +116,7 @@ impl Snapshot<'_> {
              ORDER BY instrument_id,open_time LIMIT 6001"
         ).bind(ids).bind(from).bind(to).try_map(decode_candle).fetch_all(&mut *self.0).await?;
         if rows.len() > 6000 {
-            return Err(TailError::TooLarge);
+            return Err(TailError::TooManyItems);
         }
         let mut grouped = BTreeMap::<i32, Vec<Candle>>::new();
         for row in rows {

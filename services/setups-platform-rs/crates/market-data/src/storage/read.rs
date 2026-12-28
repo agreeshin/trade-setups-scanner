@@ -45,6 +45,7 @@ pub struct GuardInput {
     pub instrument_id: i32,
     pub from_unix: i64,
     pub to_unix: i64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub previous: Option<Token>,
 }
 

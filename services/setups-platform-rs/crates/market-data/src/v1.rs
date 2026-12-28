@@ -7,12 +7,13 @@ use axum::{
     http::StatusCode,
     middleware::{self, Next},
     response::Response,
-    routing::get,
+    routing::{get, post},
 };
 use market_data::storage::{
     read::{
         Page, Purpose, Snapshot,
         coverage::{Coverage, CoverageRange, RangeQuery},
+        tail::{TailError, TailQuery},
     },
     summaries::coverage_summaries,
 };
@@ -33,6 +34,10 @@ pub fn routes(keys: &str) -> Router<PgPool> {
     );
     Router::new()
         .route("/candles", get(candles))
+        .route(
+            "/candles/tail-batch",
+            post(tail_batch).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
+        )
         .route("/instruments/coverage-summary", get(summary))
         .route("/instruments/{id}/coverage", get(coverage))
         .route("/instruments/{id}/coverage-range", get(range))
@@ -117,6 +122,73 @@ async fn candles(
     Ok(Json(page))
 }
 
+async fn tail_batch(
+    State(pool): State<PgPool>,
+    body: Result<Json<TailQuery>, axum::extract::rejection::JsonRejection>,
+) -> Result<([(&'static str, &'static str); 1], Vec<u8>), Failure> {
+    let bad = |message: &str| (StatusCode::BAD_REQUEST, Json(json!({"error":message})));
+    let Json(q) = body.map_err(|e| match e.status() {
+        StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE => (
+            e.status(),
+            Json(json!({"error":"invalid tail request body"})),
+        ),
+        _ => bad("invalid tail request body"),
+    })?;
+    if q.from_unix % 60 != 0
+        || q.to_unix % 60 != 0
+        || q.to_unix <= q.from_unix
+        || q.to_unix.abs_diff(q.from_unix) > 1800
+    {
+        return Err(bad(
+            "tail range must be minute-aligned, nonempty and at most 30 minutes",
+        ));
+    }
+    if !(1..=200).contains(&q.instrument_ids.len()) || q.read_guards.len() > 200 {
+        return Err(bad("invalid tail request body"));
+    }
+    let mut guarded = HashSet::new();
+    for g in &q.read_guards {
+        if !q.instrument_ids.contains(&g.instrument_id) || !guarded.insert(g.instrument_id) {
+            return Err(bad(
+                "readGuards require at most one entry per requested instrument",
+            ));
+        }
+        if g.from_unix < 0
+            || g.from_unix > g.to_unix
+            || g.to_unix > 9_007_199_254_740_991
+            || g.from_unix % 60 != 0
+            || g.to_unix % 60 != 0
+        {
+            return Err(bad(
+                "readGuard causal range must be safe, nonnegative, minute-aligned and ordered",
+            ));
+        }
+    }
+    let mut db = pool.acquire().await.map_err(database)?;
+    let mut snapshot = Snapshot::begin(&mut db).await.map_err(database)?;
+    let bytes = snapshot.tail_batch(&q).await.map_err(|e| match e {
+        TailError::Invalid => bad("invalid tail request body"),
+        TailError::TooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"error":"tail response exceeds byte limit"})),
+        ),
+        TailError::TooManyItems => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"error":"tail response exceeds item limit"})),
+        ),
+        TailError::Database(e) => database(e),
+        TailError::Encoding(e) => {
+            eprintln!("market-data tail encoding failure: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":"internal server error"})),
+            )
+        }
+    })?;
+    snapshot.finish().await.map_err(database)?;
+    Ok(([("content-type", "application/json")], bytes))
+}
+
 async fn summary(State(pool): State<PgPool>) -> Result<Json<Value>, Failure> {
     let mut db = pool.acquire().await.map_err(database)?;
     let rows = coverage_summaries(&mut db).await.map_err(database)?;
@@ -163,6 +235,18 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     use tower::ServiceExt;
+
+    async fn tail(app: &Router, body: &Value, key: &str, status: u16) -> Value {
+        let req = Request::post("/v1/candles/tail-batch")
+            .header("content-type", "application/json")
+            .header("x-api-key", key)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap()
+    }
 
     async fn probe(app: &Router, path: &str, keys: &[&str], status: u16) -> Value {
         let mut req = Request::get(path);
@@ -277,6 +361,35 @@ mod tests {
         ] {
             probe(&app, &format!("{url}&{bad}"), &["first"], 400).await;
         }
+        let mut batch = json!({"instrumentIds":[1,2],"fromUnix":0,"toUnix":180,"readGuards":[{"instrumentId":1,"fromUnix":0,"toUnix":240}]});
+        tail(&app, &batch, "wrong", 401).await;
+        tail(&app, &batch, "first", 400).await;
+        batch["readGuards"][0]["previous"] = Value::Null;
+        let body = tail(&app, &batch, "first", 200).await;
+        assert_eq!(body["instruments"][1]["status"], "not_found");
+        assert_eq!(body["instruments"][0]["candles"][0], first["candles"][0]);
+        let token = &body["instruments"][0]["readGuard"]["token"];
+        assert!(token.is_object());
+        batch["readGuards"][0]["previous"] = token.clone();
+        assert_eq!(
+            tail(&app, &batch, "first", 200).await["instruments"][0]["readGuard"]["status"],
+            "valid"
+        );
+        let mut late = rows[0].clone();
+        late.open_time = chrono::DateTime::from_timestamp(180, 0).unwrap();
+        market_data::storage::insert_candle_batch(&mut *pool.acquire().await?, &[late], None)
+            .await?;
+        assert_eq!(
+            tail(&app, &batch, "first", 200).await["instruments"][0]["readGuard"]["status"],
+            "invalid"
+        );
+        sqlx::query("UPDATE candles SET source=repeat('x',3000000) WHERE instrument_id=1")
+            .execute(&pool)
+            .await?;
+        assert_eq!(
+            tail(&app, &batch, "first", 413).await,
+            json!({"error":"tail response exceeds byte limit"})
+        );
         sqlx::query("DROP SCHEMA md_http CASCADE")
             .execute(&pool)
             .await?;
