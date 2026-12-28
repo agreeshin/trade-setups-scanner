@@ -494,7 +494,7 @@ async fn fresh_tail_restart() -> Result<(), Error> {
         .execute(&mut *db)
         .await?;
     drop(db);
-    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (tx, _rx) = market_data::bybit::websocket::channel(1);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("ws://{}", listener.local_addr()?);
     for (n, expected) in [
@@ -622,8 +622,8 @@ async fn fresh_rest_race() -> Result<(), Error> {
                 assert_eq!(q["symbol"], "A");
                 assert_eq!(q["start"], minute(0).timestamp_millis().to_string());
                 assert_eq!(q["end"], minute(4).timestamp_millis().to_string());
-                let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-                tx.send(vec![bar(1, 0, "101")]).await.unwrap();
+                let (tx, mut rx) = market_data::bybit::websocket::channel(1);
+                tx.enqueue(vec![bar(1, 0, "101")]).unwrap();
                 assert_eq!(
                     write_batch(&writer, &mut rx, 5000)
                         .await
@@ -797,7 +797,7 @@ async fn ws_membership() -> Result<(), Error> {
     drop(db);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("ws://{}", listener.local_addr()?);
-    let (tx, _rx) = tokio::sync::mpsc::channel(2);
+    let (tx, _rx) = market_data::bybit::websocket::channel(2);
     let mut subscriptions = Subscriptions::default();
     let wait = Duration::from_secs(3);
     subscriptions.refresh(&pool, &url, 2, 1, || 0, &tx).await?;
@@ -859,7 +859,7 @@ async fn ws_batch_replay() -> Result<(), Error> {
     drop(db);
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("ws://{}", server.local_addr()?);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = market_data::bybit::websocket::channel(4);
     let client = tokio::spawn(async move {
         maintain(
             &url,

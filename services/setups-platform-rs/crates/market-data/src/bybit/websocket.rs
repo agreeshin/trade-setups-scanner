@@ -11,6 +11,127 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
+use std::sync::{Arc, Mutex};
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct Load {
+    pending: usize,
+    queued: usize,
+    bytes: usize,
+    times: std::collections::BTreeMap<Instant, usize>,
+}
+
+#[derive(Clone, Default)]
+pub struct Pressure(Arc<Mutex<Load>>);
+
+impl Pressure {
+    pub fn allows_history(&self) -> bool {
+        let load = self.0.lock().unwrap();
+        load.queued < 64
+            && load.bytes < MAX_BYTES / 2
+            && load
+                .times
+                .first_key_value()
+                .is_none_or(|(at, _)| at.elapsed() < Duration::from_secs(1))
+    }
+}
+
+#[derive(Clone)]
+pub struct Sender {
+    tx: mpsc::Sender<Envelope>,
+    pub pressure: Pressure,
+}
+pub struct Envelope {
+    rows: Vec<Observation>,
+    pressure: Pressure,
+    at: Instant,
+    count: usize,
+    bytes: usize,
+    queued: bool,
+}
+
+pub fn channel(capacity: usize) -> (Sender, mpsc::Receiver<Envelope>) {
+    let (tx, rx) = mpsc::channel(capacity);
+    (
+        Sender {
+            tx,
+            pressure: Pressure::default(),
+        },
+        rx,
+    )
+}
+
+impl Sender {
+    pub fn enqueue(&self, rows: Vec<Observation>) -> Result<(), Failure> {
+        let at = Instant::now();
+        let count = rows.len();
+        if !(1..=10).contains(&count) {
+            return Err(Failure::InvalidMessage);
+        }
+        // Include owned strings, channel metadata and serialization scratch.
+        let bytes = rows
+            .iter()
+            .map(|r| {
+                512 + 4 * [
+                    &r.open,
+                    &r.high,
+                    &r.low,
+                    &r.close,
+                    &r.volume,
+                    &r.quote_turnover,
+                ]
+                .iter()
+                .map(|s| s.capacity())
+                .sum::<usize>()
+            })
+            .sum::<usize>();
+        let permit = self.tx.try_reserve().map_err(|_| Failure::Backpressure)?;
+        let mut load = self.pressure.0.lock().unwrap();
+        if load.pending + count > 4096 || load.bytes + bytes > MAX_BYTES {
+            return Err(Failure::Backpressure);
+        }
+        load.pending += count;
+        load.queued += count;
+        load.bytes += bytes;
+        *load.times.entry(at).or_default() += 1;
+        drop(load);
+        permit.send(Envelope {
+            rows,
+            pressure: self.pressure.clone(),
+            at,
+            count,
+            bytes,
+            queued: true,
+        });
+        Ok(())
+    }
+}
+
+impl Envelope {
+    fn drain_into(&mut self, rows: &mut Vec<Observation>) {
+        self.pressure.0.lock().unwrap().queued -= self.count;
+        self.queued = false;
+        rows.append(&mut self.rows);
+    }
+}
+
+impl Drop for Envelope {
+    fn drop(&mut self) {
+        let mut load = self.pressure.0.lock().unwrap();
+        if self.queued {
+            load.queued -= self.count;
+        }
+        load.pending -= self.count;
+        load.bytes -= self.bytes;
+        let n = load.times.get_mut(&self.at).unwrap();
+        *n -= 1;
+        if *n == 0 {
+            load.times.remove(&self.at);
+        }
+    }
+}
+
 const WAIT: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_secs(20);
 
@@ -86,7 +207,7 @@ impl Subscriptions {
         max_symbols: u32,
         group_size: usize,
         now: fn() -> i64,
-        output: &mpsc::Sender<Vec<Observation>>,
+        output: &Sender,
     ) -> Result<(), sqlx::Error> {
         if !(1..=200).contains(&group_size) {
             return Err(sqlx::Error::InvalidArgument("invalid WS shard size".into()));
@@ -132,7 +253,7 @@ pub async fn worker(
     url: &str,
     mut stop: tokio::sync::watch::Receiver<()>,
 ) -> Result<(), sqlx::Error> {
-    let (tx, mut rx) = mpsc::channel(1024);
+    let (tx, mut rx) = channel(4096);
     let subscriptions = async move {
         let mut groups = Subscriptions::default();
         let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -171,16 +292,22 @@ pub async fn worker(
 /// Drain only ready messages. Each validated envelope contains at most ten minutes.
 pub async fn write_batch(
     pool: &sqlx::PgPool,
-    input: &mut mpsc::Receiver<Vec<Observation>>,
+    input: &mut mpsc::Receiver<Envelope>,
     timeout_ms: u32,
 ) -> Result<Option<crate::storage::InsertResult>, sqlx::Error> {
-    let Some(mut rows) = input.recv().await else {
+    let Some(mut first) = input.recv().await else {
         return Ok(None);
     };
     const MAX_ROWS: usize = 200;
+    let mut rows = Vec::new();
+    first.drain_into(&mut rows);
+    let mut guards = vec![first];
     while rows.len() <= MAX_ROWS - 10 {
-        let Ok(next) = input.try_recv() else { break };
-        rows.extend(next);
+        let Ok(mut next) = input.try_recv() else {
+            break;
+        };
+        next.drain_into(&mut rows);
+        guards.push(next);
     }
     let mut db = pool.acquire().await?;
     crate::storage::insert_candle_batch(&mut db, &rows, Some(timeout_ms))
@@ -192,12 +319,12 @@ pub async fn maintain(
     url: &str,
     ids: &HashMap<String, i32>,
     now: impl Fn() -> i64,
-    output: &mpsc::Sender<Vec<Observation>>,
+    output: &Sender,
 ) -> Result<(), Failure> {
     let mut delay = Duration::from_secs(1);
     loop {
         let result = tokio::select! {
-            _ = output.closed() => return Ok(()),
+            _ = output.tx.closed() => return Ok(()),
             result = receive(url,ids,&now,output,&mut delay) => result,
         };
         match result {
@@ -205,7 +332,7 @@ pub async fn maintain(
             Err(reason) => eprintln!("market-data WS reconnect: {reason:?}, delay={delay:?}"),
         }
         tokio::select! {
-            _ = output.closed() => return Ok(()),
+            _ = output.tx.closed() => return Ok(()),
             _ = tokio::time::sleep(delay) => {}
         }
         delay = (delay * 2).min(Duration::from_secs(60));
@@ -217,7 +344,7 @@ async fn receive(
     url: &str,
     ids: &HashMap<String, i32>,
     now: impl Fn() -> i64,
-    output: &mpsc::Sender<Vec<Observation>>,
+    output: &Sender,
     delay: &mut Duration,
 ) -> Result<(), Failure> {
     use Failure::*;
@@ -246,7 +373,7 @@ async fn receive(
     loop {
         tokio::select! {
             biased;
-            _=output.closed()=>return Ok(()),
+            _=output.tx.closed()=>return Ok(()),
             _=sleep_until(deadline.unwrap_or(ping)),if deadline.is_some()=>return Err(if acknowledged{HeartbeatTimeout}else{AckTimeout}),
             _=sleep_until(ping)=>{
                 timeout(WAIT,ws.send(Message::text(r#"{"op":"ping"}"#))).await.map_err(|_|Transport)?.map_err(|_|Transport)?;
@@ -270,10 +397,7 @@ async fn receive(
                     }
                     _ if acknowledged=>{
                         let bars=super::minutes::confirmed_bars(&msg,ids,now()).map_err(|_|InvalidMessage)?;
-                        if !bars.is_empty(){match output.try_send(bars){
-                            Ok(())=>{},Err(mpsc::error::TrySendError::Closed(_))=>return Ok(()),
-                            Err(mpsc::error::TrySendError::Full(_))=>return Err(Backpressure),
-                        }}
+                        if !bars.is_empty(){output.enqueue(bars)?;}
                     }
                     _=>{}
                 }
@@ -285,11 +409,64 @@ async fn receive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn pressure_limits() {
+        let row = |size| Observation {
+            instrument_id: 1,
+            open_time: chrono::Utc::now(),
+            open: "1".repeat(size),
+            high: "1".repeat(size),
+            low: "1".repeat(size),
+            close: "1".repeat(size),
+            volume: "1".repeat(size),
+            quote_turnover: "1".repeat(size),
+        };
+        let (tx, mut rx) = channel(4096);
+        for i in 1..=4096 {
+            tx.enqueue(vec![row(1)]).unwrap();
+            if i <= 64 {
+                assert_eq!(tx.pressure.allows_history(), i < 64);
+            }
+        }
+        let mut guard = rx.recv().await.unwrap();
+        guard.drain_into(&mut Vec::new());
+        assert_eq!(tx.enqueue(vec![row(1)]), Err(Failure::Backpressure));
+        drop(rx);
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert!(tx.pressure.allows_history());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!tx.pressure.allows_history());
+        drop(guard);
+        assert!(tx.pressure.allows_history());
+        let (tx, mut rx) = channel(2);
+        let mut guards = Vec::new();
+        for i in 1..=2048 {
+            tx.enqueue(vec![row(64)]).unwrap();
+            let mut item = rx.recv().await.unwrap();
+            item.drain_into(&mut Vec::new());
+            guards.push(item);
+            assert_eq!(tx.pressure.allows_history(), i < 1024);
+        }
+        assert_eq!(tx.enqueue(vec![row(1)]), Err(Failure::Backpressure));
+        drop(guards);
+        assert!(tx.pressure.allows_history());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql:///unused")
+            .unwrap();
+        pool.close().await;
+        tx.enqueue(vec![row(1)]).unwrap();
+        assert!(write_batch(&pool, &mut rx, 5000).await.is_err());
+        let load = tx.pressure.0.lock().unwrap();
+        assert_eq!(
+            (load.pending, load.queued, load.bytes, load.times.len()),
+            (0, 0, 0, 0)
+        );
+    }
     #[tokio::test]
     async fn missed_pong_requires_new_ack() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = channel(2);
         let client = tokio::spawn(async move {
             maintain(&url, &HashMap::from([("ABC".into(), 7)]), || 120000, &tx).await
         });
@@ -322,7 +499,7 @@ mod tests {
                 .unwrap();
             socket.send(bar("2")).await.unwrap();
             assert_eq!(
-                timeout(WAIT, rx.recv()).await.unwrap().unwrap()[0].close,
+                timeout(WAIT, rx.recv()).await.unwrap().unwrap().rows[0].close,
                 "2"
             );
             if generation == 1 {
@@ -366,7 +543,7 @@ mod tests {
         for ack in ["wrong", "closed-1m", "timeout"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
-            let (tx, mut rx) = mpsc::channel(1);
+            let (tx, mut rx) = channel(1);
             let client = tokio::spawn(async move {
                 receive(
                     &url,
@@ -412,8 +589,8 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(bars[0].instrument_id, 7);
-            assert_eq!(bars[0].close, "1.00000000000000001");
+            assert_eq!(bars.rows[0].instrument_id, 7);
+            assert_eq!(bars.rows[0].close, "1.00000000000000001");
             drop(rx);
             assert_eq!(client.await.unwrap(), Ok(()));
         }
