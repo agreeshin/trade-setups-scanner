@@ -1,3 +1,5 @@
+mod v1;
+
 use std::{env, io, net::Ipv4Addr, time::Duration};
 
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
@@ -69,8 +71,9 @@ async fn summary_builder(pool: &PgPool, mut stop: watch::Receiver<()>) {
     }
 }
 
-fn app(pool: PgPool) -> Router {
+fn app(pool: PgPool, keys: &str) -> Router {
     Router::new()
+        .nest("/v1", v1::routes(keys))
         .route("/health", get(health))
         .route("/ready", get(ready))
         .with_state(pool)
@@ -134,10 +137,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind((host.as_str(), port)).await?;
     eprintln!("market-data listening on {}", listener.local_addr()?);
     let (stop, stopped) = watch::channel(());
-    let server = axum::serve(listener, app(pool.clone())).with_graceful_shutdown(async move {
-        shutdown.await;
-        drop(stop);
-    });
+    let keys = env::var("API_KEYS").unwrap_or_default();
+    let server =
+        axum::serve(listener, app(pool.clone(), &keys)).with_graceful_shutdown(async move {
+            shutdown.await;
+            drop(stop);
+        });
     let (result, ()) = tokio::join!(async { server.await }, summary_builder(&pool, stopped));
     pool.close().await;
     result?;
@@ -227,7 +232,7 @@ mod tests {
 
     async fn probe(pool: PgPool, path: &str, expected: StatusCode) -> Value {
         let request = Request::get(path).body(Body::empty()).unwrap();
-        let response = app(pool).oneshot(request).await.unwrap();
+        let response = app(pool, "").oneshot(request).await.unwrap();
         assert_eq!(response.status(), expected);
         let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
