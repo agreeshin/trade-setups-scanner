@@ -512,6 +512,43 @@ pub async fn live_worker(
     }
 }
 
+async fn enqueue_extrema_repair(
+    db: &mut PgConnection,
+    cursor: &mut Option<(i32, String, i64)>,
+) -> Result<bool, Error> {
+    let (id, tf, lo) = cursor
+        .as_ref()
+        .map(|(id, tf, lo)| (Some(*id), tf.as_str(), *lo))
+        .unwrap_or((None, "", 0));
+    let row=sqlx::query_as::<_,(i32,String,i64,bool)>("WITH page AS MATERIALIZED (
+        SELECT instrument_id,timeframe,open_time_unix,end_time_unix,real_minutes,provenance
+        FROM aggregated_candles WHERE (instrument_id,timeframe,open_time_unix)<(coalesce($1,2147483647),$2,$3) OR $1 IS NULL
+        ORDER BY instrument_id DESC,timeframe DESC,open_time_unix DESC LIMIT 256
+    ), candidate AS (
+        SELECT c.* FROM page c LEFT JOIN aggregation_targets t USING(instrument_id,timeframe)
+        WHERE c.real_minutes>0 AND (c.provenance->>'highTimeUnix' IS NULL OR c.provenance->>'lowTimeUnix' IS NULL)
+          AND NOT EXISTS(SELECT FROM aggregation_dirty d WHERE d.instrument_id=c.instrument_id
+            AND d.spans && int8multirange(int8range(c.open_time_unix,c.end_time_unix)))
+          AND NOT EXISTS(SELECT FROM aggregation_jobs j WHERE j.instrument_id=c.instrument_id
+            AND j.kind='repair' AND j.status IN ('queued','running'))
+        ORDER BY coalesce(t.enabled,false) DESC,c.end_time_unix DESC,c.instrument_id,c.timeframe LIMIT 1
+    ), marked AS (
+        INSERT INTO aggregation_dirty(instrument_id,spans)
+        SELECT instrument_id,int8multirange(int8range(open_time_unix,end_time_unix)) FROM candidate
+        ON CONFLICT(instrument_id) DO UPDATE SET spans=aggregation_dirty.spans+excluded.spans,
+          generation=nextval('aggregation_generation_seq'),updated_at=now() RETURNING instrument_id
+    ) SELECT instrument_id,timeframe,open_time_unix,true FROM candidate JOIN marked USING(instrument_id)
+      UNION ALL (SELECT instrument_id,timeframe,open_time_unix,false FROM page WHERE NOT EXISTS(SELECT FROM marked)
+        ORDER BY instrument_id DESC,timeframe DESC,open_time_unix DESC OFFSET 255 LIMIT 1)")
+        .bind(id).bind(tf).bind(lo).fetch_optional(db).await?;
+    // Revisit a page after each repair so other missing extrema are not skipped.
+    if let Some((_, _, _, true)) = row {
+        return Ok(true);
+    }
+    *cursor = row.map(|(id, tf, lo, _)| (id, tf, lo));
+    Ok(false)
+}
+
 /// History and repair share one connection and retain at most one page.
 pub async fn history_worker(
     pool: &sqlx::PgPool,
@@ -522,6 +559,7 @@ pub async fn history_worker(
     mut stop: tokio::sync::watch::Receiver<()>,
 ) {
     let mut repair_after = 0;
+    let mut extrema_cursor = None;
     let mut history_pages = 0;
     loop {
         let drain = async {
@@ -563,6 +601,8 @@ pub async fn history_worker(
                         if plan.enqueue(&mut db, limits).await? {
                             continue;
                         }
+                    } else if enqueue_extrema_repair(&mut db, &mut extrema_cursor).await? {
+                        continue;
                     }
                     if yielded {
                         continue;

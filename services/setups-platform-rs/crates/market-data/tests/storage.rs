@@ -895,12 +895,23 @@ async fn background_aggregation() -> Result<(), Error> {
             while !sqlx::query_scalar::<_,bool>("SELECT status='done' AND EXISTS(SELECT FROM aggregated_candles WHERE real_minutes=2) FROM aggregation_jobs WHERE kind='history'").fetch_one(&mut *db).await? {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            insert_candle_batch(db,&[bar(1,4,"104")],None).await?;
+            insert_candle_batch(db,&[Observation{high:"109".into(),..bar(1,4,"104")}],None).await?;
             while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM aggregated_candles WHERE real_minutes=3 AND close=104)
                 AND NOT EXISTS(SELECT FROM aggregation_dirty) AND NOT EXISTS(SELECT FROM aggregation_fences)
                 AND NOT EXISTS(SELECT FROM aggregation_jobs WHERE kind='repair')").fetch_one(&mut *db).await? {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            sqlx::query("UPDATE aggregated_candles SET provenance=provenance-'highTimeUnix'-'lowTimeUnix'").execute(&mut *db).await?;
+            while !sqlx::query_scalar::<_,bool>("SELECT (provenance->>'highTimeUnix')::bigint IS NOT DISTINCT FROM $1
+                AND (provenance->>'lowTimeUnix')::bigint IS NOT DISTINCT FROM $2 AND close=104 AND real_minutes=3
+                AND NOT EXISTS(SELECT FROM aggregation_dirty) FROM aggregated_candles")
+                .bind(minute(4).timestamp()).bind(minute(1).timestamp()).fetch_one(&mut *db).await? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let seq="SELECT last_value FROM aggregation_generation_seq";
+            let before=sqlx::query_scalar::<_,i64>(seq).fetch_one(&mut *db).await?;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(before,sqlx::query_scalar::<_,i64>(seq).fetch_one(&mut *db).await?);
             drop(stop);
             Ok::<_,Error>(())
         };
