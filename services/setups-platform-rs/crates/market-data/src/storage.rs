@@ -34,7 +34,7 @@ pub struct InsertResult {
     pub conflicting: usize,
 }
 
-fn valid_decimal(value: &str) -> bool {
+pub(crate) fn valid_decimal(value: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     value.len() <= 128
         && match value.split_once('.') {

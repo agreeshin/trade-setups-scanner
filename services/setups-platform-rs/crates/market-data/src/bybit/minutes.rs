@@ -1,0 +1,177 @@
+use super::{
+    ListingError as Error,
+    gate::{Gate, Priority},
+    request_page,
+};
+use crate::storage::{Observation, valid_decimal};
+use chrono::{DateTime, Utc};
+use std::collections::BTreeMap;
+
+pub struct Window<'a> {
+    pub symbol: &'a str,
+    pub instrument_id: i32,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub priority: Priority,
+    pub attempts: u8,
+}
+
+fn decimal(value: String) -> Option<String> {
+    if value.len() > 128 {
+        return None;
+    }
+    let Some((mantissa, exp)) = value.split_once(['e', 'E']) else {
+        return valid_decimal(&value).then_some(value);
+    };
+    if !valid_decimal(mantissa) {
+        return None;
+    }
+    let point =
+        mantissa.find('.').unwrap_or(mantissa.len()) as i32 + exp.parse::<i16>().ok()? as i32;
+    let mut digits = mantissa.replace('.', "");
+    if point <= 0 {
+        if 2 - point + digits.len() as i32 > 128 {
+            return None;
+        }
+        return Some(format!("0.{}{digits}", "0".repeat((-point) as usize)));
+    }
+    let point = point as usize;
+    if point > 128 {
+        return None;
+    }
+    if point >= digits.len() {
+        digits.push_str(&"0".repeat(point - digits.len()));
+    } else {
+        digits.insert(point, '.');
+    }
+    Some(digits)
+}
+
+pub async fn fetch(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    gate: &Gate,
+    pool: Option<&sqlx::PgPool>,
+    window: Window<'_>,
+) -> Result<Vec<Observation>, Error> {
+    let Window {
+        symbol,
+        instrument_id,
+        start_ms,
+        end_ms,
+        priority,
+        attempts,
+    } = window;
+    if start_ms % 60000 != 0
+        || end_ms % 60000 != 0
+        || !(0..=999 * 60000).contains(&end_ms.saturating_sub(start_ms))
+        || !(1..=6).contains(&attempts)
+    {
+        return Err(Error::InvalidPage);
+    }
+    let mut url = base.clone();
+    url.set_path("/v5/market/kline");
+    url.set_query(None);
+    url.query_pairs_mut()
+        .append_pair("category", "linear")
+        .append_pair("symbol", symbol)
+        .append_pair("interval", "1")
+        .append_pair("start", &start_ms.to_string())
+        .append_pair("end", &end_ms.to_string())
+        .append_pair("limit", "1000");
+    let page = request_page::<[String; 7]>(client, url, gate, pool, priority, attempts).await?;
+    let now = Utc::now().timestamp_millis();
+    let current = now - now.rem_euclid(60000);
+    let mut bars = BTreeMap::new();
+    for [time, o, h, l, c, v, q] in page.list {
+        let at_ms = time.parse::<i64>().map_err(|_| Error::InvalidPage)?;
+        if at_ms % 60000 != 0 {
+            return Err(Error::InvalidPage);
+        }
+        let parse = |value, field| decimal(value).ok_or(Error::Decimal { field, at_ms });
+        let bar = Observation {
+            instrument_id,
+            open_time: DateTime::from_timestamp_millis(at_ms).ok_or(Error::InvalidPage)?,
+            open: parse(o, "open")?,
+            high: parse(h, "high")?,
+            low: parse(l, "low")?,
+            close: parse(c, "close")?,
+            volume: parse(v, "volume")?,
+            quote_turnover: parse(q, "quoteTurnover")?,
+        };
+        if (start_ms..=end_ms).contains(&at_ms) && at_ms < current {
+            bars.insert(at_ms, bar);
+        }
+    }
+    Ok(bars.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, extract::Query, response::IntoResponse, routing::get};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    #[test]
+    fn exact_decimal() {
+        for (raw, expected) in [
+            ("1.230E+2", "123.0"),
+            ("001.00", "001.00"),
+            ("123e-5", "0.00123"),
+            ("9007199254740993e1", "90071992547409930"),
+        ] {
+            assert_eq!(decimal(raw.into()).unwrap(), expected);
+        }
+        assert_eq!(decimal("1e-126".into()).unwrap().len(), 128);
+        for raw in [
+            "1e-127", "1e128", "1e999999", "1.", "-1", "NaN", "1e+", "1e1e1",
+        ] {
+            assert!(decimal(raw.into()).is_none());
+        }
+    }
+    #[tokio::test]
+    async fn retry_and_filter() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let current = Utc::now().timestamp_millis() / 60000 * 60000;
+        let app=Router::new().route("/v5/market/kline",get(move |Query(q):Query<BTreeMap<String,String>>|{
+            let n=calls.fetch_add(1,Ordering::Relaxed);
+            async move {
+                assert_eq!(q["symbol"],"A+B");assert_eq!(q["limit"],"1000");assert_eq!(q["interval"],"1");assert_eq!(q["category"],"linear");
+                assert_eq!(q["start"],(current-120000).to_string());assert_eq!(q["end"],(current+60000).to_string());
+                if n==0{return reqwest::StatusCode::BAD_GATEWAY.into_response();}
+                let row=|offset:i64,close:&str|serde_json::json!([(current+offset).to_string(),"1","2","0",close,"1e-8","9.00"]);
+                Json(serde_json::json!({"retCode":0,"result":{"list":[row(60000,"1"),row(-60000,"1"),row(-120000,"1"),row(-180000,"1"),row(-60000,"1.00000000000000001")]}})).into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base =
+            reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let rows = fetch(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &base,
+            &Gate::new(tokio::time::Instant::now()),
+            None,
+            Window {
+                symbol: "A+B",
+                instrument_id: 7,
+                start_ms: current - 120000,
+                end_ms: current + 60000,
+                priority: Priority::Fresh,
+                attempts: 2,
+            },
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].open_time.timestamp_millis(), current - 120000);
+        assert_eq!(rows[1].close, "1.00000000000000001");
+        assert_eq!(rows[1].volume, "0.00000001");
+    }
+}

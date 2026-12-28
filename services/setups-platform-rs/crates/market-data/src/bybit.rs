@@ -1,4 +1,5 @@
 pub mod gate;
+pub mod minutes;
 
 use reqwest::{Client, Url};
 use serde::Deserialize;
@@ -6,6 +7,7 @@ use std::{collections::BTreeSet, time::Duration};
 
 #[derive(Debug)]
 pub enum ListingError {
+    Decimal { field: &'static str, at_ms: i64 },
     IpBan,
     Interrupted,
     InvalidJson,
@@ -26,8 +28,8 @@ struct Envelope {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Page {
-    list: Vec<Contract>,
+struct Page<T> {
+    list: Vec<T>,
     next_page_cursor: Option<String>,
 }
 
@@ -82,39 +84,8 @@ pub async fn linear_perpetual_usdt_symbols(
         if let Some(value) = cursor.as_ref() {
             url.query_pairs_mut().append_pair("cursor", value);
         }
-        let mut attempt = 0;
-        let page = loop {
-            attempt += 1;
-            let mut abort = gate.1.subscribe();
-            let permit = gate
-                .acquire(gate::Priority::History)
-                .await
-                .map_err(ListingError::Admission)?;
-            let result = fetch_page(client, url.clone(), gate, pool, &mut abort).await;
-            drop(permit);
-            let error = match result {
-                Ok(page) => break page,
-                Err(e) => e,
-            };
-            if attempt == 6 {
-                return Err(error);
-            }
-            match &error {
-                ListingError::Api(10006) | ListingError::IpBan | ListingError::Interrupted => {
-                    continue;
-                }
-                ListingError::Transport(e) if e.status().is_some_and(|s| s == 429) => continue,
-                ListingError::Transport(e) if e.status().is_some_and(|s| !s.is_server_error()) => {
-                    return Err(error);
-                }
-                ListingError::Transport(_) | ListingError::InvalidJson => {}
-                _ => return Err(error),
-            }
-            tokio::select! {
-                _=abort.changed()=>{},
-                _=tokio::time::sleep(Duration::from_millis(100 << (attempt-1)))=>{},
-            }
-        };
+        let page: Page<Contract> =
+            request_page(client, url, gate, pool, gate::Priority::History, 6).await?;
         for row in page.list {
             if row.status == "Trading"
                 && row.contract_type.as_deref() == Some("LinearPerpetual")
@@ -131,13 +102,56 @@ pub async fn linear_perpetual_usdt_symbols(
     Ok(symbols.into_iter().collect())
 }
 
-async fn fetch_page(
+async fn request_page<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    url: Url,
+    gate: &gate::Gate,
+    pool: Option<&sqlx::PgPool>,
+    priority: gate::Priority,
+    attempts: u8,
+) -> Result<Page<T>, ListingError> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut abort = gate.1.subscribe();
+        let permit = gate
+            .acquire(priority)
+            .await
+            .map_err(ListingError::Admission)?;
+        let result = fetch_page(client, url.clone(), gate, pool, &mut abort).await;
+        drop(permit);
+        let error = match result {
+            Ok(page) => return Ok(page),
+            Err(e) => e,
+        };
+        if attempt == attempts {
+            return Err(error);
+        }
+        match &error {
+            ListingError::Api(10006) | ListingError::IpBan | ListingError::Interrupted => {
+                continue;
+            }
+            ListingError::Transport(e) if e.status().is_some_and(|s| s == 429) => continue,
+            ListingError::Transport(e) if e.status().is_some_and(|s| !s.is_server_error()) => {
+                return Err(error);
+            }
+            ListingError::Transport(_) | ListingError::InvalidJson => {}
+            _ => return Err(error),
+        }
+        tokio::select! {
+            _=abort.changed()=>{},
+            _=tokio::time::sleep(Duration::from_millis(100 << (attempt-1)))=>{},
+        }
+    }
+}
+
+async fn fetch_page<T: serde::de::DeserializeOwned>(
     client: &Client,
     url: Url,
     gate: &gate::Gate,
     pool: Option<&sqlx::PgPool>,
     abort: &mut tokio::sync::watch::Receiver<bool>,
-) -> Result<Page, ListingError> {
+) -> Result<Page<T>, ListingError> {
     let read = async {
         let mut response = client
             .get(url)
@@ -202,7 +216,7 @@ async fn fetch_page(
     if envelope.ret_code != 0 {
         return Err(ListingError::Api(envelope.ret_code));
     }
-    let page: Page = serde_json::from_value(envelope.result.ok_or(ListingError::InvalidPage)?)
+    let page: Page<T> = serde_json::from_value(envelope.result.ok_or(ListingError::InvalidPage)?)
         .map_err(|_| ListingError::InvalidPage)?;
     if page.list.len() > 1000 {
         return Err(ListingError::Oversized);
@@ -247,12 +261,13 @@ mod tests {
                 &gate::Gate::new(Instant::now())
             };
             let mut abort = gate.1.subscribe();
-            let slow = fetch_page(&client, base.join("slow").unwrap(), gate, None, &mut abort);
+            let slow =
+                fetch_page::<Contract>(&client, base.join("slow").unwrap(), gate, None, &mut abort);
             let interrupt = async {
                 started.notified().await;
                 if ban {
                     assert!(matches!(
-                        fetch_page(
+                        fetch_page::<Contract>(
                             &client,
                             base.join("ban").unwrap(),
                             gate,
