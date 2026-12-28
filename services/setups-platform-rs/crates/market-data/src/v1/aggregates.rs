@@ -313,6 +313,9 @@ async fn load_job(executor: impl sqlx::PgExecutor<'_>, id: String) -> Result<Jso
 
 pub(super) async fn live(
     State(pool): State<PgPool>,
+    capacity: Option<
+        axum::Extension<std::sync::Arc<market_data::storage::aggregation::capacity::Capacity>>,
+    >,
     query: Result<Query<LiveQuery>, QueryRejection>,
 ) -> Result<Json<Value>, Failure> {
     use market_data::storage::targets::{FRAMES, valid_progress};
@@ -367,9 +370,17 @@ pub(super) async fn live(
         }
         items.push(item);
     }
-    Ok(Json(
-        json!({"version":1,"control":"collection_targets","checkedAt":chrono::DateTime::from_timestamp(now,0).unwrap().to_rfc3339_opts(SecondsFormat::Millis,true),"timeframes":FRAMES,"items":items,"nextAfterInstrumentId":next}),
-    ))
+    let mut overview = json!({"version":1,"control":"collection_targets","checkedAt":chrono::DateTime::from_timestamp(now,0).unwrap().to_rfc3339_opts(SecondsFormat::Millis,true),"timeframes":FRAMES,"items":items,"nextAfterInstrumentId":next});
+    if let Some(axum::Extension(controller)) = capacity {
+        let mut snapshot = controller.snapshot();
+        // Keep Rust-only pressure sources internal to the controller.
+        snapshot.limited_by = match snapshot.limited_by {
+            Some("fresh" | "foreground" | "memory" | "unknown") => Some("recovery"),
+            reason => reason,
+        };
+        overview["catchupCapacity"] = json!(snapshot);
+    }
+    Ok(Json(overview))
 }
 
 pub(super) async fn managed(
@@ -837,6 +848,24 @@ pub(super) async fn test_page(app: &axum::Router, pool: &PgPool) -> Result<(), s
     probe(app, url_live, &[], 401).await;
     probe(app, "/v1/aggregates/live?limit=101", &keys, 400).await;
     let overview = probe(app, url_live, &keys, 200).await;
+    assert!(overview.get("catchupCapacity").is_none());
+    use market_data::storage::aggregation::capacity::{Capacity, Load, Sample};
+    let controller = std::sync::Arc::new(Capacity::new(2));
+    let monitored = app.clone().layer(axum::Extension(controller.clone()));
+    controller.update(Some(Sample {
+        cpus: 4,
+        memory_slots: 4,
+        connection_slots: 4,
+        load: Load::Low,
+    }));
+    assert_eq!(
+        probe(&monitored, url_live, &keys, 200).await["catchupCapacity"],
+        json!({"configured":2,"cpuCeiling":2,"limit":1,"busy":0,"lastClaimMs":null,"limitedBy":"recovery"})
+    );
+    controller.foreground(std::time::Duration::from_secs(1));
+    let paused = probe(&monitored, url_live, &keys, 200).await;
+    assert_eq!(paused["catchupCapacity"]["limit"], 0);
+    assert_eq!(paused["catchupCapacity"]["limitedBy"], "recovery");
     let item = &overview["items"][0];
     assert_eq!(item["instrumentId"], 1);
     assert_eq!(item["timeframes"].as_array().unwrap().len(), 11);

@@ -234,6 +234,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let monitor = capacity.clone();
     let router = app(pool.clone(), &keys, limits)
         .layer(axum::Extension(listing.clone()))
+        .layer(axum::Extension(capacity.clone()))
         .layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let monitor = monitor.clone();
