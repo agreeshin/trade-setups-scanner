@@ -152,6 +152,59 @@ fn closed_rows(
     Ok(bars.into_values().collect())
 }
 
+pub fn confirmed_bars(
+    payload: &serde_json::Value,
+    subscriptions: &std::collections::HashMap<String, i32>,
+    now_ms: i64,
+) -> Result<Vec<Observation>, Error> {
+    let Some(&instrument_id) = payload["topic"]
+        .as_str()
+        .and_then(|topic| topic.strip_prefix("kline.1."))
+        .and_then(|symbol| subscriptions.get(symbol))
+    else {
+        return Ok(Vec::new());
+    };
+    let rows = payload["data"]
+        .as_array()
+        .filter(|rows| rows.len() <= 10)
+        .ok_or(Error::InvalidPage)?;
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        if !row.is_object() {
+            return Err(Error::InvalidPage);
+        }
+        if row["confirm"] != true {
+            continue;
+        }
+        let at_ms = row["start"].as_i64().ok_or(Error::InvalidPage)?;
+        let open_time = DateTime::from_timestamp_millis(at_ms).ok_or(Error::InvalidPage)?;
+        if row["interval"] != "1" || at_ms % 60000 != 0 || row["end"] != at_ms + 59999 {
+            return Err(Error::InvalidPage);
+        }
+        let parse = |field: &'static str| {
+            row[field]
+                .as_str()
+                .filter(|v| valid_decimal(v))
+                .map(str::to_owned)
+                .ok_or(Error::Decimal { field, at_ms })
+        };
+        let bar = Observation {
+            instrument_id,
+            open_time,
+            open: parse("open")?,
+            high: parse("high")?,
+            low: parse("low")?,
+            close: parse("close")?,
+            volume: parse("volume")?,
+            quote_turnover: parse("turnover")?,
+        };
+        if at_ms + 60000 <= now_ms {
+            result.push(bar);
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +213,30 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+    #[test]
+    fn ws_closed_boundary_and_exact_values() {
+        use serde_json::json;
+        let ids = std::collections::HashMap::from([("ABC".to_owned(), 7)]);
+        let row = json!({"confirm":true,"interval":"1","start":60000,"end":119999,"open":"1","high":"2","low":"1","close":"1.00000000000000001","volume":"0.00","turnover":"0"});
+        let mut msg = json!({"topic":"kline.1.ABC","data":[{"confirm":false},row]});
+        assert!(confirmed_bars(&msg, &ids, 119999).unwrap().is_empty());
+        let bars = confirmed_bars(&msg, &ids, 120000).unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].instrument_id, 7);
+        assert_eq!(bars[0].close, "1.00000000000000001");
+        assert_eq!(bars[0].volume, "0.00");
+        msg["data"] = json!(vec![row.clone(); 11]);
+        assert!(confirmed_bars(&msg, &ids, 120000).is_err());
+        msg["data"] = json!([row, row]);
+        msg["data"][1]["close"] = json!("1e-8");
+        assert!(matches!(
+            confirmed_bars(&msg, &ids, 120000),
+            Err(Error::Decimal { .. })
+        ));
+        msg["topic"] = json!("kline.1.OTHER");
+        assert!(confirmed_bars(&msg, &ids, 120000).unwrap().is_empty());
+    }
+
     #[test]
     fn excludes_open_minute() {
         let rows = ["60000", "120000"].map(|t| [t, "1", "1", "1", "1", "0", "0"].map(String::from));
