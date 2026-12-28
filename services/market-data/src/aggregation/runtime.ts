@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 import { sql, type Kysely, type Selectable } from "kysely";
 import type { AggregatedCandlesTable, MarketDataDB } from "../db/schema.js";
 import { readCandles, WINDOW_PAGE_MINUTES } from "../storage/candles.js";
+import { readDenseWindow } from "./dense-window.js";
 import { TIMEFRAMES, addMinute, bucketBounds, createAccumulator, project, type Accumulator, type AggregateProjection, type Timeframe } from "./model.js";
 import { DEFAULT_AGGREGATION_LIMITS, WINDOW_WARMUP, aggregationBudget, effectiveBounds, liveProgress, reconcileCollectionTargets, validateTimeframes, type AggregationLimits, type LiveProgress } from "./storage.js";
 import { topUpBackfillPlans } from "../ingest/plans.js";
@@ -812,7 +813,12 @@ export class AggregationWorker {
       }
       return fence.generation;
     });
-    const source=cursor<readEnd?await readCandles(this.db,{instrumentId:job.instrument_id,from:new Date(cursor*1000),to:new Date(readEnd*1000),limit:pageSize},
+    const frame = frames.length === 1 ? frames[0] : undefined;
+    const dense = this.hooks.catchupOnly && job.kind === "history" && job.idempotency_key?.startsWith(WINDOW_WARMUP)
+      && frame && !Object.keys(cp.accumulators).length && cursor >= frame.floor && readEnd <= frame.ceiling
+      && readEnd <= now && readEnd > cursor && readEnd - cursor <= pageSize * 60
+      ? await readDenseWindow(this.db, job.instrument_id, frame.timeframe, cursor, readEnd) : undefined;
+    const source=!dense&&cursor<readEnd?await readCandles(this.db,{instrumentId:job.instrument_id,from:new Date(cursor*1000),to:new Date(readEnd*1000),limit:pageSize},
       pageSize>5000?"window-warmup":undefined)
       :{candles:[],nextCursorUnix:null};
     await this.hooks.afterRead?.(job);
@@ -839,6 +845,12 @@ export class AggregationWorker {
     };
     const finished=source.nextCursorUnix===null&&readEnd===end;
     for(const {timeframe:tf,floor,ceiling} of frames) {
+      if (dense) {
+        states.markedReal![tf] = 0;
+        for (const bucket of dense) publish(bucket);
+        if (through < ceiling) states.accumulators[tf] = createAccumulator(tf, through);
+        continue;
+      }
       const retained=states.accumulators[tf];
       const initial=retained&&retained.openTimeUnix>=floor&&retained.openTimeUnix<ceiling?retained:undefined;
       // Older checkpoints can hold an irrelevant pre-request bucket. Jump to

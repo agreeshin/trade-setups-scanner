@@ -7,6 +7,7 @@ import { createMigrator } from "../../src/db/migrator.js";
 import type { MarketDataDB } from "../../src/db/schema.js";
 import { AggregationWorker, HistoryPageMemory, aggregationPageBudget } from "../../src/aggregation/runtime.js";
 import { HistoryOwner } from "../../src/aggregation/history-owner.js";
+import { readDenseWindow } from "../../src/aggregation/dense-window.js";
 import { configuredHistoryOwner, historySocket } from "../../src/aggregation/history-socket.js";
 import { TIMEFRAMES, addMinute, bucketBounds, createAccumulator, project, type AggregateProjection, type Timeframe } from "../../src/aggregation/model.js";
 import { createAggregationJob, DEFAULT_AGGREGATION_LIMITS, getAggregationJob, liveProgress, readAggregateCandles } from "../../src/aggregation/storage.js";
@@ -96,6 +97,57 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     workers.push(instance);
     return instance;
   }
+
+  it.each([["15m",15],["30m",30],["1h",60]] as const)("matches exact minute accumulation for %s and declines gaps", async (tf, minutes) => {
+    const input = Array.from({length: minutes}, (_, i) => candle(i, {
+      high: String(12 + i % 4), low: String(9 - i % 3), volume: i % 2 ? "0.00000001" : "1.010",
+    }));
+    const read = () => readDenseWindow(db, instrumentId, tf, BASE, BASE + minutes * 60);
+    await insertCandles(db, instrumentId, input.slice(1));
+    expect(await read()).toBeUndefined();
+    await insertCandles(db, instrumentId, [input[0]!]);
+    const expected = input.reduce((acc, row, i) => addMinute(acc, {...row, openTimeUnix: BASE + i * 60}), createAccumulator(tf, BASE));
+    expect(await read()).toEqual([expected]);
+    await sql`INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,kind,source)
+      VALUES(${instrumentId},${at(0)},${at(0)},'no_trade','repair')`.execute(db);
+    expect(await read()).toBeUndefined();
+  });
+
+  it.each(["late", "lease", "marker"])("fences window publication after %s change", async mode => {
+    const input = Array.from({length: 60}, (_, i) => candle(i));
+    await insertCandles(db, instrumentId, mode === "late" ? input.slice(1) : input);
+    await setCollectionTarget(db, instrumentId, true);
+    const limits = {...LIMITS, pageSize: 60};
+    await createAggregationJob(db, {instrumentId, fromUnix: BASE, toUnix: BASE + 3600,
+      timeframes: ["1h"], idempotencyKey: `live-warmup:window:${instrumentId}:1h`}, limits);
+    let reads = 0;
+    const token = randomUUID();
+    const w = new AggregationWorker(db, limits, () => BASE + 3600, e => errors.push(e), {
+      catchupOnly: true, afterRead: async job => {
+        if (reads++) return;
+        if (mode === "lease") await sql`UPDATE aggregation_jobs SET lease_token=${token} WHERE id=${job.id}`.execute(db);
+        else if (mode === "late") await insertCandles(db, instrumentId, [candle(0, {high:"19"})]);
+        else await sql`INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,kind,source)
+          VALUES(${instrumentId},${at(0)},${at(0)},'no_trade','repair')`.execute(db);
+      },
+    });
+    workers.push(w);
+    const state = () => db.selectFrom("aggregation_jobs").select(["cursor_unix","status","lease_token"])
+      .where("instrument_id","=",instrumentId).where("kind","=","history").executeTakeFirstOrThrow();
+    const saved = () => db.selectFrom("aggregated_candles").select("high").where("instrument_id","=",instrumentId).execute();
+    await w.pollOnce(1);
+    expect(await saved()).toEqual([]);
+    const mid = await state();
+    expect(Number(mid.cursor_unix)).toBe(BASE);
+    if (mode === "lease") {
+      expect(mid.lease_token).toBe(token);
+      await sql`UPDATE aggregation_jobs SET lease_until=now()-interval '1 second' WHERE lease_token=${token}`.execute(db);
+    }
+    await w.pollOnce(1);
+    expect(errors).toEqual([]);
+    expect((await state()).status).toBe("done");
+    expect(await saved()).toEqual([{high: mode === "late" ? "19" : "12"}]);
+  });
 
   it.skipIf(!process.env.HISTORY_TEST_SOCKET || !process.env.HISTORY_TEST_LOCK)("Rust history admission publishes exactly once", async () => {
     const measured = process.env.HISTORY_TEST_MEMORY === "measured";
