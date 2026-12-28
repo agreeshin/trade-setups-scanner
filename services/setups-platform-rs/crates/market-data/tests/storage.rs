@@ -755,6 +755,16 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
         .execute(&mut *db)
         .await?;
     setup(&mut db).await?;
+    sqlx::raw_sql("CREATE SEQUENCE attempts;
+        CREATE FUNCTION fail_twice() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE attempt bigint := nextval('attempts');
+        BEGIN
+            IF attempt = 2 THEN PERFORM pg_sleep(1.5); END IF;
+            IF attempt <= 2 THEN RAISE EXCEPTION 'temporary failure' USING ERRCODE='40001'; END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER retry_batch BEFORE INSERT ON candles FOR EACH ROW EXECUTE FUNCTION fail_twice()")
+        .execute(&mut *db).await?;
     sqlx::query("UPDATE collection_targets SET enabled=true")
         .execute(&mut *db)
         .await?;
@@ -762,12 +772,9 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("ws://{}", listener.local_addr()?);
     let (stop, rx) = tokio::sync::watch::channel(());
-    let run = market_data::bybit::websocket::worker(
-        &pool,
-        &url,
-        rx,
-        market_data::bybit::websocket::channel(4096),
-    );
+    let queue = market_data::bybit::websocket::channel(4096);
+    let pressure = queue.0.pressure.clone();
+    let run = market_data::bybit::websocket::worker(&pool, &url, rx, queue);
     let feed = async {
         let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
             .await
@@ -779,10 +786,30 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
         .await
         .unwrap();
         let start = minute(0).timestamp_millis();
-        ws.send(Message::text(json!({"topic":"kline.1.A","data":[{"confirm":true,"interval":"1","start":start,"end":start+59999,"open":"100","high":"105","low":"98","close":"101","volume":"1.50","turnover":"150.25"}]}).to_string())).await.unwrap();
+        let frame = |start: i64| {
+            Message::text(json!({"topic":"kline.1.A","data":[{"confirm":true,"interval":"1","start":start,"end":start+59999,"open":"100","high":"105","low":"98","close":"101","volume":"1.50","turnover":"150.25"}]}).to_string())
+        };
+        ws.send(frame(start)).await.unwrap();
+        while pressure.allows_history() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while !pressure.allows_history() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT last_value,(SELECT count(*) FROM candles) FROM attempts"
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            (2, 0)
+        );
+        ws.send(frame(start + 60000)).await.unwrap();
         while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM candles WHERE instrument_id=1 AND close=101)",
+            "SELECT EXISTS(SELECT FROM candles WHERE instrument_id=1 AND close=101 AND open_time=$1)",
         )
+        .bind(minute(1))
         .fetch_one(&pool)
         .await
         .unwrap()
