@@ -792,6 +792,13 @@ export class AggregationWorker {
       if(owned.status!=="running"||owned.lease_token!==job.lease_token)throw new OwnershipLost();
       const epoch=await tx.selectFrom("candle_source_identity").select("epoch").where("id","=",1).executeTakeFirstOrThrow();
       if(epoch.epoch!==job.source_epoch)throw new Error("Aggregation source epoch changed; explicit new work is required");
+      const extend=tx.updateTable("aggregation_fences").set({from_unix:String(from),to_unix:String(fenceEnd)}).where("job_id","=",job.id);
+      if(job.kind==="live" && job.source_generation!==null) {
+        // UPDATE locks the fence and rechecks the generation after a concurrent write.
+        const updated=await extend.where("generation","=",job.source_generation).returning("generation").executeTakeFirst();
+        if(!updated)throw new SourceChanged();
+        return updated.generation;
+      }
       let fence=await tx.selectFrom("aggregation_fences").selectAll().where("job_id","=",job.id).forUpdate().executeTakeFirst();
       if(!fence) {
         if(job.source_generation!==null)throw new SourceChanged();
@@ -801,7 +808,7 @@ export class AggregationWorker {
         if(job.source_generation!==null&&fence.generation!==job.source_generation)throw new SourceChanged();
         // Extend the protected dependency interval BEFORE the next source read.
         // Existing prefix is still protected; inserts outside it do not starve us.
-        await tx.updateTable("aggregation_fences").set({from_unix:String(from),to_unix:String(fenceEnd)}).where("job_id","=",job.id).execute();
+        await extend.execute();
       }
       return fence.generation;
     });

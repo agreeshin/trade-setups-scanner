@@ -346,6 +346,24 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(errors).toEqual([]);
   });
 
+  it.each(["missing", "changed"])("restarts before reading when the live fence is %s", async reason => {
+    await seed([BASE]); await setCollectionTarget(db, id, true);
+    await worker(BASE + 60).pollOnce(1);
+    const live = db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live");
+    const job = await live.executeTakeFirstOrThrow();
+    expect(job.source_generation).not.toBeNull();
+    await seed([BASE + 60]);
+    if (reason === "missing") await db.deleteFrom("aggregation_fences").where("job_id", "=", job.id).executeTakeFirstOrThrow();
+    else await db.updateTable("aggregation_fences").set({ generation: sql`nextval('aggregation_generation_seq')` })
+      .where("job_id", "=", job.id).returning("job_id").executeTakeFirstOrThrow();
+    let read = false;
+    await worker(BASE + 120, () => true, () => { read = true; return Promise.resolve(); }).pollOnce(1);
+    expect(read).toBe(false);
+    expect(await live.executeTakeFirstOrThrow()).toMatchObject({ id: job.id, status: "queued", source_generation: null,
+      checkpoint: { live: { phase: "catchup" } } });
+    expect(errors).toEqual([]);
+  });
+
   it("rejects a live publication when the source epoch changes after reading", async () => {
     await seed([BASE]); await setCollectionTarget(db, id, true);
     const source = db.updateTable("candle_source_identity").where("id", "=", 1);
