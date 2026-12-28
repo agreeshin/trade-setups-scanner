@@ -565,6 +565,32 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn repair_publish() -> Result<(), Error> {
+    use market_data::storage::aggregation::{
+        Limits, PageError, RepairPlan, claim_repair, process_repair,
+    };
+    with_connections(async |db,other| {
+        let at=|n|minute(n).timestamp();
+        insert_candle_batch(db,&[bar(1,1,"101"),bar(1,7,"102")],None).await?;
+        let generation=sqlx::query_scalar("UPDATE aggregation_dirty SET spans=int8multirange(int8range($1,$2),int8range($3,$4)) RETURNING generation").bind(at(2)).bind(at(10)).bind(at(15)).bind(at(16)).fetch_one(&mut *db).await?;
+        let plan=RepairPlan{instrument:1,generation,dirty_from:at(2),from:at(2),to:at(10),frames:vec!["5m".into()]};
+        assert!(plan.enqueue(db,Limits::default()).await?);
+        let job=claim_repair(db,true,30000).await?.unwrap();
+        process_repair(db,&job,1,at(16)).await.unwrap();
+        assert!(sqlx::query_scalar::<_,bool>("SELECT j.status='queued' AND j.cursor_unix=$1 AND f.from_unix=$2 AND f.to_unix=$3 AND lower(d.spans)=$1 FROM aggregation_jobs j JOIN aggregation_fences f ON j.id=f.job_id JOIN aggregation_dirty d ON j.instrument_id=d.instrument_id").bind(at(2)).bind(at(1)).bind(at(10)).fetch_one(&mut *other).await?);
+        let job=claim_repair(other,true,30000).await?.unwrap();
+        sqlx::query("ALTER TABLE aggregation_dirty ADD CONSTRAINT reject_ack CHECK(false) NOT VALID").execute(&mut *db).await?;
+        assert!(matches!(process_repair(other,&job,10,at(16)).await,Err(PageError::Database(Error::Database(e))) if e.constraint()==Some("reject_ack")));
+        assert!(sqlx::query_scalar::<_,bool>("SELECT lower(spans)=$1 AND NOT EXISTS(SELECT FROM aggregated_candles) FROM aggregation_dirty").bind(at(2)).fetch_one(&mut *db).await?);
+        sqlx::query("ALTER TABLE aggregation_dirty DROP CONSTRAINT reject_ack").execute(&mut *db).await?;
+        process_repair(other,&job,10,at(16)).await.unwrap();
+        assert!(sqlx::query_scalar::<_,bool>("SELECT spans=int8multirange(int8range($1,$2)) AND NOT EXISTS(SELECT FROM aggregation_jobs) AND NOT EXISTS(SELECT FROM aggregation_fences) AND (SELECT count(*) FROM aggregated_candles)=2 FROM aggregation_dirty").bind(at(15)).bind(at(16)).fetch_one(db).await?);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn repair_fence() -> Result<(), Error> {
     use market_data::storage::aggregation::{
         Limits, PageError, RepairPlan, claim_repair, read_repair_page,

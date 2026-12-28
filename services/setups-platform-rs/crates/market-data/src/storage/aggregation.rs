@@ -739,6 +739,28 @@ async fn process_history(
 ) -> Result<(), PageError> {
     let initialized = initialize_history_reuse(db, job).await?;
     let job = initialized.as_ref().unwrap_or(job);
+    process_batch(db, job, page_size, now, "history").await
+}
+
+pub async fn process_repair(
+    db: &mut PgConnection,
+    job: &sqlx::postgres::PgRow,
+    page_size: i64,
+    now: i64,
+) -> Result<(), PageError> {
+    if !(1..=5000).contains(&page_size) || !(0..=8_640_000_000_000).contains(&now) {
+        return Err(Error::InvalidArgument("invalid repair page size or clock".into()).into());
+    }
+    process_batch(db, job, page_size, now, "repair").await
+}
+
+async fn process_batch(
+    db: &mut PgConnection,
+    job: &sqlx::postgres::PgRow,
+    page_size: i64,
+    now: i64,
+    kind: &'static str,
+) -> Result<(), PageError> {
     let cursor: i64 = job.try_get("cursor_unix")?;
     let end = job
         .try_get::<i64, _>("effective_to_unix")?
@@ -756,11 +778,11 @@ async fn process_history(
         &cp,
     )
     .map_err(PageError::Invalid)?;
-    let page = read_history_page(db, job, calendar.end, page_size).await?;
+    let page = read_page(db, job, calendar.end, page_size, kind).await?;
     let output = calendar
         .consume(cp, &page.minutes, page.through, now)
         .map_err(PageError::Invalid)?;
-    page.publish(db, output, end).await
+    page.publish_batch(db, output, end, kind).await
 }
 
 pub async fn publish_live_page(
@@ -872,9 +894,19 @@ impl HistoryPage {
         output: crate::aggregation::HistoryOutput,
         job_end: i64,
     ) -> Result<(), PageError> {
+        self.publish_batch(db, output, job_end, "history").await
+    }
+
+    async fn publish_batch(
+        self,
+        db: &mut PgConnection,
+        output: crate::aggregation::HistoryOutput,
+        job_end: i64,
+        kind: &str,
+    ) -> Result<(), PageError> {
         use serde_json::json;
         let through = self.through;
-        if self.fence.kind != "history" || through > job_end {
+        if self.fence.kind != kind || through > job_end {
             return Err(Error::Protocol("history cursor beyond cutoff".into()).into());
         }
         let rows = self.projections(db, &output).await?;
@@ -885,26 +917,42 @@ impl HistoryPage {
         write_candles(&mut tx, closed, heads, through).await?;
         let mut cp = output.checkpoint;
         let done = through == job_end;
+        if done && kind == "repair" {
+            // The locked job owns the ACK bounds, not the expanded calendar buckets.
+            sqlx::query("UPDATE aggregation_dirty d SET spans=d.spans-int8multirange(int8range(j.from_unix,j.to_unix))
+                FROM aggregation_jobs j WHERE j.id=$1::text::uuid AND d.instrument_id=j.instrument_id")
+                .bind(&id).execute(&mut *tx).await?;
+        }
         if done {
             sqlx::query("DELETE FROM aggregation_fences WHERE job_id=$1::text::uuid")
                 .bind(&id)
                 .execute(&mut *tx)
                 .await?;
-            let mut final_cp = json!({"version":1,"accumulators":{},"historyReuseInitialized":cp["historyReuseInitialized"].as_bool().unwrap_or(false),"historyCoverage":{"version":1,"throughUnix":through}});
-            if let Some(floors) = cp.get("historyFloors") {
-                final_cp["historyFloors"] = floors.clone();
+            if kind == "repair" {
+                sqlx::query("DELETE FROM aggregation_jobs WHERE id=$1::text::uuid")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+            } else {
+                let mut final_cp = json!({"version":1,"accumulators":{},"historyReuseInitialized":cp["historyReuseInitialized"].as_bool().unwrap_or(false),"historyCoverage":{"version":1,"throughUnix":through}});
+                if let Some(floors) = cp.get("historyFloors") {
+                    final_cp["historyFloors"] = floors.clone();
+                }
+                cp = final_cp;
             }
-            cp = final_cp;
-        } else {
+        } else if kind == "history" {
             sqlx::query("UPDATE aggregation_fences SET from_unix=least($2::bigint,(SELECT min((value->>'openTimeUnix')::bigint) FROM jsonb_each($3::jsonb->'accumulators'))),to_unix=$2 WHERE job_id=$1::text::uuid")
                 .bind(&id).bind(through).bind(&cp).execute(&mut *tx).await?;
         }
-        let updated=sqlx::query("UPDATE aggregation_jobs SET status=CASE WHEN $2 THEN 'done' ELSE 'queued' END,
+        // The repair read already fenced the full ACK range plus the page dependencies.
+        if !done || kind == "history" {
+            let updated=sqlx::query("UPDATE aggregation_jobs SET status=CASE WHEN $2 THEN 'done' ELSE 'queued' END,
             cursor_unix=$3,checkpoint=$4,lease_token=NULL,lease_until=NULL,source_generation=$5,updated_at=clock_timestamp(),
             not_before=CASE WHEN $2 THEN not_before ELSE to_timestamp(0) END WHERE id=$1::text::uuid")
             .bind(id).bind(done).bind(through).bind(cp).bind(generation).execute(&mut *tx).await?;
-        if updated.rows_affected() != 1 {
-            return Err(PageError::OwnershipLost);
+            if updated.rows_affected() != 1 {
+                return Err(PageError::OwnershipLost);
+            }
         }
         sqlx::query(
             "DELETE FROM aggregation_dirty WHERE instrument_id=$1 AND spans='{}'::int8multirange",
