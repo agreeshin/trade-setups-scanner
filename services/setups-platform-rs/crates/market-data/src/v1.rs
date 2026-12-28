@@ -1,4 +1,5 @@
 mod aggregates;
+mod chart;
 mod jobs;
 mod plans;
 mod targets;
@@ -38,6 +39,10 @@ pub fn routes(keys: &str) -> Router<PgPool> {
             .collect(),
     );
     Router::new()
+        .route(
+            "/chart/live",
+            get(chart::snapshot).layer(axum::Extension(chart::Hub::new())),
+        )
         .route(
             "/aggregates/jobs",
             get(aggregates::jobs).post(aggregates::create),
@@ -718,6 +723,19 @@ mod tests {
             quote_turnover: "150.25".into(),
         });
         market_data::storage::insert_candle_batch(&mut *pool.acquire().await?, &rows, None).await?;
+        let chart = "/v1/chart/live?instrumentId=1";
+        probe(&app, chart, &[], 401).await;
+        assert_eq!(
+            probe(&app, chart, &["first"], 200).await["reason"],
+            "ingest_disabled"
+        );
+        probe(
+            &app,
+            "/v1/chart/live?instrumentId=2147483647",
+            &["first"],
+            404,
+        )
+        .await;
         aggregates::test_page(&app, &pool).await?;
         let url = "/v1/candles?instrumentId=1&fromUnix=0&toUnix=120";
         let first = probe(&app, &format!("{url}&limit=1"), &["first"], 200).await;

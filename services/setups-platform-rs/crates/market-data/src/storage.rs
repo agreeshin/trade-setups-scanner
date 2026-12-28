@@ -35,7 +35,7 @@ pub struct InsertResult {
     pub conflicting: usize,
 }
 
-pub(crate) fn valid_decimal(value: &str) -> bool {
+pub fn valid_decimal(value: &str) -> bool {
     value.len() <= 128 && decimal_digits(value)
 }
 
