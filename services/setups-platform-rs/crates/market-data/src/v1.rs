@@ -38,6 +38,7 @@ pub fn routes(keys: &str) -> Router<PgPool> {
             "/candles/tail-batch",
             post(tail_batch).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
         )
+        .route("/instruments", get(instruments))
         .route("/instruments/coverage-summary", get(summary))
         .route("/instruments/{id}/coverage", get(coverage))
         .route("/instruments/{id}/coverage-range", get(range))
@@ -189,6 +190,19 @@ async fn tail_batch(
     Ok(([("content-type", "application/json")], bytes))
 }
 
+async fn instruments(State(pool): State<PgPool>) -> Result<Json<Value>, Failure> {
+    let rows = sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_build_object('id',i.id,'exchange',e.code,'category',i.category,
+                                   'symbol',i.symbol,'status',i.status)
+         FROM instruments i JOIN exchanges e ON e.id=i.exchange_id
+         ORDER BY e.code,i.symbol",
+    )
+    .fetch_all(&pool)
+    .await
+    .map_err(database)?;
+    Ok(Json(json!({"instruments":rows})))
+}
+
 async fn summary(State(pool): State<PgPool>) -> Result<Json<Value>, Failure> {
     let mut db = pool.acquire().await.map_err(database)?;
     let rows = coverage_summaries(&mut db).await.map_err(database)?;
@@ -270,6 +284,7 @@ mod tests {
             let app = crate::app(pool.clone(), keys);
             for path in [
                 "/v1/candles?instrumentId=1&fromUnix=0&toUnix=120",
+                "/v1/instruments",
                 "/v1/instruments/coverage-summary",
                 "/v1/instruments/1/coverage",
                 "/v1/instruments/1/coverage-range?fromUnix=0&toUnix=120&splitUnix=60",
@@ -298,8 +313,12 @@ mod tests {
             .execute(&pool)
             .await?;
         market_data::migrations::run(&mut *pool.acquire().await?).await?;
-        sqlx::raw_sql("INSERT INTO exchanges(code,name) VALUES ('bybit','Bybit'); INSERT INTO instruments(exchange_id,category,symbol) VALUES (1,'linear','A')").execute(&pool).await?;
         let app = crate::app(pool.clone(), "first, second ,");
+        assert_eq!(
+            probe(&app, "/v1/instruments", &["first"], 200).await,
+            json!({"instruments":[]})
+        );
+        sqlx::raw_sql("INSERT INTO exchanges(code,name) VALUES ('bybit','Bybit'); INSERT INTO instruments(exchange_id,category,symbol) VALUES (1,'linear','A')").execute(&pool).await?;
         let list = probe(&app, "/v1/instruments/coverage-summary", &["second"], 200).await;
         assert_eq!(list["instruments"][0]["summaryStatus"], "fresh");
         assert_eq!(
@@ -390,6 +409,22 @@ mod tests {
             tail(&app, &batch, "first", 413).await,
             json!({"error":"tail response exceeds byte limit"})
         );
+        sqlx::raw_sql(
+            "INSERT INTO exchanges(code,name) VALUES ('alpha','Alpha');
+            INSERT INTO instruments(exchange_id,category,symbol,status) VALUES
+            (2,'linear','Z','Trading'),(2,'linear','B','Closed')",
+        )
+        .execute(&pool)
+        .await?;
+        let catalog = probe(&app, "/v1/instruments", &["second"], 200).await;
+        let items = catalog["instruments"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            items[0],
+            json!({"id":3,"exchange":"alpha","category":"linear","symbol":"B","status":"Closed"})
+        );
+        assert_eq!(items[1]["symbol"], "Z");
+        assert_eq!(items[2]["symbol"], "A");
         sqlx::query("DROP SCHEMA md_http CASCADE")
             .execute(&pool)
             .await?;
