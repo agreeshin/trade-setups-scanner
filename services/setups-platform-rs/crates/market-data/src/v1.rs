@@ -36,7 +36,7 @@ pub fn routes(keys: &str) -> Router<PgPool> {
             .collect(),
     );
     Router::new()
-        .route("/backfill-jobs", get(jobs::list))
+        .route("/backfill-jobs", get(jobs::list).post(jobs::create))
         .route("/candles", get(candles))
         .route(
             "/candles/tail-batch",
@@ -359,7 +359,7 @@ mod tests {
         sqlx::query("CREATE SCHEMA md_put").execute(&pool).await?;
         market_data::migrations::run(&mut *pool.acquire().await?).await?;
         sqlx::raw_sql("INSERT INTO exchanges(code,name) VALUES ('bybit','Bybit'); INSERT INTO instruments(exchange_id,category,symbol) VALUES (1,'linear','A'),(1,'linear','B')").execute(&pool).await?;
-        let app = crate::app(pool.clone(), "test");
+        let app = crate::app(pool.clone(), "test", Default::default());
         let put = |suffix: &str, body: Value, key: &str, status: u16| {
             let req = Request::put(format!("/v1/collection-targets{suffix}"))
                 .header("x-api-key", key)
@@ -489,7 +489,7 @@ mod tests {
         let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
         pool.close().await;
         for keys in [" , ", "first, second ,"] {
-            let app = crate::app(pool.clone(), keys);
+            let app = crate::app(pool.clone(), keys, Default::default());
             for path in [
                 "/v1/candles?instrumentId=1&fromUnix=0&toUnix=120",
                 "/v1/backfill-jobs",
@@ -523,7 +523,7 @@ mod tests {
             .execute(&pool)
             .await?;
         market_data::migrations::run(&mut *pool.acquire().await?).await?;
-        let app = crate::app(pool.clone(), "first, second ,");
+        let app = crate::app(pool.clone(), "first, second ,", Default::default());
         assert_eq!(
             probe(&app, "/v1/instruments", &["first"], 200).await,
             json!({"instruments":[]})

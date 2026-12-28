@@ -4,10 +4,80 @@ use axum::{
     extract::{Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
 };
+use market_data::storage::backfill::{AdmissionError, Limits, request_backfill};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+
+fn caller(headers: &HeaderMap) -> String {
+    format!("api:{:x}", Sha256::digest(headers["x-api-key"].as_bytes()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Create {
+    instrument_id: i32,
+    from_unix: i64,
+    to_unix: i64,
+}
+
+pub(super) async fn create(
+    State(pool): State<PgPool>,
+    axum::Extension(limits): axum::Extension<Limits>,
+    headers: HeaderMap,
+    body: Result<Json<Create>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error":"invalid_range: require closed minutes in [fromUnix,toUnix), maximum 1830 days"}),
+            ),
+        )
+    };
+    let Json(Create {
+        instrument_id: id,
+        from_unix: lo,
+        to_unix: hi,
+    }) = body.map_err(|_| invalid())?;
+    if id <= 0
+        || lo < 0
+        || hi <= lo
+        || lo % 60 != 0
+        || hi % 60 != 0
+        || hi > chrono::Utc::now().timestamp()
+        || hi - lo > 1830 * 86400
+    {
+        return Err(invalid());
+    }
+    let from = chrono::DateTime::from_timestamp(lo, 0).ok_or_else(invalid)?;
+    let to = chrono::DateTime::from_timestamp(hi - 60, 0).ok_or_else(invalid)?;
+    let mut db = pool.acquire().await.map_err(database)?;
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM instruments WHERE id=$1)")
+        .bind(id)
+        .fetch_one(&mut *db)
+        .await
+        .map_err(database)?
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"instrument_not_found"})),
+        ));
+    }
+    let owner = caller(&headers);
+    let job_id=request_backfill(&mut db,id,from,to,&owner,limits).await.map_err(|e|match e{
+        AdmissionError::Database(e)=>database(e),
+        AdmissionError::Limit{resource,limit,requested}=>(StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":format!("resource_limit_exceeded:{resource}:{requested}:{limit}"),"resource":resource,"requested":requested,"limit":limit})))
+    })?;
+    let job:Value=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'instrumentId',instrument_id,'status',status,'error',left(error,1000),
+        'fromUnix',extract(epoch FROM from_ts)::bigint,'toUnix',extract(epoch FROM to_ts)::bigint+60,
+        'checkpointUnix',extract(epoch FROM checkpoint_ts)::bigint,
+        'createdAt',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+        'updatedAt',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+        'requestedByCaller',$2=ANY(requested_by)) FROM backfill_jobs WHERE id=$1").bind(job_id).bind(owner).fetch_one(&mut *db).await.map_err(database)?;
+    Ok((StatusCode::ACCEPTED, Json(json!({"job":job}))))
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,7 +106,7 @@ pub(super) async fn list(
     {
         return Err(invalid());
     }
-    let caller = format!("api:{:x}", Sha256::digest(headers["x-api-key"].as_bytes()));
+    let caller = caller(&headers);
     let result = sqlx::query_scalar(include_str!("jobs.sql"))
         .bind(caller)
         .bind(q.before_id)
@@ -65,7 +135,14 @@ mod tests {
             .execute(&pool)
             .await?;
         market_data::migrations::run(&mut *pool.acquire().await?).await?;
-        let app = crate::app(pool.clone(), "first,second");
+        let app = crate::app(
+            pool.clone(),
+            "first,second",
+            Limits {
+                jobs: 2,
+                ..Default::default()
+            },
+        );
         let path = "/v1/backfill-jobs";
         assert_eq!(probe(&app, path, &["first"], 200).await["jobs"], json!([]));
         sqlx::raw_sql("INSERT INTO exchanges(code,name) VALUES ('bybit','Bybit');
@@ -99,6 +176,44 @@ mod tests {
         for bad in ["limit=201", "instrumentId=0", "beforeId=-1"] {
             probe(&app, &format!("{path}?{bad}"), &["first"], 400).await;
         }
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let submit = |id: i32, lo: i64, hi: i64, key: &str, status: u16| {
+            let req = Request::post(path)
+                .header("content-type", "application/json")
+                .header("x-api-key", key)
+                .body(Body::from(
+                    json!({"instrumentId":id,"fromUnix":lo,"toUnix":hi}).to_string(),
+                ))
+                .unwrap();
+            let router = app.clone();
+            async move {
+                let res = router.oneshot(req).await.unwrap();
+                assert_eq!(res.status(), status);
+                serde_json::from_slice::<Value>(&to_bytes(res.into_body(), 8192).await.unwrap())
+                    .unwrap()
+            }
+        };
+        submit(1, 0, 180, "wrong", 401).await;
+        submit(1, 1, 180, "first", 400).await;
+        submit(1, 0, 253402300740, "first", 400).await;
+        submit(3, 0, 180, "first", 404).await;
+        let created = submit(1, 0, 180, "first", 202).await;
+        assert_eq!(
+            created["job"],
+            probe(&app, path, &["first"], 200).await["jobs"][0]
+        );
+        let shared = submit(1, 60, 120, "second", 202).await;
+        assert_eq!(shared["job"]["id"], created["job"]["id"]);
+        assert_eq!(shared["job"]["requestedByCaller"], true);
+        assert_eq!(shared["job"]["toUnix"], 180);
+        assert_eq!(
+            submit(1, 180, 240, "first", 429).await,
+            json!({"error":"resource_limit_exceeded:queue_jobs:3:2","resource":"queue_jobs","requested":3,"limit":2})
+        );
         sqlx::query("DROP SCHEMA md_jobs CASCADE")
             .execute(&pool)
             .await?;

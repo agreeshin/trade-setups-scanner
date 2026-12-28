@@ -71,9 +71,34 @@ async fn summary_builder(pool: &PgPool, mut stop: watch::Receiver<()>) {
     }
 }
 
-fn app(pool: PgPool, keys: &str) -> Router {
+use market_data::storage::backfill::Limits;
+
+fn backfill_limits() -> Result<Limits, String> {
+    let mut limits = Limits::default();
+    for (name, target) in [
+        ("BACKFILL_MAX_PENDING_JOBS", &mut limits.jobs),
+        ("BACKFILL_MAX_WORK_MINUTES", &mut limits.minutes),
+        ("MARKET_DATA_MAX_DATABASE_BYTES", &mut limits.bytes),
+        (
+            "BACKFILL_ESTIMATED_BYTES_PER_MINUTE",
+            &mut limits.bytes_per_minute,
+        ),
+    ] {
+        if let Some(raw) = env::var_os(name) {
+            *target = raw
+                .to_str()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|v| (1..=9_007_199_254_740_991).contains(v))
+                .ok_or_else(|| format!("{name} must be a positive safe integer"))?;
+        }
+    }
+    Ok(limits)
+}
+
+fn app(pool: PgPool, keys: &str, limits: Limits) -> Router {
     Router::new()
         .nest("/v1", v1::routes(keys))
+        .layer(axum::Extension(limits))
         .route("/health", get(health))
         .route("/ready", get(ready))
         .with_state(pool)
@@ -138,8 +163,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("market-data listening on {}", listener.local_addr()?);
     let (stop, stopped) = watch::channel(());
     let keys = env::var("API_KEYS").unwrap_or_default();
-    let server =
-        axum::serve(listener, app(pool.clone(), &keys)).with_graceful_shutdown(async move {
+    let server = axum::serve(listener, app(pool.clone(), &keys, backfill_limits()?))
+        .with_graceful_shutdown(async move {
             shutdown.await;
             drop(stop);
         });
@@ -232,7 +257,10 @@ mod tests {
 
     async fn probe(pool: PgPool, path: &str, expected: StatusCode) -> Value {
         let request = Request::get(path).body(Body::empty()).unwrap();
-        let response = app(pool, "").oneshot(request).await.unwrap();
+        let response = app(pool, "", Limits::default())
+            .oneshot(request)
+            .await
+            .unwrap();
         assert_eq!(response.status(), expected);
         let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
