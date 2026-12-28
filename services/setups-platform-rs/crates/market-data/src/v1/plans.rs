@@ -22,6 +22,101 @@ fn explicit_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>
     <String as serde::Deserialize>::deserialize(d).map(Some)
 }
 
+type Timestamp = chrono::DateTime<chrono::Utc>;
+fn request_hash(ids: &[i32], from: Timestamp, to: Timestamp) -> String {
+    let canonical = json!([
+        ids,
+        from.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        to.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    ]);
+    format!("{:x}", Sha256::digest(canonical.to_string()))
+}
+
+pub(super) async fn retry(
+    State(pool): State<PgPool>,
+    axum::Extension(limits): axum::Extension<Limits>,
+    headers: axum::http::HeaderMap,
+    path: Result<Path<i32>, PathRejection>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    let parent = plan_id(path)?;
+    if !matches!(body,Ok(Json(Value::Object(ref fields))) if fields.is_empty()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid retry body"})),
+        ));
+    }
+    let owner = super::jobs::caller(&headers);
+    let mut tx = pool.begin().await.map_err(database)?;
+    let (from, to, allowed) = sqlx::query_as::<_, (Timestamp, Timestamp, bool)>(
+        "SELECT from_ts,to_ts,requested_by=$2 FROM backfill_plans WHERE id=$1 FOR UPDATE",
+    )
+    .bind(parent)
+    .bind(&owner)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(database)?
+    .ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"plan_not_found"})),
+        )
+    })?;
+    if !allowed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"plan_forbidden"})),
+        ));
+    }
+    // A lost response must replay the accepted child even after its cancellation.
+    let accepted =
+        sqlx::query_scalar::<_, i32>("SELECT id FROM backfill_plans WHERE retry_of_plan_id=$1")
+            .bind(parent)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(database)?;
+    let id = if let Some(id) = accepted {
+        id
+    } else {
+        let state = sqlx::query_scalar::<_, Value>(PLANS)
+            .bind(parent)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(database)?;
+        if state["retryEligible"] != true {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({"error":"retry_not_available"})),
+            ));
+        }
+        let failed=sqlx::query_as::<_,(i32,bool)>(concat!(include_str!("item_states.sql"),"
+            SELECT instrument_id,phase='done' FROM items WHERE phase<>'cancelled' AND htf<>'cancelled'
+            AND (phase='failed' OR htf='failed') ORDER BY instrument_id LIMIT 1001"))
+            .bind(parent).fetch_all(&mut *tx).await.map_err(database)?;
+        if !(1..=1000).contains(&failed.len()) || state["failedInstruments"] != failed.len() {
+            return Err(database(sqlx::Error::Protocol("invalid retry set".into())));
+        }
+        let (ids, ready): (Vec<_>, Vec<_>) = failed.into_iter().unzip();
+        let status = if ready.iter().all(|v| *v) {
+            "completed"
+        } else {
+            "active"
+        };
+        let id:i32=sqlx::query_scalar("INSERT INTO backfill_plans(from_ts,to_ts,requested_by,status,workflow_version,retry_of_plan_id,request_hash)
+            VALUES($1,$2,$3,$4,1,$5,$6) RETURNING id").bind(from).bind(to).bind(owner).bind(status).bind(parent).bind(request_hash(&ids,from,to)).fetch_one(&mut *tx).await.map_err(database)?;
+        sqlx::query("INSERT INTO backfill_plan_items(plan_id,instrument_id,status,raw_ready,aggregation_status)
+            SELECT $1,id,CASE WHEN ready THEN 'enqueued' ELSE 'pending' END,ready,
+            CASE WHEN ready THEN 'pending' ELSE 'waiting_raw' END FROM unnest($2::int[],$3::boolean[]) t(id,ready)")
+            .bind(id).bind(ids).bind(ready).execute(&mut *tx).await.map_err(database)?;
+        id
+    };
+    tx.commit().await.map_err(database)?;
+    dispatch_plan(&pool, id, limits).await.map_err(database)?;
+    let Json(mut response) = detail(State(pool), Ok(Path(id))).await?;
+    response["created"] = json!(accepted.is_none());
+    Ok((StatusCode::ACCEPTED, Json(response)))
+}
+
 pub(super) async fn create(
     State(pool): State<PgPool>,
     axum::Extension(limits): axum::Extension<Limits>,
@@ -56,12 +151,7 @@ pub(super) async fn create(
     }
     let (from, to) = super::jobs::range(from_unix, to_unix)?;
     let owner = super::jobs::caller(&headers);
-    let canonical = json!([
-        ids,
-        from.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        to.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-    ]);
-    let hash = format!("{:x}", Sha256::digest(canonical.to_string()));
+    let hash = request_hash(&ids, from, to);
     let mut tx = pool.begin().await.map_err(database)?;
     let found: i64 = sqlx::query_scalar("SELECT count(*) FROM instruments WHERE id=ANY($1)")
         .bind(&ids)
@@ -191,6 +281,65 @@ pub(super) async fn detail(
 mod tests {
     use super::super::tests::probe;
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+    async fn concurrent_retry() -> Result<(), sqlx::Error> {
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(|db, _| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path=md_retry").execute(db).await?;
+                    Ok(())
+                })
+            })
+            .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await?;
+        sqlx::query("CREATE SCHEMA md_retry").execute(&pool).await?;
+        market_data::migrations::run(&mut *pool.acquire().await?).await?;
+        sqlx::raw_sql("INSERT INTO exchanges(code,name) VALUES ('bybit','Bybit'); INSERT INTO instruments(exchange_id,category,symbol) VALUES (1,'linear','A'),(1,'linear','B');
+            INSERT INTO backfill_plans(from_ts,to_ts,requested_by,status,workflow_version) SELECT to_timestamp(0),to_timestamp(60),'api:'||encode(sha256('first'::bytea),'hex'),s,1 FROM (VALUES ('completed'),('cancelled')) t(s);
+            INSERT INTO backfill_plan_items(plan_id,instrument_id,status,raw_ready,aggregation_status) VALUES (1,1,'failed',false,'waiting_raw'),(1,2,'enqueued',true,'failed'),(1,3,'enqueued',true,'done'),(1,4,'cancelled',false,'cancelled')").execute(&pool).await?;
+        let app = crate::app(pool.clone(), "first,second", Default::default());
+        let retry = |id: i32, key: &str, status: u16| {
+            let req = Request::post(format!("/v1/backfill-plans/{id}/retry-failed"))
+                .header("content-type", "application/json")
+                .header("x-api-key", key)
+                .body(Body::from("{}"))
+                .unwrap();
+            let router = app.clone();
+            async move {
+                let res = router.oneshot(req).await.unwrap();
+                assert_eq!(res.status(), status);
+                serde_json::from_slice::<Value>(&to_bytes(res.into_body(), 8192).await.unwrap())
+                    .unwrap()
+            }
+        };
+        retry(1, "bad", 401).await;
+        retry(1, "second", 403).await;
+        retry(2, "first", 409).await;
+        retry(9, "first", 404).await;
+        let (a, b) = tokio::join!(retry(1, "first", 202), retry(1, "first", 202));
+        assert_ne!(a["created"], b["created"]);
+        assert_eq!(a["plan"]["id"], b["plan"]["id"]);
+        assert_eq!(a["plan"]["counts"]["total"], 2);
+        assert_eq!(sqlx::query_as::<_,(i32,bool,bool)>("SELECT instrument_id,raw_ready,job_id IS NOT NULL FROM backfill_plan_items WHERE plan_id>2 ORDER BY instrument_id").fetch_all(&pool).await?,[(1,false,true),(2,true,false)]);
+        sqlx::query("UPDATE backfill_plans SET status='cancelled' WHERE retry_of_plan_id=1")
+            .execute(&pool)
+            .await?;
+        assert_eq!(retry(1, "first", 202).await["created"], false);
+        retry(1, "second", 403).await;
+        sqlx::query("DROP SCHEMA md_retry CASCADE")
+            .execute(&pool)
+            .await?;
+        pool.close().await;
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
     async fn plan_progress() -> Result<(), sqlx::Error> {
