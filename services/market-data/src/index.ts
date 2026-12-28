@@ -25,7 +25,7 @@ const aggregationCatchupWorkers = Math.max(0, config.aggregation.catchupWorkers)
 const aggregationConcurrency = aggregationLiveWorkers + aggregationCatchupWorkers;
 const catchupCapacity = new CatchupCapacity(aggregationCatchupWorkers);
 const aggregationDb = createDb(config.databaseUrl, {max:aggregationConcurrency,statementTimeoutMs:config.aggregation.statementTimeoutMs,
-  applicationName:"market-data-aggregation", onQueryPressure: () => catchupCapacity.pressure()});
+  applicationName:"market-data-aggregation", prepareAggregationWrites:true, onQueryPressure: () => catchupCapacity.pressure()});
 const aggregationHistoryOwner = configuredHistoryOwner(process.env.HISTORY_DISPATCH_DIR);
 
 const migrator = createMigrator(db);

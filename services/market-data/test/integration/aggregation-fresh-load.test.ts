@@ -19,7 +19,7 @@ it.skipIf(!url || process.env.AGGREGATION_FRESH_LOAD !== "1")("publishes 848 sim
   scoped.searchParams.set("options", `-c search_path=${name}`);
   const db = createDb(scoped.toString());
   const capacity = new CatchupCapacity(2), memory = new HistoryPageMemory();
-  const pool = createDb(scoped.toString(), { max: 14, statementTimeoutMs: 5000, onQueryPressure: () => capacity.pressure() });
+  const pool = createDb(scoped.toString(), { prepareAggregationWrites: true, max: 14, statementTimeoutMs: 5000, onQueryPressure: () => capacity.pressure() });
   const end = Date.parse("2024-05-31T12:00:00Z") / 1000;
   let now = end + 60;
   const workers: AggregationWorker[] = [], errors: unknown[] = [];

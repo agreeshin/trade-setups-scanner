@@ -48,7 +48,7 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     await sql`CREATE SCHEMA ${sql.id(schema)}`.execute(root);
     const scoped = new globalThis.URL(URL!); scoped.searchParams.set("options", `-c search_path=${schema}`);
     scopedUrl = scoped.toString();
-    db = createDb(scopedUrl, { max: 5, statementTimeoutMs: 5000 });
+    db = createDb(scopedUrl, { max: 5, statementTimeoutMs: 5000, prepareAggregationWrites: true });
     const migration = await createMigrator(db).migrateToLatest();
     if (migration.error) throw new Error("Live migration failed", { cause: migration.error });
   });
@@ -95,6 +95,25 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(Number(job.cursor_unix)).toBe(BASE + 180);
     expect(await fresh.pollOnce(1)).toBe(0);
     expect(errors).toEqual([]);
+  });
+
+  it("prepares both frequent upserts again on a new aggregation connection", async () => {
+    await seed([BASE]);
+    await setCollectionTarget(db, id, true);
+    await worker(BASE + 60).pollOnce(16);
+    for (const offset of [60, 180]) {
+      const pool = createDb(scopedUrl, { max: 1, prepareAggregationWrites: true });
+      const lane = new AggregationWorker(pool, limits, () => BASE + offset + 60, e => errors.push(e), { liveOnly: true });
+      try {
+        const names = async () => (await sql<{name:string}>`SELECT name FROM pg_prepared_statements ORDER BY name`.execute(pool)).rows.map(r => r.name);
+        expect(await names()).toEqual([]);
+        await seed([BASE + offset]);
+        expect(await lane.pollOnce(1)).toBe(1);
+        expect(errors).toEqual([]);
+        expect(await names()).toEqual(["agg_closed_1", "agg_heads_11"]);
+      } finally { await lane.stop(); await pool.destroy(); }
+      if (offset === 60) { await seed([BASE + 120]); await worker(BASE + 180).pollOnce(16); }
+    }
   });
 
   it("preserves exact live decimals and a newer head across another timeframe's rollover", async () => {
