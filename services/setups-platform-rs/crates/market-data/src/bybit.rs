@@ -1,5 +1,6 @@
 pub mod gate;
 pub mod minutes;
+pub mod websocket;
 
 use reqwest::{Client, Url};
 use serde::Deserialize;
