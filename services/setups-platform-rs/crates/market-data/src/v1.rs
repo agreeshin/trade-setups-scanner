@@ -38,6 +38,7 @@ pub fn routes(keys: &str) -> Router<PgPool> {
             "/candles/tail-batch",
             post(tail_batch).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
         )
+        .route("/collection-targets", get(collection_targets))
         .route("/instruments", get(instruments))
         .route("/instruments/coverage-summary", get(summary))
         .route("/instruments/{id}/coverage", get(coverage))
@@ -190,6 +191,62 @@ async fn tail_batch(
     Ok(([("content-type", "application/json")], bytes))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetQuery {
+    limit: Option<i64>,
+    after_instrument_id: Option<i32>,
+}
+
+async fn collection_targets(
+    State(pool): State<PgPool>,
+    query: Result<Query<TargetQuery>, QueryRejection>,
+) -> Result<Json<Value>, Failure> {
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid collection target query"})),
+        )
+    };
+    let Query(q) = query.map_err(|_| invalid())?;
+    let limit = q.limit.unwrap_or(500);
+    if !(1..=1000).contains(&limit) || q.after_instrument_id.is_some_and(|id| id < 1) {
+        return Err(invalid());
+    }
+    let mut rows = sqlx::query_as::<
+        _,
+        (
+            i32,
+            bool,
+            Option<chrono::DateTime<chrono::Utc>>,
+            chrono::DateTime<chrono::Utc>,
+        ),
+    >(
+        "SELECT instrument_id,enabled,last_collected_ts,updated_at FROM collection_targets
+         WHERE instrument_id > $1 ORDER BY instrument_id LIMIT $2",
+    )
+    .bind(q.after_instrument_id.unwrap_or(0))
+    .bind(limit + 1)
+    .fetch_all(&pool)
+    .await
+    .map_err(database)?;
+    let next = (rows.len() > limit as usize).then(|| rows[limit as usize - 1].0);
+    rows.truncate(limit as usize);
+    let targets: Vec<_> = rows
+        .into_iter()
+        .map(|(id, enabled, last, updated)| {
+            json!({
+                "instrumentId":id,"enabled":enabled,"lastCollectedUnix":last.map(|t|t.timestamp()),
+                "updatedAt":updated.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
+            })
+        })
+        .collect();
+    // TODO: advertise only after the bulk PUT supports atomic insert-only admission.
+    Ok(Json(
+        json!({"targets":targets,"nextAfterInstrumentId":next,"onlyMissingSupported":false}),
+    ))
+}
+
 async fn instruments(State(pool): State<PgPool>) -> Result<Json<Value>, Failure> {
     let rows = sqlx::query_scalar::<_, Value>(
         "SELECT jsonb_build_object('id',i.id,'exchange',e.code,'category',i.category,
@@ -284,6 +341,7 @@ mod tests {
             let app = crate::app(pool.clone(), keys);
             for path in [
                 "/v1/candles?instrumentId=1&fromUnix=0&toUnix=120",
+                "/v1/collection-targets",
                 "/v1/instruments",
                 "/v1/instruments/coverage-summary",
                 "/v1/instruments/1/coverage",
@@ -425,6 +483,36 @@ mod tests {
         );
         assert_eq!(items[1]["symbol"], "Z");
         assert_eq!(items[2]["symbol"], "A");
+        let url = "/v1/collection-targets";
+        assert_eq!(
+            probe(&app, url, &["first"], 200).await,
+            json!({"targets":[],"nextAfterInstrumentId":null,"onlyMissingSupported":false})
+        );
+        sqlx::query("INSERT INTO collection_targets(instrument_id,enabled,last_collected_ts,updated_at) VALUES (3,true,to_timestamp(120),now()),(1,false,NULL,to_timestamp(0))").execute(&pool).await?;
+        let page = probe(&app, &format!("{url}?limit=1"), &["first"], 200).await;
+        assert_eq!(
+            page["targets"],
+            json!([{"instrumentId":1,"enabled":false,"lastCollectedUnix":null,"updatedAt":"1970-01-01T00:00:00.000Z"}])
+        );
+        assert_eq!(page["nextAfterInstrumentId"], 1);
+        let last = probe(
+            &app,
+            &format!("{url}?afterInstrumentId=1&limit=1"),
+            &["second"],
+            200,
+        )
+        .await;
+        assert_eq!(last["targets"][0]["instrumentId"], 3);
+        assert_eq!(last["targets"][0]["lastCollectedUnix"], 120);
+        assert_eq!(last.get("nextAfterInstrumentId"), Some(&Value::Null));
+        for bad in [
+            "afterInstrumentId=0",
+            "afterInstrumentId=2147483648",
+            "limit=0",
+            "limit=1001",
+        ] {
+            probe(&app, &format!("{url}?{bad}"), &["first"], 400).await;
+        }
         sqlx::query("DROP SCHEMA md_http CASCADE")
             .execute(&pool)
             .await?;
