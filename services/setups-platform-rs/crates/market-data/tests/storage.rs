@@ -587,6 +587,22 @@ async fn live_page() -> Result<(), Error> {
         let job=claim_live(db,Catchup{history_allowed:true},30000,10,at(8)).await?.unwrap();
         let page=read_live_page(db,&job,at(8),10).await.unwrap();
         assert_eq!((page.available_end,page.goal_end,page.source.through,page.source.minutes.len()),(at(6),at(4),at(4),3));
+        use market_data::storage::aggregation::publish_live_page;
+        sqlx::raw_sql("INSERT INTO aggregation_targets(instrument_id,timeframe,enabled) VALUES(1,'2m',true);
+            ALTER TABLE aggregation_jobs ADD CONSTRAINT reject_live CHECK(status<>'queued') NOT VALID").execute(&mut *other).await?;
+        assert!(matches!(publish_live_page(db,&job,at(8),10).await,Err(PageError::Database(Error::Database(e))) if e.constraint()==Some("reject_live")));
+        assert!(sqlx::query_scalar::<_,bool>("SELECT status='running' AND cursor_unix=$1 AND NOT EXISTS(SELECT FROM aggregated_candles) FROM aggregation_jobs").bind(at(1)).fetch_one(&mut *other).await?);
+        sqlx::query("ALTER TABLE aggregation_jobs DROP CONSTRAINT reject_live").execute(&mut *other).await?;
+        publish_live_page(db,&job,at(8),10).await.unwrap();
+        assert!(sqlx::query_scalar::<_,bool>("SELECT status='queued' AND cursor_unix=$1 AND error='waiting_live_admission' AND checkpoint#>>'{live,phase}'='catchup' AND lease_token IS NULL AND (SELECT count(*) FROM aggregated_candles)=1 FROM aggregation_jobs").bind(at(4)).fetch_one(&mut *other).await?);
+        for (goal,expected) in [(8,Some("waiting_raw")),(6,None)] {
+            sqlx::query("UPDATE aggregation_jobs SET checkpoint=jsonb_set(jsonb_set(checkpoint,'{live,goalUnix}',to_jsonb($1::bigint)),'{live,admitted}','true'),not_before=now()").bind(at(goal)).execute(&mut *other).await?;
+            let job=claim_live(db,Catchup{history_allowed:true},30000,10,at(6)).await?.unwrap();
+            publish_live_page(db,&job,at(6),10).await.unwrap();
+            let state=sqlx::query_as::<_,(Option<String>,String,i64)>("SELECT error,checkpoint#>>'{live,phase}',cursor_unix FROM aggregation_jobs").fetch_one(&mut *other).await?;
+            assert_eq!(state,(expected.map(String::from),if expected.is_some(){"catchup"}else{"fresh"}.into(),at(6)));
+        }
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT open_time_unix FROM aggregation_heads").fetch_one(other).await?,at(5));
         Ok(())
     }).await
 }

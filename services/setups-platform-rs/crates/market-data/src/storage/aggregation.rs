@@ -468,6 +468,108 @@ async fn process_history(
     page.publish(db, output, end).await
 }
 
+pub async fn publish_live_page(
+    db: &mut PgConnection,
+    job: &sqlx::postgres::PgRow,
+    now: i64,
+    limit: i64,
+) -> Result<(), PageError> {
+    let page = read_live_page(db, job, now, limit).await?;
+    let frames: Vec<String> = job.try_get("timeframes")?;
+    let cursor: i64 = job.try_get("cursor_unix")?;
+    let cp: serde_json::Value = job.try_get("checkpoint")?;
+    let calendar = crate::aggregation::HistoryCalendar::plan_live(
+        &frames,
+        job.try_get("from_unix")?,
+        cursor,
+        page.goal_end,
+        limit as usize,
+        &cp,
+    )
+    .map_err(PageError::Invalid)?;
+    let through = page.source.through;
+    let mut output = calendar
+        .consume_live(cp, &page.source.minutes, through, now, page.available_end)
+        .map_err(PageError::Invalid)?;
+    let finished = through == page.goal_end;
+    let mut error = None;
+    if finished && let Some(live) = output.checkpoint.get_mut("live") {
+        live["admitted"] = false.into();
+        if through
+            < live["goalUnix"]
+                .as_i64()
+                .ok_or(crate::aggregation::Invalid::Checkpoint)
+                .map_err(PageError::Invalid)?
+        {
+            error = Some("waiting_raw");
+        } else if page.available_end > through {
+            live["phase"] = "catchup".into();
+            error = Some("waiting_live_admission");
+        } else {
+            live["phase"] = "fresh".into();
+        }
+    }
+    if through == cursor
+        && output.closed.is_empty()
+        && job
+            .try_get::<Option<i64>, _>("source_generation")?
+            .is_some()
+    {
+        output.heads.clear();
+    }
+    let mut rows = page.source.projections(db, &output).await?;
+    let fence = page.source.fence;
+    let id = fence.id.clone();
+    let instrument = fence.instrument;
+    let (mut tx, generation) = fence.publication(db).await?;
+    let targets=sqlx::query_scalar::<_,Vec<String>>("SELECT ARRAY(SELECT timeframe FROM aggregation_targets WHERE instrument_id=$1 AND enabled) FROM collection_targets WHERE instrument_id=$1 AND enabled")
+        .bind(instrument).fetch_optional(&mut *tx).await?.ok_or(PageError::OwnershipLost)?;
+    let mut heads = rows.split_off(output.closed.len());
+    heads.retain(|h| targets.iter().any(|tf| h["timeframe"] == tf.as_str()));
+    write_candles(&mut tx, &rows, &heads, through).await?;
+    sqlx::query("DELETE FROM aggregation_heads WHERE instrument_id=$1 AND timeframe=ANY($2) AND end_time_unix<=$3")
+        .bind(instrument).bind(frames).bind(through).execute(&mut *tx).await?;
+    let next = if finished { now - now % 60 + 60 } else { 0 };
+    let updated=sqlx::query("WITH moved AS (
+        UPDATE aggregation_fences SET from_unix=least($2::bigint,(SELECT min((value->>'openTimeUnix')::bigint) FROM jsonb_each($3::jsonb->'accumulators'))),to_unix=$2
+        WHERE job_id=$1::text::uuid RETURNING job_id)
+        UPDATE aggregation_jobs SET status='queued',cursor_unix=$2,checkpoint=$3,lease_token=NULL,lease_until=NULL,error=$4,
+        not_before=to_timestamp($5),source_generation=$6,updated_at=clock_timestamp() WHERE id=(SELECT job_id FROM moved)")
+        .bind(id).bind(through).bind(output.checkpoint).bind(error).bind(next as f64).bind(generation).execute(&mut *tx).await?;
+    if updated.rows_affected() != 1 {
+        return Err(PageError::OwnershipLost);
+    }
+    sqlx::query(
+        "DELETE FROM aggregation_dirty WHERE instrument_id=$1 AND spans='{}'::int8multirange",
+    )
+    .bind(instrument)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn write_candles(
+    tx: &mut PgConnection,
+    closed: &[serde_json::Value],
+    heads: &[serde_json::Value],
+    through: i64,
+) -> Result<(), Error> {
+    for (sql, rows) in [
+        (include_str!("publish_closed.sql"), closed),
+        (include_str!("publish_heads.sql"), heads),
+    ] {
+        if !rows.is_empty() {
+            sqlx::query(sql)
+                .bind(sqlx::types::Json(rows))
+                .bind(through)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 impl HistoryPage {
     pub async fn publish(
         self,
@@ -485,20 +587,7 @@ impl HistoryPage {
         let id = self.fence.id.clone();
         let instrument = self.fence.instrument;
         let (mut tx, generation) = self.fence.publication(db).await?;
-        if !closed.is_empty() {
-            sqlx::query(include_str!("publish_closed.sql"))
-                .bind(sqlx::types::Json(closed))
-                .bind(through)
-                .execute(&mut *tx)
-                .await?;
-        }
-        if !heads.is_empty() {
-            sqlx::query(include_str!("publish_heads.sql"))
-                .bind(sqlx::types::Json(heads))
-                .bind(through)
-                .execute(&mut *tx)
-                .await?;
-        }
+        write_candles(&mut tx, closed, heads, through).await?;
         let mut cp = output.checkpoint;
         let done = through == job_end;
         if done {
