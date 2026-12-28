@@ -36,12 +36,15 @@ pub struct InsertResult {
 }
 
 pub(crate) fn valid_decimal(value: &str) -> bool {
+    value.len() <= 128 && decimal_digits(value)
+}
+
+pub(crate) fn decimal_digits(value: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    value.len() <= 128
-        && match value.split_once('.') {
-            Some((whole, fraction)) => digits(whole) && digits(fraction),
-            None => digits(value),
-        }
+    match value.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(value),
+    }
 }
 
 async fn ensure_partitions(

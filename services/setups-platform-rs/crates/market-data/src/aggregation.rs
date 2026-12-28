@@ -1,6 +1,7 @@
 use crate::storage::{Observation, valid_decimal};
 use chrono::{DateTime, Datelike, Months};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 #[derive(Debug, PartialEq)]
 pub enum Invalid {
@@ -10,9 +11,12 @@ pub enum Invalid {
     Order,
     Decimal,
     Ohlc,
+    Checkpoint,
+    FutureMinute,
+    BucketNotClosed,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Values {
     open: String,
@@ -87,6 +91,143 @@ fn sum(a: &str, b: &str) -> String {
 }
 
 impl Accumulator {
+    pub fn restore(row: &Value) -> Result<Self, Invalid> {
+        use Invalid::Checkpoint;
+        let integer = |key: &str| row[key].as_i64().ok_or(Checkpoint);
+        let nullable = |key: &str| match row.get(key) {
+            Some(Value::Null) => Ok(None),
+            _ => integer(key).map(Some),
+        };
+        let start = integer("openTimeUnix")?;
+        let mut a = Self::new(row["timeframe"].as_str().ok_or(Checkpoint)?, start)?;
+        let n = integer("observedMinutes")?;
+        if integer("version")? != 1
+            || start != a.open_time_unix
+            || integer("endTimeUnix")? != a.end_time_unix
+            || integer("expectedMinutes")? != a.expected_minutes
+            || !(0..=a.expected_minutes).contains(&n)
+        {
+            return Err(Checkpoint);
+        }
+        a.observed_minutes = n;
+        a.first_minute_open_time_unix = nullable("firstMinuteOpenTimeUnix")?;
+        a.last_minute_open_time_unix = nullable("lastMinuteOpenTimeUnix")?;
+        a.data_through_unix = nullable("dataThroughUnix")?;
+        // Older v1 checkpoints did not record extreme timestamps.
+        for (key, slot) in [
+            ("highTimeUnix", &mut a.high_time_unix),
+            ("lowTimeUnix", &mut a.low_time_unix),
+        ] {
+            if row.get(key).is_some() {
+                *slot = nullable(key)?;
+            }
+        }
+        let candle = row.get("candle").ok_or(Checkpoint)?;
+        if n == 0 {
+            if !candle.is_null()
+                || [
+                    a.first_minute_open_time_unix,
+                    a.last_minute_open_time_unix,
+                    a.data_through_unix,
+                    a.high_time_unix,
+                    a.low_time_unix,
+                ]
+                .iter()
+                .any(Option::is_some)
+            {
+                return Err(Checkpoint);
+            }
+            return Ok(a);
+        }
+        let first = a.first_minute_open_time_unix.ok_or(Checkpoint)?;
+        let last = a.last_minute_open_time_unix.ok_or(Checkpoint)?;
+        if first < start
+            || last >= a.end_time_unix
+            || first > last
+            || first % 60 != 0
+            || last % 60 != 0
+            || (n == 1 && first != last)
+        {
+            return Err(Checkpoint);
+        }
+        let span = (last - first) / 60 + 1;
+        if n > span
+            || [a.high_time_unix, a.low_time_unix]
+                .into_iter()
+                .flatten()
+                .any(|t| t % 60 != 0 || !(first..=last).contains(&t))
+        {
+            return Err(Checkpoint);
+        }
+        match a.data_through_unix {
+            None if first != start => {}
+            Some(t)
+                if first == start
+                    && t % 60 == 0
+                    && t > first
+                    && (if n == span {
+                        t == last + 60
+                    } else {
+                        t < last && (t - first) / 60 < n
+                    }) => {}
+            _ => return Err(Checkpoint),
+        }
+        for key in ["volume", "quoteTurnover"] {
+            let s = candle[key].as_str().ok_or(Checkpoint)?;
+            if s.len() > 260
+                || !crate::storage::decimal_digits(s)
+                || parts(s).0.len() > 133
+                || s.split_once('.').is_some_and(|(_, f)| f.len() > 126)
+            {
+                return Err(Invalid::Decimal);
+            }
+        }
+        let v = Values::deserialize(candle).map_err(|_| Checkpoint)?;
+        validate_prices(&v.open, &v.high, &v.low, &v.close)?;
+        a.candle = Some(v);
+        Ok(a)
+    }
+
+    pub fn project(&self, now: i64) -> Result<Value, Invalid> {
+        if now.unsigned_abs() > 8_640_000_000_000 {
+            return Err(Invalid::Timestamp);
+        }
+        let mut reasons = Vec::new();
+        if let (Some(first), Some(last)) = (
+            self.first_minute_open_time_unix,
+            self.last_minute_open_time_unix,
+        ) {
+            if last + 60 > now {
+                return Err(Invalid::FutureMinute);
+            }
+            if first != self.open_time_unix {
+                reasons.push("missing_first_minute");
+            }
+            if last != self.end_time_unix - 60 {
+                reasons.push("missing_last_minute");
+            }
+            if self.observed_minutes < (last - first) / 60 + 1 {
+                reasons.push("missing_internal_minutes");
+            }
+        } else {
+            reasons.push("no_real_minutes");
+        }
+        let mut result = json!(self);
+        result.as_object_mut().unwrap().remove("version");
+        result["timeClosed"] = json!(now >= self.end_time_unix);
+        result["complete"] = json!(self.observed_minutes == self.expected_minutes);
+        result["missingMinutes"] = json!(self.expected_minutes - self.observed_minutes);
+        result["incompleteReasons"] = json!(reasons);
+        Ok(result)
+    }
+
+    pub fn finalize(&self, now: i64) -> Result<Value, Invalid> {
+        let result = self.project(now)?;
+        if now < self.end_time_unix {
+            return Err(Invalid::BucketNotClosed);
+        }
+        Ok(result)
+    }
     pub fn new(tf: &str, t: i64) -> Result<Self, Invalid> {
         if t.unsigned_abs() > 8_640_000_000_000 {
             return Err(Invalid::Timestamp);
@@ -153,25 +294,10 @@ impl Accumulator {
         {
             return Err(Invalid::Order);
         }
-        if ![
-            &c.open,
-            &c.high,
-            &c.low,
-            &c.close,
-            &c.volume,
-            &c.quote_turnover,
-        ]
-        .into_iter()
-        .all(|s| valid_decimal(s))
-        {
+        if !valid_decimal(&c.volume) || !valid_decimal(&c.quote_turnover) {
             return Err(Invalid::Decimal);
         }
-        if [&c.open, &c.close]
-            .into_iter()
-            .any(|s| less(s, &c.low) || less(&c.high, s))
-        {
-            return Err(Invalid::Ohlc);
-        }
+        validate_prices(&c.open, &c.high, &c.low, &c.close)?;
         if let Some(v) = &mut self.candle {
             if less(&v.high, &c.high) {
                 v.high = render(&c.high);
@@ -206,6 +332,57 @@ impl Accumulator {
     }
 }
 
+fn validate_prices(open: &str, high: &str, low: &str, close: &str) -> Result<(), Invalid> {
+    if ![open, high, low, close].into_iter().all(valid_decimal) {
+        return Err(Invalid::Decimal);
+    }
+    if [open, close]
+        .into_iter()
+        .any(|s| less(s, low) || less(high, s))
+    {
+        return Err(Invalid::Ohlc);
+    }
+    Ok(())
+}
+
+#[test]
+fn cutoff_and_restore() {
+    let mut row = json!(Accumulator::new("5m", 0).unwrap());
+    assert_eq!(
+        Accumulator::restore(&row).unwrap().finalize(300).unwrap()["incompleteReasons"],
+        json!(["no_real_minutes"])
+    );
+    row["firstMinuteOpenTimeUnix"] = json!(60);
+    row["lastMinuteOpenTimeUnix"] = json!(180);
+    row["observedMinutes"] = json!(2);
+    row["highTimeUnix"] = json!(60);
+    row["lowTimeUnix"] = json!(60);
+    row["candle"] =
+        json!({"open":"1","close":"1","high":"1","low":"1","volume":"2","quoteTurnover":"2"});
+    let a = Accumulator::restore(&row).unwrap();
+    assert_eq!(a.project(239), Err(Invalid::FutureMinute));
+    assert_eq!(a.finalize(240), Err(Invalid::BucketNotClosed));
+    assert_eq!(
+        a.finalize(300).unwrap(),
+        json!({"timeframe":"5m","openTimeUnix":0,"endTimeUnix":300,"timeClosed":true,"complete":false,"expectedMinutes":5,"observedMinutes":2,"missingMinutes":3,"firstMinuteOpenTimeUnix":60,"lastMinuteOpenTimeUnix":180,"dataThroughUnix":null,"highTimeUnix":60,"lowTimeUnix":60,"incompleteReasons":["missing_first_minute","missing_last_minute","missing_internal_minutes"],"candle":row["candle"]})
+    );
+    row.as_object_mut().unwrap().remove("highTimeUnix");
+    assert!(Accumulator::restore(&row).unwrap().project(240).unwrap()["highTimeUnix"].is_null());
+    for (key, value) in [
+        ("version", 2),
+        ("observedMinutes", 4),
+        ("dataThroughUnix", 120),
+        ("lowTimeUnix", 300),
+        ("endTimeUnix", 360),
+    ] {
+        let mut bad = row.clone();
+        bad[key] = json!(value);
+        assert!(Accumulator::restore(&bad).is_err());
+    }
+    row["candle"]["volume"] = json!("9".repeat(134));
+    assert!(Accumulator::restore(&row).is_err());
+}
+
 #[test]
 fn ts_checkpoints() {
     use sha2::{Digest, Sha256};
@@ -233,7 +410,7 @@ fn ts_checkpoints() {
                 a.add(&c).unwrap();
                 assert_eq!(a.add(&c), Err(Invalid::Order));
             }
-            rows.push(a);
+            rows.push(Accumulator::restore(&json!(a)).unwrap());
         }
     }
     // JSON.stringify of the same createAccumulator/addMinute sequence in model.ts.
