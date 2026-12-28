@@ -12,6 +12,60 @@ use tokio_util::io::ReaderStream;
 const MAGIC: &str = "TRADE_SETUPS_BACKUP_V1";
 const HEADER: usize = 4096;
 
+fn directory() -> std::path::PathBuf {
+    std::env::var_os("BACKUP_DIR")
+        .map(Into::into)
+        .unwrap_or_else(|| "./backups".into())
+}
+
+pub(super) async fn status() -> Result<Json<Value>, StatusCode> {
+    restore_status(&directory()).await.map(Json).map_err(|e| {
+        eprintln!("market-data restore status failed: {:?}", e.kind());
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+async fn restore_status(dir: &std::path::Path) -> io::Result<Value> {
+    let pending = tokio::fs::try_exists(dir.join("market-data.restore.pending")).await?;
+    let last = match tokio::fs::File::open(dir.join("market-data.restore.last.json")).await {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(65537).read_to_end(&mut bytes).await?;
+            if bytes.len() > 65536 {
+                return Err(io::Error::other("oversized restore status"));
+            }
+            serde_json::from_slice(&bytes)?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
+        Err(e) => return Err(e),
+    };
+    Ok(json!({"pending":pending,"last":last}))
+}
+
+#[tokio::test]
+async fn restore_markers() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    tokio::fs::write(dir.join("platform.restore.pending"), b"").await?;
+    assert_eq!(
+        restore_status(dir).await?,
+        json!({"pending":false,"last":null})
+    );
+    let marker = dir.join("market-data.restore.pending");
+    let last = dir.join("market-data.restore.last.json");
+    tokio::fs::write(&marker, b"{}").await?;
+    tokio::fs::write(&last, br#"{"status":"failed"}"#).await?;
+    assert_eq!(
+        restore_status(dir).await?,
+        json!({"pending":true,"last":{"status":"failed"}})
+    );
+    tokio::fs::remove_file(marker).await?;
+    assert_eq!(restore_status(dir).await?["pending"], false);
+    tokio::fs::write(last, b"{").await?;
+    assert!(restore_status(dir).await.is_err());
+    Ok(())
+}
+
 pub(super) async fn download(
     State(pool): State<sqlx::PgPool>,
     Extension(slot): Extension<Arc<Semaphore>>,
@@ -58,7 +112,7 @@ pub(super) async fn download(
 }
 
 async fn create(pool: &sqlx::PgPool) -> io::Result<(tokio::fs::File, u64, String)> {
-    let dir = std::env::var_os("BACKUP_DIR").unwrap_or_else(|| "./backups".into());
+    let dir = directory();
     tokio::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
