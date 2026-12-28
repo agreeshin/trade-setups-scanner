@@ -565,6 +565,38 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn history_lease() -> Result<(), Error> {
+    use market_data::storage::aggregation::claim_history;
+    use sqlx::Row;
+    with_connections(async |db,other| {
+        sqlx::raw_sql("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,source_generation,not_before,error)
+            SELECT gen_random_uuid(),1,k,'test',ARRAY['15m'],0,900,0,900,120,gen_random_uuid(),42,now()+delay*interval '1 hour','retry'
+            FROM (VALUES ('history',0),('history',1),('live',0),('repair',0)) t(k,delay)").execute(&mut *db).await?;
+        assert!(claim_history(db,false,30000).await?.is_none());
+        let mut tx=db.begin().await?;
+        let first=claim_history(&mut tx,true,30000).await?.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(2),claim_history(other,true,30000)).await.unwrap()?.is_none());
+        sqlx::query("UPDATE aggregation_jobs SET not_before=now() WHERE kind='history' AND not_before>now()").execute(&mut *other).await?;
+        let second=claim_history(other,true,30000).await?.unwrap();
+        assert_ne!(first.get::<String,_>("id"),second.get::<String,_>("id"));
+        tx.commit().await?;
+        assert!(claim_history(other,true,30000).await?.is_none());
+        let token=first.get::<String,_>("lease_token");
+        assert_eq!(sqlx::query("UPDATE aggregation_jobs SET lease_until=now()-interval '1 second' WHERE status='running' AND error IS NULL AND lease_token::text=$1").bind(&token).execute(&mut *db).await?.rows_affected(),1);
+        let (a,b)=tokio::try_join!(claim_history(db,true,30000),claim_history(other,true,30000))?;
+        assert_ne!(a.is_some(),b.is_some());
+        let resumed=a.or(b).unwrap();
+        for key in ["id","source_epoch"]{assert_eq!(first.get::<String,_>(key),resumed.get::<String,_>(key));}
+        assert_ne!(token,resumed.get::<String,_>("lease_token"));
+        assert_eq!(resumed.get::<i64,_>("cursor_unix"),120);
+        assert_eq!(resumed.get::<i64,_>("source_generation"),42);
+        assert_eq!(resumed.get::<serde_json::Value,_>("checkpoint"),first.get::<serde_json::Value,_>("checkpoint"));
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn history_capacity() -> Result<(), Error> {
     use market_data::storage::aggregation::{Limits, history_rejection};
     use sqlx::Connection;

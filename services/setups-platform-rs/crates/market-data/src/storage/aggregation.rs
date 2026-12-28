@@ -28,6 +28,29 @@ impl Default for Limits {
     }
 }
 
+/// The scheduler supplies the disk/fresh-data budget and history owner availability.
+pub async fn claim_history(
+    db: &mut sqlx::PgConnection,
+    allowed: bool,
+    lease_ms: i32,
+) -> Result<Option<sqlx::postgres::PgRow>, Error> {
+    if !allowed {
+        return Ok(None);
+    }
+    if !(1..=300_000).contains(&lease_ms) {
+        return Err(Error::InvalidArgument("invalid aggregation lease".into()));
+    }
+    sqlx::query("WITH candidate AS (
+        SELECT id FROM aggregation_jobs WHERE kind='history' AND
+          ((status='queued' AND not_before<=now()) OR (status='running' AND lease_until<now()))
+        ORDER BY updated_at,id FOR UPDATE SKIP LOCKED LIMIT 1
+    ) UPDATE aggregation_jobs j SET status='running',lease_token=gen_random_uuid(),error=NULL,
+        lease_until=now()+$1::int*interval '1 millisecond',updated_at=now()
+        FROM candidate c WHERE j.id=c.id RETURNING j.id::text,lease_token::text,instrument_id,timeframes,
+        from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,checkpoint,source_epoch::text,source_generation,idempotency_key")
+        .bind(lease_ms).fetch_optional(db).await
+}
+
 pub(super) async fn advance(
     pool: &sqlx::PgPool,
     only: Option<i32>,
