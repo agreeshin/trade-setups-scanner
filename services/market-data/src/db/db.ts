@@ -2,12 +2,19 @@ import { Kysely, PostgresDialect, type LogEvent } from "kysely";
 import { Pool } from "pg";
 import type { MarketDataDB } from "./schema.js";
 
-export function createDb(databaseUrl: string, options: { max?: number; statementTimeoutMs?: number; applicationName?: string; onQueryPressure?: () => void; prepareAggregationWrites?: boolean } = {}): Kysely<MarketDataDB> {
+export function createDb(databaseUrl: string, options: { max?: number; statementTimeoutMs?: number; applicationName?: string; onQueryPressure?: () => void; onConnectionError?: (error: Error) => void; prepareAggregationWrites?: boolean } = {}): Kysely<MarketDataDB> {
   const pool = new Pool({ connectionString: databaseUrl, max: options.max ?? 10,
     ...(options.statementTimeoutMs===undefined?{}:{statement_timeout:options.statementTimeoutMs,query_timeout:options.statementTimeoutMs+1000,
       // Allow a timed-out statement to roll back and return the sole pool connection.
       connectionTimeoutMillis:options.statementTimeoutMs+1000}),
     ...(options.applicationName===undefined?{}:{application_name:options.applicationName}) });
+  const report = options.onConnectionError;
+  if (report) {
+    // pg-pool forwards idle errors, but detaches its listener while a client is checked out.
+    pool.on("error", report);
+    pool.on("acquire", client => client.on("error", report));
+    pool.on("release", (_, client) => client.off("error", report));
+  }
   if (options.prepareAggregationWrites) pool.on("connect", client => {
     // Two shapes per physical connection. Other page sizes stay unnamed.
     const forms = new Map<string, string>();

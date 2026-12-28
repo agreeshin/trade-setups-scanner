@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { sql, type Kysely } from "kysely";
 import { createDb } from "../../src/db/db.js";
@@ -63,6 +65,35 @@ describe.skipIf(!DATABASE_URL)("isolated PostgreSQL aggregation dirty/fence inva
   });
 
   afterAll(async () => { await db?.destroy(); });
+
+  it("survives an idle transaction disconnect and replaces the aggregation connection", async () => {
+    // An unhandled pg client error kills Node independently of the transaction promise.
+    await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      import assert from 'node:assert/strict';
+      import { setTimeout as delay } from 'node:timers/promises';
+      import { sql } from 'kysely';
+      import { createDb } from '../../src/db/db.ts';
+      const codes = [];
+      const db = createDb(process.env.AGGREGATION_FENCES_TEST_DATABASE_URL, {
+        max: 1, statementTimeoutMs: 5000, prepareAggregationWrites: true,
+        onConnectionError: error => codes.push(error.code),
+      });
+      const pid = async c => (await sql.raw('select pg_backend_pid() pid').execute(c)).rows[0].pid;
+      try {
+        const original = await pid(db);
+        await assert.rejects(db.transaction().execute(async tx => {
+          await tx.insertInto('aggregation_targets').values({ instrument_id: ${instrumentId}, timeframe: '2m', enabled: false }).execute();
+          await sql.raw('set local idle_in_transaction_session_timeout=150').execute(tx);
+          await delay(500);
+          await pid(tx);
+        }));
+        // pg can also report socket termination without a SQLSTATE.
+        assert.deepEqual(codes.filter(code => code !== undefined), ['25P03']);
+        assert.notEqual(await pid(db), original);
+        assert.deepEqual(await db.selectFrom('aggregation_targets').selectAll().where('instrument_id', '=', ${instrumentId}).execute(), []);
+      } finally { await db.destroy(); }
+    `], { cwd: new URL(".", import.meta.url), timeout: 10000 });
+  }, 15000);
 
   async function track() {
     await db.insertInto("aggregation_targets").values({ instrument_id: instrumentId, timeframe: "2m", enabled: false }).execute();
