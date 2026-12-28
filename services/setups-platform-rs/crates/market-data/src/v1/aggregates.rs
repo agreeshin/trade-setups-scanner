@@ -28,6 +28,55 @@ fn db(e: sqlx::Error) -> Failure {
     (status, Json(json!({"error":"aggregation_request_failed"})))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct HeadQuery {
+    instrument_id: i32,
+    timeframe: String,
+}
+
+pub(super) async fn heads(
+    State(pool): State<PgPool>,
+    query: Result<Query<HeadQuery>, QueryRejection>,
+) -> Result<Json<Value>, Failure> {
+    let invalid = || {
+        error(
+            StatusCode::BAD_REQUEST,
+            "invalid_aggregation_request",
+            "Invalid aggregate query",
+        )
+    };
+    let Query(HeadQuery {
+        instrument_id,
+        timeframe,
+    }) = query.map_err(|_| invalid())?;
+    if instrument_id < 1 || !market_data::storage::targets::FRAMES.contains(&timeframe.as_str()) {
+        return Err(invalid());
+    }
+    let now = Utc::now().timestamp();
+    let (from_unix, to_unix) =
+        market_data::aggregation::Accumulator::bounds(&timeframe, now - now % 60)
+            .map_err(|_| invalid())?;
+    page::<false>(
+        pool,
+        Input {
+            instrument_id,
+            timeframe,
+            from_unix,
+            to_unix,
+            include_partial: false,
+            include_current: true,
+            limit: Some(1),
+            after_unix: None,
+            cutoff_unix: None,
+            snapshot_epoch: None,
+            snapshot_revision: None,
+        },
+        true,
+    )
+    .await
+}
+
 pub(super) async fn read<const COVERAGE: bool>(
     State(pool): State<PgPool>,
     query: Result<Query<Input>, QueryRejection>,
@@ -77,6 +126,16 @@ pub(super) async fn read<const COVERAGE: bool>(
             "Cursor must belong to the requested range and include its snapshot",
         ));
     }
+    page::<COVERAGE>(pool, q, false).await
+}
+
+async fn page<const COVERAGE: bool>(
+    pool: PgPool,
+    mut q: Input,
+    head_only: bool,
+) -> Result<Json<Value>, Failure> {
+    let bad = |code, msg| error(StatusCode::BAD_REQUEST, code, msg);
+    let limit = q.limit.unwrap_or(200);
     let mut tx = pool.begin().await.map_err(db)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
@@ -84,6 +143,12 @@ pub(super) async fn read<const COVERAGE: bool>(
         .map_err(db)?;
     let Some((epoch,enabled))=sqlx::query_as::<_,(String,bool)>("SELECT (SELECT epoch::text FROM candle_source_identity WHERE id=1),coalesce(t.enabled,false) FROM instruments i LEFT JOIN aggregation_targets t ON t.instrument_id=i.id AND t.timeframe=$2 WHERE i.id=$1")
         .bind(q.instrument_id).bind(&q.timeframe).fetch_optional(&mut *tx).await.map_err(db)? else{return Err(error(StatusCode::NOT_FOUND,"instrument_not_found","Instrument not found"))};
+    // A disabled target may still own a head from an earlier UTC period.
+    if head_only && let Some((lo,hi))=sqlx::query_as::<_,(i64,i64)>("SELECT open_time_unix,end_time_unix FROM aggregation_heads WHERE instrument_id=$1 AND timeframe=$2")
+        .bind(q.instrument_id).bind(&q.timeframe).fetch_optional(&mut *tx).await.map_err(db)? {
+        q.from_unix=lo.max(0);
+        q.to_unix=hi;
+    }
     let now = Utc::now().timestamp();
     let cutoff = q.cutoff_unix.unwrap_or(now);
     if cutoff > now {
@@ -193,6 +258,20 @@ pub(super) async fn test_page(app: &axum::Router, pool: &PgPool) -> Result<(), s
     .await;
     assert_eq!(coverage["candles"][2].get("candle"), Some(&Value::Null));
     assert_eq!(coverage["heads"][0]["current"], true);
+    let heads = "/v1/aggregates/heads?instrumentId=1&timeframe=2m";
+    probe(app, heads, &[], 401).await;
+    probe(app, &heads.replace("2m", "1m"), &keys, 400).await;
+    let saved = probe(app, heads, &keys, 200).await;
+    assert_eq!(saved["heads"][0]["openTimeUnix"], 360);
+    assert_eq!(saved["heads"][0]["stale"], true);
+    assert_eq!(saved["heads"][0]["timeClosed"], true);
+    let empty = probe(app, &heads.replace("2m", "1M"), &keys, 200).await;
+    assert_eq!(empty["heads"], json!([]));
+    assert_eq!(empty["snapshot"]["revision"], "0");
+    sqlx::query("INSERT INTO aggregation_targets(instrument_id,timeframe,enabled) VALUES(1,'2m',true) ON CONFLICT(instrument_id,timeframe) DO UPDATE SET enabled=true").execute(pool).await?;
+    let enabled = probe(app, heads, &keys, 200).await;
+    assert_eq!(enabled["heads"][0]["stale"], false);
+    assert_eq!(enabled["heads"][0]["liveEnabled"], true);
     probe(app, &format!("{url}&afterUnix=0"), &keys, 400).await;
     probe(
         app,
