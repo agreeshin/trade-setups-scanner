@@ -32,6 +32,45 @@ fn request_hash(ids: &[i32], from: Timestamp, to: Timestamp) -> String {
     format!("{:x}", Sha256::digest(canonical.to_string()))
 }
 
+pub(super) async fn cancel(
+    State(pool): State<PgPool>,
+    path: Result<Path<i32>, PathRejection>,
+) -> Result<Json<Value>, Failure> {
+    let id = plan_id(path)?;
+    let mut tx = pool.begin().await.map_err(database)?;
+    let (version,mut owner)=sqlx::query_as::<_,(i32,String)>("UPDATE backfill_plans SET status='cancelled',updated_at=statement_timestamp() WHERE id=$1 RETURNING workflow_version,requested_by")
+        .bind(id).fetch_optional(&mut *tx).await.map_err(database)?.ok_or_else(||(StatusCode::NOT_FOUND,Json(json!({"error":"plan_not_found"}))))?;
+    if version == 1 {
+        owner.push_str(&format!(":plan:{id}"));
+    }
+    sqlx::query("UPDATE backfill_plan_items SET status='cancelled',updated_at=statement_timestamp() WHERE plan_id=$1 AND status='pending'").bind(id).execute(&mut *tx).await.map_err(database)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(72423413)")
+        .execute(&mut *tx)
+        .await
+        .map_err(database)?;
+    sqlx::query("UPDATE backfill_jobs SET requested_by=array_remove(requested_by,$2),
+        status=CASE WHEN cardinality(array_remove(requested_by,$2))=0 THEN 'cancel_requested' ELSE status END,
+        updated_at=statement_timestamp() WHERE id IN (SELECT job_id FROM backfill_plan_items WHERE plan_id=$1)
+        AND $2=ANY(requested_by) AND status IN ('queued','running','cancel_requested')")
+        .bind(id).bind(owner).execute(&mut *tx).await.map_err(database)?;
+    if version == 1 {
+        // Lock history owners before their fences in canonical instrument order.
+        sqlx::query("WITH children AS MATERIALIZED (
+            SELECT id FROM aggregation_jobs WHERE kind='history' AND id IN
+                (SELECT aggregation_job_id FROM backfill_plan_items WHERE plan_id=$1)
+            ORDER BY instrument_id,id FOR UPDATE
+        ), cancelled AS (
+            UPDATE aggregation_jobs SET status='cancelled',lease_token=NULL,lease_until=NULL,updated_at=statement_timestamp()
+            WHERE id IN (SELECT id FROM children) AND status IN ('queued','running')
+        ), fences AS MATERIALIZED (
+            SELECT job_id FROM aggregation_fences WHERE job_id IN (SELECT id FROM children)
+            ORDER BY instrument_id,job_id FOR UPDATE
+        ) DELETE FROM aggregation_fences WHERE job_id IN (SELECT job_id FROM fences)").bind(id).execute(&mut *tx).await.map_err(database)?;
+    }
+    tx.commit().await.map_err(database)?;
+    detail(State(pool), Ok(Path(id))).await
+}
+
 pub(super) async fn retry(
     State(pool): State<PgPool>,
     axum::Extension(limits): axum::Extension<Limits>,
@@ -328,11 +367,50 @@ mod tests {
         assert_eq!(a["plan"]["id"], b["plan"]["id"]);
         assert_eq!(a["plan"]["counts"]["total"], 2);
         assert_eq!(sqlx::query_as::<_,(i32,bool,bool)>("SELECT instrument_id,raw_ready,job_id IS NOT NULL FROM backfill_plan_items WHERE plan_id>2 ORDER BY instrument_id").fetch_all(&pool).await?,[(1,false,true),(2,true,false)]);
-        sqlx::query("UPDATE backfill_plans SET status='cancelled' WHERE retry_of_plan_id=1")
-            .execute(&pool)
-            .await?;
+        let child = a["plan"]["id"].as_i64().unwrap() as i32;
+        sqlx::raw_sql("UPDATE backfill_jobs SET requested_by=array_append(requested_by,'continuous');
+            WITH jobs AS (INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,status,lease_token,lease_until)
+            SELECT gen_random_uuid(),2,k,'test',ARRAY['15m'],0,60,0,60,0,gen_random_uuid(),'running',gen_random_uuid(),now() FROM (VALUES ('live'),('history')) t(k) RETURNING id)
+            INSERT INTO aggregation_fences(job_id,instrument_id,from_unix,to_unix) SELECT id,2,0,60 FROM jobs;
+            UPDATE backfill_plan_items SET aggregation_job_id=(SELECT id FROM aggregation_jobs WHERE kind='history') WHERE plan_id>2 AND instrument_id=2").execute(&pool).await?;
+        let cancel = |id: i32, key: &str, status: u16| {
+            let req = Request::post(format!("/v1/backfill-plans/{id}/cancel"))
+                .header("x-api-key", key)
+                .body(Body::empty())
+                .unwrap();
+            let router = app.clone();
+            async move {
+                let res = router.oneshot(req).await.unwrap();
+                assert_eq!(res.status(), status);
+                serde_json::from_slice::<Value>(&to_bytes(res.into_body(), 8192).await.unwrap())
+                    .unwrap()
+            }
+        };
+        cancel(child, "bad", 401).await;
+        cancel(999, "first", 404).await;
+        assert_eq!(
+            cancel(child, "second", 200).await["plan"]["status"],
+            "cancelled"
+        );
+        cancel(child, "first", 200).await;
         assert_eq!(retry(1, "first", 202).await["created"], false);
         retry(1, "second", 403).await;
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT status='queued' AND requested_by=ARRAY['continuous'] FROM backfill_jobs"
+            )
+            .fetch_one(&pool)
+            .await?
+        );
+        assert!(sqlx::query_scalar::<_,bool>("SELECT status='cancelled' AND lease_token IS NULL AND lease_until IS NULL FROM aggregation_jobs WHERE kind='history'").fetch_one(&pool).await?);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT kind FROM aggregation_jobs JOIN aggregation_fences ON job_id=id"
+            )
+            .fetch_all(&pool)
+            .await?,
+            ["live"]
+        );
         sqlx::query("DROP SCHEMA md_retry CASCADE")
             .execute(&pool)
             .await?;
