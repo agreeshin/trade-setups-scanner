@@ -9,6 +9,53 @@ use crate::{
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::PgPool;
 
+// Keep the session lock out of the idle pool, including on startup failure.
+pub async fn start(
+    pool: &PgPool,
+) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, sqlx::Error> {
+    let mut owner = pool.acquire().await?;
+    owner.close_on_drop();
+    if !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(72423415)")
+        .fetch_one(&mut *owner)
+        .await?
+    {
+        return Err(sqlx::Error::Protocol(
+            "backfill worker already active".into(),
+        ));
+    }
+    let recovered = recover_running(pool).await?;
+    eprintln!("backfill started recovered={recovered}");
+    Ok(owner)
+}
+
+pub async fn worker(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    gate: &Gate,
+    mut owner: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    mut stop: tokio::sync::watch::Receiver<()>,
+) -> Result<(), sqlx::Error> {
+    use sqlx::Connection;
+    let mut pulse = tokio::time::interval(std::time::Duration::from_secs(30));
+    pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {biased; _=stop.changed()=>break, _=pulse.tick()=>{}}
+        while stop.has_changed().is_ok() {
+            owner.ping().await?;
+            match run_once(pool, client, base, gate, || stop.has_changed().is_ok()).await {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(e) => {
+                    eprintln!("history_drain_failed: {e}");
+                    break;
+                }
+            }
+        }
+    }
+    owner.close().await
+}
+
 /// Only at exclusive ingest startup, before any worker can claim a job.
 pub async fn recover_running(pool: &PgPool) -> Result<u64, sqlx::Error> {
     Ok(

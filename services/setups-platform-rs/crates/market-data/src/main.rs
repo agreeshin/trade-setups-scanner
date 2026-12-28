@@ -173,13 +173,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         reqwest::Url::parse("https://api.bybit.com")?,
         gate.clone(),
     );
-    let router = app(pool.clone(), &keys, backfill_limits()?).layer(axum::Extension(listing));
+    let router =
+        app(pool.clone(), &keys, backfill_limits()?).layer(axum::Extension(listing.clone()));
+    let owner = if env::var("BYBIT_INGEST_ENABLED").as_deref() == Ok("1") {
+        Some(market_data::backfill::start(&pool).await?)
+    } else {
+        None
+    };
+    let history_stop = stopped.clone();
+    let history = async {
+        if let Some(owner) = owner {
+            market_data::backfill::worker(
+                &pool,
+                &listing.0,
+                &listing.1,
+                &listing.2,
+                owner,
+                history_stop,
+            )
+            .await?;
+        }
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
     let server = axum::serve(listener, router).with_graceful_shutdown(async move {
         shutdown.await;
         gate.stop();
         drop(stop);
     });
-    let (result, ()) = tokio::join!(async { server.await }, summary_builder(&pool, stopped));
+    let result = tokio::try_join!(
+        async {
+            server.await?;
+            Ok(())
+        },
+        async {
+            summary_builder(&pool, stopped).await;
+            Ok(())
+        },
+        history
+    );
     pool.close().await;
     result?;
     Ok(())

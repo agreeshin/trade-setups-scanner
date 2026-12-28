@@ -457,6 +457,87 @@ async fn backfill_recovery_and_failures() -> Result<(), Error> {
     }).await
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn background_history() -> Result<(), Error> {
+    use axum::{Json, Router, routing::get};
+    use market_data::{backfill, bybit::gate::Gate};
+    use tokio::time::{Duration, Instant, timeout};
+    with_connections(async |db, _| {
+        let schema: String = sqlx::query_scalar("SELECT current_schema()")
+            .fetch_one(&mut *db)
+            .await?;
+        let options = std::env::var("TEST_DATABASE_URL")
+            .unwrap()
+            .parse::<sqlx::postgres::PgConnectOptions>()?
+            .options([("search_path", schema.as_str())]);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .connect_with(options)
+            .await?;
+        sqlx::query(
+            "INSERT INTO backfill_jobs(instrument_id,from_ts,to_ts,requested_by,status) VALUES
+            (1,$1,$1,ARRAY['manual'],'running'),(2,$1,$1,ARRAY['manual'],'queued')",
+        )
+        .bind(minute(1))
+        .execute(&mut *db)
+        .await?;
+        let owner = backfill::start(&pool).await?;
+        assert!(matches!(
+            backfill::start(&pool).await,
+            Err(Error::Protocol(_))
+        ));
+        let seen = std::sync::Arc::new(tokio::sync::Notify::new());
+        let notify = seen.clone();
+        let app = Router::new().route(
+            "/v5/market/kline",
+            get(
+                move |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    if q["symbol"] == "B" {
+                        notify.notify_one();
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    Json(json!({"retCode":0,"result":{"list":[]}}))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base =
+            reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gate = Gate::new(Instant::now());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (stop, rx) = tokio::sync::watch::channel(());
+        let (result, ()) = timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                backfill::worker(&pool, &client, &base, &gate, owner, rx),
+                async {
+                    seen.notified().await;
+                    gate.stop();
+                    drop(stop);
+                }
+            )
+        })
+        .await
+        .unwrap();
+        result?;
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM backfill_jobs ORDER BY id")
+                .fetch_all(&pool)
+                .await?,
+            ["done", "queued"]
+        );
+        backfill::start(&pool).await?.close().await?;
+        server.abort();
+        let _ = server.await;
+        pool.close().await;
+        Ok(())
+    })
+    .await
+}
+
 async fn check_admission(db: &mut PgConnection, other: &mut PgConnection) -> Result<(), Error> {
     use market_data::storage::backfill::{
         AdmissionError::Limit, Limits, request_backfill as admit,
