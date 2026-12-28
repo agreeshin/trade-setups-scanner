@@ -20,7 +20,7 @@ pub enum AdmissionError {
 }
 
 // One instance per Bybit client, shared across all request lanes.
-pub struct Gate(Mutex<State>);
+pub struct Gate(Mutex<State>, pub(super) tokio::sync::watch::Sender<bool>);
 struct State {
     queue: VecDeque<(Priority, Arc<Notify>)>,
     starts: VecDeque<Instant>,
@@ -91,15 +91,18 @@ impl Drop for Permit<'_> {
 
 impl Gate {
     pub fn new(cooldown: Instant) -> Self {
-        Self(Mutex::new(State {
-            queue: VecDeque::new(),
-            starts: VecDeque::new(),
-            active: 0,
-            fresh: 0,
-            interval_ms: 100,
-            cooldown,
-            stopped: false,
-        }))
+        Self(
+            Mutex::new(State {
+                queue: VecDeque::new(),
+                starts: VecDeque::new(),
+                active: 0,
+                fresh: 0,
+                interval_ms: 100,
+                cooldown,
+                stopped: false,
+            }),
+            tokio::sync::watch::channel(false).0,
+        )
     }
     pub async fn acquire(&self, priority: Priority) -> Result<Permit<'_>, AdmissionError> {
         let n = Arc::new(Notify::new());
@@ -198,6 +201,9 @@ impl Gate {
 
     pub(super) fn throttle(&self, until: Instant, ip_ban: bool) -> Instant {
         let mut s = self.0.lock().unwrap();
+        if ip_ban && !s.stopped {
+            self.1.send_replace(false);
+        }
         s.interval_ms = if ip_ban {
             10000
         } else {
@@ -214,6 +220,7 @@ impl Gate {
     pub fn stop(&self) {
         let mut s = self.0.lock().unwrap();
         s.stopped = true;
+        self.1.send_replace(true);
         for (_, n) in s.queue.drain(..) {
             n.notify_one();
         }

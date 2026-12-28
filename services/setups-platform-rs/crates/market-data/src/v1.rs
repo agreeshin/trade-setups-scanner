@@ -854,7 +854,9 @@ mod tests {
             let n=calls.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
             async move {use axum::response::IntoResponse; match n {
                 2=>Json(json!({"retCode":10006})).into_response(),
-                3..=usize::MAX=>(StatusCode::TOO_MANY_REQUESTS,[("retry-after","60")]).into_response(),
+                3=>StatusCode::BAD_GATEWAY.into_response(),
+                5=>StatusCode::FORBIDDEN.into_response(),
+                6..=usize::MAX=>(StatusCode::TOO_MANY_REQUESTS,[("retry-after","60")]).into_response(),
                 _=>Json(json!({"retCode":0,"result":{"list":[{"symbol":"ABCUSDT","status":"Trading","contractType":"LinearPerpetual","quoteCoin":"USDT"}]}})).into_response()
             }}
         }));
@@ -880,21 +882,19 @@ mod tests {
             .await?;
         expected["instruments"][0]["status"] = json!("delisted");
         assert_eq!(probe(&app, path, &["first"], 200).await, expected);
-        assert_eq!(
-            probe(&app, path, &["first"], 502).await,
-            json!({"error":"exchange_listing_failed"})
-        );
         use tokio::time::{Duration, timeout};
         let started = tokio::time::Instant::now();
-        probe(&app, path, &["first"], 502).await;
+        assert_eq!(probe(&app, path, &["first"], 200).await, expected);
         assert!(started.elapsed() >= Duration::from_millis(900));
-        assert!(sqlx::query_scalar::<_,bool>("SELECT (value->>'cooldownUntilIso')::timestamptz>now()+interval '50 seconds' FROM service_state WHERE key='bybit_gate'").fetch_one(&pool).await?);
-        let mut pending = std::pin::pin!(probe(&app, path, &["first"], 502));
-        assert!(
-            timeout(Duration::from_millis(30), &mut pending)
+        assert_eq!(
+            timeout(Duration::from_secs(2), probe(&app, path, &["first"], 502))
                 .await
-                .is_err()
+                .unwrap(),
+            json!({"error":"exchange_listing_failed"})
         );
+        let mut pending = std::pin::pin!(probe(&app, path, &["first"], 502));
+        assert!(timeout(Duration::from_secs(1), &mut pending).await.is_err());
+        assert!(sqlx::query_scalar::<_,bool>("SELECT (value->>'cooldownUntilIso')::timestamptz>now()+interval '50 seconds' FROM service_state WHERE key='bybit_gate'").fetch_one(&pool).await?);
         gate.stop();
         timeout(Duration::from_secs(1), pending).await.unwrap();
         server.abort();

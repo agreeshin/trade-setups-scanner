@@ -6,6 +6,9 @@ use std::{collections::BTreeSet, time::Duration};
 
 #[derive(Debug)]
 pub enum ListingError {
+    IpBan,
+    Interrupted,
+    InvalidJson,
     Admission(gate::AdmissionError),
     Persistence(sqlx::Error),
     Transport(reqwest::Error),
@@ -79,54 +82,39 @@ pub async fn linear_perpetual_usdt_symbols(
         if let Some(value) = cursor.as_ref() {
             url.query_pairs_mut().append_pair("cursor", value);
         }
-        let _permit = gate
-            .acquire(gate::Priority::History)
-            .await
-            .map_err(ListingError::Admission)?;
-        let mut response = client
-            .get(url)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(ListingError::Transport)?;
-        let pause = async |wait: Duration| {
-            let until = tokio::time::Instant::now() + wait;
-            if let Some(db) = pool {
-                gate.persist_throttle(db, until, false)
-                    .await
-                    .map_err(ListingError::Persistence)?;
-            } else {
-                gate.throttle(until, false);
+        let mut attempt = 0;
+        let page = loop {
+            attempt += 1;
+            let mut abort = gate.1.subscribe();
+            let permit = gate
+                .acquire(gate::Priority::History)
+                .await
+                .map_err(ListingError::Admission)?;
+            let result = fetch_page(client, url.clone(), gate, pool, &mut abort).await;
+            drop(permit);
+            let error = match result {
+                Ok(page) => break page,
+                Err(e) => e,
+            };
+            if attempt == 6 {
+                return Err(error);
             }
-            Ok::<_, ListingError>(())
+            match &error {
+                ListingError::Api(10006) | ListingError::IpBan | ListingError::Interrupted => {
+                    continue;
+                }
+                ListingError::Transport(e) if e.status().is_some_and(|s| s == 429) => continue,
+                ListingError::Transport(e) if e.status().is_some_and(|s| !s.is_server_error()) => {
+                    return Err(error);
+                }
+                ListingError::Transport(_) | ListingError::InvalidJson => {}
+                _ => return Err(error),
+            }
+            tokio::select! {
+                _=abort.changed()=>{},
+                _=tokio::time::sleep(Duration::from_millis(100 << (attempt-1)))=>{},
+            }
         };
-        if response.status() == 429 {
-            pause(wait_time(response.headers(), false)).await?;
-        }
-        response
-            .error_for_status_ref()
-            .map_err(ListingError::Transport)?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(ListingError::Transport)? {
-            if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
-                return Err(ListingError::Oversized);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let envelope: Envelope =
-            serde_json::from_slice(&bytes).map_err(|_| ListingError::InvalidPage)?;
-        if envelope.ret_code == 10006 {
-            pause(wait_time(response.headers(), true)).await?;
-        }
-        if envelope.ret_code != 0 {
-            return Err(ListingError::Api(envelope.ret_code));
-        }
-        let page: Page = serde_json::from_value(envelope.result.ok_or(ListingError::InvalidPage)?)
-            .map_err(|_| ListingError::InvalidPage)?;
-        if page.list.len() > 1000 {
-            return Err(ListingError::Oversized);
-        }
-        gate.success();
         for row in page.list {
             if row.status == "Trading"
                 && row.contract_type.as_deref() == Some("LinearPerpetual")
@@ -143,12 +131,159 @@ pub async fn linear_perpetual_usdt_symbols(
     Ok(symbols.into_iter().collect())
 }
 
+async fn fetch_page(
+    client: &Client,
+    url: Url,
+    gate: &gate::Gate,
+    pool: Option<&sqlx::PgPool>,
+    abort: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Page, ListingError> {
+    let read = async {
+        let mut response = client
+            .get(url)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(ListingError::Transport)?;
+        let mut bytes = Vec::new();
+        if response.status() == 200 || response.status() == 403 {
+            while let Some(chunk) = response.chunk().await.map_err(ListingError::Transport)? {
+                if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
+                    return Err(ListingError::Oversized);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        Ok((response, bytes))
+    };
+    // Only interrupt network I/O, never the durable cooldown write.
+    let (response, bytes) = tokio::select! {biased;
+        _=abort.changed()=>return Err(ListingError::Interrupted),
+        result=read=>result?,
+    };
+    let pause = async |wait: Duration, ban: bool| {
+        let until = tokio::time::Instant::now() + wait;
+        if let Some(db) = pool {
+            gate.persist_throttle(db, until, ban)
+                .await
+                .map_err(ListingError::Persistence)?;
+        } else {
+            gate.throttle(until, ban);
+        }
+        Ok::<_, ListingError>(())
+    };
+    if response.status() == 403
+        && bytes
+            .windows(b"access too frequent".len())
+            .any(|w| w.eq_ignore_ascii_case(b"access too frequent"))
+    {
+        pause(wait_time(response.headers(), false), true).await?;
+        return Err(ListingError::IpBan);
+    }
+    if response.status() == 429 {
+        pause(wait_time(response.headers(), false), false).await?;
+    }
+    response
+        .error_for_status_ref()
+        .map_err(ListingError::Transport)?;
+    if response.status() != 200 {
+        return Err(ListingError::InvalidPage);
+    }
+    let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|e| {
+        if e.is_data() {
+            ListingError::InvalidPage
+        } else {
+            ListingError::InvalidJson
+        }
+    })?;
+    if envelope.ret_code == 10006 {
+        pause(wait_time(response.headers(), true), false).await?;
+    }
+    if envelope.ret_code != 0 {
+        return Err(ListingError::Api(envelope.ret_code));
+    }
+    let page: Page = serde_json::from_value(envelope.result.ok_or(ListingError::InvalidPage)?)
+        .map_err(|_| ListingError::InvalidPage)?;
+    if page.list.len() > 1000 {
+        return Err(ListingError::Oversized);
+    }
+    gate.success();
+    Ok(page)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Json, Router, extract::Query, routing::get};
     use serde_json::json;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn ban_interrupts_inflight_and_stop_cancels_wait() {
+        use tokio::time::{Instant, timeout};
+        let client = Client::builder().no_proxy().build().unwrap();
+        let gate = gate::Gate::new(Instant::now());
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let app = Router::new()
+            .route(
+                "/slow",
+                get(move || async move {
+                    signal.notify_one();
+                    std::future::pending::<String>().await
+                }),
+            )
+            .route(
+                "/ban",
+                get(|| async { (reqwest::StatusCode::FORBIDDEN, "Access Too Frequent") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for ban in [true, false] {
+            let gate = if ban {
+                &gate
+            } else {
+                &gate::Gate::new(Instant::now())
+            };
+            let mut abort = gate.1.subscribe();
+            let slow = fetch_page(&client, base.join("slow").unwrap(), gate, None, &mut abort);
+            let interrupt = async {
+                started.notified().await;
+                if ban {
+                    assert!(matches!(
+                        fetch_page(
+                            &client,
+                            base.join("ban").unwrap(),
+                            gate,
+                            None,
+                            &mut gate.1.subscribe()
+                        )
+                        .await,
+                        Err(ListingError::IpBan)
+                    ));
+                    assert!(
+                        timeout(
+                            Duration::from_millis(30),
+                            gate.acquire(gate::Priority::Fresh)
+                        )
+                        .await
+                        .is_err()
+                    );
+                } else {
+                    gate.stop();
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(2), async {
+                tokio::join!(slow, interrupt)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(ListingError::Interrupted)));
+        }
+        server.abort();
+        let _ = server.await;
+    }
 
     #[tokio::test]
     async fn listing_pages() {
