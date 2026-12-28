@@ -565,6 +565,33 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn background_aggregation() -> Result<(), Error> {
+    use market_data::storage::aggregation::{Limits, history_worker};
+    use tokio::time::{Duration, timeout};
+    with_connections(async |db,_| {
+        let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await?;
+        insert_candle_batch(db,&[bar(1,1,"101"),bar(1,2,"102")],None).await?;
+        sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch)
+            SELECT gen_random_uuid(),1,'history','test',ARRAY['5m'],$1,$2,$1,$2,$1,epoch FROM candle_source_identity WHERE id=1").bind(minute(1).timestamp()).bind(minute(6).timestamp()).execute(&mut *db).await?;
+        let (stop,rx)=tokio::sync::watch::channel(());
+        let worker=history_worker(&pool,Limits{page_size:1,..Limits::default()},30000,10000,5000,rx);
+        let observe=async {
+            while !sqlx::query_scalar::<_,bool>("SELECT status='done' AND EXISTS(SELECT FROM aggregated_candles WHERE real_minutes=2) FROM aggregation_jobs").fetch_one(&mut *db).await? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(stop);
+            Ok::<_,Error>(())
+        };
+        timeout(Duration::from_secs(5),async {tokio::join!(worker,observe)}).await.unwrap().1?;
+        pool.close().await;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn history_reuse() -> Result<(), Error> {
     use market_data::storage::aggregation::run_history_once;
     with_connections(async |db,other| {

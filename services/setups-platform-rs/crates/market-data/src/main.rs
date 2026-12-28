@@ -202,6 +202,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         gate.clone(),
     );
     let limits = backfill_limits()?;
+    let bounded = |key: &str, default: i32, max: i32| -> Result<i32, String> {
+        match env::var_os(key) {
+            None => Ok(default),
+            Some(raw) => raw
+                .to_str()
+                .and_then(|v| v.parse().ok())
+                .filter(|v| (1..=max).contains(v))
+                .ok_or_else(|| format!("invalid {key}")),
+        }
+    };
+    let lease = bounded("AGGREGATION_LEASE_MS", 30000, 300000)?;
+    let tick = bounded("AGGREGATION_TICK_MS", 1000, 30000)?;
+    let statement = bounded("AGGREGATION_STATEMENT_TIMEOUT_MS", 5000, 30000)?;
+    let aggregate_stop = stopped.clone();
     let router = app(pool.clone(), &keys, limits).layer(axum::Extension(listing.clone()));
     let owner = if env::var("BYBIT_INGEST_ENABLED").as_deref() == Ok("1") {
         Some(market_data::backfill::start(&pool).await?)
@@ -250,6 +264,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         async {
             summary_builder(&pool, stopped).await;
+            Ok(())
+        },
+        async {
+            market_data::storage::aggregation::history_worker(
+                &pool,
+                limits.aggregation,
+                lease,
+                tick,
+                statement,
+                aggregate_stop,
+            )
+            .await;
             Ok(())
         },
         history

@@ -148,6 +148,63 @@ pub async fn read_history_page(
     })
 }
 
+/// A single history lane shares the service pool and bounds memory to one page.
+pub async fn history_worker(
+    pool: &sqlx::PgPool,
+    limits: Limits,
+    lease_ms: i32,
+    tick_ms: i32,
+    statement_ms: i32,
+    mut stop: tokio::sync::watch::Receiver<()>,
+) {
+    loop {
+        let drain = async {
+            let mut db =
+                tokio::select! {biased; _=stop.changed()=>return Ok(()), db=pool.acquire()=>db?};
+            // Never leak the worker's session timeout to an API connection on cancellation.
+            db.close_on_drop();
+            sqlx::query("SELECT set_config('statement_timeout',$1,false)")
+                .bind(statement_ms.to_string())
+                .execute(&mut *db)
+                .await?;
+            while matches!(stop.has_changed(), Ok(false)) {
+                let allowed:bool=sqlx::query_scalar("SELECT pg_database_size(current_database()) + $1::bigint +
+                        coalesce(sum((greatest(0,extract(epoch FROM (to_ts-from_ts))/60)+1)*512+4096),0) < $2::bigint
+                        FROM backfill_jobs WHERE status IN ('queued','running','cancel_requested')")
+                        .bind(limits.raw_reserve).bind(limits.bytes).fetch_one(&mut *db).await?;
+                if !matches!(stop.has_changed(), Ok(false)) {
+                    break;
+                }
+                if !run_history_once(
+                    &mut db,
+                    allowed,
+                    lease_ms,
+                    limits.page_size,
+                    chrono::Utc::now().timestamp(),
+                )
+                .await?
+                {
+                    tokio::select! {biased; _=stop.changed()=>break, _=tokio::time::sleep(std::time::Duration::from_millis(tick_ms as u64))=>{}}
+                }
+            }
+            Ok::<_, PageError>(())
+        };
+        if let Err(e) = drain.await {
+            let kind = match e {
+                PageError::Database(_) => "database",
+                PageError::EpochChanged => "epoch",
+                PageError::Invalid(_) => "invalid",
+                PageError::SourceChanged => "source",
+                PageError::OwnershipLost => "ownership",
+            };
+            eprintln!("market-data history aggregation failed kind={kind}");
+        } else {
+            return;
+        }
+        tokio::select! {biased; _=stop.changed()=>return, _=tokio::time::sleep(std::time::Duration::from_millis(tick_ms as u64))=>{}}
+    }
+}
+
 /// Process one bounded history page. The caller owns scheduling and error reporting.
 pub async fn run_history_once(
     db: &mut PgConnection,
