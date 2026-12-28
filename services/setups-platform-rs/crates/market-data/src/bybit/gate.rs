@@ -156,7 +156,47 @@ impl Gate {
         s.interval_ms -= (s.interval_ms - 34).div_ceil(20);
         s.wake();
     }
-    pub fn throttle(&self, until: Instant, ip_ban: bool) -> Instant {
+    pub async fn restore(db: &mut sqlx::PgConnection) -> Result<Self, sqlx::Error> {
+        let saved = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT value->>'cooldownUntilIso' FROM service_state WHERE key='bybit_gate'",
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten();
+        let remaining = match saved {
+            Some(iso) => {
+                let until = chrono::DateTime::parse_from_rfc3339(&iso)
+                    .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+                until
+                    .signed_duration_since(chrono::Utc::now())
+                    .max(chrono::TimeDelta::zero())
+                    .to_std()
+                    .unwrap()
+            }
+            None => Duration::ZERO,
+        };
+        Ok(Self::new(Instant::now() + remaining))
+    }
+
+    pub async fn persist_throttle(
+        &self,
+        db: &mut sqlx::PgConnection,
+        until: Instant,
+        ip_ban: bool,
+    ) -> Result<(), sqlx::Error> {
+        let deadline = self.throttle(until, ip_ban);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let iso =
+            (chrono::Utc::now() + remaining).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        // TS writes canonical UTC strings with fixed millisecond precision.
+        sqlx::query("INSERT INTO service_state(key,value) VALUES ('bybit_gate',jsonb_build_object('cooldownUntilIso',$1::text))
+            ON CONFLICT(key) DO UPDATE SET value=jsonb_build_object('cooldownUntilIso',
+                greatest(service_state.value->>'cooldownUntilIso',$1::text)), updated_at=statement_timestamp()")
+            .bind(iso).execute(db).await?;
+        Ok(())
+    }
+
+    fn throttle(&self, until: Instant, ip_ban: bool) -> Instant {
         let mut s = self.0.lock().unwrap();
         s.interval_ms = if ip_ban {
             10000

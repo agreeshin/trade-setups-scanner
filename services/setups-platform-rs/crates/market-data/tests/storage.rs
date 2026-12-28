@@ -210,6 +210,30 @@ async fn catalog_refresh() -> Result<(), Error> {
     }).await
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn bybit_cooldown_restart() -> Result<(), Error> {
+    use market_data::bybit::gate::{Gate, Priority};
+    use tokio::time::{Duration, Instant, timeout};
+    with_connections(async |db,other| {
+        let short=Gate::restore(db).await?;
+        let long=Gate::restore(other).await?;
+        let start=Instant::now();
+        tokio::try_join!(short.persist_throttle(db,start+Duration::from_secs(1),false),long.persist_throttle(other,start,true))?;
+        short.persist_throttle(db,start+Duration::from_secs(2),false).await?;
+        let iso:String=sqlx::query_scalar("SELECT value->>'cooldownUntilIso' FROM service_state WHERE key='bybit_gate'").fetch_one(&mut *other).await?;
+        assert_eq!(iso.len(),24);
+        assert!(iso.ends_with('Z'));
+        assert!(chrono::DateTime::parse_from_rfc3339(&iso).unwrap()>chrono::Utc::now()+chrono::TimeDelta::seconds(590));
+        let restored=Gate::restore(db).await?;
+        assert!(timeout(Duration::from_millis(25),restored.acquire(Priority::Fresh)).await.is_err());
+        sqlx::query(r#"UPDATE service_state SET value='{"cooldownUntilIso":"2020-01-01T00:00:00.000Z"}' WHERE key='bybit_gate'"#).execute(&mut *other).await?;
+        let expired=Gate::restore(db).await?;
+        drop(timeout(Duration::from_secs(1),expired.acquire(Priority::History)).await.unwrap().unwrap());
+        Ok(())
+    }).await
+}
+
 async fn concurrent(db: &mut PgConnection, other: &mut PgConnection) -> Result<(), Error> {
     insert_candle_batch(db, &[bar(1, 0, "101")], None).await?;
     let a = [bar(2, 1, "102"), bar(1, 1, "103")];
