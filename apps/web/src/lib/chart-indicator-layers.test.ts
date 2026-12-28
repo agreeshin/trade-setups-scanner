@@ -4,6 +4,7 @@ import type { IndicatorComputation, IndicatorRay, IndicatorResult, IndicatorTria
 
 const pivot = { instanceId: "pivot", definitionId: "pivot-high-ray", version: 1, params: { leftMinutes: 720, rightMinutes: 720 } } as IndicatorComputation;
 const bull = { instanceId: "bull", definitionId: "triangles_bullish", version: 1, params: { timeframes: ["5m"] } } as unknown as IndicatorComputation;
+const imbalance = { instanceId: "imbalance", definitionId: "imbalance", version: 1, params: { timeframes: ["1h"], minWidthPercent: 1 } } as IndicatorComputation;
 const ray = (id: string, anchorAt: number, endedAt: number | null = null): IndicatorRay =>
   ({ id, anchorAt, availableAt: anchorAt + 60, price: "100", endedAt, endAvailableAt: endedAt === null ? null : endedAt + 60, activeAtFrom: true });
 const result = (instance: IndicatorComputation, objects: IndicatorRay[] = [], triangles?: IndicatorTriangle[]): IndicatorResult =>
@@ -21,7 +22,7 @@ describe("incremental indicator layer merge", () => {
     expect(indicatorDue(bull15, 60_000, 60_060, "1m")).toBe(false);
     expect(indicatorDue(bull15, 60_000, 60_900, "1m")).toBe(true);
     expect(indicatorDue(pivot, 60_000, 60_060, "1m")).toBe(true);
-    expect(indicatorDue(imbalance, 60_000, 60_060, "1m")).toBe(false);
+    expect(indicatorDue(imbalance, 60_000, 60_060, "1m")).toBe(true);
     expect(indicatorDue(imbalance, 60_000, 63_600, "1m")).toBe(true);
     expect(indicatorDue(rsi, 60_000, 60_060, "5m")).toBe(false);
     expect(indicatorDue(rsi, 60_000, 60_300, "5m")).toBe(true);
@@ -60,6 +61,15 @@ describe("incremental indicator layer merge", () => {
     const merged = mergeIndicatorPage(first, second, { from: 500, to: 1000 }, domain);
     expect(merged.changed).toBe(true);
     expect(merged.result.triangles!.map((item) => item.id)).toEqual(["existing", "fresh"]);
+  });
+  it("replaces an open imbalance remainder when its boundaries shrink", () => {
+    const root = { timeframe: "1h" as const, direction: "bearish" as const, originalLower: "100", originalUpper: "120", startAt: 100 };
+    const first: IndicatorResult = { instance: imbalance, quality: { status: "ready" }, outputs: [], values: [], objects: [], events: [],
+      imbalanceSegments: [{ ...root, id: "old", lower: "100", upper: "120", endAt: null }] };
+    const next = { ...root, id: "new", lower: "110", upper: "120", endAt: null };
+    const merged = mergeIndicatorPage(first, { ...first, imbalanceSegments: [next] }, { from: 0, to: 500 }, domain);
+    expect(merged.changed).toBe(true);
+    expect(merged.result.imbalanceSegments).toEqual([next]);
   });
   it("clips retained objects to the rendered domain and reports the removal", () => {
     const first = result(pivot, [ray("left", 100, 150), ray("right", 9_900)]);

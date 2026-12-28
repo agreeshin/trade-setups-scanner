@@ -113,6 +113,7 @@ export class ChartAdapter {
   private indicatorCoverage = new Map<string, ChartRange[]>();
   /** Ranges merged at the current knowledge horizon; the increment is requested once per asOf. */
   private indicatorFresh = new Map<string, ChartRange[]>();
+  private indicatorFreshHorizons = new Map<string, number>();
   private indicatorHorizons = new Map<string, number>();
   private indicatorStatus: IndicatorStatus = { kind: "idle" };
   private indicatorController: AbortController | undefined;
@@ -263,7 +264,7 @@ export class ChartAdapter {
   }
   retry(): void { this.failure = undefined; this.schedule(0); }
   get screenCapacity(): number { return screenBuckets(this.chart.timeScale().width() || this.host.clientWidth); }
-  retryIndicators(): void { this.indicatorController?.abort(); this.indicatorCoverage.clear(); this.indicatorFresh.clear(); this.indicatorHorizons.clear(); this.indicatorStatus = { kind: "idle" }; this.schedule(0); }
+  retryIndicators(): void { this.indicatorController?.abort(); this.indicatorCoverage.clear(); this.indicatorFresh.clear(); this.indicatorFreshHorizons.clear(); this.indicatorHorizons.clear(); this.indicatorStatus = { kind: "idle" }; this.schedule(0); }
   retryLive(): void { this.stopLive(); this.ensureLive(); }
   setIndicators(indicators: readonly ChartIndicator[]): void {
     if (this.disposed) return;
@@ -273,6 +274,7 @@ export class ChartAdapter {
     this.indicators = [...indicators];
     for (const key of this.indicatorCoverage.keys()) if (!indicators.some((item) => computationKey(item.computation) === key)) this.indicatorCoverage.delete(key);
     for (const key of this.indicatorFresh.keys()) if (!indicators.some((item) => computationKey(item.computation) === key)) this.indicatorFresh.delete(key);
+    for (const key of this.indicatorFreshHorizons.keys()) if (!indicators.some((item) => computationKey(item.computation) === key)) this.indicatorFreshHorizons.delete(key);
     for (const key of this.indicatorHorizons.keys()) if (!indicators.some((item) => computationKey(item.computation) === key)) this.indicatorHorizons.delete(key);
     this.savedCausesRenderer?.setIndicators(indicators);
     // Deleted/reconfigured instances release their retained output; hidden instances may reuse it.
@@ -314,7 +316,7 @@ export class ChartAdapter {
     if (this.savedPositionRenderer) { this.candles.detachPrimitive(this.savedPositionRenderer); this.savedPositionRenderer = undefined; }
     if (this.savedCausesRenderer) { this.candles.detachPrimitive(this.savedCausesRenderer); this.savedCausesRenderer = undefined; }
     this.candles.detachPrimitive(this.drawingsRenderer);
-    this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicatorCoverage.clear(); this.indicatorFresh.clear(); this.indicatorHorizons.clear(); this.indicators = [];
+    this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicatorCoverage.clear(); this.indicatorFresh.clear(); this.indicatorFreshHorizons.clear(); this.indicatorHorizons.clear(); this.indicators = [];
     this.chart.remove(); this.bars.clear(); this.covered = []; this.coverages = []; this.tooltip.textContent = "";
   }
   private canLoad(): boolean { return this.active && !this.disposed && !document.hidden; }
@@ -839,7 +841,9 @@ export class ChartAdapter {
         if (!results.some((entry) => computationKey(entry.instance) === key)) {
           this.indicatorCoverage.delete(key); this.indicatorFresh.delete(key); this.indicatorHorizons.delete(key);
         }
-        if (this.indicatorHorizons.get(key) !== asOf) this.indicatorFresh.delete(key);
+        if (this.indicatorFreshHorizons.get(key) !== asOf) {
+          this.indicatorFresh.delete(key); this.indicatorFreshHorizons.set(key, asOf);
+        }
         const ranges = this.indicatorRanges(instance, target, scope);
         for (const window of ranges) for (let from = window.from; from < window.to;) {
           const to = Math.min(window.to, shiftBucket(from, this.timeframe, this.timeframe === "1M" ? 50 : 1000));
@@ -859,7 +863,12 @@ export class ChartAdapter {
           const items = (result.triangles ?? []).reduce((count, triangle) => count + 1 + triangle.touches.length + (triangle.pole ? 1 : 0), 0);
           if (items > MAX_INDICATOR_ITEMS || (result.imbalanceSegments?.length ?? 0) > MAX_INDICATOR_ITEMS || (result.zones?.length ?? 0) > MAX_INDICATOR_ITEMS || result.objects.length > 32768 || result.events.length > 32768) throw new Error("Слишком много объектов индикатора для текущего окна.");
           if (index < 0) results.push(result); else results[index] = result;
-          this.indicatorHorizons.set(key, asOf);
+          // The knowledge cursor advances only when this page covers the gap from the cursor,
+          // or when earlier fresh pages at the same asOf already covered that gap.
+          const freshBefore = this.indicatorFresh.get(key) ?? [];
+          const gapCovered = previousHorizon === undefined || from <= previousHorizon || missingChartRanges({ from: previousHorizon, to: from }, freshBefore).length === 0;
+          if (previousHorizon === undefined) this.indicatorHorizons.set(key, asOf);
+          else if (gapCovered) this.indicatorHorizons.set(key, Math.min(Math.max(previousHorizon, to), asOf));
           this.indicatorCoverage.set(key, mergeChartRanges([...(this.indicatorCoverage.get(key) ?? []), { from, to }]).map((range) => ({ from: Math.max(domain.from, range.from), to: Math.min(domain.to, range.to) })).filter((range) => range.from < range.to));
           this.indicatorFresh.set(key, mergeChartRanges([...(this.indicatorFresh.get(key) ?? []), { from, to }]).map((range) => ({ from: Math.max(domain.from, range.from), to: Math.min(domain.to, range.to) })).filter((range) => range.from < range.to));
           if (changed || this.indicatorResponse?.scope.asOf !== scope.asOf) publish();
@@ -912,8 +921,11 @@ export class ChartAdapter {
     const previousHorizon = this.indicatorHorizons.get(key);
     if (previousHorizon !== undefined && asOf > previousHorizon) {
       if (indicatorDue(instance, previousHorizon, asOf, this.timeframe)) {
-        const from = bucketAt(Math.max(previousHorizon, target.from), this.timeframe); const to = bucketAt(Math.min(asOf, target.to), this.timeframe);
-        const fresh = this.indicatorHorizons.get(key) === asOf ? this.indicatorFresh.get(key) ?? [] : [];
+        // The knowledge increment is not clipped to the visible window: objects anchored in
+        // an older retained range can change state (ray closed, imbalance filled, triangle
+        // invalidated) during this interval. The server returns them by their end/active time.
+        const from = bucketAt(previousHorizon, this.timeframe); const to = bucketAt(asOf, this.timeframe);
+        const fresh = this.indicatorFreshHorizons.get(key) === asOf ? this.indicatorFresh.get(key) ?? [] : [];
         if (from < to) ranges.push(...missingChartRanges({ from, to }, fresh));
       } else {
         // The live tail is not computable for this layer until its own period closes. Keep

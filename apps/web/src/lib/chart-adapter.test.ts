@@ -128,6 +128,17 @@ describe("live display updates are isolated from saved history and indicators", 
     expect(body.scope.to - body.scope.from).toBeLessThanOrEqual(3600);
     expect(body.instances.map((instance) => instance.definitionId)).toEqual(["triangles_bullish"]);
   });
+  it("refreshes an older retained range when the knowledge horizon advances", async () => {
+    const f = liveFixture("5m", true); adapter.setIndicators([indicatorSetting("triangles_bullish")]); await tick(0); f.snapshot(); await tick(300);
+    const before = reads.filter((read) => read.init?.method === "POST").length;
+    f.send(f.candle({ confirmed: true, complete: true })); await tick(0);
+    const posts = reads.slice(before).filter((read) => read.init?.method === "POST");
+    expect(posts.length).toBeGreaterThan(0);
+    const body = JSON.parse(posts.at(-1)!.init!.body as string) as { scope: IndicatorScope };
+    expect(body.scope.asOf).toBeGreaterThanOrEqual(60_300);
+    expect(body.scope.from).toBeLessThanOrEqual(60_000);
+    expect(body.scope.to).toBeGreaterThanOrEqual(60_300);
+  });
 });
 vi.mock("lightweight-charts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("lightweight-charts")>();

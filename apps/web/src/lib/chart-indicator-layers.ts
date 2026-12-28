@@ -1,6 +1,6 @@
 import { bucketAt, shiftBucket, type ChartRange, type ChartTimeframe } from "./chart-api";
 import {
-  computationKey, imbalanceSegmentKey, isTriangleComputation,
+  computationKey, isTriangleComputation,
   type IndicatorComputation, type IndicatorDivergence, type IndicatorEvent, type IndicatorImbalanceSegment, type IndicatorRay, type IndicatorResult, type IndicatorTriangle, type IndicatorValue,
 } from "./chart-indicators";
 
@@ -8,9 +8,10 @@ export interface IndicatorPageMerge { result: IndicatorResult; changed: boolean 
 
 /** A layer is refreshed only after its own calculation period closes a new candle. */
 export function indicatorDue(instance: IndicatorComputation, previousAsOf: number, asOf: number, chartTimeframe: ChartTimeframe): boolean {
-  const periods: readonly ChartTimeframe[] = instance.definitionId === "pivot-high-ray" ? ["1m"]
-    : instance.definitionId === "imbalance" ? instance.params.timeframes
-      : isTriangleComputation(instance) ? instance.params.timeframes : [chartTimeframe];
+  // Imbalance pieces step on every 1m row: an open zone's boundaries can shrink intra-TF.
+  // Triangles are evaluated on their own timeframe closes; RSI uses the chart timeframe.
+  const periods: readonly ChartTimeframe[] = instance.definitionId === "pivot-high-ray" || instance.definitionId === "imbalance" ? ["1m"]
+    : isTriangleComputation(instance) ? instance.params.timeframes : [chartTimeframe];
   return periods.some((period) => shiftBucket(bucketAt(previousAsOf, period), period, 1) <= asOf);
 }
 
@@ -38,6 +39,27 @@ const sameTriangle = (a: IndicatorTriangle, b: IndicatorTriangle): boolean => a.
   && a.touches.length === b.touches.length && a.touches.every((touch, index) => sameTouch(touch, b.touches[index]!)) && samePole(a.pole, b.pole);
 const sameEvent = (a: IndicatorEvent, b: IndicatorEvent): boolean => a.kind === b.kind && a.objectId === b.objectId && a.anchorAt === b.anchorAt
   && a.availableAt === b.availableAt;
+const sameArray = <T>(a: readonly T[], b: readonly T[], same: (x: T, y: T) => boolean): boolean =>
+  a.length === b.length && a.every((item, index) => same(item, b[index]!));
+const segmentRoot = (segment: IndicatorImbalanceSegment): string =>
+  JSON.stringify([segment.timeframe, segment.direction, segment.startAt, segment.originalLower, segment.originalUpper]);
+
+/** Active imbalance pieces are the current remainder of one root zone: their boundaries can
+ * shrink intra-TF and their public ID changes with the boundaries. A page returns every active
+ * piece of a root, so the whole active remainder is replaced; closed pieces keep exact identity. */
+function mergeSegments(
+  previous: readonly IndicatorImbalanceSegment[] | undefined, page: readonly IndicatorImbalanceSegment[], range: ChartRange,
+): { items: IndicatorImbalanceSegment[]; changed: boolean } {
+  const pageActive = page.filter((segment) => segment.endAt === null);
+  const pageClosed = page.filter((segment) => segment.endAt !== null);
+  const pageRoots = new Set(page.map(segmentRoot));
+  const previousActive = (previous ?? []).filter((segment) => segment.endAt === null);
+  const retainedActive = previousActive.filter((segment) => !pageRoots.has(segmentRoot(segment)));
+  const closed = mergeLayerItems((previous ?? []).filter((segment) => segment.endAt !== null), pageClosed, range, (segment) => segment.id,
+    (segment) => segment.startAt >= range.from && segment.startAt < range.to, sameSegment);
+  const active = [...retainedActive, ...pageActive];
+  return { items: [...closed.items, ...active], changed: closed.changed || !sameArray(previousActive, active, sameSegment) };
+}
 
 /** Merge one authoritative page into the retained layer. The page owns objects originating in
  * [range.from, range.to); objects outside that interval stay untouched. Active objects anchored
@@ -69,17 +91,18 @@ export function mergeIndicatorPage(previous: IndicatorResult | undefined, page: 
     (ray) => ray.anchorAt >= range.from && ray.anchorAt < range.to, sameRay);
   const zones = mergeLayerItems(previous?.zones, page.zones ?? [], range, (zone) => zone.id,
     (zone) => zone.startAt >= range.from && zone.startAt < range.to, sameZone);
-  const segments = mergeLayerItems(previous?.imbalanceSegments, page.imbalanceSegments ?? [], range, imbalanceSegmentKey,
-    (segment) => segment.startAt >= range.from && segment.startAt < range.to, sameSegment);
+  const segments = mergeSegments(previous?.imbalanceSegments, page.imbalanceSegments ?? [], range);
   const triangles = mergeLayerItems(previous?.triangles, page.triangles ?? [], range, (triangle) => triangle.id,
     (triangle) => triangle.startAt >= range.from && triangle.startAt < range.to, sameTriangle);
   const events = mergeLayerItems(previous?.events, page.events, range, (event) => `${event.kind}:${event.objectId}:${event.availableAt}`,
     (event) => event.availableAt >= range.from && event.availableAt < range.to, sameEvent);
   const mergedValues = values.items.filter((point) => point.openAt >= domain.from && point.openAt < domain.to).sort((a, b) => a.openAt - b.openAt);
-  const mergedObjects = objects.items.filter((ray) => ray.anchorAt < domain.to && (ray.endedAt === null || ray.endedAt > domain.from)).sort((a, b) => a.anchorAt - b.anchorAt || a.id.localeCompare(b.id));
-  const mergedZones = zones.items.filter((zone) => zone.throughAt >= domain.from && zone.startAt < domain.to).sort((a, b) => a.startAt - b.startAt || a.id.localeCompare(b.id));
-  const mergedSegments = segments.items.filter((segment) => segment.startAt < domain.to && (segment.endAt === null || segment.endAt > domain.from)).sort((a, b) => a.startAt - b.startAt || imbalanceSegmentKey(a).localeCompare(imbalanceSegmentKey(b)));
-  const mergedTriangles = triangles.items.filter((triangle) => triangle.startAt < domain.to && triangle.endAt > domain.from).sort((a, b) => a.startAt - b.startAt || a.id.localeCompare(b.id));
+  // Keep the server/object insertion order: triangle labels and overlapping imbalance fills
+  // depend on it. A single page therefore renders in exactly the server's order.
+  const mergedObjects = objects.items.filter((ray) => ray.anchorAt < domain.to && (ray.endedAt === null || ray.endedAt > domain.from));
+  const mergedZones = zones.items.filter((zone) => zone.startAt < domain.to && (zone.endAt === null || zone.endAt > domain.from));
+  const mergedSegments = segments.items.filter((segment) => segment.startAt < domain.to && (segment.endAt === null || segment.endAt > domain.from));
+  const mergedTriangles = triangles.items.filter((triangle) => triangle.startAt < domain.to && triangle.endAt > domain.from);
   const mergedEvents = events.items.sort((a, b) => a.availableAt - b.availableAt || a.objectId.localeCompare(b.objectId));
   let changed = previous === undefined || values.changed || objects.changed || zones.changed || segments.changed || triangles.changed || events.changed;
   if (previous) {
