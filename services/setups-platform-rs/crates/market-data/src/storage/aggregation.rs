@@ -147,6 +147,65 @@ pub async fn read_history_page(
     })
 }
 
+impl HistoryPage {
+    /// Merge marker intervals once for the page. Real overlaps include prior checkpoint minutes.
+    pub async fn projections(
+        &self,
+        db: &mut PgConnection,
+        output: &crate::aggregation::HistoryOutput,
+    ) -> Result<Vec<serde_json::Value>, Error> {
+        use serde_json::json;
+        let items = output.closed.iter().chain(&output.heads);
+        if output.closed.is_empty() && output.heads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let invalid = || Error::Protocol("invalid history projection".into());
+        let mut keys = Vec::new();
+        for (p, _) in items.clone() {
+            let lo = p["openTimeUnix"].as_i64().ok_or_else(invalid)?;
+            let end = p["endTimeUnix"].as_i64().ok_or_else(invalid)?;
+            keys.push(json!({"lo":lo,"hi":lo.max(end.min(self.through)),"bucket_end":end}));
+        }
+        let quality=sqlx::query_as::<_,(i64,bool,String)>("WITH keys AS MATERIALIZED (
+            SELECT * FROM ROWS FROM(jsonb_to_recordset($1) AS (lo bigint,hi bigint,bucket_end bigint)) WITH ORDINALITY AS k(lo,hi,bucket_end,ord)
+        ), marked AS MATERIALIZED (
+            SELECT coalesce(range_agg(int8range(extract(epoch FROM from_ts)::bigint,extract(epoch FROM to_ts)::bigint+60)), '{}'::int8multirange) spans
+            FROM gap_verifications WHERE instrument_id=$2 AND kind='no_trade'
+              AND from_ts<to_timestamp((SELECT max(hi) FROM keys)) AND to_ts>=to_timestamp((SELECT min(lo) FROM keys))
+        ) SELECT (SELECT coalesce(sum((upper(r)-lower(r))/60),0)::bigint FROM unnest(spans*int8multirange(int8range(lo,hi))) r),
+            coalesce(i.listed_at>to_timestamp(lo),false) OR coalesce(i.delisted_at<to_timestamp(bucket_end),false),i.status
+            FROM keys CROSS JOIN marked CROSS JOIN instruments i WHERE i.id=$2 ORDER BY ord")
+            .bind(sqlx::types::Json(&keys)).bind(self.fence.instrument).fetch_all(db).await?;
+        if quality.len() != keys.len() {
+            return Err(Error::Protocol("missing history quality metadata".into()));
+        }
+        let mut rows = Vec::with_capacity(keys.len());
+        for (((p, real), key), (marked, partial, status)) in items.zip(keys).zip(quality) {
+            let no_trade = (marked - real).max(0);
+            let missing = (p["missingMinutes"].as_i64().ok_or_else(invalid)? - no_trade).max(0);
+            let mut reasons = p["incompleteReasons"]
+                .as_array()
+                .ok_or_else(invalid)?
+                .clone();
+            if no_trade > 0 {
+                reasons.push(json!("verified_no_trade"));
+            }
+            if partial {
+                reasons.push(json!("instrument_lifecycle"));
+            }
+            let c = &p["candle"];
+            rows.push(json!({"instrument_id":self.fence.instrument,"timeframe":p["timeframe"],
+                "open_time_unix":key["lo"].to_string(),"end_time_unix":key["bucket_end"].to_string(),
+                "open":c["open"],"high":c["high"],"low":c["low"],"close":c["close"],"volume":c["volume"],"quote_turnover":c["quoteTurnover"],
+                "real_minutes":p["observedMinutes"],"expected_minutes":p["expectedMinutes"],
+                "data_through_unix":p["dataThroughUnix"].as_i64().map(|n|n.to_string()),"max_minute_unix":p["lastMinuteOpenTimeUnix"].as_i64().map(|n|n.to_string()),
+                "quality":{"incompleteReasons":reasons,"noTradeMinutes":no_trade,"missingMinutes":missing,"lifecyclePartial":partial,"instrumentStatus":status,"evaluatedThroughUnix":key["hi"]},
+                "provenance":{"version":1,"normalizationVersion":1,"source":"canonical_closed_1m","sourceEpoch":self.fence.epoch,"sourceGeneration":self.fence.generation.to_string(),"sourceThroughUnix":self.through,"highTimeUnix":p["highTimeUnix"],"lowTimeUnix":p["lowTimeUnix"],"jobId":self.fence.id}}));
+        }
+        Ok(rows)
+    }
+}
+
 impl HistoryFence {
     async fn lock_owner(&self, db: &mut PgConnection, lock: i32) -> Result<(), PageError> {
         sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
