@@ -28,6 +28,44 @@ impl Default for Limits {
     }
 }
 
+pub enum LiveLane {
+    Fresh,
+    Catchup { history_allowed: bool },
+}
+
+pub async fn claim_live(
+    db: &mut PgConnection,
+    lane: LiveLane,
+    lease_ms: i32,
+    page_size: i64,
+    now: i64,
+) -> Result<Option<sqlx::postgres::PgRow>, Error> {
+    if matches!(
+        lane,
+        LiveLane::Catchup {
+            history_allowed: false
+        }
+    ) {
+        return Ok(None);
+    }
+    if !(1..=300_000).contains(&lease_ms)
+        || !(1..=5000).contains(&page_size)
+        || !(0..=8_640_000_000_000).contains(&now)
+    {
+        return Err(Error::InvalidArgument(
+            "invalid live claim limits or clock".into(),
+        ));
+    }
+    sqlx::query(include_str!("claim_live.sql"))
+        .bind(matches!(lane, LiveLane::Fresh))
+        .bind((page_size * 60).max(120))
+        .bind(now - now % 60)
+        .bind(now)
+        .bind(lease_ms)
+        .fetch_optional(db)
+        .await
+}
+
 /// The scheduler supplies the disk/fresh-data budget and history owner availability.
 pub async fn claim_history(
     db: &mut sqlx::PgConnection,

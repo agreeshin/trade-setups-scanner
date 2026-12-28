@@ -565,6 +565,35 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn live_claim() -> Result<(), Error> {
+    use market_data::storage::aggregation::{LiveLane::*, claim_live};
+    use sqlx::Row;
+    with_connections(async |db,other| {
+        let now=minute(6).timestamp();
+        sqlx::query("INSERT INTO collection_targets(instrument_id,enabled) VALUES(1,true),(2,true) ON CONFLICT(instrument_id) DO UPDATE SET enabled=true").execute(&mut *db).await?;
+        sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,checkpoint)
+            SELECT gen_random_uuid(),n,'live','test',ARRAY['5m'],$1,$2,$1,$2,$1,epoch,jsonb_build_object('live',jsonb_build_object('phase',CASE WHEN n=1 THEN 'fresh' ELSE 'catchup' END,'admitted',false)) FROM candle_source_identity CROSS JOIN generate_series(1,2) n WHERE id=1").bind(minute(1).timestamp()).bind(now).execute(&mut *db).await?;
+        let catchup=||Catchup{history_allowed:true};
+        assert!(claim_live(db,catchup(),30000,1,now).await?.is_none());
+        let (a,b)=tokio::try_join!(claim_live(db,Fresh,30000,1,now),claim_live(other,Fresh,30000,1,now))?;
+        assert_ne!(a.is_some(),b.is_some());
+        let first=a.or(b).unwrap();
+        assert_eq!(first.get::<i32,_>("instrument_id"),1);
+        sqlx::query("UPDATE aggregation_jobs SET checkpoint=jsonb_set(checkpoint,'{live,admitted}','true') WHERE instrument_id=2").execute(&mut *db).await?;
+        assert!(claim_live(db,Catchup{history_allowed:false},30000,1,now).await?.is_none());
+        assert_eq!(claim_live(db,catchup(),30000,1,now).await?.unwrap().get::<i32,_>("instrument_id"),2);
+        sqlx::query("UPDATE aggregation_jobs SET lease_until=now()-interval '1 second' WHERE instrument_id=1").execute(&mut *db).await?;
+        let next=claim_live(other,Fresh,30000,1,now).await?.unwrap();
+        assert_ne!(first.get::<String,_>("lease_token"),next.get::<String,_>("lease_token"));
+        assert_eq!(first.get::<String,_>("id"),next.get::<String,_>("id"));
+        assert_eq!(first.get::<serde_json::Value,_>("checkpoint"),next.get::<serde_json::Value,_>("checkpoint"));
+        assert_eq!(first.get::<i64,_>("cursor_unix"),next.get::<i64,_>("cursor_unix"));
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn live_bootstrap() -> Result<(), Error> {
     use market_data::storage::targets::reconcile_live;
     with_connections(async |db,_| {
