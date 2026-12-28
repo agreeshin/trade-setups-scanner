@@ -41,6 +41,46 @@ pub(super) struct Selection {
     instrument_id: i32,
 }
 
+pub(super) async fn managed(
+    path: Result<super::Path<i32>, super::PathRejection>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Failure {
+    use market_data::storage::targets::FRAMES;
+    let invalid = error(
+        StatusCode::BAD_REQUEST,
+        "invalid_aggregation_request",
+        "Invalid aggregation target",
+    );
+    let (Ok(super::Path(id)), Ok(Json(Value::Object(fields)))) = (path, body) else {
+        return invalid;
+    };
+    if id < 1
+        || !fields.get("enabled").is_some_and(Value::is_boolean)
+        || fields
+            .keys()
+            .any(|k| !matches!(k.as_str(), "enabled" | "timeframes"))
+    {
+        return invalid;
+    }
+    if let Some(value) = fields.get("timeframes") {
+        let Some(frames) = value.as_array() else {
+            return invalid;
+        };
+        if !(1..=FRAMES.len()).contains(&frames.len())
+            || frames.iter().enumerate().any(|(i, f)| {
+                !f.as_str().is_some_and(|tf| FRAMES.contains(&tf)) || frames[..i].contains(f)
+            })
+        {
+            return invalid;
+        }
+    }
+    error(
+        StatusCode::CONFLICT,
+        "managed_live_targets",
+        "All HTF live periods follow ordinary raw collection targets; independent HTF changes are not supported",
+    )
+}
+
 pub(super) async fn targets(
     State(pool): State<PgPool>,
     query: Result<Query<Selection>, QueryRejection>,
@@ -323,6 +363,48 @@ pub(super) async fn test_page(app: &axum::Router, pool: &PgPool) -> Result<(), s
     assert!(rows[0]["revision"].is_string());
     assert_eq!(rows[1]["timeframe"], "2m");
     assert_eq!(rows[1]["enabled"], true);
+    use tower::ServiceExt;
+    for (id, key, body, status) in [
+        (1, "wrong", json!({"enabled":true}), 401),
+        (0, "first", json!({"enabled":true}), 400),
+        (1, "first", json!({}), 400),
+        (1, "first", json!({"enabled":false,"timeframes":[]}), 400),
+        (
+            1,
+            "first",
+            json!({"enabled":false,"timeframes":["1m"]}),
+            400,
+        ),
+        (
+            1,
+            "first",
+            json!({"enabled":false,"timeframes":["2m","2m"]}),
+            400,
+        ),
+        (
+            1,
+            "first",
+            json!({"enabled":false,"timeframes":["2m","1M"]}),
+            409,
+        ),
+        (1, "first", json!({"enabled":true}), 409),
+    ] {
+        let req = super::Request::put(format!("/v1/aggregates/targets/{id}"))
+            .header("content-type", "application/json")
+            .header("x-api-key", key)
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), status);
+        if status == 409 {
+            let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["error"],
+                "managed_live_targets"
+            );
+        }
+    }
+    assert_eq!(probe(app, targets, &keys, 200).await, settings);
     assert_eq!(enabled["heads"][0]["stale"], false);
     assert_eq!(enabled["heads"][0]["liveEnabled"], true);
     probe(app, &format!("{url}&afterUnix=0"), &keys, 400).await;

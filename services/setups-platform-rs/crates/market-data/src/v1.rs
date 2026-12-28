@@ -39,6 +39,10 @@ pub fn routes(keys: &str) -> Router<PgPool> {
     );
     Router::new()
         .route("/aggregates/targets", get(aggregates::targets))
+        .route(
+            "/aggregates/targets/{instrumentId}",
+            axum::routing::put(aggregates::managed),
+        )
         .route("/aggregates/heads", get(aggregates::heads))
         .route("/aggregates/candles", get(aggregates::read::<false>))
         .route("/aggregates/coverage", get(aggregates::read::<true>))
