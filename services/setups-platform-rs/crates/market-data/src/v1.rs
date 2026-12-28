@@ -1,4 +1,5 @@
 mod aggregates;
+mod backup;
 mod chart;
 mod jobs;
 mod plans;
@@ -39,6 +40,10 @@ pub fn routes(keys: &str) -> Router<PgPool> {
             .collect(),
     );
     Router::new()
+        .route(
+            "/admin/backup",
+            get(backup::download).layer(axum::Extension(Arc::new(tokio::sync::Semaphore::new(1)))),
+        )
         .route(
             "/chart/live",
             get(chart::snapshot).layer(axum::Extension(chart::Hub::new())),
