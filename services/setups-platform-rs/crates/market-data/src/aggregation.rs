@@ -91,13 +91,129 @@ fn sum(a: &str, b: &str) -> String {
 }
 
 pub struct HistoryCalendar<'a> {
+    cursor: i64,
+    from: i64,
+    to: i64,
+    page_size: usize,
     pub frames: Vec<(&'a str, i64, i64)>,
     pub end: i64,
     pub projections: usize,
     pub estimated_bytes: usize,
 }
 
+pub struct HistoryOutput {
+    pub checkpoint: Value,
+    // Each projection carries the count of real minutes overlapping no_trade.
+    pub closed: Vec<(Value, i64)>,
+    pub heads: Vec<(Value, i64)>,
+}
+
 impl<'a> HistoryCalendar<'a> {
+    pub fn consume(
+        &self,
+        mut cp: Value,
+        minutes: &[(Observation, bool)],
+        through: i64,
+        now: i64,
+    ) -> Result<HistoryOutput, Invalid> {
+        if cp["version"] != 1
+            || !cp["accumulators"].is_object()
+            || cp.get("markedReal").is_some_and(|m| !m.is_object())
+            || minutes.len() > self.page_size
+        {
+            return Err(Invalid::Checkpoint);
+        }
+        if through < self.cursor || through > self.end || through % 60 != 0 || through > now {
+            return Err(Invalid::Timestamp);
+        }
+        let mut previous = None;
+        for (c, _) in minutes {
+            let t = c.open_time.timestamp();
+            if !(self.cursor..through).contains(&t)
+                || t % 60 != 0
+                || c.open_time.timestamp_subsec_nanos() != 0
+            {
+                return Err(Invalid::Timestamp);
+            }
+            if previous.is_some_and(|(id, last)| id != c.instrument_id || last >= t) {
+                return Err(Invalid::Order);
+            }
+            previous = Some((c.instrument_id, t));
+        }
+        let mut closed = Vec::new();
+        let mut heads = Vec::new();
+        for &(tf, floor, ceiling) in &self.frames {
+            let saved = cp["accumulators"]
+                .as_object_mut()
+                .unwrap()
+                .remove(tf)
+                .map(|v| Accumulator::restore(&v))
+                .transpose()?;
+            let mut marked = match cp["markedReal"].get(tf) {
+                Some(v) => v.as_i64().ok_or(Invalid::Checkpoint)?,
+                None => 0,
+            };
+            cp["markedReal"][tf] = json!(0);
+            let mut acc = match saved.filter(|a| (floor..ceiling).contains(&a.open_time_unix)) {
+                Some(a) => {
+                    if a.timeframe != tf
+                        || !(0..=a.observed_minutes).contains(&marked)
+                        || a.last_minute_open_time_unix
+                            .is_some_and(|t| t >= self.cursor)
+                    {
+                        return Err(Invalid::Checkpoint);
+                    }
+                    a
+                }
+                None if through < floor || self.cursor >= ceiling => continue,
+                None => {
+                    marked = 0;
+                    Accumulator::new(tf, self.cursor.max(floor))?
+                }
+            };
+            let mut input = minutes
+                .iter()
+                .skip_while(|(c, _)| c.open_time.timestamp() < floor)
+                .peekable();
+            // Walk calendar boundaries, including intervals with no observations at all.
+            for count in 0.. {
+                if acc.open_time_unix >= ceiling {
+                    break;
+                }
+                if count >= self.projections / self.frames.len() {
+                    return Err(Invalid::Checkpoint);
+                }
+                while let Some((c, flag)) =
+                    input.next_if(|(c, _)| c.open_time.timestamp() < acc.end_time_unix)
+                {
+                    if c.open_time.timestamp() >= acc.open_time_unix {
+                        acc.add(c)?;
+                        marked += i64::from(*flag);
+                    }
+                }
+                let relevant = acc.open_time_unix < self.to && acc.end_time_unix > self.from;
+                if acc.end_time_unix > through {
+                    if relevant && acc.end_time_unix > now {
+                        heads.push((acc.project(now)?, marked));
+                    }
+                    cp["accumulators"][tf] = json!(acc);
+                    cp["markedReal"][tf] = json!(marked);
+                    break;
+                }
+                if relevant {
+                    closed.push((acc.finalize(now)?, marked));
+                }
+                acc = Accumulator::new(tf, acc.end_time_unix)?;
+                marked = 0;
+            }
+        }
+        Ok(HistoryOutput {
+            checkpoint: cp,
+            closed,
+            heads,
+        })
+    }
+
     pub fn plan(
         frames: &'a [String],
         from: i64,
@@ -158,6 +274,10 @@ impl<'a> HistoryCalendar<'a> {
             }
         }
         Ok(Self {
+            cursor,
+            from,
+            to,
+            page_size,
             frames: ranges,
             end,
             projections,
@@ -423,6 +543,50 @@ fn validate_prices(open: &str, high: &str, low: &str, close: &str) -> Result<(),
         return Err(Invalid::Ohlc);
     }
     Ok(())
+}
+
+#[test]
+fn sparse_resume() {
+    let frames = ["2m".into(), "5m".into()];
+    let minutes = [0, 60, 480].map(|t| {
+        (
+            Observation {
+                instrument_id: 1,
+                open_time: DateTime::from_timestamp(t, 0).unwrap(),
+                open: "1".into(),
+                high: "1".into(),
+                low: "1".into(),
+                close: "1".into(),
+                volume: "0.01".into(),
+                quote_turnover: "1".into(),
+            },
+            t == 0,
+        )
+    });
+    let cp = json!({"version":1,"accumulators":{}});
+    let run = |cursor, end, state: Value, data: &[(Observation, bool)]| {
+        HistoryCalendar::plan(&frames, 0, 600, cursor, end, 10, &state)
+            .unwrap()
+            .consume(state, data, end, end)
+            .unwrap()
+    };
+    let all = run(0, 600, cp.clone(), &minutes);
+    let first = run(0, 60, cp, &minutes[..1]);
+    assert_eq!(first.heads.len(), 2);
+    let second = run(60, 120, first.checkpoint, &minutes[1..2]);
+    assert_eq!(second.closed[0].1, 1);
+    let gap = run(120, 480, second.checkpoint, &[]);
+    assert_eq!(
+        gap.closed[0].0["incompleteReasons"],
+        json!(["no_real_minutes"])
+    );
+    assert_eq!(gap.closed.last().unwrap().1, 1);
+    let last = run(480, 600, gap.checkpoint, &minutes[2..]);
+    assert_eq!(last.checkpoint, all.checkpoint);
+    let mut split = [first.closed, second.closed, gap.closed, last.closed].concat();
+    split.sort_by_key(|(v, _)| (v["timeframe"].to_string(), v["openTimeUnix"].as_i64()));
+    assert_eq!(split, all.closed);
+    assert_eq!(split.len(), 7);
 }
 
 #[test]
