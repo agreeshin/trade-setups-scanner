@@ -99,7 +99,8 @@ export function mergeIndicatorPage(previous: IndicatorResult | undefined, page: 
   const mergedValues = values.items.filter((point) => point.openAt >= domain.from && point.openAt < domain.to).sort((a, b) => a.openAt - b.openAt);
   // Keep the server/object insertion order: triangle labels and overlapping imbalance fills
   // depend on it. A single page therefore renders in exactly the server's order.
-  const mergedObjects = objects.items.filter((ray) => ray.anchorAt < domain.to && (ray.endedAt === null || ray.endedAt > domain.from));
+  const mergedObjects = objects.items.filter((ray) => ray.anchorAt < domain.to && (ray.endedAt === null || ray.endedAt > domain.from))
+    .sort((a, b) => a.anchorAt - b.anchorAt || a.id.localeCompare(b.id));
   const mergedZones = zones.items.filter((zone) => zone.startAt < domain.to && (zone.endAt === null || zone.endAt > domain.from));
   const mergedSegments = segments.items.filter((segment) => segment.startAt < domain.to && (segment.endAt === null || segment.endAt > domain.from));
   const mergedTriangles = triangles.items.filter((triangle) => triangle.startAt < domain.to && triangle.endAt > domain.from);
