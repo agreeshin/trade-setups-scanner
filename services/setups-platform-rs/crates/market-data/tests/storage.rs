@@ -785,7 +785,7 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
         ))
         .await
         .unwrap();
-        let start = minute(0).timestamp_millis();
+        let start = (Utc::now().timestamp() / 60 - 3) * 60000;
         let frame = |start: i64| {
             Message::text(json!({"topic":"kline.1.A","data":[{"confirm":true,"interval":"1","start":start,"end":start+59999,"open":"100","high":"105","low":"98","close":"101","volume":"1.50","turnover":"150.25"}]}).to_string())
         };
@@ -809,13 +809,55 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
         while !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT FROM candles WHERE instrument_id=1 AND close=101 AND open_time=$1)",
         )
-        .bind(minute(1))
+        .bind(DateTime::<Utc>::from_timestamp_millis(start + 60000).unwrap())
         .fetch_one(&pool)
         .await
         .unwrap()
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let app = axum::Router::new().route(
+            "/v5/market/kline",
+            axum::routing::get(
+                move |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    let mut list = Vec::new();
+                    if q["symbol"] == "A" {
+                        for ts in [start + 60000, start] {
+                            list.push(json!([
+                                ts.to_string(),
+                                "100",
+                                "105",
+                                "98",
+                                "102",
+                                "1.50",
+                                "150.25"
+                            ]));
+                        }
+                    }
+                    axum::Json(json!({"retCode":0,"result":{"list":list}}))
+                },
+            ),
+        );
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = reqwest::Url::parse(&format!("http://{}", http.local_addr().unwrap())).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let gate = market_data::bybit::gate::Gate::new(tokio::time::Instant::now());
+        let (halt, done) = tokio::sync::watch::channel(());
+        let check = async {
+            while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM candles WHERE instrument_id=1 AND open_time=$1 AND close=102)")
+                .bind(DateTime::<Utc>::from_timestamp_millis(start).unwrap()).fetch_one(&pool).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            drop(halt);
+        };
+        tokio::select! {
+            result = axum::serve(http,app) => panic!("REST fixture stopped: {result:?}"),
+            result = async {tokio::join!(market_data::bybit::minutes::fallback(&pool,&client,&base,&gate,done),check)} => result.0.unwrap(),
+        }
+        assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("SELECT count(*), count(*) FILTER (WHERE open_time=$1 AND close=101), (SELECT count(*) FROM candle_conflicts) FROM candles WHERE instrument_id=1")
+            .bind(DateTime::<Utc>::from_timestamp_millis(start+60000).unwrap()).fetch_one(&pool).await.unwrap(),(2,1,1));
         drop(stop);
         assert!(ws.next().await.is_none_or(|frame| frame.is_err()));
     };
