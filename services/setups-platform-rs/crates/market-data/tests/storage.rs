@@ -46,6 +46,50 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn internal_gap_edges() -> Result<(), Error> {
+    use market_data::storage::backfill::internal_gaps;
+    let mut db = connect().await?;
+    let mut tx = db.begin().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_internal; SET LOCAL search_path=md_internal")
+        .execute(&mut *tx)
+        .await?;
+    setup(&mut tx).await?;
+    assert!(internal_gaps(&mut tx, 1).await?.is_empty());
+    insert_candle_batch(
+        &mut tx,
+        &[
+            bar(1, 0, "100"),
+            bar(1, 8, "101"),
+            bar(1, 10, "102"),
+            bar(2, 2, "100"),
+        ],
+        None,
+    )
+    .await?;
+    assert!(internal_gaps(&mut tx, 2).await?.is_empty());
+    assert_eq!(
+        internal_gaps(&mut tx, 1).await?,
+        [(minute(1), minute(7)), (minute(9), minute(9))]
+    );
+    for (a, b) in [(-1, 1), (3, 4), (4, 5), (9, 12)] {
+        sqlx::query("INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,kind,source) VALUES(1,$1,$2,'no_trade','repair')").bind(minute(a)).bind(minute(b)).execute(&mut *tx).await?;
+    }
+    assert_eq!(
+        internal_gaps(&mut tx, 1).await?,
+        [(minute(2), minute(2)), (minute(6), minute(7))]
+    );
+    insert_candle_batch(
+        &mut tx,
+        &[bar(1, 2, "101"), bar(1, 6, "100"), bar(1, 7, "102")],
+        None,
+    )
+    .await?;
+    assert!(internal_gaps(&mut tx, 1).await?.is_empty());
+    tx.rollback().await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn fresh_tail_partial_retry() -> Result<(), Error> {
     use market_data::{backfill::run_once, bybit::gate::Gate, storage::backfill::collect_once};
     let pool = sqlx::postgres::PgPoolOptions::new()

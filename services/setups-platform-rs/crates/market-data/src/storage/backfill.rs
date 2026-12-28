@@ -108,6 +108,30 @@ pub async fn missing_ranges(
         .bind(instrument_id).bind(from).bind(to).fetch_all(db).await
 }
 
+/// Inclusive internal gaps only. An explicit repair must never extend stored history.
+pub async fn internal_gaps(
+    db: &mut PgConnection,
+    instrument_id: i32,
+) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, Error> {
+    sqlx::query_as(
+        "WITH points AS (
+        SELECT open_time,lag(open_time) OVER (ORDER BY open_time) AS prev
+        FROM candles WHERE instrument_id=$1
+    ), gaps AS (
+        SELECT range_agg(tstzrange(prev+interval '1 minute',open_time)) AS spans
+        FROM points WHERE open_time > prev+interval '1 minute'
+    ), verified AS (
+        SELECT range_agg(tstzrange(from_ts,to_ts+interval '1 minute')) AS spans
+        FROM gap_verifications WHERE instrument_id=$1 AND kind='no_trade'
+    ) SELECT lower(r),upper(r)-interval '1 minute' FROM gaps,verified,
+        LATERAL unnest(gaps.spans-coalesce(verified.spans,'{}'::tstzmultirange)) r
+        ORDER BY lower(r) LIMIT 256",
+    )
+    .bind(instrument_id)
+    .fetch_all(db)
+    .await
+}
+
 pub async fn collect_once(
     db: &mut PgConnection,
     now: DateTime<Utc>,
