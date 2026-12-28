@@ -216,6 +216,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tick = bounded("AGGREGATION_TICK_MS", 1000, 30000)?;
     let statement = bounded("AGGREGATION_STATEMENT_TIMEOUT_MS", 5000, 30000)?;
     let aggregate_stop = stopped.clone();
+    let mut live_stop = stopped.clone();
     let router = app(pool.clone(), &keys, limits).layer(axum::Extension(listing.clone()));
     let owner = if env::var("BYBIT_INGEST_ENABLED").as_deref() == Ok("1") {
         Some(market_data::backfill::start(&pool).await?)
@@ -258,6 +259,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         drop(stop);
     });
     let result = tokio::try_join!(
+        async {
+            let mut pulse = tokio::time::interval(Duration::from_millis(tick as u64));
+            pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {biased; _=live_stop.changed()=>break, _=pulse.tick()=>{}}
+                if let Err(e) =
+                    market_data::storage::targets::reconcile_live(&pool, Utc::now().timestamp())
+                        .await
+                {
+                    eprintln!(
+                        "market-data live reconciliation failed sqlstate={:?}",
+                        e.as_database_error().and_then(|d| d.code())
+                    );
+                }
+            }
+            Ok(())
+        },
         async {
             server.await?;
             Ok(())

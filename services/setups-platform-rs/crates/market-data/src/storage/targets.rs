@@ -20,6 +20,40 @@ pub async fn mirror(
     Ok(())
 }
 
+/// Bootstrap only new instruments. Terminal jobs need checkpoint-aware recovery.
+pub async fn reconcile_live(pool: &PgPool, now: i64) -> Result<(), Error> {
+    reconcile_collection_targets(pool).await?;
+    let current = now - now.rem_euclid(60);
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(716243921)")
+        .execute(&mut *tx)
+        .await?;
+    let rows=sqlx::query_as::<_,(i32,Vec<String>,i64)>("SELECT t.instrument_id,array_agg(t.timeframe ORDER BY t.timeframe),max(t.revision)
+        FROM aggregation_targets t JOIN collection_targets c USING(instrument_id)
+        WHERE c.enabled AND t.enabled AND NOT EXISTS(SELECT FROM aggregation_jobs j WHERE j.instrument_id=t.instrument_id
+            AND j.kind='live' AND j.status IN ('queued','running','cancelled','failed'))
+        GROUP BY t.instrument_id ORDER BY t.instrument_id LIMIT 128").fetch_all(&mut *tx).await?;
+    let mut batch = Vec::with_capacity(rows.len());
+    for (instrument, frames, revision) in rows {
+        let mut end = current + 60;
+        for tf in &frames {
+            let bounds = crate::aggregation::Accumulator::bounds(tf, current)
+                .map_err(|_| Error::Protocol("invalid live timeframe".into()))?;
+            end = end.max(bounds.1);
+        }
+        batch.push(serde_json::json!({"instrument":instrument,"frames":frames,"intent":format!("live-intent:{revision}"),"ceiling":end}));
+    }
+    if !batch.is_empty() {
+        sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,checkpoint,source_epoch,error)
+            SELECT gen_random_uuid(),instrument,'live',intent,frames,$2,$2::bigint+60,$2,ceiling,$2,
+            '{\"version\":1,\"accumulators\":{},\"live\":{\"version\":1,\"floors\":{},\"phase\":\"bootstrap\",\"goalUnix\":0,\"admitted\":false,\"started\":false}}'::jsonb,
+            (SELECT epoch FROM candle_source_identity WHERE id=1),'waiting_live_admission'
+            FROM jsonb_to_recordset($1) AS b(instrument int,frames text[],intent text,ceiling bigint) ON CONFLICT DO NOTHING")
+            .bind(sqlx::types::Json(batch)).bind(current).execute(&mut *tx).await?;
+    }
+    tx.commit().await
+}
+
 /// One aggregation poll. Candidate IDs are hints, not authority to enable collection.
 pub async fn reconcile_collection_targets(pool: &PgPool) -> Result<(), Error> {
     let ids=sqlx::query_scalar::<_,i32>("SELECT instrument_id FROM (

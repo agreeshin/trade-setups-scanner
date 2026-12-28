@@ -565,6 +565,29 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn live_bootstrap() -> Result<(), Error> {
+    use market_data::storage::targets::reconcile_live;
+    with_connections(async |db,_| {
+        let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(2).connect_with(options).await?;
+        sqlx::query("INSERT INTO collection_targets(instrument_id,enabled) VALUES(1,true),(2,false) ON CONFLICT(instrument_id) DO UPDATE SET enabled=excluded.enabled").execute(&pool).await?;
+        let now=minute(1).timestamp();
+        tokio::try_join!(reconcile_live(&pool,now+1),reconcile_live(&pool,now+1))?;
+        assert_eq!(sqlx::query_scalar::<_,bool>("SELECT instrument_id=1 AND kind='live' AND cardinality(timeframes)=11 AND cursor_unix=$1 AND checkpoint#>>'{live,phase}'='bootstrap' AND error='waiting_live_admission' FROM aggregation_jobs").bind(now).fetch_all(&pool).await?,[true]);
+        sqlx::query("UPDATE aggregation_jobs SET cursor_unix=cursor_unix+60").execute(&pool).await?;
+        reconcile_live(&pool,now+180).await?;
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT cursor_unix FROM aggregation_jobs").fetch_all(&pool).await?,[now+60]);
+        sqlx::query("UPDATE collection_targets SET enabled=false").execute(&pool).await?;
+        reconcile_live(&pool,now+180).await?;
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM aggregation_jobs").fetch_all(&pool).await?,["cancelled"]);
+        pool.close().await;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn background_aggregation() -> Result<(), Error> {
     use market_data::storage::aggregation::{Limits, history_worker};
     use tokio::time::{Duration, timeout};
