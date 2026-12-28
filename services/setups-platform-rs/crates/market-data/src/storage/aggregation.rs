@@ -248,6 +248,84 @@ async fn read_page(
     })
 }
 
+pub struct RepairPlan {
+    pub instrument: i32,
+    pub generation: i64,
+    pub dirty_from: i64,
+    pub from: i64,
+    pub to: i64,
+    /// Empty when the inspected prefix is unowned or already current.
+    pub frames: Vec<String>,
+}
+
+pub async fn plan_repair(
+    db: &mut PgConnection,
+    after: i32,
+    now: i64,
+) -> Result<Option<RepairPlan>, Error> {
+    let Some((instrument,generation,dirty_from,hi))=sqlx::query_as::<_,(i32,i64,i64,i64)>("SELECT d.instrument_id,d.generation,lower(r),upper(r)
+        FROM aggregation_dirty d CROSS JOIN LATERAL unnest(d.spans) r WHERE NOT EXISTS(
+        SELECT FROM aggregation_jobs j WHERE j.instrument_id=d.instrument_id AND j.kind='repair' AND j.status IN ('queued','running'))
+        ORDER BY d.instrument_id<=$1,d.instrument_id,lower(r) LIMIT 1").bind(after).fetch_optional(&mut *db).await? else{return Ok(None)};
+    let bounds = |tf: &str, t| {
+        crate::aggregation::Accumulator::bounds(tf, t)
+            .map_err(|_| Error::Protocol("invalid repair bounds".into()))
+    };
+    let mut plan = RepairPlan {
+        instrument,
+        generation,
+        dirty_from,
+        from: dirty_from,
+        to: hi,
+        frames: vec![],
+    };
+    // Locate the first owned minute before enumerating at most one UTC day.
+    let mut keys = std::collections::BTreeMap::new();
+    for first in [true, false] {
+        let opens = FRAMES
+            .iter()
+            .map(|tf| bounds(tf, plan.from).map(|b| b.0))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ranges = sqlx::query_as::<_, (String, i64, i64)>(include_str!("repair_owners.sql"))
+            .bind(instrument)
+            .bind(plan.from)
+            .bind(plan.to)
+            .bind(&FRAMES[..])
+            .bind(opens)
+            .bind(if first { 1i64 } else { 722 })
+            .bind(first.then_some(1i64))
+            .fetch_all(&mut *db)
+            .await?;
+        if first {
+            let Some((_, lo, _)) = ranges.first() else {
+                return Ok(Some(plan));
+            };
+            plan.from = *lo;
+            plan.to = hi.min((lo.div_euclid(86400) + 1) * 86400);
+            continue;
+        }
+        for (tf, mut lo, end) in ranges {
+            while lo < end {
+                let (open, next) = bounds(&tf, lo)?;
+                let through = end.min(next).min(now - now.rem_euclid(60));
+                let saved = keys.entry((tf.clone(), open)).or_insert(through);
+                *saved = through.max(*saved);
+                lo = next;
+            }
+        }
+    }
+    let keys = keys
+        .into_iter()
+        .map(|((tf, open), through)| serde_json::json!({"tf":tf,"lo":open,"through":through}))
+        .collect::<Vec<_>>();
+    plan.frames=sqlx::query_scalar("SELECT DISTINCT k.tf FROM jsonb_to_recordset($1) k(tf text,lo bigint,through bigint)
+        WHERE NOT EXISTS(SELECT FROM (SELECT * FROM aggregated_candles UNION ALL SELECT * FROM aggregation_heads) c
+        WHERE c.instrument_id=$2 AND c.timeframe=k.tf AND c.open_time_unix=k.lo AND c.revision>$3
+          AND coalesce((c.provenance->>'sourceThroughUnix')::bigint,0)>=k.through) ORDER BY k.tf")
+        .bind(sqlx::types::Json(keys)).bind(instrument).bind(generation).fetch_all(db).await?;
+    Ok(Some(plan))
+}
+
 /// Acknowledge only isolated last-minute changes proven by all published frames.
 pub async fn clear_published_minute(
     db: &mut PgConnection,

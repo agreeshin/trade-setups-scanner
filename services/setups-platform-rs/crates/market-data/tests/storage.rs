@@ -565,6 +565,29 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn repair_selection() -> Result<(), Error> {
+    use market_data::storage::aggregation::plan_repair;
+    with_connections(async |db,_| {
+        let lo=minute(1).timestamp();
+        let end=lo+90000;
+        sqlx::query("INSERT INTO aggregation_dirty(instrument_id,spans) VALUES(1,int8multirange(int8range($1,$2)))").bind(lo-60).bind(end).execute(&mut *db).await?;
+        assert!(plan_repair(db,0,end).await?.unwrap().frames.is_empty());
+        sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,status)
+            SELECT gen_random_uuid(),1,'history','test',ARRAY['2m','5m'],$1,$2,$1,$2,$2,epoch,'done' FROM candle_source_identity WHERE id=1").bind(lo).bind(lo+300).execute(&mut *db).await?;
+        sqlx::query("INSERT INTO aggregated_candles(instrument_id,timeframe,open_time_unix,end_time_unix,real_minutes,expected_minutes,quality,provenance)
+            SELECT 1,tf,$1::bigint+delta,$1::bigint+delta+width,0,width/60,'{}',jsonb_build_object('sourceThroughUnix',$1::bigint+300)
+            FROM (VALUES ('2m',0,120),('2m',240,120),('5m',0,300)) b(tf,delta,width)").bind(lo).execute(&mut *db).await?;
+        let plan=plan_repair(db,0,end).await?.unwrap();
+        assert_eq!((plan.dirty_from,plan.from,plan.to),(lo-60,lo,lo+86400));
+        assert_eq!(plan.frames,["2m"]);
+        sqlx::query("UPDATE aggregation_dirty SET generation=nextval('aggregation_generation_seq')").execute(&mut *db).await?;
+        assert_eq!(plan_repair(db,0,end).await?.unwrap().frames,["2m","5m"]);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn published_minute() -> Result<(), Error> {
     use market_data::storage::aggregation::clear_published_minute;
     use sqlx::Connection;
