@@ -565,6 +565,46 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn history_publish() -> Result<(), Error> {
+    use market_data::{
+        aggregation::HistoryCalendar,
+        storage::aggregation::{PageError, claim_history, read_history_page},
+    };
+    use sqlx::Row;
+    with_connections(async |db,other| {
+        let at=|n|minute(n).timestamp();
+        insert_candle_batch(db,&[bar(1,1,"101"),bar(1,7,"102")],None).await?;
+        sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch)
+            SELECT gen_random_uuid(),1,'history','test',ARRAY['5m','15m'],$1,$2,$1,$2,$1,epoch FROM candle_source_identity WHERE id=1").bind(at(1)).bind(at(16)).execute(&mut *db).await?;
+        let frames=["5m".into(),"15m".into()];
+        sqlx::query("ALTER TABLE aggregation_jobs ADD CONSTRAINT reject_checkpoint CHECK(status<>'queued') NOT VALID").execute(&mut *db).await?;
+        let mut job=claim_history(db,true,30000).await?.unwrap();
+        for (start,end,fail) in [(1,6,true),(1,6,false),(6,16,false)]{
+            let cp=job.get::<serde_json::Value,_>("checkpoint");
+            let calendar=HistoryCalendar::plan(&frames,at(1),at(16),at(start),at(end),10,&cp).unwrap();
+            let page=read_history_page(db,&job,calendar.end,10).await.unwrap();
+            let output=calendar.consume(cp,&page.minutes,page.through,at(end)).unwrap();
+            let result=page.publish(db,output,at(16)).await;
+            if fail {
+                assert!(matches!(result,Err(PageError::Database(Error::Database(ref e))) if e.constraint()==Some("reject_checkpoint")),"{result:?}");
+                assert!(sqlx::query_scalar::<_,bool>("SELECT status='running' AND cursor_unix=$1 AND NOT EXISTS(SELECT FROM aggregated_candles) AND NOT EXISTS(SELECT FROM aggregation_heads) FROM aggregation_jobs").bind(at(1)).fetch_one(&mut *other).await?);
+                sqlx::query("ALTER TABLE aggregation_jobs DROP CONSTRAINT reject_checkpoint").execute(&mut *db).await?;
+            }else{
+                result.unwrap();
+                if end==6 {
+                    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM aggregation_heads").fetch_one(&mut *other).await?,2);
+                    job=claim_history(db,true,30000).await?.unwrap();
+                }
+            }
+        }
+        assert!(sqlx::query_scalar::<_,bool>("SELECT status='done' AND lease_token IS NULL AND cursor_unix=$1 AND (checkpoint->'historyCoverage'->>'throughUnix')::bigint=$1 AND NOT EXISTS(SELECT FROM aggregation_fences) FROM aggregation_jobs").bind(at(16)).fetch_one(&mut *other).await?);
+        assert_eq!(sqlx::query_scalar::<_,i32>("SELECT real_minutes FROM aggregated_candles ORDER BY timeframe,open_time_unix").fetch_all(other).await?,[2,1,1,0]);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn history_page() -> Result<(), Error> {
     use market_data::storage::aggregation::{PageError, claim_history, read_history_page};
     with_connections(async |db,other| {

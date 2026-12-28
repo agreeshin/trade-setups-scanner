@@ -148,6 +148,69 @@ pub async fn read_history_page(
 }
 
 impl HistoryPage {
+    pub async fn publish(
+        self,
+        db: &mut PgConnection,
+        output: crate::aggregation::HistoryOutput,
+        job_end: i64,
+    ) -> Result<(), PageError> {
+        use serde_json::json;
+        let through = self.through;
+        if through > job_end {
+            return Err(Error::Protocol("history cursor beyond cutoff".into()).into());
+        }
+        let rows = self.projections(db, &output).await?;
+        let (closed, heads) = rows.split_at(output.closed.len());
+        let id = self.fence.id.clone();
+        let instrument = self.fence.instrument;
+        let (mut tx, generation) = self.fence.publication(db).await?;
+        if !closed.is_empty() {
+            sqlx::query(include_str!("publish_closed.sql"))
+                .bind(sqlx::types::Json(closed))
+                .bind(through)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if !heads.is_empty() {
+            sqlx::query(include_str!("publish_heads.sql"))
+                .bind(sqlx::types::Json(heads))
+                .bind(through)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let mut cp = output.checkpoint;
+        let done = through == job_end;
+        if done {
+            sqlx::query("DELETE FROM aggregation_fences WHERE job_id=$1::text::uuid")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            let mut final_cp = json!({"version":1,"accumulators":{},"historyReuseInitialized":cp["historyReuseInitialized"].as_bool().unwrap_or(false),"historyCoverage":{"version":1,"throughUnix":through}});
+            if let Some(floors) = cp.get("historyFloors") {
+                final_cp["historyFloors"] = floors.clone();
+            }
+            cp = final_cp;
+        } else {
+            sqlx::query("UPDATE aggregation_fences SET from_unix=least($2::bigint,(SELECT min((value->>'openTimeUnix')::bigint) FROM jsonb_each($3::jsonb->'accumulators'))),to_unix=$2 WHERE job_id=$1::text::uuid")
+                .bind(&id).bind(through).bind(&cp).execute(&mut *tx).await?;
+        }
+        let updated=sqlx::query("UPDATE aggregation_jobs SET status=CASE WHEN $2 THEN 'done' ELSE 'queued' END,
+            cursor_unix=$3,checkpoint=$4,lease_token=NULL,lease_until=NULL,source_generation=$5,updated_at=clock_timestamp(),
+            not_before=CASE WHEN $2 THEN not_before ELSE to_timestamp(0) END WHERE id=$1::text::uuid")
+            .bind(id).bind(done).bind(through).bind(cp).bind(generation).execute(&mut *tx).await?;
+        if updated.rows_affected() != 1 {
+            return Err(PageError::OwnershipLost);
+        }
+        sqlx::query(
+            "DELETE FROM aggregation_dirty WHERE instrument_id=$1 AND spans='{}'::int8multirange",
+        )
+        .bind(instrument)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Merge marker intervals once for the page. Real overlaps include prior checkpoint minutes.
     pub async fn projections(
         &self,
