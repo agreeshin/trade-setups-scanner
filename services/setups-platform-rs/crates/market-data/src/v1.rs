@@ -38,7 +38,7 @@ pub fn routes(keys: &str) -> Router<PgPool> {
     );
     Router::new()
         .route("/backfill-jobs/{id}/cancel", post(jobs::cancel))
-        .route("/gap-repairs", get(gap_repairs))
+        .route("/gap-repairs", get(gap_repairs).post(create_repairs))
         .route("/backfill-plans", get(plans::list).post(plans::create))
         .route("/backfill-plans/{id}/retry-failed", post(plans::retry))
         .route("/backfill-plans/{id}/cancel", post(plans::cancel))
@@ -271,6 +271,44 @@ struct RepairQuery {
     limit: Option<i64>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RepairBatch {
+    instrument_ids: Vec<i32>,
+}
+
+async fn create_repairs(
+    State(pool): State<PgPool>,
+    body: Result<Json<RepairBatch>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid repair batch"})),
+        )
+    };
+    let Json(RepairBatch {
+        instrument_ids: ids,
+    }) = body.map_err(|_| invalid())?;
+    if !(1..=1000).contains(&ids.len())
+        || ids.iter().any(|&id| id <= 0)
+        || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
+    {
+        return Err(invalid());
+    }
+    let created=sqlx::query("INSERT INTO gap_repair_jobs(instrument_id,status,gaps_processed,filled_minutes,verified_minutes,error)
+        SELECT id,'queued',0,0,0,NULL FROM unnest($1::int[]) WITH ORDINALITY AS batch(id,pos)
+        WHERE (SELECT count(*) FROM instruments WHERE id=ANY($1))=cardinality($1) ORDER BY pos")
+        .bind(&ids).execute(&pool).await.map_err(database)?.rows_affected();
+    if created == 0 {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"instrument_not_found"})),
+        ));
+    }
+    Ok((StatusCode::ACCEPTED, Json(json!({"created":created}))))
+}
+
 async fn gap_repairs(
     State(pool): State<PgPool>,
     query: Result<Query<RepairQuery>, QueryRejection>,
@@ -364,7 +402,11 @@ mod tests {
     use tower::ServiceExt;
 
     async fn tail(app: &Router, body: &Value, key: &str, status: u16) -> Value {
-        let req = Request::post("/v1/candles/tail-batch")
+        post_json(app, "/v1/candles/tail-batch", body, key, status).await
+    }
+
+    async fn post_json(app: &Router, path: &str, body: &Value, key: &str, status: u16) -> Value {
+        let req = Request::post(path)
             .header("content-type", "application/json")
             .header("x-api-key", key)
             .body(Body::from(body.to_string()))
@@ -734,6 +776,28 @@ mod tests {
         for bad in ["0", "201", "bad"] {
             probe(&app, &format!("{repairs}?limit={bad}"), &["first"], 400).await;
         }
+        let batch = json!({"instrumentIds":[3,1]});
+        post_json(&app, repairs, &batch, "wrong", 401).await;
+        for ids in [vec![], vec![1, 1], vec![0], (1..=1001).collect()] {
+            post_json(&app, repairs, &json!({"instrumentIds":ids}), "first", 400).await;
+        }
+        assert_eq!(
+            post_json(
+                &app,
+                repairs,
+                &json!({"instrumentIds":[1,999]}),
+                "first",
+                404
+            )
+            .await,
+            json!({"error":"instrument_not_found"})
+        );
+        assert_eq!(
+            post_json(&app, repairs, &batch, "first", 202).await,
+            json!({"created":2})
+        );
+        let rows=sqlx::query_as::<_,(i32,bool)>("SELECT instrument_id,status='queued' AND gaps_processed=0 AND filled_minutes=0 AND verified_minutes=0 AND error IS NULL FROM gap_repair_jobs WHERE id>101 ORDER BY id").fetch_all(&pool).await?;
+        assert_eq!(rows, [(3, true), (1, true)]);
         sqlx::query("DROP SCHEMA md_http CASCADE")
             .execute(&pool)
             .await?;
