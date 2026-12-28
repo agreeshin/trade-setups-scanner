@@ -74,6 +74,79 @@ pub struct HistoryFence {
     generation: i64,
 }
 
+pub struct HistoryPage {
+    pub fence: HistoryFence,
+    pub through: i64,
+    pub minutes: Vec<(super::Observation, bool)>, // real candle and overlapping no_trade marker
+}
+
+/// The caller caps calendar_end by the output bucket budget and closed-minute cutoff.
+pub async fn read_history_page(
+    db: &mut PgConnection,
+    job: &sqlx::postgres::PgRow,
+    calendar_end: i64,
+    limit: i64,
+) -> Result<HistoryPage, PageError> {
+    let cursor: i64 = job.try_get("cursor_unix")?;
+    let id: i32 = job.try_get("instrument_id")?;
+    if !(1..=5000).contains(&limit)
+        || calendar_end <= cursor
+        || calendar_end % 60 != 0
+        || calendar_end > job.try_get::<i64, _>("effective_to_unix")?
+    {
+        return Err(Error::InvalidArgument("invalid history page".into()).into());
+    }
+    let probe = sqlx::query_scalar::<_, i64>(
+        "SELECT extract(epoch FROM open_time)::bigint FROM candles
+        WHERE instrument_id=$1 AND open_time>=to_timestamp($2) AND open_time<to_timestamp($3)
+        ORDER BY open_time OFFSET $4 LIMIT 2",
+    )
+    .bind(id)
+    .bind(cursor as f64)
+    .bind(calendar_end as f64)
+    .bind(limit - 1)
+    .fetch_all(&mut *db)
+    .await?;
+    let end = if probe.len() == 2 {
+        probe[0] + 60
+    } else {
+        calendar_end
+    };
+    let fence = HistoryFence::register(db, job, end).await?;
+    // Recheck overflow: a late insert may have committed between the probe and registration.
+    let rows=sqlx::query("WITH marks AS MATERIALIZED (
+        SELECT from_ts,to_ts FROM gap_verifications WHERE instrument_id=$1 AND kind='no_trade'
+        AND from_ts<to_timestamp($3) AND to_ts>=to_timestamp($2))
+        SELECT open_time,open::text,high::text,low::text,close::text,volume::text,quote_turnover::text,
+        EXISTS(SELECT FROM marks WHERE open_time BETWEEN from_ts AND to_ts) AS marked
+        FROM candles WHERE instrument_id=$1 AND open_time>=to_timestamp($2) AND open_time<to_timestamp($3)
+        ORDER BY open_time LIMIT $4").bind(id).bind(cursor as f64).bind(end as f64).bind(limit+1).fetch_all(db).await?;
+    let overflow = rows.len() > limit as usize;
+    let mut minutes = Vec::with_capacity(rows.len());
+    let mut through = end;
+    for r in rows.into_iter().take(limit as usize) {
+        let candle = super::Observation {
+            instrument_id: id,
+            open_time: r.try_get(0)?,
+            open: r.try_get(1)?,
+            high: r.try_get(2)?,
+            low: r.try_get(3)?,
+            close: r.try_get(4)?,
+            volume: r.try_get(5)?,
+            quote_turnover: r.try_get(6)?,
+        };
+        if overflow {
+            through = candle.open_time.timestamp() + 60;
+        }
+        minutes.push((candle, r.try_get("marked")?));
+    }
+    Ok(HistoryPage {
+        fence,
+        through,
+        minutes,
+    })
+}
+
 impl HistoryFence {
     async fn lock_owner(&self, db: &mut PgConnection, lock: i32) -> Result<(), PageError> {
         sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")

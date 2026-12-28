@@ -565,6 +565,34 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn history_page() -> Result<(), Error> {
+    use market_data::storage::aggregation::{PageError, claim_history, read_history_page};
+    with_connections(async |db,other| {
+        let at=|n|minute(n).timestamp();
+        insert_candle_batch(db,&[bar(1,0,"99"),bar(1,1,"100.00000000000000001"),bar(1,3,"101"),bar(1,6,"102")],None).await?;
+        sqlx::query("INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,source) VALUES(1,$1,$2,'test')").bind(minute(2)).bind(minute(3)).execute(&mut *db).await?;
+        sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch)
+            SELECT gen_random_uuid(),1,'history','test',ARRAY['15m'],$1,$2,$1,$2,$1,epoch FROM candle_source_identity WHERE id=1").bind(at(1)).bind(at(16)).execute(&mut *db).await?;
+        let job=claim_history(db,true,30000).await?.unwrap();
+        let page=read_history_page(db,&job,at(6),2).await.unwrap();
+        assert_eq!(page.through,at(6));
+        assert_eq!(page.minutes.len(),2);
+        assert_eq!(page.minutes[0].0.close,"100.00000000000000001");
+        assert!(!page.minutes[0].1 && page.minutes[1].1);
+        insert_candle_batch(other,&[bar(1,2,"100")],None).await?;
+        assert!(matches!(page.fence.publication(db).await,Err(PageError::SourceChanged)));
+        let retry=read_history_page(db,&job,at(6),2).await.unwrap();
+        assert_eq!(retry.through,at(3));
+        assert_eq!(retry.minutes[1].0.open_time,minute(2));
+        assert!(retry.minutes[1].1);
+        insert_candle_batch(other,&[bar(1,4,"101")],None).await?;
+        retry.fence.publication(db).await.unwrap().0.commit().await?;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn history_fence() -> Result<(), Error> {
     use market_data::storage::aggregation::{HistoryFence, PageError, claim_history};
     with_connections(async |db,other| {
