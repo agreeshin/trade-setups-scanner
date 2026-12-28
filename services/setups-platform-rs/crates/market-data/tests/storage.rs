@@ -1,9 +1,11 @@
 use chrono::{DateTime, TimeDelta, Utc};
+use market_data::storage::read::tail::{TailError, TailQuery};
 use market_data::storage::read::{GuardInput, Purpose, Snapshot, Status};
 use market_data::{
     migrations,
     storage::{InsertResult, MAX_BATCH_ROWS, Observation, insert_candle_batch},
 };
+use serde_json::{Value, json};
 use sqlx::{Connection, Error, PgConnection};
 
 fn minute(n: i64) -> DateTime<Utc> {
@@ -232,6 +234,121 @@ async fn concurrent(db: &mut PgConnection, other: &mut PgConnection) -> Result<(
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn pages_and_guards_share_a_snapshot() -> Result<(), Error> {
     with_connections(read_during_insert).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn tail_prefix_and_limits() -> Result<(), Error> {
+    with_connections(check_tail).await
+}
+
+async fn check_tail(db: &mut PgConnection, writer: &mut PgConnection) -> Result<(), Error> {
+    let at = |n| minute(n).timestamp();
+    let guard = |instrument_id| GuardInput {
+        instrument_id,
+        from_unix: 0,
+        to_unix: at(30),
+        previous: None,
+    };
+    let mut query = TailQuery {
+        instrument_ids: vec![2, 1, 201],
+        from_unix: at(0),
+        to_unix: at(4),
+        read_guards: vec![guard(1)],
+    };
+    insert_candle_batch(
+        writer,
+        &[
+            bar(1, -1, "99"),
+            bar(1, 0, "100.000000000000000001"),
+            bar(1, 2, "102"),
+            bar(1, 4, "104"),
+        ],
+        None,
+    )
+    .await?;
+    let mut snapshot = Snapshot::begin(db).await?;
+    let bytes = snapshot.tail_batch(&query).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let items = &body["instruments"];
+    assert_eq!(items[0]["instrumentId"], 2);
+    assert_eq!(items[0]["status"], "known");
+    assert!(items[0].get("readGuard").is_none());
+    assert_eq!(
+        items[0]["missingRanges"],
+        json!([{"fromUnix":at(0),"toUnix":at(4)}])
+    );
+    assert_eq!(items[2]["status"], "not_found");
+    let item = &items[1];
+    assert_eq!(item["earliestStoredOpenTimeUnix"], at(-1));
+    assert_eq!(item["latestStoredOpenTimeUnix"], at(4));
+    assert_eq!(item["contiguousThroughOpenTimeUnix"], at(0));
+    assert_eq!(item["candles"][0]["close"], "100.000000000000000001");
+    assert_eq!(
+        item["missingRanges"],
+        json!([{"fromUnix":at(1),"toUnix":at(2)},{"fromUnix":at(3),"toUnix":at(4)}])
+    );
+    query.read_guards[0].previous =
+        Some(serde_json::from_value(item["readGuard"]["token"].clone()).unwrap());
+    insert_candle_batch(writer, &[bar(1, 1, "101")], None).await?;
+    let old: Value = serde_json::from_slice(&snapshot.tail_batch(&query).await.unwrap()).unwrap();
+    assert_eq!(old["instruments"], *items);
+    snapshot.finish().await?;
+    let mut snapshot = Snapshot::begin(db).await?;
+    let new: Value = serde_json::from_slice(&snapshot.tail_batch(&query).await.unwrap()).unwrap();
+    assert_eq!(new["instruments"][1]["readGuard"]["status"], "invalid");
+    assert_eq!(
+        new["instruments"][1]["contiguousThroughOpenTimeUnix"],
+        at(2)
+    );
+    query.instrument_ids = vec![1, 1];
+    assert!(matches!(
+        snapshot.tail_batch(&query).await,
+        Err(TailError::Invalid)
+    ));
+    query.instrument_ids = (1..=201).collect();
+    assert!(matches!(
+        snapshot.tail_batch(&query).await,
+        Err(TailError::Invalid)
+    ));
+    query.instrument_ids.pop();
+    query.to_unix = at(31);
+    assert!(matches!(
+        snapshot.tail_batch(&query).await,
+        Err(TailError::Invalid)
+    ));
+    snapshot.finish().await?;
+
+    sqlx::query("INSERT INTO instruments(exchange_id,category,symbol) SELECT 1,'linear','S'||n FROM generate_series(3,200) n").execute(&mut *writer).await?;
+    query.to_unix = at(30);
+    query.read_guards = (1..=200).map(guard).collect();
+    for ids in query.instrument_ids.chunks(40) {
+        let rows: Vec<_> = ids
+            .iter()
+            .flat_map(|&id| (0..30).map(move |n| bar(id, n, "101")))
+            .collect();
+        insert_candle_batch(writer, &rows, None).await?;
+    }
+    let mut snapshot = Snapshot::begin(db).await?;
+    let full: Value = serde_json::from_slice(&snapshot.tail_batch(&query).await.unwrap()).unwrap();
+    let items = full["instruments"].as_array().unwrap();
+    assert_eq!(items.len(), 200);
+    for item in items {
+        assert_eq!(item["candles"].as_array().unwrap().len(), 30);
+        assert_eq!(item["missingRanges"], json!([]));
+        assert_eq!(item["contiguousThroughOpenTimeUnix"], at(29));
+        assert_eq!(item["readGuard"]["status"], "valid");
+    }
+    snapshot.finish().await?;
+    sqlx::query("UPDATE candles SET source=repeat('x',300000) WHERE instrument_id=2")
+        .execute(writer)
+        .await?;
+    let mut snapshot = Snapshot::begin(db).await?;
+    assert!(matches!(
+        snapshot.tail_batch(&query).await,
+        Err(TailError::TooLarge)
+    ));
+    snapshot.finish().await
 }
 
 async fn read_during_insert(db: &mut PgConnection, writer: &mut PgConnection) -> Result<(), Error> {

@@ -1,3 +1,5 @@
+pub mod tail;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, Error, PgConnection, Postgres, Row, Transaction, types::Json};
@@ -97,16 +99,12 @@ impl<'db> Snapshot<'db> {
             })
             .transpose()?;
         let mut candles = sqlx::query::<Postgres>(
-            "SELECT open_time,open::text,high::text,low::text,close::text,volume::text,quote_turnover::text,source
+            "SELECT instrument_id,open_time,open::text,high::text,low::text,close::text,volume::text,quote_turnover::text,source
              FROM candles WHERE instrument_id=$1 AND open_time >= $2 AND open_time < $3
                AND open_time > coalesce($4, '-infinity'::timestamptz)
              ORDER BY open_time LIMIT $5",
         ).bind(instrument_id).bind(from).bind(to).bind(after).bind(limit as i64 + 1)
-         .try_map(|row| Ok(Candle {
-             instrument_id, open_time_unix:row.try_get::<DateTime<Utc>,_>(0)?.timestamp(),
-             open:row.try_get(1)?,high:row.try_get(2)?,low:row.try_get(3)?,close:row.try_get(4)?,
-             volume:row.try_get(5)?,quote_turnover:row.try_get(6)?,source:row.try_get(7)?,
-         })).fetch_all(&mut *self.0).await?;
+         .try_map(decode_candle).fetch_all(&mut *self.0).await?;
         let next_cursor_unix = (candles.len() > limit).then(|| candles[limit - 1].open_time_unix);
         candles.truncate(limit);
         Ok(Page {
@@ -160,4 +158,18 @@ impl<'db> Snapshot<'db> {
         }
         Ok(results)
     }
+}
+
+fn decode_candle(row: sqlx::postgres::PgRow) -> Result<Candle, Error> {
+    Ok(Candle {
+        instrument_id: row.try_get(0)?,
+        open_time_unix: row.try_get::<DateTime<Utc>, _>(1)?.timestamp(),
+        open: row.try_get(2)?,
+        high: row.try_get(3)?,
+        low: row.try_get(4)?,
+        close: row.try_get(5)?,
+        volume: row.try_get(6)?,
+        quote_turnover: row.try_get(7)?,
+        source: row.try_get(8)?,
+    })
 }
