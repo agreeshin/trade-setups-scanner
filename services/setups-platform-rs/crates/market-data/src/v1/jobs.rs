@@ -22,37 +22,84 @@ pub(super) struct Create {
     to_unix: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Batch {
+    instrument_ids: Vec<i32>,
+    from_unix: i64,
+    to_unix: i64,
+}
+
+pub(super) async fn batch(
+    State(pool): State<PgPool>,
+    axum::Extension(limits): axum::Extension<Limits>,
+    headers: HeaderMap,
+    body: Result<Json<Batch>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid backfill batch"})),
+        )
+    };
+    let Json(Batch {
+        instrument_ids: ids,
+        from_unix,
+        to_unix,
+    }) = body.map_err(|_| invalid())?;
+    if !(1..=1000).contains(&ids.len())
+        || ids.iter().any(|&id| id <= 0)
+        || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
+    {
+        return Err(invalid());
+    }
+    let (from, to) = range(from_unix, to_unix)?;
+    let found: i64 = sqlx::query_scalar("SELECT count(*) FROM instruments WHERE id=ANY($1)")
+        .bind(&ids)
+        .fetch_one(&pool)
+        .await
+        .map_err(database)?;
+    if found != ids.len() as i64 {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"instrument_not_found"})),
+        ));
+    }
+    let owner = caller(&headers);
+    let mut jobs = Vec::new();
+    let mut result = json!({});
+    for &id in &ids {
+        let mut db = pool.acquire().await.map_err(database)?;
+        match submit_job(&mut db, id, from, to, &owner, limits).await {
+            Ok(job) => jobs.push(job),
+            Err((StatusCode::TOO_MANY_REQUESTS, Json(limit))) => {
+                result["limit"] = limit;
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    result["created"] = json!(jobs.len());
+    result["declined"] = json!(ids.len() - jobs.len());
+    result["jobs"] = Value::Array(jobs);
+    Ok((StatusCode::ACCEPTED, Json(result)))
+}
+
 pub(super) async fn create(
     State(pool): State<PgPool>,
     axum::Extension(limits): axum::Extension<Limits>,
     headers: HeaderMap,
     body: Result<Json<Create>, axum::extract::rejection::JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), Failure> {
-    let invalid = || {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(
-                json!({"error":"invalid_range: require closed minutes in [fromUnix,toUnix), maximum 1830 days"}),
-            ),
-        )
-    };
     let Json(Create {
         instrument_id: id,
         from_unix: lo,
         to_unix: hi,
-    }) = body.map_err(|_| invalid())?;
-    if id <= 0
-        || lo < 0
-        || hi <= lo
-        || lo % 60 != 0
-        || hi % 60 != 0
-        || hi > chrono::Utc::now().timestamp()
-        || hi - lo > 1830 * 86400
-    {
-        return Err(invalid());
+    }) = body.map_err(|_| invalid_range())?;
+    if id <= 0 {
+        return Err(invalid_range());
     }
-    let from = chrono::DateTime::from_timestamp(lo, 0).ok_or_else(invalid)?;
-    let to = chrono::DateTime::from_timestamp(hi - 60, 0).ok_or_else(invalid)?;
+    let (from, to) = range(lo, hi)?;
     let mut db = pool.acquire().await.map_err(database)?;
     if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM instruments WHERE id=$1)")
         .bind(id)
@@ -65,8 +112,44 @@ pub(super) async fn create(
             Json(json!({"error":"instrument_not_found"})),
         ));
     }
-    let owner = caller(&headers);
-    let job_id=request_backfill(&mut db,id,from,to,&owner,limits).await.map_err(|e|match e{
+    let job = submit_job(&mut db, id, from, to, &caller(&headers), limits).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({"job":job}))))
+}
+
+fn invalid_range() -> Failure {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(
+            json!({"error":"invalid_range: require closed minutes in [fromUnix,toUnix), maximum 1830 days"}),
+        ),
+    )
+}
+type Timestamp = chrono::DateTime<chrono::Utc>;
+fn range(lo: i64, hi: i64) -> Result<(Timestamp, Timestamp), Failure> {
+    if lo < 0
+        || hi <= lo
+        || lo % 60 != 0
+        || hi % 60 != 0
+        || hi > chrono::Utc::now().timestamp()
+        || hi - lo > 1830 * 86400
+    {
+        return Err(invalid_range());
+    }
+    Ok((
+        Timestamp::from_timestamp(lo, 0).ok_or_else(invalid_range)?,
+        Timestamp::from_timestamp(hi - 60, 0).ok_or_else(invalid_range)?,
+    ))
+}
+
+async fn submit_job(
+    db: &mut sqlx::PgConnection,
+    id: i32,
+    from: Timestamp,
+    to: Timestamp,
+    owner: &str,
+    limits: Limits,
+) -> Result<Value, Failure> {
+    let job_id=request_backfill(db,id,from,to,owner,limits).await.map_err(|e|match e{
         AdmissionError::Database(e)=>database(e),
         AdmissionError::Limit{resource,limit,requested}=>(StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":format!("resource_limit_exceeded:{resource}:{requested}:{limit}"),"resource":resource,"requested":requested,"limit":limit})))
     })?;
@@ -76,7 +159,7 @@ pub(super) async fn create(
         'createdAt',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
         'updatedAt',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
         'requestedByCaller',$2=ANY(requested_by)) FROM backfill_jobs WHERE id=$1").bind(job_id).bind(owner).fetch_one(&mut *db).await.map_err(database)?;
-    Ok((StatusCode::ACCEPTED, Json(json!({"job":job}))))
+    Ok(job)
 }
 
 #[derive(Deserialize)]
@@ -214,6 +297,43 @@ mod tests {
             submit(1, 180, 240, "first", 429).await,
             json!({"error":"resource_limit_exceeded:queue_jobs:3:2","resource":"queue_jobs","requested":3,"limit":2})
         );
+        let batch = |ids: Vec<i32>, key: &str, status: u16| {
+            let req = Request::post("/v1/backfill-jobs/batch")
+                .header("content-type", "application/json")
+                .header("x-api-key", key)
+                .body(Body::from(
+                    json!({"instrumentIds":ids,"fromUnix":180,"toUnix":240}).to_string(),
+                ))
+                .unwrap();
+            let router = app.clone();
+            async move {
+                let res = router.oneshot(req).await.unwrap();
+                assert_eq!(res.status(), status);
+                serde_json::from_slice::<Value>(&to_bytes(res.into_body(), 8192).await.unwrap())
+                    .unwrap()
+            }
+        };
+        sqlx::query("UPDATE backfill_jobs SET status='done'")
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT INTO instruments(exchange_id,category,symbol) VALUES (1,'linear','C')")
+            .execute(&pool)
+            .await?;
+        batch(vec![1], "wrong", 401).await;
+        batch(vec![1, 1], "first", 400).await;
+        batch(vec![1, 4], "first", 404).await;
+        let partial = batch(vec![3, 2, 1], "first", 202).await;
+        assert_eq!(partial["created"], 2);
+        assert_eq!(partial["declined"], 1);
+        assert_eq!(partial["jobs"][0]["instrumentId"], 3);
+        assert_eq!(partial["jobs"][1]["instrumentId"], 2);
+        assert_eq!(partial["limit"]["resource"], "queue_jobs");
+        let retry = batch(vec![2, 3], "second", 202).await;
+        assert_eq!(retry["declined"], 0);
+        assert!(retry.get("limit").is_none());
+        assert_eq!(retry["jobs"][0]["id"], partial["jobs"][1]["id"]);
+        assert_eq!(retry["jobs"][0]["requestedByCaller"], true);
+        assert_eq!(batch(vec![1, 3], "first", 202).await["declined"], 2);
         sqlx::query("DROP SCHEMA md_jobs CASCADE")
             .execute(&pool)
             .await?;
