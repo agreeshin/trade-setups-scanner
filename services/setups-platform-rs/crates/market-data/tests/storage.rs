@@ -2,6 +2,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use market_data::storage::read::coverage::{Gap, RangeQuery};
 use market_data::storage::read::tail::{TailError, TailQuery};
 use market_data::storage::read::{GuardInput, Purpose, Snapshot, Status};
+use market_data::storage::summaries::{
+    build_coverage_summary_page as build_page, coverage_summaries,
+};
 use market_data::{
     migrations,
     storage::{InsertResult, MAX_BATCH_ROWS, Observation, insert_candle_batch},
@@ -235,6 +238,75 @@ async fn concurrent(db: &mut PgConnection, other: &mut PgConnection) -> Result<(
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn pages_and_guards_share_a_snapshot() -> Result<(), Error> {
     with_connections(read_during_insert).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn resumable_summary() -> Result<(), Error> {
+    with_connections(check_summary).await
+}
+
+async fn check_summary(db: &mut PgConnection, writer: &mut PgConnection) -> Result<(), Error> {
+    async fn summary(db: &mut PgConnection) -> Result<Value, Error> {
+        Ok(coverage_summaries(db)
+            .await?
+            .into_iter()
+            .find(|r| r["instrumentId"] == 1)
+            .unwrap())
+    }
+    assert!(matches!(
+        build_page(db, 1, 10001).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    insert_candle_batch(writer, &[bar(1, 0, "100"), bar(1, 4, "100")], None).await?;
+    sqlx::query(
+        "INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,source) VALUES(1,$1,$2,'test')",
+    )
+    .bind(minute(2))
+    .bind(minute(3))
+    .execute(&mut *writer)
+    .await?;
+    let initial = summary(db).await?;
+    assert_eq!(initial["summaryStatus"], "fresh");
+    assert_eq!(initial["verifiedMinutes"], 2);
+    assert_eq!(initial["missingMinutes"], 3);
+    sqlx::query("UPDATE coverage_summaries SET build_complete=false,build_revision=0,build_total=99,build_verified=99 WHERE instrument_id=1").execute(&mut *db).await?;
+    assert!(!build_page(db, 1, 1).await?);
+    insert_candle_batch(writer, &[-1, 1, 8].map(|n| bar(1, n, "100")), None).await?;
+    let stale = summary(db).await?;
+    assert_eq!(stale["summaryStatus"], "stale");
+    assert_eq!(stale["totalCandles"], 2);
+    assert_eq!(stale["summaryRevision"], "1");
+    assert_eq!(stale["sourceRevision"], "2");
+    assert_eq!(stale["summaryUpdatedAt"], initial["summaryUpdatedAt"]);
+    sqlx::query("UPDATE gap_verifications SET to_ts=from_ts WHERE instrument_id=1")
+        .execute(&mut *writer)
+        .await?;
+    assert!(!build_page(writer, 1, 2).await?);
+    assert!(build_page(db, 1, 2).await?);
+    let fresh = summary(db).await?;
+    assert_eq!(fresh["summaryStatus"], "fresh");
+    assert_eq!(fresh["totalCandles"], 5);
+    assert_eq!(fresh["firstMinuteUnix"], minute(-1).timestamp());
+    assert_eq!(fresh["lastMinuteUnix"], minute(8).timestamp());
+    assert_eq!(fresh["missingMinutes"], 5);
+    assert_eq!(fresh["verifiedMinutes"], 1);
+    assert_eq!(fresh["summaryRevision"], "2");
+    assert!(build_page(db, 1, 1).await?);
+    assert_eq!(summary(db).await?, fresh);
+    sqlx::query("DELETE FROM gap_verifications WHERE instrument_id=1")
+        .execute(&mut *writer)
+        .await?;
+    assert_eq!(summary(db).await?["verifiedMinutes"], 0);
+    sqlx::query("UPDATE coverage_summaries SET total_candles=NULL,verified_minutes=NULL,build_complete=false WHERE instrument_id=1").execute(&mut *db).await?;
+    let building = summary(db).await?;
+    assert_eq!(building["summaryStatus"], "building");
+    assert!(building["missingMinutes"].is_null());
+    sqlx::query("DELETE FROM coverage_summaries WHERE instrument_id=1")
+        .execute(&mut *db)
+        .await?;
+    assert_eq!(summary(db).await?["summaryStatus"], "unavailable");
+    Ok(())
 }
 
 #[tokio::test]
