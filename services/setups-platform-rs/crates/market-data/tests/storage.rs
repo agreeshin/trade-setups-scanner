@@ -2247,6 +2247,35 @@ async fn history_fence() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn history_window_claim() -> Result<(), Error> {
+    use market_data::storage::aggregation::{HistoryFence, PageError, claim_history, claim_window};
+    use sqlx::Row;
+    with_connections(async |db,other| {
+        sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,idempotency_key)
+            SELECT gen_random_uuid(),1,'history','test',ARRAY['15m'],0,900,0,900,120,epoch,k FROM candle_source_identity CROSS JOIN
+            (VALUES (NULL),('live-warmup:windows:manual'),('live-warmup:window:a')) t(k) WHERE id=1").execute(&mut *db).await?;
+        assert!(claim_window(db,false,30000).await?.is_none());
+        let job=claim_window(db,true,30000).await?.unwrap();
+        assert_eq!(job.get::<String,_>("idempotency_key"),"live-warmup:window:a");
+        assert!(claim_window(other,true,30000).await?.is_none());
+        let page=HistoryFence::register(db,&job,240).await.unwrap();
+        for _ in 0..2 {
+            assert!(claim_history(other,true,30000).await?.is_some());
+        }
+        sqlx::query("UPDATE aggregation_jobs SET lease_until=now()-interval '1 second' WHERE idempotency_key='live-warmup:window:a'").execute(&mut *db).await?;
+        let (a,b)=tokio::try_join!(claim_history(db,true,30000),claim_window(other,true,30000))?;
+        assert_ne!(a.is_some(),b.is_some());
+        let next=a.or(b).unwrap();
+        assert_eq!(next.get::<String,_>("id"),job.get::<String,_>("id"));
+        assert_eq!(next.get::<i64,_>("cursor_unix"),120);
+        assert_ne!(next.get::<String,_>("lease_token"),job.get::<String,_>("lease_token"));
+        assert!(matches!(page.publication(db).await,Err(PageError::OwnershipLost)));
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn history_lease() -> Result<(), Error> {
     use market_data::storage::aggregation::claim_history;
     use sqlx::Row;

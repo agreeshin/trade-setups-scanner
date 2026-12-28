@@ -74,7 +74,17 @@ pub async fn claim_history(
     allowed: bool,
     lease_ms: i32,
 ) -> Result<Option<sqlx::postgres::PgRow>, Error> {
-    claim_batch(db, allowed, lease_ms, "history").await
+    claim_batch(db, allowed, lease_ms, "history", None).await
+}
+
+const WINDOW_PREFIX: &str = "live-warmup:window:";
+
+pub async fn claim_window(
+    db: &mut PgConnection,
+    allowed: bool,
+    lease_ms: i32,
+) -> Result<Option<sqlx::postgres::PgRow>, Error> {
+    claim_batch(db, allowed, lease_ms, "history", Some(WINDOW_PREFIX)).await
 }
 
 pub async fn claim_repair(
@@ -82,7 +92,7 @@ pub async fn claim_repair(
     allowed: bool,
     lease_ms: i32,
 ) -> Result<Option<sqlx::postgres::PgRow>, Error> {
-    claim_batch(db, allowed, lease_ms, "repair").await
+    claim_batch(db, allowed, lease_ms, "repair", None).await
 }
 
 async fn claim_batch(
@@ -90,6 +100,7 @@ async fn claim_batch(
     allowed: bool,
     lease_ms: i32,
     kind: &str,
+    prefix: Option<&str>,
 ) -> Result<Option<sqlx::postgres::PgRow>, Error> {
     if !allowed {
         return Ok(None);
@@ -99,13 +110,14 @@ async fn claim_batch(
     }
     sqlx::query("WITH candidate AS (
         SELECT id FROM aggregation_jobs WHERE kind=$2 AND
+          ($3::text IS NULL OR starts_with(idempotency_key,$3)) AND
           ((status='queued' AND not_before<=now()) OR (status='running' AND lease_until<now()))
         ORDER BY updated_at,id FOR UPDATE SKIP LOCKED LIMIT 1
     ) UPDATE aggregation_jobs j SET status='running',lease_token=gen_random_uuid(),error=NULL,
         lease_until=now()+$1::int*interval '1 millisecond',updated_at=now()
         FROM candidate c WHERE j.id=c.id RETURNING j.id::text,j.kind,lease_token::text,instrument_id,timeframes,
         from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,checkpoint,source_epoch::text,source_generation,idempotency_key")
-        .bind(lease_ms).bind(kind).fetch_optional(db).await
+        .bind(lease_ms).bind(kind).bind(prefix).fetch_optional(db).await
 }
 
 use sqlx::{Connection, PgConnection, Row};
@@ -760,7 +772,7 @@ async fn finish_page(
         && live_goal.is_none()
         && job
             .try_get::<Option<String>, _>("idempotency_key")?
-            .is_some_and(|k| k.starts_with("live-warmup:window:"))
+            .is_some_and(|k| k.starts_with(WINDOW_PREFIX))
         && matches!(&error,PageError::Database(Error::Database(e)) if match e.code().as_deref(){
             Some("40001"|"40P01")=>true,Some("57014")=>e.message().contains("statement timeout"),_=>false});
     let mut tx = db.begin().await?;
