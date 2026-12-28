@@ -104,14 +104,13 @@ pub(super) async fn admit_live_on(
     }
     let goal = current.max(cursor);
     let minutes = (goal - cursor) / 60;
-    let allowed=minutes<=limits.minutes && sqlx::query_scalar::<_,bool>("WITH derived AS (
-        SELECT count(*) pending,coalesce(sum(greatest(0,(CASE WHEN kind='live' THEN (checkpoint#>>'{live,goalUnix}')::bigint ELSE effective_to_unix END)-cursor_unix)/60),0) minutes
-        FROM aggregation_jobs WHERE status IN ('queued','running') AND (kind IN ('history','repair') OR (kind='live' AND (checkpoint#>>'{live,admitted}')::boolean))
-        ), raw AS (SELECT coalesce(sum((greatest(0,extract(epoch FROM (to_ts-from_ts))/60)+1)*512+4096),0) bytes
-        FROM backfill_jobs WHERE status IN ('queued','running','cancel_requested'))
-        SELECT pending<$1 AND (SELECT count(*) FROM collection_targets WHERE enabled AND instrument_id<=$2)<=$3
-        AND pg_database_size(current_database())+raw.bytes+(derived.minutes+$4::bigint)*512+$5::bigint<=$6::bigint FROM derived,raw")
-        .bind(limits.jobs).bind(job.try_get::<i32,_>("instrument_id")?).bind(limits.targets).bind(minutes).bind(limits.raw_reserve).bind(limits.bytes).fetch_one(&mut *tx).await?;
+    let allowed = has_capacity(
+        &mut tx,
+        limits,
+        minutes,
+        Some(job.try_get("instrument_id")?),
+    )
+    .await?;
     if allowed {
         if progress["phase"] == "fresh" {
             progress["phase"] = json!("catchup");
@@ -128,6 +127,25 @@ pub(super) async fn admit_live_on(
         .bind(job.try_get::<String,_>("id")?).bind(cp).bind(allowed).bind(allowed&&!started).bind(cursor).bind(current+60).bind(end).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(allowed)
+}
+
+pub(super) async fn has_capacity(
+    tx: &mut Transaction<'_, Postgres>,
+    limits: super::aggregation::Limits,
+    minutes: i64,
+    live: Option<i32>,
+) -> Result<bool, Error> {
+    if minutes > limits.minutes {
+        return Ok(false);
+    }
+    sqlx::query_scalar::<_,bool>("WITH derived AS (
+        SELECT count(*) pending,coalesce(sum(greatest(0,(CASE WHEN kind='live' THEN (checkpoint#>>'{live,goalUnix}')::bigint ELSE effective_to_unix END)-cursor_unix)/60),0) minutes
+        FROM aggregation_jobs WHERE status IN ('queued','running') AND (kind IN ('history','repair') OR (kind='live' AND (checkpoint#>>'{live,admitted}')::boolean))
+        ), raw AS (SELECT coalesce(sum((greatest(0,extract(epoch FROM (to_ts-from_ts))/60)+1)*512+4096),0) bytes
+        FROM backfill_jobs WHERE status IN ('queued','running','cancel_requested'))
+        SELECT pending<$1 AND ($2::int IS NULL OR (SELECT count(*) FROM collection_targets WHERE enabled AND instrument_id<=$2)<=$3)
+        AND pg_database_size(current_database())+raw.bytes+(derived.minutes+$4::bigint)*512+$5::bigint<=$6::bigint FROM derived,raw")
+        .bind(limits.jobs).bind(live).bind(limits.targets).bind(minutes).bind(limits.raw_reserve).bind(limits.bytes).fetch_one(&mut **tx).await
 }
 
 pub async fn reconcile_live(pool: &PgPool, now: i64) -> Result<(), Error> {

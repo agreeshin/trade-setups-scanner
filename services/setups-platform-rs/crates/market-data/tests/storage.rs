@@ -581,7 +581,17 @@ async fn repair_selection() -> Result<(), Error> {
         assert_eq!((plan.dirty_from,plan.from,plan.to),(lo-60,lo,lo+86400));
         assert_eq!(plan.frames,["2m"]);
         sqlx::query("UPDATE aggregation_dirty SET generation=nextval('aggregation_generation_seq')").execute(&mut *db).await?;
-        assert_eq!(plan_repair(db,0,end).await?.unwrap().frames,["2m","5m"]);
+        use market_data::storage::aggregation::Limits;
+        let limits=Limits::default();
+        assert!(!plan.enqueue(db,limits).await?);
+        let next=plan_repair(db,0,end).await?.unwrap();
+        assert_eq!(next.frames,["2m","5m"]);
+        assert!(!next.enqueue(db,Limits{bytes:1,..limits}).await?);
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT lower(spans) FROM aggregation_dirty").fetch_one(&mut *db).await?,lo-60);
+        assert!(next.enqueue(db,limits).await?);
+        assert!(!next.enqueue(db,limits).await?);
+        assert_eq!(sqlx::query_scalar::<_,bool>("SELECT j.source_generation=f.generation AND f.from_unix=$1 AND f.to_unix=$2 AND j.status='queued'
+            AND (j.checkpoint->>'ackTo')::bigint=$2 AND d.spans=int8multirange(int8range($1,$3)) FROM aggregation_jobs j JOIN aggregation_fences f ON f.job_id=j.id JOIN aggregation_dirty d ON d.instrument_id=j.instrument_id WHERE j.kind='repair'").bind(lo).bind(lo+86400).bind(end).fetch_all(db).await?,[true]);
         Ok(())
     }).await
 }

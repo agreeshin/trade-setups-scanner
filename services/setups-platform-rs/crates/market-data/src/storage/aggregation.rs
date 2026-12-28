@@ -258,6 +258,58 @@ pub struct RepairPlan {
     pub frames: Vec<String>,
 }
 
+impl RepairPlan {
+    pub async fn enqueue(&self, db: &mut PgConnection, limits: Limits) -> Result<bool, Error> {
+        let mut tx = db.begin().await?;
+        let (mut lo, mut hi) = (self.from, self.to);
+        let repair = !self.frames.is_empty();
+        if repair {
+            for tf in &self.frames {
+                let bounds = |t| {
+                    crate::aggregation::Accumulator::bounds(tf, t)
+                        .map_err(|_| Error::Protocol("invalid repair bounds".into()))
+                };
+                lo = lo.min(bounds(self.from)?.0);
+                hi = hi.max(bounds(self.to - 60)?.1);
+            }
+            sqlx::query("SELECT pg_advisory_xact_lock(716243921)")
+                .execute(&mut *tx)
+                .await?;
+            if !super::targets::has_capacity(&mut tx, limits, (hi - lo) / 60, None).await? {
+                return Ok(false);
+            }
+        }
+        sqlx::query("SELECT pg_advisory_xact_lock(716243922,$1)")
+            .bind(self.instrument)
+            .execute(&mut *tx)
+            .await?;
+        let current=sqlx::query("SELECT FROM aggregation_dirty WHERE instrument_id=$1 AND generation=$2 AND spans @> int8range($3,$4)
+            AND NOT EXISTS(SELECT FROM aggregation_jobs WHERE instrument_id=$1 AND kind='repair' AND status IN ('queued','running')) FOR UPDATE")
+            .bind(self.instrument).bind(self.generation).bind(self.dirty_from).bind(self.to).fetch_optional(&mut *tx).await?;
+        if current.is_none() {
+            return Ok(false);
+        }
+        if repair {
+            let id=sqlx::query_scalar::<_,String>("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,checkpoint,source_epoch)
+                VALUES(gen_random_uuid(),$1,'repair','repair-v1',$2,$3,$4,$5,$6,$5,$7,(SELECT epoch FROM candle_source_identity WHERE id=1)) RETURNING id::text")
+                .bind(self.instrument).bind(&self.frames).bind(self.from).bind(self.to).bind(lo).bind(hi)
+                .bind(serde_json::json!({"version":1,"accumulators":{},"ackFrom":self.from,"ackTo":self.to})).fetch_one(&mut *tx).await?;
+            sqlx::query("WITH fence AS (INSERT INTO aggregation_fences(job_id,instrument_id,from_unix,to_unix) VALUES($1::text::uuid,$2,$3,$4) RETURNING job_id,generation)
+                UPDATE aggregation_jobs SET source_generation=f.generation FROM fence f WHERE id=f.job_id")
+                .bind(id).bind(self.instrument).bind(self.from).bind(self.to).execute(&mut *tx).await?;
+        }
+        // Leave the repair interval dirty until its final publication.
+        let clear_to = if repair { self.from } else { self.to };
+        if clear_to > self.dirty_from {
+            sqlx::query("UPDATE aggregation_dirty SET spans=spans-int8multirange(int8range($2,$3)) WHERE instrument_id=$1")
+                .bind(self.instrument).bind(self.dirty_from).bind(clear_to).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM aggregation_dirty WHERE instrument_id=$1 AND spans='{}'::int8multirange").bind(self.instrument).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+}
+
 pub async fn plan_repair(
     db: &mut PgConnection,
     after: i32,
