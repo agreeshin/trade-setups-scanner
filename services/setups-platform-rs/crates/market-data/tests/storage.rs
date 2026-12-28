@@ -338,6 +338,54 @@ async fn backfill_missing_ranges() -> Result<(), Error> {
     }).await
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn download_day() -> Result<(), Error> {
+    use axum::{Json, Router, extract::Query, response::IntoResponse, routing::get};
+    use market_data::{backfill::download_chunk, bybit::gate::Gate};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    with_connections(async |db,_| {
+        let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&std::env::var("TEST_DATABASE_URL").unwrap()).await?;
+        sqlx::query(&format!("SET search_path={schema}")).execute(&pool).await?;
+        insert_candle_batch(db,&[bar(1,1,"101")],None).await?;
+        sqlx::query("INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,source) VALUES(1,$1,$2,'repair')").bind(minute(2)).bind(minute(1437)).execute(&mut *db).await?;
+        let calls=Arc::new(AtomicUsize::new(0));let counter=calls.clone();
+        let app=Router::new().route("/v5/market/kline",get(move |Query(q):Query<HashMap<String,String>>|{
+            let n=counter.fetch_add(1,Ordering::Relaxed);
+            async move {
+                if n==3 {return Json(json!({"retCode":0,"result":{"list":[]}})).into_response();}
+                let (a,b)=if n==0{(0,0)}else{(1438,1439)};
+                assert_eq!(q["start"],minute(a).timestamp_millis().to_string());
+                assert_eq!(q["end"],minute(b).timestamp_millis().to_string());
+                if n==1{return reqwest::StatusCode::FORBIDDEN.into_response();}
+                Json(json!({"retCode":0,"result":{"list":[[q["start"],"100","105","98","100.00000000000000001","1","100"]]}})).into_response()
+            }
+        }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=reqwest::Url::parse(&format!("http://{}",listener.local_addr().unwrap())).unwrap();
+        let server=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
+        let gate=Gate::new(tokio::time::Instant::now());let client=reqwest::Client::builder().no_proxy().build().unwrap();
+        let run=|range|download_chunk(&pool,&client,&base,&gate,1,"A",range);
+        let day=(minute(0),minute(1439));
+        assert!(matches!(run(day).await,Err(market_data::bybit::ListingError::Transport(e)) if e.status()==Some(reqwest::StatusCode::FORBIDDEN)));
+        assert_eq!(market_data::storage::backfill::missing_ranges(db,1,day.0,day.1).await?,[(minute(1438),minute(1439))]);
+        for _ in 0..2 {assert_eq!(run(day).await.unwrap(),None);}
+        assert_eq!(calls.load(Ordering::Relaxed),3);
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM candles WHERE close=100.00000000000000001").fetch_one(&mut *db).await?,2);
+        assert_eq!(sqlx::query_scalar::<_,DateTime<Utc>>("SELECT from_ts FROM gap_verifications WHERE source='download'").fetch_all(&mut *db).await?,[minute(1439)]);
+        let now=DateTime::from_timestamp(Utc::now().timestamp()/60*60,0).unwrap();
+        assert_eq!(run((now-TimeDelta::minutes(1),now-TimeDelta::minutes(1))).await.unwrap(),Some(now-TimeDelta::minutes(1)));
+        server.abort();let _=server.await;pool.close().await;Ok(())
+    }).await
+}
+
 async fn check_admission(db: &mut PgConnection, other: &mut PgConnection) -> Result<(), Error> {
     use market_data::storage::backfill::{
         AdmissionError::Limit, Limits, request_backfill as admit,
