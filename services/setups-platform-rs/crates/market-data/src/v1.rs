@@ -429,6 +429,52 @@ mod tests {
             .await?,
             ["manual"]
         );
+        use market_data::storage::targets::reconcile_collection_targets;
+        sqlx::raw_sql("INSERT INTO instruments(exchange_id,category,symbol) SELECT 1,'linear','S'||n FROM generate_series(3,129) n;
+            INSERT INTO collection_targets(instrument_id,enabled) SELECT n,true FROM generate_series(3,128) n;
+            DELETE FROM aggregation_targets WHERE instrument_id IN (1,2);
+            INSERT INTO aggregation_targets(instrument_id,timeframe,enabled) VALUES(129,'1h',true)").execute(&pool).await?;
+        let mut admin = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(716243921)")
+            .execute(&mut *admin)
+            .await?;
+        sqlx::query("UPDATE collection_targets SET enabled=false WHERE instrument_id=3")
+            .execute(&mut *admin)
+            .await?;
+        let release = async move {
+            while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND objid=716243921 AND NOT granted)").fetch_one(&mut *admin).await? {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            admin.commit().await
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::try_join!(reconcile_collection_targets(&pool), release)
+        })
+        .await
+        .unwrap()?;
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM aggregation_targets WHERE instrument_id<=128 AND enabled=(instrument_id>3)").fetch_one(&pool).await?,128*11);
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT enabled FROM aggregation_targets WHERE instrument_id=129"
+            )
+            .fetch_one(&pool)
+            .await?
+        );
+        reconcile_collection_targets(&pool).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM aggregation_targets WHERE instrument_id=129 AND NOT enabled"
+            )
+            .fetch_one(&pool)
+            .await?,
+            11
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM collection_targets")
+                .fetch_one(&pool)
+                .await?,
+            128
+        );
         sqlx::query("DROP SCHEMA md_put CASCADE")
             .execute(&pool)
             .await?;

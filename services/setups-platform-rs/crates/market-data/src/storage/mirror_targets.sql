@@ -1,7 +1,7 @@
 WITH changed AS (
     INSERT INTO aggregation_targets(instrument_id,timeframe,enabled)
     SELECT id,frame,$2 FROM unnest($1::int[]) AS id
-    CROSS JOIN unnest(ARRAY['2m','5m','10m','15m','30m','1h','2h','4h','1d','1w','1M']) AS frame
+    CROSS JOIN unnest($3::text[]) AS frame
     ON CONFLICT(instrument_id,timeframe) DO UPDATE SET enabled=excluded.enabled,
         revision=nextval('aggregation_generation_seq'),updated_at=statement_timestamp()
     WHERE aggregation_targets.enabled IS DISTINCT FROM excluded.enabled

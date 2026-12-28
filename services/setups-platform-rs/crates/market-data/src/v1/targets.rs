@@ -110,14 +110,9 @@ async fn apply(
         .fetch_all(&mut *tx)
         .await
         .map_err(database)?;
-    if !written.is_empty() {
-        sqlx::query(include_str!("mirror_targets.sql"))
-            .bind(&written)
-            .bind(enabled)
-            .execute(&mut *tx)
-            .await
-            .map_err(database)?;
-    }
+    market_data::storage::targets::mirror(&mut tx, &written, enabled)
+        .await
+        .map_err(database)?;
     tx.commit().await.map_err(database)?;
     Ok(written.len())
 }
