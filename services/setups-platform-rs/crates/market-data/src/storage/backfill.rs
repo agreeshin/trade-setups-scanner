@@ -108,6 +108,8 @@ pub async fn missing_ranges(
         .bind(instrument_id).bind(from).bind(to).fetch_all(db).await
 }
 
+pub(crate) const GAP_LIMIT: usize = 256;
+
 /// Inclusive internal gaps only. An explicit repair must never extend stored history.
 pub async fn internal_gaps(
     db: &mut PgConnection,
@@ -125,9 +127,10 @@ pub async fn internal_gaps(
         FROM gap_verifications WHERE instrument_id=$1 AND kind='no_trade'
     ) SELECT lower(r),upper(r)-interval '1 minute' FROM gaps,verified,
         LATERAL unnest(gaps.spans-coalesce(verified.spans,'{}'::tstzmultirange)) r
-        ORDER BY lower(r) LIMIT 256",
+        ORDER BY lower(r) LIMIT $2",
     )
     .bind(instrument_id)
+    .bind(GAP_LIMIT as i64)
     .fetch_all(db)
     .await
 }

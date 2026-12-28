@@ -220,6 +220,7 @@ pub async fn run_once(
 #[derive(Default, Debug)]
 pub struct RepairPage {
     more: bool,
+    processed: i32,
     pub filled: usize,
     pub verified: i64,
     pub pending: Option<DateTime<Utc>>,
@@ -233,28 +234,49 @@ pub async fn repair_page(
     id: i32,
 ) -> Result<Option<RepairPage>, RepairError> {
     let gaps = checked_gaps(pool, client, base, gate, id).await?;
-    let Some(&(from, to)) = gaps.first() else {
+    if gaps.is_empty() {
         return Ok(None);
-    };
+    }
     let symbol: String = sqlx::query_scalar("SELECT symbol FROM instruments WHERE id=$1")
         .bind(id)
         .fetch_one(pool)
         .await
         .map_err(RepairError::Database)?;
-    let end = to.min(from + TimeDelta::minutes(crate::storage::MAX_BATCH_ROWS as i64 - 1));
-    let mut page = fill_page(
-        pool,
-        client,
-        base,
-        gate,
-        (id, &symbol),
-        (from, end),
-        "repair",
-    )
-    .await
-    .map_err(RepairError::Exchange)?;
-    page.more = end < to || gaps.len() > 1;
-    Ok(Some(page))
+    let mut total = RepairPage::default();
+    let mut budget = 200_000i64;
+    // A full selection may hide further gaps. Recheck before declaring completion.
+    total.more = gaps.len() == crate::storage::backfill::GAP_LIMIT;
+    for (mut from, to) in gaps {
+        if budget == 0 {
+            total.more = true;
+            break;
+        }
+        let length = ((to - from).num_minutes() + 1).min(budget);
+        let end = from + TimeDelta::minutes(length - 1);
+        while from <= end {
+            let last =
+                end.min(from + TimeDelta::minutes(crate::storage::MAX_BATCH_ROWS as i64 - 1));
+            let page = fill_page(
+                pool,
+                client,
+                base,
+                gate,
+                (id, &symbol),
+                (from, last),
+                "repair",
+            )
+            .await
+            .map_err(RepairError::Exchange)?;
+            total.filled += page.filled;
+            total.verified += page.verified;
+            total.pending = total.pending.or(page.pending);
+            from = last + TimeDelta::minutes(1);
+        }
+        total.processed += 1;
+        budget -= length;
+        total.more |= end < to;
+    }
+    Ok(Some(total))
 }
 
 /// Single exclusive ingest owner. Resume unfinished pages before newer jobs.
@@ -296,11 +318,10 @@ pub async fn run_gap_once(
             ("failed", None, Some(message))
         }
     };
-    let processed = i32::from(page.is_some());
     let page = page.unwrap_or_default();
     sqlx::query("UPDATE gap_repair_jobs SET status=$2,error=$3,gaps_processed=gaps_processed+$4,
         filled_minutes=filled_minutes+$5,verified_minutes=verified_minutes+$6,updated_at=statement_timestamp() WHERE id=$1")
-        .bind(job).bind(status).bind(error).bind(processed).bind(page.filled as i32).bind(page.verified as i32).execute(pool).await?;
+        .bind(job).bind(status).bind(error).bind(page.processed).bind(page.filled as i32).bind(page.verified as i32).execute(pool).await?;
     Ok(status != "queued")
 }
 

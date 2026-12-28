@@ -46,6 +46,75 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn repair_budget_resume() -> Result<(), Error> {
+    use market_data::{backfill::run_gap_once, bybit::gate::Gate};
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await?;
+    let mut db = pool.acquire().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_repair_budget; SET search_path=md_repair_budget")
+        .execute(&mut *db)
+        .await?;
+    setup(&mut db).await?;
+    insert_candle_batch(
+        &mut db,
+        &[bar(1, 0, "101"), bar(1, 1442, "101"), bar(1, 200003, "101")],
+        None,
+    )
+    .await?;
+    sqlx::query("INSERT INTO gap_repair_jobs(instrument_id) VALUES(1)")
+        .execute(&mut *db)
+        .await?;
+    drop(db);
+    let app = axum::Router::new().route(
+        "/v5/market/kline",
+        axum::routing::get(
+            |axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| async move {
+                let list = if q["start"] == minute(0).timestamp_millis().to_string() {
+                    json!([[q["start"], "100", "105", "98", "101", "1", "100"]])
+                } else {
+                    json!([])
+                };
+                axum::Json(json!({"retCode":0,"result":{"list":list}}))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = reqwest::Url::parse(&format!("http://{}", listener.local_addr()?)).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let gate = Gate::new(tokio::time::Instant::now());
+    let (_stop, rx) = tokio::sync::watch::channel(());
+    for (status, gaps, minutes) in [("running", 2, 200000), ("done", 3, 200001)] {
+        assert!(run_gap_once(&pool, &client, &base, &gate, &rx).await?);
+        assert_eq!(
+            sqlx::query_as::<_, (String, i32, i32)>(
+                "SELECT status,gaps_processed,verified_minutes FROM gap_repair_jobs"
+            )
+            .fetch_one(&pool)
+            .await?,
+            (status.into(), gaps, minutes)
+        );
+        let remaining =
+            market_data::storage::backfill::internal_gaps(&mut *pool.acquire().await?, 1).await?;
+        if status == "running" {
+            assert_eq!(remaining, [(minute(200002), minute(200002))]);
+        } else {
+            assert!(remaining.is_empty());
+        }
+    }
+    server.abort();
+    sqlx::query("DROP SCHEMA md_repair_budget CASCADE")
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn repair_page_publication() -> Result<(), Error> {
     use market_data::{backfill::run_gap_once, bybit::gate::Gate};
     let pool = sqlx::postgres::PgPoolOptions::new()
