@@ -1,6 +1,6 @@
 use sqlx::{Error, PgPool, Postgres, Transaction};
 
-pub(super) const FRAMES: [&str; 11] = [
+pub const FRAMES: [&str; 11] = [
     "2m", "5m", "10m", "15m", "30m", "1h", "2h", "4h", "1d", "1w", "1M",
 ];
 

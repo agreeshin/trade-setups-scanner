@@ -1,3 +1,4 @@
+mod aggregates;
 mod jobs;
 mod plans;
 mod targets;
@@ -37,6 +38,8 @@ pub fn routes(keys: &str) -> Router<PgPool> {
             .collect(),
     );
     Router::new()
+        .route("/aggregates/candles", get(aggregates::read::<false>))
+        .route("/aggregates/coverage", get(aggregates::read::<true>))
         .route("/backfill-jobs/{id}/cancel", post(jobs::cancel))
         .route("/gap-repairs", get(gap_repairs).post(create_repairs))
         .route("/backfill-plans", get(plans::list).post(plans::create))
@@ -695,6 +698,7 @@ mod tests {
             quote_turnover: "150.25".into(),
         });
         market_data::storage::insert_candle_batch(&mut *pool.acquire().await?, &rows, None).await?;
+        aggregates::test_page(&app, &pool).await?;
         let url = "/v1/candles?instrumentId=1&fromUnix=0&toUnix=120";
         let first = probe(&app, &format!("{url}&limit=1"), &["first"], 200).await;
         assert_eq!(
