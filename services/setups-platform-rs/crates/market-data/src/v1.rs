@@ -38,6 +38,7 @@ pub fn routes(keys: &str) -> Router<PgPool> {
     );
     Router::new()
         .route("/backfill-jobs/{id}/cancel", post(jobs::cancel))
+        .route("/gap-repairs", get(gap_repairs))
         .route("/backfill-plans", get(plans::list).post(plans::create))
         .route("/backfill-plans/{id}/retry-failed", post(plans::retry))
         .route("/backfill-plans/{id}/cancel", post(plans::cancel))
@@ -265,6 +266,43 @@ async fn collection_targets(
     ))
 }
 
+#[derive(serde::Deserialize)]
+struct RepairQuery {
+    limit: Option<i64>,
+}
+
+async fn gap_repairs(
+    State(pool): State<PgPool>,
+    query: Result<Query<RepairQuery>, QueryRejection>,
+) -> Result<Json<Value>, Failure> {
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid gap repair limit"})),
+        )
+    };
+    let Query(q) = query.map_err(|_| invalid())?;
+    let limit = q.limit.unwrap_or(100);
+    if !(1..=200).contains(&limit) {
+        return Err(invalid());
+    }
+    let jobs = sqlx::query_scalar::<_, Value>(
+        r#"SELECT jsonb_build_object(
+        'id',j.id,'instrumentId',j.instrument_id,'symbol',i.symbol,'status',j.status,
+        'gapsProcessed',j.gaps_processed,'filledMinutes',j.filled_minutes,
+        'verifiedMinutes',j.verified_minutes,'error',j.error,
+        'createdAt',to_char(j.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+        'updatedAt',to_char(j.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+        FROM gap_repair_jobs j JOIN instruments i ON i.id=j.instrument_id
+        ORDER BY j.id DESC LIMIT $1"#,
+    )
+    .bind(limit)
+    .fetch_all(&pool)
+    .await
+    .map_err(database)?;
+    Ok(Json(json!({"jobs":jobs})))
+}
+
 async fn instruments(State(pool): State<PgPool>) -> Result<Json<Value>, Failure> {
     let rows = sqlx::query_scalar::<_, Value>(
         "SELECT jsonb_build_object('id',i.id,'exchange',e.code,'category',i.category,
@@ -348,7 +386,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), status, "{path}");
-        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap()
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -500,6 +538,7 @@ mod tests {
             let app = crate::app(pool.clone(), keys, Default::default());
             for path in [
                 "/v1/candles?instrumentId=1&fromUnix=0&toUnix=120",
+                "/v1/gap-repairs",
                 "/v1/backfill-plans",
                 "/v1/backfill-jobs",
                 "/v1/collection-targets",
@@ -673,6 +712,27 @@ mod tests {
             "limit=1001",
         ] {
             probe(&app, &format!("{url}?{bad}"), &["first"], 400).await;
+        }
+        let repairs = "/v1/gap-repairs";
+        assert_eq!(
+            probe(&app, repairs, &["first"], 200).await,
+            json!({"jobs":[]})
+        );
+        sqlx::query("INSERT INTO gap_repair_jobs(instrument_id,status,gaps_processed,filled_minutes,verified_minutes,error,created_at,updated_at)
+            SELECT 1,CASE WHEN n=101 THEN 'failed' ELSE 'done' END,2,7,13,CASE WHEN n=101 THEN 'timeout' END,to_timestamp(0),to_timestamp(60)
+            FROM generate_series(1,101) n ORDER BY n").execute(&pool).await?;
+        let symbol: String = sqlx::query_scalar("SELECT symbol FROM instruments WHERE id=1")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(
+            probe(&app, "/v1/gap-repairs?limit=1", &["first"], 200).await,
+            json!({"jobs":[{"id":101,"instrumentId":1,"symbol":symbol,"status":"failed","gapsProcessed":2,"filledMinutes":7,"verifiedMinutes":13,"error":"timeout","createdAt":"1970-01-01T00:00:00.000Z","updatedAt":"1970-01-01T00:01:00.000Z"}]})
+        );
+        let page = probe(&app, repairs, &["second"], 200).await;
+        assert_eq!(page["jobs"].as_array().unwrap().len(), 100);
+        assert_eq!(page["jobs"][99]["id"], 2);
+        for bad in ["0", "201", "bad"] {
+            probe(&app, &format!("{repairs}?limit={bad}"), &["first"], 400).await;
         }
         sqlx::query("DROP SCHEMA md_http CASCADE")
             .execute(&pool)
