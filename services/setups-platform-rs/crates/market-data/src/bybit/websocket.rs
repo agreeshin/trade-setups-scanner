@@ -16,7 +16,7 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct Load {
-    pending: usize,
+    pending: std::collections::HashSet<Arc<str>>,
     queued: usize,
     bytes: usize,
     times: std::collections::BTreeMap<Instant, usize>,
@@ -46,7 +46,7 @@ pub struct Envelope {
     rows: Vec<Observation>,
     pressure: Pressure,
     at: Instant,
-    count: usize,
+    keys: Vec<Arc<str>>,
     bytes: usize,
     queued: bool,
 }
@@ -63,13 +63,50 @@ pub fn channel(capacity: usize) -> (Sender, mpsc::Receiver<Envelope>) {
 }
 
 impl Sender {
-    pub fn enqueue(&self, rows: Vec<Observation>) -> Result<(), Failure> {
+    pub fn enqueue(&self, mut rows: Vec<Observation>) -> Result<(), Failure> {
         let at = Instant::now();
         let count = rows.len();
         if !(1..=10).contains(&count) {
             return Err(Failure::InvalidMessage);
         }
-        // Include owned strings, channel metadata and serialization scratch.
+        // Compare validated decimals exactly without changing the first payload.
+        let mut candidates = rows
+            .iter()
+            .map(|r| {
+                let mut key = format!("{}:{}", r.instrument_id, r.open_time.timestamp_millis());
+                for value in [
+                    &r.open,
+                    &r.high,
+                    &r.low,
+                    &r.close,
+                    &r.volume,
+                    &r.quote_turnover,
+                ] {
+                    let (whole, frac) = value.split_once('.').unwrap_or((value, ""));
+                    key.push(':');
+                    key.push_str(whole.trim_start_matches('0'));
+                    key.push('.');
+                    key.push_str(frac.trim_end_matches('0'));
+                }
+                Arc::<str>::from(key)
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut keys = Vec::with_capacity(count);
+        let mut load = self.pressure.0.lock().unwrap();
+        rows.retain(|_| {
+            let key = candidates.next().unwrap();
+            if load.pending.contains(&key) || keys.contains(&key) {
+                return false;
+            }
+            keys.push(key);
+            true
+        });
+        let count = rows.len();
+        if count == 0 {
+            return Ok(());
+        }
+        // Include owned strings, shared keys, channel metadata and serialization scratch.
         let bytes = rows
             .iter()
             .map(|r| {
@@ -87,11 +124,10 @@ impl Sender {
             })
             .sum::<usize>();
         let permit = self.tx.try_reserve().map_err(|_| Failure::Backpressure)?;
-        let mut load = self.pressure.0.lock().unwrap();
-        if load.pending + count > 4096 || load.bytes + bytes > MAX_BYTES {
+        if load.pending.len() + count > 4096 || load.bytes + bytes > MAX_BYTES {
             return Err(Failure::Backpressure);
         }
-        load.pending += count;
+        load.pending.extend(keys.iter().cloned());
         load.queued += count;
         load.bytes += bytes;
         *load.times.entry(at).or_default() += 1;
@@ -100,7 +136,7 @@ impl Sender {
             rows,
             pressure: self.pressure.clone(),
             at,
-            count,
+            keys,
             bytes,
             queued: true,
         });
@@ -110,7 +146,7 @@ impl Sender {
 
 impl Envelope {
     fn drain_into(&mut self, rows: &mut Vec<Observation>) {
-        self.pressure.0.lock().unwrap().queued -= self.count;
+        self.pressure.0.lock().unwrap().queued -= self.keys.len();
         self.queued = false;
         rows.append(&mut self.rows);
     }
@@ -120,9 +156,11 @@ impl Drop for Envelope {
     fn drop(&mut self) {
         let mut load = self.pressure.0.lock().unwrap();
         if self.queued {
-            load.queued -= self.count;
+            load.queued -= self.keys.len();
         }
-        load.pending -= self.count;
+        for key in &self.keys {
+            load.pending.remove(key);
+        }
         load.bytes -= self.bytes;
         let n = load.times.get_mut(&self.at).unwrap();
         *n -= 1;
@@ -432,8 +470,12 @@ mod tests {
     use super::*;
     #[tokio::test(start_paused = true)]
     async fn pressure_limits() {
-        let row = |size| Observation {
-            instrument_id: 1,
+        let mut id = 0;
+        let mut row = |size| Observation {
+            instrument_id: {
+                id += 1;
+                id
+            },
             open_time: chrono::Utc::now(),
             open: "1".repeat(size),
             high: "1".repeat(size),
@@ -479,9 +521,57 @@ mod tests {
         assert!(write_batch(&pool, &mut rx, 5000).await.is_err());
         let load = tx.pressure.0.lock().unwrap();
         assert_eq!(
-            (load.pending, load.queued, load.bytes, load.times.len()),
+            (
+                load.pending.len(),
+                load.queued,
+                load.bytes,
+                load.times.len()
+            ),
             (0, 0, 0, 0)
         );
+    }
+    #[test]
+    fn pending_observations() {
+        let (tx, mut rx) = channel(1);
+        let first = Observation {
+            instrument_id: 1,
+            open_time: chrono::Utc::now(),
+            open: "101".into(),
+            high: "102".into(),
+            low: "100".into(),
+            close: "101.00".into(),
+            volume: "1".into(),
+            quote_turnover: "101".into(),
+        };
+        let same = Observation {
+            close: "101".into(),
+            ..first.clone()
+        };
+        let different = Observation {
+            close: "101.000000000000000001".into(),
+            ..first.clone()
+        };
+        tx.enqueue(vec![first.clone(), same.clone()]).unwrap();
+        tx.enqueue(vec![same.clone()]).unwrap();
+        assert_eq!(
+            tx.enqueue(vec![different.clone()]),
+            Err(Failure::Backpressure)
+        );
+        let mut guard = rx.try_recv().unwrap();
+        let mut rows = Vec::new();
+        guard.drain_into(&mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].close, "101.00");
+        tx.enqueue(vec![same.clone(), different]).unwrap();
+        let conflict = rx.try_recv().unwrap();
+        assert_eq!(conflict.rows.len(), 1);
+        assert_eq!(conflict.rows[0].close, "101.000000000000000001");
+        drop(guard);
+        tx.enqueue(vec![same]).unwrap();
+        assert_eq!(rx.len(), 1);
+        drop(rx);
+        drop(conflict);
+        assert!(tx.pressure.0.lock().unwrap().pending.is_empty());
     }
     #[tokio::test]
     async fn missed_pong_requires_new_ack() {
