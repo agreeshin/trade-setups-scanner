@@ -8,6 +8,7 @@ WITH raw AS (
              WHEN i.error IS NOT NULL THEN 'throttled' ELSE 'pending' END AS phase
     FROM backfill_plan_items i JOIN backfill_plans p ON p.id=i.plan_id
     LEFT JOIN backfill_jobs r ON r.id=i.job_id LEFT JOIN aggregation_jobs a ON a.id=i.aggregation_job_id
+    WHERE $1::int IS NULL OR i.plan_id=$1
 ), items AS (
     SELECT *,CASE WHEN aggregate_job='queued' AND aggregate_error IS NOT NULL THEN 'throttled'
         WHEN aggregate_job IS NOT NULL THEN aggregate_job
@@ -34,7 +35,8 @@ WITH raw AS (
             'throttled',count(*) FILTER(WHERE htf='throttled'),'queued',count(*) FILTER(WHERE htf='queued'),
             'running',count(*) FILTER(WHERE htf='running'),'done',count(*) FILTER(WHERE htf='done'),
             'failed',count(*) FILTER(WHERE htf='failed'),'cancelled',count(*) FILTER(WHERE htf='cancelled')) AS htf_counts
-    FROM backfill_plans p LEFT JOIN items i ON i.plan_id=p.id GROUP BY p.id
+    FROM backfill_plans p LEFT JOIN items i ON i.plan_id=p.id
+    WHERE $1::int IS NULL OR p.id=$1 GROUP BY p.id
 ), progress AS (
     SELECT s.*,p.status,p.workflow_version,p.from_ts,p.to_ts,p.created_at,p.updated_at,p.retry_of_plan_id,r.id AS retry,
         CASE WHEN p.status='cancelled' THEN 'cancelled' WHEN finished=total THEN 'done'
