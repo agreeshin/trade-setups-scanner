@@ -56,6 +56,141 @@ pub(super) struct JobsQuery {
     limit: Option<i64>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct HistoryRequest {
+    instrument_id: i32,
+    from_unix: i64,
+    to_unix: i64,
+    idempotency_key: String,
+    #[serde(default = "all_frames")]
+    timeframes: Vec<String>,
+}
+
+fn all_frames() -> Vec<String> {
+    market_data::storage::targets::FRAMES
+        .iter()
+        .map(|tf| tf.to_string())
+        .collect()
+}
+
+pub(super) async fn create(
+    State(pool): State<PgPool>,
+    axum::Extension(limits): axum::Extension<market_data::storage::backfill::Limits>,
+    body: Result<Json<HistoryRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    use market_data::{
+        aggregation::Accumulator,
+        storage::{
+            aggregation::{history_rejection, insert_history},
+            targets::FRAMES,
+        },
+    };
+    use sha2::{Digest, Sha256};
+    let invalid = || {
+        error(
+            StatusCode::BAD_REQUEST,
+            "invalid_aggregation_request",
+            "Invalid aggregation job",
+        )
+    };
+    let Json(HistoryRequest {
+        instrument_id: id,
+        from_unix: from,
+        to_unix: to,
+        idempotency_key: key,
+        timeframes,
+    }) = body.map_err(|_| invalid())?;
+    if id < 1
+        || !(1..=128).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        || ![from, to]
+            .iter()
+            .all(|t| (0..=4_102_444_800).contains(t) && t % 60 == 0)
+        || !(1..=FRAMES.len()).contains(&timeframes.len())
+    {
+        return Err(invalid());
+    }
+    let frames: Vec<_> = FRAMES
+        .iter()
+        .copied()
+        .filter(|tf| timeframes.iter().any(|s| s == tf))
+        .collect();
+    if frames.len() != timeframes.len() {
+        return Err(invalid());
+    }
+    if to <= from || to - from > 1830 * 86400 || to > Utc::now().timestamp() / 60 * 60 {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_range",
+            "Expected closed minutes in [fromUnix,toUnix), maximum 1830 days",
+        ));
+    }
+    let (mut lo, mut hi) = (from, to);
+    for tf in &frames {
+        lo = lo.min(Accumulator::bounds(tf, from).map_err(|_| invalid())?.0);
+        hi = hi.max(Accumulator::bounds(tf, to - 60).map_err(|_| invalid())?.1);
+    }
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(json!([id, frames, from, to]).to_string())
+    );
+    let mut tx = pool.begin().await.map_err(db)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(716243921)")
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    let job = if let Some((existing, same)) = sqlx::query_as::<_, (String, bool)>(
+        "SELECT id::text,request_hash=$2 FROM aggregation_jobs WHERE idempotency_key=$1",
+    )
+    .bind(&key)
+    .bind(&hash)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
+    {
+        if !same {
+            return Err(error(
+                StatusCode::CONFLICT,
+                "idempotency_conflict",
+                "The idempotency key belongs to another request",
+            ));
+        }
+        existing
+    } else {
+        let enabled=sqlx::query_scalar::<_,bool>("SELECT coalesce(c.enabled,false) FROM instruments i LEFT JOIN collection_targets c ON c.instrument_id=i.id WHERE i.id=$1").bind(id).fetch_optional(&mut *tx).await.map_err(db)?.ok_or_else(||error(StatusCode::NOT_FOUND,"instrument_not_found","Instrument not found"))?;
+        if key.starts_with("live-warmup:window:") && !enabled {
+            return Err(error(
+                StatusCode::CONFLICT,
+                "collection_disabled",
+                "Window warmup requires enabled live collection",
+            ));
+        }
+        if let Some(reason) = history_rejection(&mut tx, id, (hi - lo) / 60, &limits.aggregation)
+            .await
+            .map_err(db)?
+        {
+            return Err(error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &reason,
+                if reason == "target_limit" {
+                    "Aggregation instrument budget exceeded"
+                } else {
+                    "Aggregation admission is waiting for queue/disk capacity; raw disk reserve is protected"
+                },
+            ));
+        }
+        insert_history(&mut tx, id, &key, &hash, &frames, from..to, lo..hi)
+            .await
+            .map_err(db)?
+    };
+    let result = load_job(&mut *tx, job).await?;
+    tx.commit().await.map_err(db)?;
+    Ok((StatusCode::ACCEPTED, result))
+}
+
 pub(super) async fn jobs(
     State(pool): State<PgPool>,
     query: Result<Query<JobsQuery>, QueryRejection>,
@@ -783,5 +918,39 @@ pub(super) async fn test_page(app: &axum::Router, pool: &PgPool) -> Result<(), s
         probe(app, &next, &keys, 409).await["error"],
         "aggregate_snapshot_changed"
     );
+    let mut limits = market_data::storage::backfill::Limits::default();
+    limits.aggregation.jobs = 1;
+    let limited = crate::app(pool.clone(), "first", limits);
+    let mut input = json!({"instrumentId":1,"fromUnix":60,"toUnix":180,"timeframes":["5m","2m"],"idempotencyKey":"http:1"});
+    post_json(&limited, jobs, &input, "wrong", 401).await;
+    let (a, b) = tokio::join!(
+        post_json(&limited, jobs, &input, "first", 202),
+        post_json(&limited, jobs, &input, "first", 202)
+    );
+    assert_eq!(a, b);
+    assert_eq!(a["job"]["effectiveFromUnix"], 0);
+    assert_eq!(a["job"]["effectiveToUnix"], 300);
+    input["timeframes"] = json!(["2m", "5m"]);
+    assert_eq!(post_json(&limited, jobs, &input, "first", 202).await, a);
+    input["toUnix"] = json!(240);
+    assert_eq!(
+        post_json(&limited, jobs, &input, "first", 409).await["error"],
+        "idempotency_conflict"
+    );
+    input["idempotencyKey"] = json!("http:2");
+    assert_eq!(
+        post_json(&limited, jobs, &input, "first", 429).await["error"],
+        "aggregation_capacity"
+    );
+    input["timeframes"] = json!(["2m", "2m"]);
+    post_json(&limited, jobs, &input, "first", 400).await;
+    input.as_object_mut().unwrap().remove("timeframes");
+    let all = post_json(app, jobs, &input, "first", 202).await;
+    assert_eq!(all["job"]["timeframes"].as_array().unwrap().len(), 11);
+    assert_eq!(all["job"]["effectiveFromUnix"], -259200);
+    assert_eq!(all["job"]["effectiveToUnix"], 2678400);
+    sqlx::query("DELETE FROM aggregation_jobs WHERE idempotency_key IN ('http:1','http:2')")
+        .execute(pool)
+        .await?;
     Ok(())
 }

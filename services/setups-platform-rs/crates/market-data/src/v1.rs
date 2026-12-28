@@ -38,7 +38,10 @@ pub fn routes(keys: &str) -> Router<PgPool> {
             .collect(),
     );
     Router::new()
-        .route("/aggregates/jobs", get(aggregates::jobs))
+        .route(
+            "/aggregates/jobs",
+            get(aggregates::jobs).post(aggregates::create),
+        )
         .route("/aggregates/jobs/{id}", get(aggregates::job))
         .route("/aggregates/jobs/{id}/cancel", post(aggregates::cancel))
         .route("/aggregates/live", get(aggregates::live))

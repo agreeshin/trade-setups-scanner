@@ -1279,16 +1279,31 @@ pub(super) async fn advance(
             status = "throttled";
             error = Some(reason);
         } else {
-            job=Some(sqlx::query_scalar("INSERT INTO aggregation_jobs(id,instrument_id,kind,idempotency_key,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch)
-                SELECT gen_random_uuid(),$1,'history',$2,$3,$4,$5,$6,$7,$8,$7,epoch FROM candle_source_identity WHERE id=1 RETURNING id::text")
-                .bind(id).bind(key).bind(hash).bind(&FRAMES[..]).bind(from).bind(to).bind(lo).bind(hi).fetch_one(&mut *tx).await?);
-            sqlx::query("INSERT INTO aggregation_targets(instrument_id,timeframe,enabled) SELECT $1,unnest($2::text[]),false ON CONFLICT(instrument_id,timeframe) DO NOTHING").bind(id).bind(&FRAMES[..]).execute(&mut *tx).await?;
+            job = Some(
+                insert_history(&mut tx, id, &key, &hash, &FRAMES[..], from..to, lo..hi).await?,
+            );
         }
         sqlx::query("UPDATE backfill_plan_items SET raw_ready=true,aggregation_job_id=$3::text::uuid,aggregation_status=$4,aggregation_error=$5,updated_at=statement_timestamp() WHERE plan_id=$1 AND instrument_id=$2")
             .bind(plan).bind(id).bind(job).bind(status).bind(error).execute(&mut *tx).await?;
         tx.commit().await?;
     }
     Ok(())
+}
+
+pub async fn insert_history(
+    tx: &mut Transaction<'_, Postgres>,
+    id: i32,
+    key: &str,
+    hash: &str,
+    frames: &[&str],
+    requested: std::ops::Range<i64>,
+    effective: std::ops::Range<i64>,
+) -> Result<String, Error> {
+    let job=sqlx::query_scalar("INSERT INTO aggregation_jobs(id,instrument_id,kind,idempotency_key,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch)
+        SELECT gen_random_uuid(),$1,'history',$2,$3,$4,$5,$6,$7,$8,$7,epoch FROM candle_source_identity WHERE id=1 RETURNING id::text")
+        .bind(id).bind(key).bind(hash).bind(frames).bind(requested.start).bind(requested.end).bind(effective.start).bind(effective.end).fetch_one(&mut **tx).await?;
+    sqlx::query("INSERT INTO aggregation_targets(instrument_id,timeframe,enabled) SELECT $1,unnest($2::text[]),false ON CONFLICT(instrument_id,timeframe) DO NOTHING").bind(id).bind(frames).execute(&mut **tx).await?;
+    Ok(job)
 }
 
 /// Call after taking the shared admission lock and checking the idempotency key.
