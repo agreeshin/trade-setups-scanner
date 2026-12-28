@@ -565,6 +565,29 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn history_worker_cutoff() -> Result<(), Error> {
+    use market_data::storage::aggregation::run_history_once;
+    with_connections(async |db,other| {
+        let at=|n|minute(n).timestamp();
+        let now=at(3)+59;
+        insert_candle_batch(db,&[bar(1,1,"101"),bar(1,2,"102"),bar(1,3,"105")],None).await?;
+        sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch)
+            SELECT gen_random_uuid(),1,'history','test',ARRAY['2m','5m'],$1,$2,$1,$2,$1,epoch FROM candle_source_identity WHERE id=1").bind(at(1)).bind(at(11)).execute(&mut *db).await?;
+        assert!(!run_history_once(db,false,30000,1,now).await.unwrap());
+        assert!(run_history_once(db,true,30000,1,now).await.unwrap());
+        assert!(sqlx::query_scalar::<_,bool>("SELECT status='queued' AND cursor_unix=$1 AND checkpoint->'accumulators'->'5m'->>'observedMinutes'='1' FROM aggregation_jobs").bind(at(2)).fetch_one(&mut *other).await?);
+        assert!(run_history_once(other,true,30000,1,now).await.unwrap());
+        assert!(!run_history_once(db,true,30000,1,now).await.unwrap());
+        assert!(sqlx::query_scalar::<_,bool>("SELECT status='done' AND cursor_unix=$1 FROM aggregation_jobs").bind(at(3)).fetch_one(&mut *db).await?);
+        for query in ["SELECT real_minutes,close::text,max_minute_unix FROM aggregated_candles WHERE timeframe='2m'", "SELECT real_minutes,close::text,max_minute_unix FROM aggregation_heads WHERE timeframe='5m'"]{
+            assert_eq!(sqlx::query_as::<_,(i32,String,i64)>(query).fetch_one(&mut *db).await?,(2,"102".into(),at(2)));
+        }
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn history_publish() -> Result<(), Error> {
     use market_data::{
         aggregation::HistoryCalendar,

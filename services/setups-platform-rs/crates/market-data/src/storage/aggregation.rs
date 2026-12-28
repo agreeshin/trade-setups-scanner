@@ -55,6 +55,7 @@ use sqlx::{Connection, PgConnection, Row};
 
 #[derive(Debug)]
 pub enum PageError {
+    Invalid(crate::aggregation::Invalid),
     OwnershipLost,
     SourceChanged,
     EpochChanged,
@@ -90,7 +91,7 @@ pub async fn read_history_page(
     let cursor: i64 = job.try_get("cursor_unix")?;
     let id: i32 = job.try_get("instrument_id")?;
     if !(1..=5000).contains(&limit)
-        || calendar_end <= cursor
+        || calendar_end < cursor
         || calendar_end % 60 != 0
         || calendar_end > job.try_get::<i64, _>("effective_to_unix")?
     {
@@ -145,6 +146,45 @@ pub async fn read_history_page(
         through,
         minutes,
     })
+}
+
+/// Process one bounded history page. The caller owns scheduling and error recovery.
+pub async fn run_history_once(
+    db: &mut PgConnection,
+    allowed: bool,
+    lease_ms: i32,
+    page_size: i64,
+    now: i64,
+) -> Result<bool, PageError> {
+    if !(1..=5000).contains(&page_size) || !(0..=8_640_000_000_000).contains(&now) {
+        return Err(Error::InvalidArgument("invalid history page size or clock".into()).into());
+    }
+    let Some(job) = claim_history(db, allowed, lease_ms).await? else {
+        return Ok(false);
+    };
+    let cursor: i64 = job.try_get("cursor_unix")?;
+    let end = job
+        .try_get::<i64, _>("effective_to_unix")?
+        .min(now - now % 60)
+        .max(cursor);
+    let frames: Vec<String> = job.try_get("timeframes")?;
+    let cp: serde_json::Value = job.try_get("checkpoint")?;
+    let calendar = crate::aggregation::HistoryCalendar::plan(
+        &frames,
+        job.try_get("from_unix")?,
+        job.try_get("to_unix")?,
+        cursor,
+        end,
+        page_size as usize,
+        &cp,
+    )
+    .map_err(PageError::Invalid)?;
+    let page = read_history_page(db, &job, calendar.end, page_size).await?;
+    let output = calendar
+        .consume(cp, &page.minutes, page.through, now)
+        .map_err(PageError::Invalid)?;
+    page.publish(db, output, end).await?;
+    Ok(true)
 }
 
 impl HistoryPage {
@@ -310,7 +350,7 @@ impl HistoryFence {
         }
         if from < job.try_get::<i64, _>("effective_from_unix")?
             || end > job.try_get::<i64, _>("effective_to_unix")?
-            || end <= cursor
+            || end < cursor
             || from % 60 != 0
             || end % 60 != 0
         {
