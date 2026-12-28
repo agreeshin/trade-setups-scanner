@@ -9,6 +9,16 @@ use crate::{
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::PgPool;
 
+/// Only at exclusive ingest startup, before any worker can claim a job.
+pub async fn recover_running(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    Ok(
+        sqlx::query("UPDATE backfill_jobs SET status='queued' WHERE status='running'")
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
+}
+
 /// Process at most one job. Do not retain a pool connection across exchange I/O.
 pub async fn run_once(
     pool: &PgPool,

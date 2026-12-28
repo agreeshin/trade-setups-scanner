@@ -405,6 +405,58 @@ async fn download_day() -> Result<(), Error> {
     }).await
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn backfill_recovery_and_failures() -> Result<(), Error> {
+    use axum::{Json, Router, extract::Query, response::IntoResponse, routing::get};
+    use market_data::{
+        backfill::{recover_running, run_once},
+        bybit::gate::Gate,
+    };
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    with_connections(async |db,_| {
+        let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&std::env::var("TEST_DATABASE_URL").unwrap()).await?;
+        sqlx::query(&format!("SET search_path={schema}")).execute(&pool).await?;
+        sqlx::query("INSERT INTO backfill_jobs(instrument_id,from_ts,to_ts,checkpoint_ts,requested_by,status) VALUES
+            (1,$1,$3,$2,ARRAY['manual'],'running'),(2,$1,$3,$2,ARRAY['manual'],'queued'),
+            (1,$1,$3,$3,ARRAY['manual'],'done'),(2,$1,$3,NULL,'{}','cancelled')")
+            .bind(minute(0)).bind(minute(1)).bind(minute(2)).execute(&pool).await?;
+        assert_eq!(recover_running(&pool).await?,1);
+        assert_eq!(recover_running(&pool).await?,0);
+        let calls=Arc::new(AtomicUsize::new(0));let counter=calls.clone();
+        let cancel=pool.clone();
+        let app=Router::new().route("/v5/market/kline",get(move |Query(q):Query<HashMap<String,String>>|{
+            let cancel=cancel.clone();let n=counter.fetch_add(1,Ordering::Relaxed);
+            async move {
+                assert_eq!(q["start"],minute(2).timestamp_millis().to_string());
+                if n==0 {
+                    let result=sqlx::query("UPDATE backfill_jobs SET status='cancel_requested',requested_by='{}' WHERE id=1 AND status='running'").execute(&cancel).await.unwrap();
+                    assert_eq!(result.rows_affected(),1);
+                    return Json(json!({"retCode":0,"result":{"list":[]}})).into_response();
+                }
+                reqwest::StatusCode::FORBIDDEN.into_response()
+            }
+        }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=reqwest::Url::parse(&format!("http://{}",listener.local_addr().unwrap())).unwrap();
+        let server=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
+        let gate=Gate::new(tokio::time::Instant::now());let client=reqwest::Client::builder().no_proxy().build().unwrap();
+        for expected in [true,true,false]{assert_eq!(run_once(&pool,&client,&base,&gate,||true).await?,expected);}
+        assert_eq!(calls.load(Ordering::Relaxed),5);
+        assert_eq!(recover_running(&pool).await?,0);
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM backfill_jobs ORDER BY id").fetch_all(&pool).await?,["cancelled","failed","done","cancelled"]);
+        assert!(sqlx::query_scalar::<_,bool>("SELECT bool_and(checkpoint_ts=$1 AND (error IS NOT NULL)=(id=2)) FROM backfill_jobs WHERE id IN (1,2)").bind(minute(1)).fetch_one(&pool).await?);
+        server.abort();let _=server.await;pool.close().await;Ok(())
+    }).await
+}
+
 async fn check_admission(db: &mut PgConnection, other: &mut PgConnection) -> Result<(), Error> {
     use market_data::storage::backfill::{
         AdmissionError::Limit, Limits, request_backfill as admit,
