@@ -25,6 +25,75 @@ pub enum Failure {
     Backpressure,
 }
 
+struct Shard {
+    members: Vec<(String, i32)>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Shard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Default)]
+pub struct Subscriptions(Vec<Shard>);
+
+impl Subscriptions {
+    pub async fn refresh(
+        &mut self,
+        pool: &sqlx::PgPool,
+        url: &str,
+        max_symbols: u32,
+        group_size: usize,
+        now: fn() -> i64,
+        output: &mpsc::Sender<Vec<Observation>>,
+    ) -> Result<(), sqlx::Error> {
+        if !(1..=200).contains(&group_size) {
+            return Err(sqlx::Error::InvalidArgument("invalid WS shard size".into()));
+        }
+        let rows=sqlx::query_as::<_,(String,i32)>("SELECT i.symbol,i.id FROM collection_targets t JOIN instruments i ON i.id=t.instrument_id JOIN exchanges e ON e.id=i.exchange_id WHERE t.enabled AND i.status='active' AND i.category='linear' AND e.code='bybit' ORDER BY i.symbol COLLATE \"C\" LIMIT $1")
+            .bind(i64::from(max_symbols)+1).fetch_all(pool).await?;
+        if rows.len() > max_symbols as usize {
+            return Err(sqlx::Error::InvalidArgument(
+                "fresh symbol budget exceeded".into(),
+            ));
+        }
+        // Even 200 maximum-length ASCII topics fit the 21,000-byte argument budget.
+        if rows.iter().any(|(s, _)| {
+            !(1..=64).contains(&s.len())
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        }) {
+            return Err(sqlx::Error::InvalidArgument(
+                "invalid Bybit subscription symbol".into(),
+            ));
+        }
+        self.0.retain(|shard| {
+            !shard.task.is_finished() && rows.chunks(group_size).any(|group| group == shard.members)
+        });
+        for group in rows.chunks(group_size) {
+            if self.0.iter().any(|shard| shard.members == group) {
+                continue;
+            }
+            let ids = group.iter().cloned().collect();
+            let url = url.to_owned();
+            let tx = output.clone();
+            let task = tokio::spawn(async move {
+                if let Err(reason) = maintain(&url, &ids, now, &tx).await {
+                    eprintln!("market-data WS shard stopped: {reason:?}");
+                }
+            });
+            self.0.push(Shard {
+                members: group.to_vec(),
+                task,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Drain only ready messages. Each validated envelope contains at most ten minutes.
 pub async fn write_batch(
     pool: &sqlx::PgPool,
