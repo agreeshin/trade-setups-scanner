@@ -1,3 +1,5 @@
+mod migrations;
+
 use std::{env, io, net::Ipv4Addr, time::Duration};
 
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
@@ -56,6 +58,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_connections(10)
         .connect_lazy(&url)
         .map_err(|_| "invalid DATABASE_URL")?;
+    let migrate_only = match env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [command] if command == "migrate" => true,
+        _ => return Err("usage: market-data [migrate]".into()),
+    };
+    let applied = migrations::run(&mut *pool.acquire().await?).await?;
+    eprintln!("market-data migrations applied={applied}");
+    if migrate_only {
+        pool.close().await;
+        return Ok(());
+    }
     let shutdown = shutdown_signal()?;
     let listener = TcpListener::bind((host.as_str(), port)).await?;
     eprintln!("market-data listening on {}", listener.local_addr()?);
