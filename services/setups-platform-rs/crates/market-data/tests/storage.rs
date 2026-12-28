@@ -46,6 +46,63 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn ws_worker_shutdown() -> Result<(), Error> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::time::{Duration, timeout};
+    use tokio_tungstenite::tungstenite::Message;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await?;
+    let mut db = pool.acquire().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_ws_run; SET search_path=md_ws_run")
+        .execute(&mut *db)
+        .await?;
+    setup(&mut db).await?;
+    sqlx::query("UPDATE collection_targets SET enabled=true")
+        .execute(&mut *db)
+        .await?;
+    drop(db);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", listener.local_addr()?);
+    let (stop, rx) = tokio::sync::watch::channel(());
+    let run = market_data::bybit::websocket::worker(&pool, &url, rx);
+    let feed = async {
+        let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        ws.next().await.unwrap().unwrap();
+        ws.send(Message::text(
+            r#"{"op":"subscribe","req_id":"closed-1m","success":true}"#,
+        ))
+        .await
+        .unwrap();
+        let start = minute(0).timestamp_millis();
+        ws.send(Message::text(json!({"topic":"kline.1.A","data":[{"confirm":true,"interval":"1","start":start,"end":start+59999,"open":"100","high":"105","low":"98","close":"101","volume":"1.50","turnover":"150.25"}]}).to_string())).await.unwrap();
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM candles WHERE instrument_id=1 AND close=101)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(stop);
+        assert!(ws.next().await.is_none_or(|frame| frame.is_err()));
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async { tokio::join!(run, feed) })
+        .await
+        .unwrap();
+    result?;
+    sqlx::query("DROP SCHEMA md_ws_run CASCADE")
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn ws_membership() -> Result<(), Error> {
     use futures_util::StreamExt;
     use market_data::bybit::websocket::Subscriptions;
@@ -648,7 +705,11 @@ async fn background_history() -> Result<(), Error> {
         let (stop, rx) = tokio::sync::watch::channel(());
         let (result, ()) = timeout(Duration::from_secs(4), async {
             tokio::join!(
-                backfill::worker(&pool, &client, &base, &gate, owner, rx),
+                async {
+                    let mut owner = owner;
+                    backfill::worker(&pool, &client, &base, &gate, &mut owner, rx).await?;
+                    owner.close().await
+                },
                 async {
                     seen.notified().await;
                     gate.stop();

@@ -226,7 +226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let history_stop = stopped.clone();
     let history = async {
-        if let Some(owner) = owner {
+        if let Some(mut owner) = owner {
             let mut stop_plans = history_stop.clone();
             let schedule = async {
                 let mut pulse = tokio::time::interval(Duration::from_secs(30));
@@ -242,15 +242,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             tokio::try_join!(
                 schedule,
+                market_data::bybit::websocket::worker(
+                    &pool,
+                    "wss://stream.bybit.com/v5/public/linear",
+                    history_stop.clone()
+                ),
                 market_data::backfill::worker(
                     &pool,
                     &listing.0,
                     &listing.1,
                     &listing.2,
-                    owner,
+                    &mut owner,
                     history_stop,
                 )
             )?;
+            owner.close().await?;
         }
         Ok::<(), Box<dyn std::error::Error>>(())
     };

@@ -33,7 +33,7 @@ pub async fn worker(
     client: &reqwest::Client,
     base: &reqwest::Url,
     gate: &Gate,
-    mut owner: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    owner: &mut sqlx::PgConnection,
     mut stop: tokio::sync::watch::Receiver<()>,
 ) -> Result<(), sqlx::Error> {
     use sqlx::Connection;
@@ -53,7 +53,7 @@ pub async fn worker(
             }
         }
     }
-    owner.close().await
+    Ok(())
 }
 
 /// Only at exclusive ingest startup, before any worker can claim a job.

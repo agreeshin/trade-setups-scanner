@@ -94,6 +94,47 @@ impl Subscriptions {
     }
 }
 
+pub async fn worker(
+    pool: &sqlx::PgPool,
+    url: &str,
+    mut stop: tokio::sync::watch::Receiver<()>,
+) -> Result<(), sqlx::Error> {
+    let (tx, mut rx) = mpsc::channel(1024);
+    let subscriptions = async move {
+        let mut groups = Subscriptions::default();
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {biased; _=stop.changed()=>break, _=tick.tick()=>{}}
+            if let Err(e) = groups
+                .refresh(
+                    pool,
+                    url,
+                    4096,
+                    200,
+                    || chrono::Utc::now().timestamp_millis(),
+                    &tx,
+                )
+                .await
+            {
+                eprintln!("market-data WS refresh failed: {e}");
+            }
+        }
+        Ok::<(), sqlx::Error>(())
+    };
+    // Dropping subscriptions closes all senders; finish accepted batches before releasing ownership.
+    let writer = async {
+        while let Some(result) = write_batch(pool, &mut rx, 5000).await? {
+            if result.conflicting > 0 {
+                eprintln!("market-data WS conflicts={}", result.conflicting);
+            }
+        }
+        Ok(())
+    };
+    tokio::try_join!(subscriptions, writer)?;
+    Ok(())
+}
+
 /// Drain only ready messages. Each validated envelope contains at most ten minutes.
 pub async fn write_batch(
     pool: &sqlx::PgPool,
