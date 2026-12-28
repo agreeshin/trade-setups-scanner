@@ -917,7 +917,8 @@ export class ChartAdapter {
       } else {
         // The live tail is not computable for this layer until its own period closes. Keep
         // loading uncovered history to the left, but do not request the un-closed live tail.
-        ranges = ranges.flatMap((range) => range.from < previousHorizon ? [{ from: range.from, to: Math.min(range.to, previousHorizon) }] : []);
+        const horizonBucket = bucketAt(previousHorizon, this.timeframe);
+        ranges = ranges.flatMap((range) => range.from < horizonBucket ? [{ from: range.from, to: Math.min(range.to, horizonBucket) }] : []);
       }
     }
     return mergeChartRanges(ranges);
