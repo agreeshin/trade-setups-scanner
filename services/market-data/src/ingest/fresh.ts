@@ -64,6 +64,7 @@ export class FreshCollector {
     private readonly onEvent: (event: string, detail: string) => void = (event, detail) => console.info(event, detail),
     stream?: Pick<BybitClosedStream, "setSymbols" | "stop">,
     private readonly chartLive?: ChartLiveHub,
+    private readonly onFreshInserted?: (count: number) => void,
   ) {
     for (const value of [options.batchMaxRows, options.batchMaxBytes, options.batchDwellMs, options.batchTransactionTimeoutMs])
       if (!Number.isSafeInteger(value) || value < 1) throw new Error("invalid fresh batch limits");
@@ -177,6 +178,13 @@ export class FreshCollector {
     if (this.pending.delete(write.key)) this.bufferedBytes -= write.bytes;
   }
 
+  private notifyInserted(count: number): void {
+    if (!count || this.lifetime.signal.aborted) return;
+    // A failed hint must not retry a committed transaction.
+    try { this.onFreshInserted?.(count); }
+    catch (error) { this.error("fresh_wake_failed", error); }
+  }
+
   private async writeBatch(batch: Write[]): Promise<void> {
     const started = this.clock.nowMs();
     try {
@@ -193,6 +201,7 @@ export class FreshCollector {
           this.counters.inserted += result.inserted; this.counters.conflicts += result.conflicting;
           this.counters.maxWriteMs = Math.max(this.counters.maxWriteMs, ack - started);
           for (const write of observations) this.counters.maxReceivedToAckMs = Math.max(this.counters.maxReceivedToAckMs, ack - write.receivedAt);
+          this.notifyInserted(result.inserted);
           return;
         } catch (error) {
           // Re-submit the exact bounded observations after an uncertain ACK.
@@ -235,8 +244,10 @@ export class FreshCollector {
         // six-attempt per-symbol chain holding up the entire fresh sweep.
         const bars = await this.client.fetchClosedBars(repair.target.symbol, repair.from, repair.to,
           { priority: "fresh", maxAttempts: 1, signal: this.lifetime.signal });
-        if (!this.lifetime.signal.aborted && this.targets.get(repair.target.symbol)?.id === repair.target.id)
-          await insertCandles(this.db, repair.target.id, bars);
+        if (!this.lifetime.signal.aborted && this.targets.get(repair.target.symbol)?.id === repair.target.id) {
+          const result = await insertCandles(this.db, repair.target.id, bars);
+          this.notifyInserted(result.inserted);
+        }
         repair.target.retryAt = this.clock.nowMs() + 10_000;
         // No gap_verifications writes here: empty fresh data remains pending.
       } catch (error) {

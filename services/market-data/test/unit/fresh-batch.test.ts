@@ -17,7 +17,7 @@ const writer = vi.mocked(insertCandleBatch);
 const bar = (n = 0, close = "1") => ({ openTime: new Date(Date.UTC(2026, 0, 1) + n * 60_000),
   open: "1", high: "2", low: "1", close, volume: "10", quoteTurnover: "15" });
 let collector: FreshCollector;
-async function make(count = 1, overrides: Partial<FreshOptions> = {}) {
+async function make(count = 1, overrides: Partial<FreshOptions> = {}, wake?: (count: number) => void) {
   const rows = Array.from({ length: count }, (_, n) => ({ id: n + 1, symbol: `TEST${n}USDT`, tail_initialized: true }));
   const db = { selectFrom: (table: string) => ({
     innerJoin() { return this; }, where() { return this; }, select() { return this; }, limit() { return this; },
@@ -25,7 +25,7 @@ async function make(count = 1, overrides: Partial<FreshOptions> = {}) {
   }) } as unknown as Kysely<MarketDataDB>;
   const client = { fetchClosedBars: () => Promise.resolve([]) } as unknown as BybitClient;
   collector = new FreshCollector(db, client, new RealClock(), { ...DEFAULT_FRESH_OPTIONS, ...overrides },
-    () => undefined, { setSymbols: () => undefined, stop: () => undefined });
+    () => undefined, { setSymbols: () => undefined, stop: () => undefined }, undefined, wake);
   await collector.pollOnce(); await collector.idle();
   return collector;
 }
@@ -36,6 +36,21 @@ beforeEach(() => {
 afterEach(async () => { await collector?.stop(); vi.useRealTimers(); });
 
 describe("bounded confirmed WS microbatches", () => {
+  it("only wakes for inserted rows after ACK and never retries a failed wake", async () => {
+    const wake = vi.fn(() => { throw new Error("wake failed"); });
+    const fresh = await make(1, { batchMaxRows: 1 }, wake);
+    writer.mockRejectedValueOnce(new Error("unknown commit"))
+      .mockResolvedValueOnce({ inserted: 0, conflicting: 0 });
+    fresh.enqueue("TEST0USDT", bar());
+    await fresh.idle();
+    expect(wake).not.toHaveBeenCalled();
+    fresh.enqueue("TEST0USDT", bar(1));
+    expect(wake).not.toHaveBeenCalled();
+    await fresh.idle();
+    expect(wake).toHaveBeenCalledExactlyOnceWith(1);
+    expect(writer).toHaveBeenCalledTimes(3);
+    expect(fresh.diagnostics()).toMatchObject({ inserted: 1, retries: 1, failed: 0 });
+  });
   it("measures ACK from first receipt, not minute close or a later pending duplicate", async () => {
     const fresh = await make(1, { batchMaxRows: 1 });
     writer.mockImplementationOnce(async () => {

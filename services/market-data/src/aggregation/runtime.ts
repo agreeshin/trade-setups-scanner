@@ -148,6 +148,8 @@ function calendarPageEnd(frames: readonly { timeframe: Timeframe; floor: number;
  * client, a raw snapshot in RAM, or a second per-timeframe source scan. */
 export class AggregationWorker {
   private stopped=false;
+  private wakeAvailable=false;
+  private wakePending=false;
   private timer: ReturnType<typeof setInterval>|undefined;
   private active: Promise<number>|undefined;
   private planning: Promise<void>|undefined;
@@ -168,6 +170,7 @@ export class AggregationWorker {
   start(): void {
     if(this.timer) return;
     const tick=()=>{
+      this.wakeAvailable=true;
       // Dedicated fresh lanes yield after each page and stop at the first empty claim.
       if(!this.active)void this.pollOnce(this.hooks.liveOnly ? Infinity : undefined).catch(this.onError);
     };
@@ -177,19 +180,33 @@ export class AggregationWorker {
     // exchange fetch is implicitly created by migration/service startup.
     tick();
   }
+  // At most one extra poll per dedicated lane per tick, even for singleton writes.
+  wakeFresh(): boolean {
+    if(!this.hooks.liveOnly || !this.timer || !this.wakeAvailable || this.wakePending)return false;
+    this.wakeAvailable=false;
+    if(this.active)this.wakePending=true;
+    else void this.pollOnce(Infinity).catch(this.onError);
+    return true;
+  }
   async stop(): Promise<void> {
+    this.wakePending=false;
     this.stopped=true;if(this.timer)clearInterval(this.timer);this.timer=undefined;
     try {await this.active;}finally {await this.planning;}
   }
   pollOnce(maxPages=64): Promise<number> {
     if(this.active)return this.active;
     if(this.stopped)return Promise.resolve(0);
-    this.active=this.poll(maxPages).finally(()=>{this.active=undefined;});return this.active;
+    this.active=this.poll(maxPages).finally(()=>{
+      this.active=undefined;
+      // A commit may have raced the snapshot of the final empty claim.
+      if(this.wakePending && !this.stopped)void this.pollOnce(Infinity).catch(this.onError);
+    });return this.active;
   }
   private async poll(maxPages:number):Promise<number> {
     if(this.hooks.liveOnly) {
       let n=0;
       for(;n<maxPages&&!this.stopped;n++) {
+        this.wakePending=false;
         const fresh=await this.claim(false,true);
         if(!fresh)break;
         await this.runPage(fresh);

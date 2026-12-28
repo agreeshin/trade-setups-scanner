@@ -23,6 +23,7 @@ export interface IngestRuntimeOptions {
   aggregationLimits?: AggregationLimits;
   fresh?: FreshOptions;
   chartLive?: ChartLiveHub;
+  onFreshInserted?: (count: number) => void;
   onEvent?: (event: string, detail: string) => void;
 }
 export interface IngestRuntime { stop(): Promise<void>; canRunHistory(): boolean }
@@ -34,7 +35,7 @@ export async function startIngestRuntime(options: IngestRuntimeOptions): Promise
   const lifetime = new AbortController();
   const log = options.onEvent ?? ((event: string, detail: string) => console.info(event, detail));
   const error = (event: string, value: unknown) => log(event, (value instanceof Error ? value.message : String(value)).slice(0, 200));
-  const fresh = new FreshCollector(options.db, client, clock, options.fresh, log, undefined, options.chartLive);
+  const fresh = new FreshCollector(options.db, client, clock, options.fresh, log, undefined, options.chartLive, options.onFreshInserted);
   const canRunHistory = () => fresh.canRunHistory();
   // One runtime owns the service's historical queue. Do not multiply drains:
   // legacy backfill claims are not atomic across independent worker processes.

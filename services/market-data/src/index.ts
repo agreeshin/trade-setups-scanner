@@ -80,6 +80,11 @@ for(const worker of aggregationWorkers) worker.start();
 if (process.env.BYBIT_INGEST_ENABLED === "1") {
   ingestRuntime = await startIngestRuntime({ db, databaseUrl: config.databaseUrl, client: bybit,
     chartLive,
+    onFreshInserted: (count) => {
+      for (let i = 1; i < aggregationLiveWorkers; i++) {
+        if (aggregationWorkers[i]!.wakeFresh() && --count === 0) break;
+      }
+    },
     fresh: config.bybit.fresh, backfillLimits: config.backfillLimits, aggregationLimits: config.aggregation,
     onEvent: (event, detail) => {
       if (event.endsWith("_failed")) app.log.error({ event, detail }, "market-data ingest");
