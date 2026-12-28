@@ -1,3 +1,4 @@
+mod jobs;
 mod targets;
 
 use axum::{
@@ -35,6 +36,7 @@ pub fn routes(keys: &str) -> Router<PgPool> {
             .collect(),
     );
     Router::new()
+        .route("/backfill-jobs", get(jobs::list))
         .route("/candles", get(candles))
         .route(
             "/candles/tail-batch",
@@ -327,7 +329,7 @@ mod tests {
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap()
     }
 
-    async fn probe(app: &Router, path: &str, keys: &[&str], status: u16) -> Value {
+    pub(super) async fn probe(app: &Router, path: &str, keys: &[&str], status: u16) -> Value {
         let mut req = Request::get(path);
         for key in keys {
             req = req.header("x-api-key", *key);
@@ -490,6 +492,7 @@ mod tests {
             let app = crate::app(pool.clone(), keys);
             for path in [
                 "/v1/candles?instrumentId=1&fromUnix=0&toUnix=120",
+                "/v1/backfill-jobs",
                 "/v1/collection-targets",
                 "/v1/instruments",
                 "/v1/instruments/coverage-summary",
