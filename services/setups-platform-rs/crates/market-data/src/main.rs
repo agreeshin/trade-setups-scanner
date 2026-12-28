@@ -2,10 +2,72 @@ use std::{env, io, net::Ipv4Addr, time::Duration};
 
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use chrono::{SecondsFormat, Utc};
-use market_data::migrations;
+use market_data::{
+    migrations,
+    storage::summaries::{PAGE_ROWS, build_coverage_summary_page},
+};
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::watch,
+    time::{sleep, timeout},
+};
+
+async fn summary_builder(pool: &PgPool, mut stop: watch::Receiver<()>) {
+    let mut after = 0;
+    loop {
+        let next = async {
+            let mut db = pool.acquire().await?;
+            let id = sqlx::query_scalar::<_, i32>(
+                "SELECT instrument_id FROM coverage_summaries WHERE NOT build_complete
+                 ORDER BY instrument_id <= $1, instrument_id LIMIT 1",
+            )
+            .bind(after)
+            .fetch_optional(&mut *db)
+            .await?;
+            Ok::<_, sqlx::Error>((db, id))
+        };
+        // Selection is cancellable. Once admitted, finish one transaction before stopping.
+        let selected = tokio::select! {
+            biased;
+            _ = stop.changed() => return,
+            result = next => result,
+        };
+        let result = match selected {
+            Ok((mut db, Some(id))) => {
+                after = id;
+                build_coverage_summary_page(&mut db, id, PAGE_ROWS)
+                    .await
+                    .map(|_| true)
+            }
+            Ok((_, None)) => Ok(false),
+            Err(error) => Err(error),
+        };
+        let delay = match result {
+            Ok(true) => Duration::from_millis(100),
+            Ok(false) => Duration::from_secs(5),
+            Err(error) => {
+                let code = error.as_database_error().and_then(|e| e.code());
+                let kind = match error {
+                    sqlx::Error::PoolTimedOut => "pool_timeout",
+                    sqlx::Error::Database(_) => "database",
+                    sqlx::Error::RowNotFound => "missing_metadata",
+                    sqlx::Error::Io(_) => "io",
+                    _ => "storage",
+                };
+                eprintln!(
+                    "market-data coverage failed cursor={after} kind={kind} sqlstate={code:?}"
+                );
+                Duration::from_secs(5)
+            }
+        };
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = sleep(delay) => (),
+        }
+    }
+}
 
 fn app(pool: PgPool) -> Router {
     Router::new()
@@ -71,9 +133,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = shutdown_signal()?;
     let listener = TcpListener::bind((host.as_str(), port)).await?;
     eprintln!("market-data listening on {}", listener.local_addr()?);
-    let result = axum::serve(listener, app(pool.clone()))
-        .with_graceful_shutdown(shutdown)
-        .await;
+    let (stop, stopped) = watch::channel(());
+    let server = axum::serve(listener, app(pool.clone())).with_graceful_shutdown(async move {
+        shutdown.await;
+        drop(stop);
+    });
+    let (result, ()) = tokio::join!(async { server.await }, summary_builder(&pool, stopped));
     pool.close().await;
     result?;
     Ok(())
@@ -106,6 +171,59 @@ mod tests {
     };
     use sqlx::postgres::PgConnectOptions;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+    async fn builder_skips_failure_and_drains_current_page() -> Result<(), sqlx::Error> {
+        let url = env::var("TEST_DATABASE_URL").unwrap();
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(|db, _| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path=md_builder")
+                        .execute(db)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await?;
+        let mut db = pool.acquire().await?;
+        sqlx::query("CREATE SCHEMA md_builder")
+            .execute(&mut *db)
+            .await?;
+        let result=async {
+            migrations::run(&mut db).await?;
+            sqlx::raw_sql("INSERT INTO exchanges(code,name) VALUES ('bybit','Bybit');
+                INSERT INTO instruments(exchange_id,category,symbol) VALUES (1,'linear','A'),(1,'linear','B'),(1,'linear','C');
+                UPDATE coverage_summaries SET build_complete=false;
+                CREATE FUNCTION stall_page() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                    IF NEW.instrument_id=1 THEN RAISE EXCEPTION 'test failed page'; END IF;
+                    IF NEW.instrument_id=2 THEN PERFORM pg_sleep(0.6); END IF;
+                    RETURN NEW; END $$;
+                CREATE TRIGGER stall BEFORE UPDATE ON coverage_summaries FOR EACH ROW EXECUTE FUNCTION stall_page()")
+                .execute(&mut *db).await?;
+            let (stop,stopped)=watch::channel(());
+            let observe=async {
+                while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND query LIKE 'WITH head AS (%')")
+                    .fetch_one(&mut *db).await? {
+                    sleep(Duration::from_millis(25)).await;
+                }
+                drop(stop);
+                Ok::<_,sqlx::Error>(())
+            };
+            let ((),observed)=timeout(Duration::from_secs(9),async {tokio::join!(summary_builder(&pool,stopped),observe)}).await.map_err(|_|sqlx::Error::Protocol("builder did not drain".into()))?;
+            observed?;
+            sqlx::query_scalar::<_,bool>("SELECT build_complete FROM coverage_summaries ORDER BY instrument_id").fetch_all(&mut *db).await
+        }.await;
+        sqlx::query("DROP SCHEMA md_builder CASCADE")
+            .execute(&mut *db)
+            .await?;
+        drop(db);
+        pool.close().await;
+        assert_eq!(result?, [false, true, false]);
+        Ok(())
+    }
 
     async fn probe(pool: PgPool, path: &str, expected: StatusCode) -> Value {
         let request = Request::get(path).body(Body::empty()).unwrap();
