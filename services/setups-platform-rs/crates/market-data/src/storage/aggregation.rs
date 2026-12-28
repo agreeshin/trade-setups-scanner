@@ -148,7 +148,7 @@ pub async fn read_history_page(
     })
 }
 
-/// Process one bounded history page. The caller owns scheduling and error recovery.
+/// Process one bounded history page. The caller owns scheduling and error reporting.
 pub async fn run_history_once(
     db: &mut PgConnection,
     allowed: bool,
@@ -162,6 +162,70 @@ pub async fn run_history_once(
     let Some(job) = claim_history(db, allowed, lease_ms).await? else {
         return Ok(false);
     };
+    let result = process_history(db, &job, page_size, now).await;
+    let error = match result {
+        Ok(()) | Err(PageError::OwnershipLost) => return Ok(true),
+        Err(e) => e,
+    };
+    let id = job.try_get::<String, _>("id")?;
+    let token = job.try_get::<String, _>("lease_token")?;
+    let reset = matches!(error, PageError::SourceChanged);
+    let retry = job
+        .try_get::<Option<String>, _>("idempotency_key")?
+        .is_some_and(|k| k.starts_with("live-warmup:window:"))
+        && matches!(&error,PageError::Database(Error::Database(e)) if match e.code().as_deref(){
+            Some("40001"|"40P01")=>true,Some("57014")=>e.message().contains("statement timeout"),_=>false});
+    let mut tx = db.begin().await?;
+    let updated = if reset {
+        // Rewind only unfinished dependencies, retaining any verified reuse floors.
+        sqlx::query("UPDATE aggregation_jobs j SET status='queued',cursor_unix=least(
+            coalesce((SELECT min(value::bigint) FROM jsonb_each_text(checkpoint->'historyFloors')
+              WHERE (checkpoint->>'historyReuseInitialized')::boolean AND key=ANY(j.timeframes)),cursor_unix),
+            (SELECT min((value->>'openTimeUnix')::bigint) FROM jsonb_each(checkpoint->'accumulators')
+              WHERE value->>'timeframe'=ANY(j.timeframes))),
+            checkpoint=checkpoint || '{\"accumulators\":{},\"markedReal\":{}}'::jsonb,source_generation=NULL,
+            lease_token=NULL,lease_until=NULL,not_before=to_timestamp(0),updated_at=now()
+            WHERE id=$1::text::uuid AND status='running' AND lease_token=$2::text::uuid")
+            .bind(&id).bind(token).execute(&mut *tx).await?
+    } else {
+        let message = match &error {
+            PageError::Database(Error::Database(e)) => e.message().chars().take(1000).collect(),
+            PageError::Database(_) => "aggregation database error".to_owned(),
+            _ => format!("{error:?}"),
+        };
+        sqlx::query(
+            "UPDATE aggregation_jobs SET status=CASE WHEN $3 THEN 'queued' ELSE 'failed' END,
+            error=$4,lease_token=NULL,lease_until=NULL,updated_at=now(),
+            not_before=CASE WHEN $3 THEN now()+interval '30 seconds' ELSE not_before END
+            WHERE id=$1::text::uuid AND status='running' AND lease_token=$2::text::uuid",
+        )
+        .bind(&id)
+        .bind(token)
+        .bind(retry)
+        .bind(message)
+        .execute(&mut *tx)
+        .await?
+    };
+    if updated.rows_affected() == 1 && !retry {
+        sqlx::query("DELETE FROM aggregation_fences WHERE job_id=$1::text::uuid")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    if reset || updated.rows_affected() == 0 {
+        Ok(true)
+    } else {
+        Err(error)
+    }
+}
+
+async fn process_history(
+    db: &mut PgConnection,
+    job: &sqlx::postgres::PgRow,
+    page_size: i64,
+    now: i64,
+) -> Result<(), PageError> {
     let cursor: i64 = job.try_get("cursor_unix")?;
     let end = job
         .try_get::<i64, _>("effective_to_unix")?
@@ -179,12 +243,11 @@ pub async fn run_history_once(
         &cp,
     )
     .map_err(PageError::Invalid)?;
-    let page = read_history_page(db, &job, calendar.end, page_size).await?;
+    let page = read_history_page(db, job, calendar.end, page_size).await?;
     let output = calendar
         .consume(cp, &page.minutes, page.through, now)
         .map_err(PageError::Invalid)?;
-    page.publish(db, output, end).await?;
-    Ok(true)
+    page.publish(db, output, end).await
 }
 
 impl HistoryPage {

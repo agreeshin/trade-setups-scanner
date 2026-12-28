@@ -565,6 +565,33 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn history_rewind() -> Result<(), Error> {
+    use market_data::storage::aggregation::{PageError, run_history_once};
+    with_connections(async |db,other| {
+        let at=|n|minute(n).timestamp();
+        insert_candle_batch(db,&[bar(1,2,"101"),bar(1,4,"102")],None).await?;
+        sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,idempotency_key)
+            SELECT gen_random_uuid(),1,'history','test',ARRAY['5m'],$1,$2,$1,$2,$1,epoch,'live-warmup:window:test' FROM candle_source_identity WHERE id=1").bind(at(1)).bind(at(6)).execute(&mut *db).await?;
+        assert!(run_history_once(db,true,30000,1,at(6)).await.unwrap());
+        insert_candle_batch(other,&[bar(1,1,"103")],None).await?;
+        assert!(run_history_once(db,true,30000,5,at(6)).await.unwrap());
+        assert!(sqlx::query_scalar::<_,bool>("SELECT status='queued' AND cursor_unix=$1 AND source_generation IS NULL AND checkpoint->'accumulators'='{}' AND NOT EXISTS(SELECT FROM aggregation_fences) FROM aggregation_jobs").bind(at(1)).fetch_one(&mut *other).await?);
+        sqlx::raw_sql("CREATE FUNCTION retry_write() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'retry' USING ERRCODE='40001';END$$;
+            CREATE TRIGGER retry_write BEFORE INSERT ON aggregated_candles FOR EACH ROW EXECUTE FUNCTION retry_write()").execute(&mut *other).await?;
+        assert!(matches!(run_history_once(db,true,30000,5,at(6)).await,Err(PageError::Database(_))));
+        assert!(sqlx::query_scalar::<_,bool>("SELECT status='queued' AND lease_token IS NULL AND not_before>now() AND EXISTS(SELECT FROM aggregation_fences) FROM aggregation_jobs").fetch_one(&mut *other).await?);
+        sqlx::raw_sql("DROP TRIGGER retry_write ON aggregated_candles; UPDATE aggregation_jobs SET not_before=now()").execute(&mut *other).await?;
+        assert!(run_history_once(db,true,30000,5,at(6)).await.unwrap());
+        assert_eq!(sqlx::query_scalar::<_,i32>("SELECT real_minutes FROM aggregated_candles").fetch_one(&mut *other).await?,3);
+        sqlx::query("UPDATE aggregation_jobs SET status='queued',source_epoch=gen_random_uuid(),source_generation=NULL,cursor_unix=effective_from_unix").execute(&mut *other).await?;
+        assert!(matches!(run_history_once(db,true,30000,5,at(6)).await,Err(PageError::EpochChanged)));
+        assert!(sqlx::query_scalar::<_,bool>("SELECT status='failed' AND error IS NOT NULL AND lease_token IS NULL FROM aggregation_jobs").fetch_one(other).await?);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn history_worker_cutoff() -> Result<(), Error> {
     use market_data::storage::aggregation::run_history_once;
     with_connections(async |db,other| {
