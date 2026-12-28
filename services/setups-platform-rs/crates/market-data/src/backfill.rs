@@ -9,6 +9,99 @@ use crate::{
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::PgPool;
 
+/// Process at most one job. Do not retain a pool connection across exchange I/O.
+pub async fn run_once(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    gate: &Gate,
+    can_run: impl Fn() -> bool,
+) -> Result<bool, sqlx::Error> {
+    use crate::bybit::gate::AdmissionError;
+    use crate::storage::backfill::{Claim, claim_backfill};
+    let claim = {
+        let mut db = pool.acquire().await?;
+        claim_backfill(&mut db, can_run()).await?
+    };
+    let (id, instrument, symbol, mut next, end) = match claim {
+        None => return Ok(false),
+        Some(Claim::Cancelled(_)) => return Ok(true),
+        Some(Claim::Running {
+            id,
+            instrument_id,
+            symbol,
+            next,
+            end,
+        }) => (id, instrument_id, symbol, next, end),
+    };
+    let minute = TimeDelta::minutes(1);
+    let mut pending = None;
+    let mut failures = 0;
+    let mut stopped = false;
+    loop {
+        let paused = stopped || !can_run();
+        if paused {
+            sqlx::query("UPDATE backfill_jobs SET status='queued',updated_at=statement_timestamp() WHERE id=$1 AND status='running'").bind(id).execute(pool).await?;
+            return Ok(false);
+        }
+        if next > end {
+            break;
+        }
+        let running =
+            sqlx::query_scalar::<_, bool>("SELECT status='running' FROM backfill_jobs WHERE id=$1")
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+        if !running {
+            break;
+        }
+        let last = end.min(next + TimeDelta::minutes(crate::storage::MAX_BATCH_ROWS as i64 - 1));
+        match download_chunk(pool, client, base, gate, instrument, &symbol, (next, last)).await {
+            Ok(lag) => {
+                pending = pending.or(lag);
+                failures = 0;
+                let updated=sqlx::query("UPDATE backfill_jobs SET checkpoint_ts=$2,updated_at=statement_timestamp() WHERE id=$1 AND status='running'").bind(id).bind(last).execute(pool).await?;
+                if updated.rows_affected() == 0 {
+                    break;
+                }
+                next = last + minute;
+            }
+            Err(ListingError::Admission(AdmissionError::Stopped)) => stopped = true,
+            Err(error) => {
+                failures += 1;
+                if failures > 3 {
+                    let error = match error {
+                        ListingError::Transport(e) => ListingError::Transport(e.without_url()),
+                        other => other,
+                    };
+                    let message: String = format!("{error:?}").chars().take(512).collect();
+                    let updated=sqlx::query("UPDATE backfill_jobs SET status='failed',error=$2,updated_at=statement_timestamp() WHERE id=$1 AND status='running'").bind(id).bind(message).execute(pool).await?;
+                    if updated.rows_affected() != 0 {
+                        return Ok(true);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let mut tx = pool.begin().await?;
+    let done=sqlx::query_as::<_,(DateTime<Utc>,bool)>("UPDATE backfill_jobs SET status='done',checkpoint_ts=to_ts,updated_at=statement_timestamp() WHERE id=$1 AND status='running' AND checkpoint_ts=to_ts RETURNING from_ts,'continuous'=ANY(requested_by)").bind(id).fetch_optional(&mut *tx).await?;
+    if let Some((from, true)) = done {
+        // Also recover publication lag after a restart between checkpoint and completion.
+        let recent = missing_ranges(&mut tx, instrument, from.max(end - minute), end).await?;
+        let tail = pending
+            .into_iter()
+            .chain(recent.first().map(|r| r.0))
+            .min()
+            .unwrap_or(end + minute);
+        sqlx::query("UPDATE collection_targets SET tail_next_ts=$2 WHERE instrument_id=$1 AND tail_next_ts BETWEEN $3 AND $4").bind(instrument).bind(tail).bind(from).bind(end).execute(&mut *tx).await?;
+    } else if done.is_none() {
+        sqlx::query("UPDATE backfill_jobs SET status='cancelled',updated_at=statement_timestamp() WHERE id=$1 AND status='cancel_requested' AND cardinality(requested_by)=0").bind(id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Returns the first minute still awaiting exchange publication, not a job checkpoint.
 pub async fn download_chunk(
     pool: &PgPool,

@@ -360,7 +360,7 @@ async fn download_day() -> Result<(), Error> {
         let app=Router::new().route("/v5/market/kline",get(move |Query(q):Query<HashMap<String,String>>|{
             let n=counter.fetch_add(1,Ordering::Relaxed);
             async move {
-                if n==3 {return Json(json!({"retCode":0,"result":{"list":[]}})).into_response();}
+                if n>=3 {return Json(json!({"retCode":0,"result":{"list":[]}})).into_response();}
                 let (a,b)=if n==0{(0,0)}else{(1438,1439)};
                 assert_eq!(q["start"],minute(a).timestamp_millis().to_string());
                 assert_eq!(q["end"],minute(b).timestamp_millis().to_string());
@@ -382,6 +382,25 @@ async fn download_day() -> Result<(), Error> {
         assert_eq!(sqlx::query_scalar::<_,DateTime<Utc>>("SELECT from_ts FROM gap_verifications WHERE source='download'").fetch_all(&mut *db).await?,[minute(1439)]);
         let now=DateTime::from_timestamp(Utc::now().timestamp()/60*60,0).unwrap();
         assert_eq!(run((now-TimeDelta::minutes(1),now-TimeDelta::minutes(1))).await.unwrap(),Some(now-TimeDelta::minutes(1)));
+        use market_data::backfill::run_once;
+        let recent=now-TimeDelta::minutes(1);
+        sqlx::query("UPDATE collection_targets SET tail_next_ts=$1 WHERE instrument_id=1").bind(recent).execute(&mut *db).await?;
+        sqlx::query("INSERT INTO backfill_jobs(instrument_id,from_ts,to_ts,requested_by) VALUES(1,$1,$2,ARRAY['manual']),(1,$3,$3,ARRAY['continuous'])").bind(minute(0)).bind(minute(1440)).bind(recent).execute(&mut *db).await?;
+        let checks=std::cell::Cell::new(0);
+        assert!(!run_once(&pool,&client,&base,&gate,||{checks.set(checks.get()+1);checks.get()<=2}).await?);
+        let state=async ||sqlx::query_as::<_,(String,DateTime<Utc>)>("SELECT status,checkpoint_ts FROM backfill_jobs WHERE id=1").fetch_one(&pool).await;
+        assert_eq!(state().await?,("queued".into(),minute(1439)));
+        assert!(run_once(&pool,&client,&base,&gate,||true).await?);
+        assert_eq!(state().await?,("done".into(),minute(1440)));
+        assert!(run_once(&pool,&client,&base,&gate,||true).await?);
+        assert_eq!(calls.load(Ordering::Relaxed),6);
+        sqlx::query("UPDATE backfill_jobs SET status='queued' WHERE id=2").execute(&pool).await?;
+        assert!(run_once(&pool,&client,&base,&gate,||true).await?);
+        assert_eq!(calls.load(Ordering::Relaxed),6);
+        assert_eq!(sqlx::query_scalar::<_,DateTime<Utc>>("SELECT tail_next_ts FROM collection_targets WHERE instrument_id=1").fetch_one(&pool).await?,recent);
+        sqlx::query("UPDATE backfill_jobs SET status='cancel_requested',requested_by='{}' WHERE id=2").execute(&pool).await?;
+        assert!(run_once(&pool,&client,&base,&gate,||false).await?);
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM backfill_jobs WHERE id=2").fetch_one(&pool).await?,"cancelled");
         server.abort();let _=server.await;pool.close().await;Ok(())
     }).await
 }
