@@ -87,6 +87,18 @@ pub async fn worker(
     pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {biased; _=stop.changed()=>break, _=pulse.tick()=>{}}
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+        while stop.has_changed().is_ok() && tokio::time::Instant::now() < deadline {
+            owner.ping().await?;
+            match run_gap_once(pool, client, base, gate, &stop).await {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(e) => {
+                    eprintln!("gap_repair_failed: {e}");
+                    break;
+                }
+            }
+        }
         while stop.has_changed().is_ok() {
             owner.ping().await?;
             match run_once(pool, client, base, gate, || stop.has_changed().is_ok()).await {
@@ -207,6 +219,7 @@ pub async fn run_once(
 
 #[derive(Default, Debug)]
 pub struct RepairPage {
+    more: bool,
     pub filled: usize,
     pub verified: i64,
     pub pending: Option<DateTime<Utc>>,
@@ -219,11 +232,8 @@ pub async fn repair_page(
     gate: &Gate,
     id: i32,
 ) -> Result<Option<RepairPage>, RepairError> {
-    let Some((from, to)) = checked_gaps(pool, client, base, gate, id)
-        .await?
-        .into_iter()
-        .next()
-    else {
+    let gaps = checked_gaps(pool, client, base, gate, id).await?;
+    let Some(&(from, to)) = gaps.first() else {
         return Ok(None);
     };
     let symbol: String = sqlx::query_scalar("SELECT symbol FROM instruments WHERE id=$1")
@@ -232,7 +242,7 @@ pub async fn repair_page(
         .await
         .map_err(RepairError::Database)?;
     let end = to.min(from + TimeDelta::minutes(crate::storage::MAX_BATCH_ROWS as i64 - 1));
-    fill_page(
+    let mut page = fill_page(
         pool,
         client,
         base,
@@ -242,8 +252,56 @@ pub async fn repair_page(
         "repair",
     )
     .await
-    .map(Some)
-    .map_err(RepairError::Exchange)
+    .map_err(RepairError::Exchange)?;
+    page.more = end < to || gaps.len() > 1;
+    Ok(Some(page))
+}
+
+/// Single exclusive ingest owner. Resume unfinished pages before newer jobs.
+pub async fn run_gap_once(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    gate: &Gate,
+    stop: &tokio::sync::watch::Receiver<()>,
+) -> Result<bool, sqlx::Error> {
+    let Some((job,id))=sqlx::query_as::<_,(i32,i32)>("UPDATE gap_repair_jobs SET status='running',updated_at=statement_timestamp()
+        WHERE id=(SELECT id FROM gap_repair_jobs WHERE status IN ('queued','running') ORDER BY id LIMIT 1 FOR UPDATE)
+        RETURNING id,instrument_id").fetch_optional(pool).await? else{return Ok(false)};
+    let result = repair_page(pool, client, base, gate, id).await;
+    let (status, page, error) = match result {
+        Ok(Some(page)) => {
+            let status = if page.pending.is_some() {
+                "queued"
+            } else if page.more {
+                "running"
+            } else {
+                "done"
+            };
+            (status, Some(page), None)
+        }
+        Ok(None) => ("done", None, None),
+        Err(_) if !matches!(stop.has_changed(), Ok(false)) => ("queued", None, None),
+        Err(reason) => {
+            let message = match reason {
+                RepairError::NoHistory => "no stored history to anchor the repair",
+                RepairError::SymbolUnavailable => {
+                    "exchange returned no candles for a range already stored; symbol unavailable"
+                }
+                RepairError::Database(_) | RepairError::Exchange(ListingError::Persistence(_)) => {
+                    "gap repair database failure"
+                }
+                RepairError::Exchange(_) => "gap repair exchange request failed",
+            };
+            ("failed", None, Some(message))
+        }
+    };
+    let processed = i32::from(page.is_some());
+    let page = page.unwrap_or_default();
+    sqlx::query("UPDATE gap_repair_jobs SET status=$2,error=$3,gaps_processed=gaps_processed+$4,
+        filled_minutes=filled_minutes+$5,verified_minutes=verified_minutes+$6,updated_at=statement_timestamp() WHERE id=$1")
+        .bind(job).bind(status).bind(error).bind(processed).bind(page.filled as i32).bind(page.verified as i32).execute(pool).await?;
+    Ok(status != "queued")
 }
 
 /// Returns the first minute still awaiting exchange publication, not a job checkpoint.

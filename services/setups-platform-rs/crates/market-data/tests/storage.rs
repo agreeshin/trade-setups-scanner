@@ -47,7 +47,7 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn repair_page_publication() -> Result<(), Error> {
-    use market_data::{backfill::repair_page, bybit::gate::Gate};
+    use market_data::{backfill::run_gap_once, bybit::gate::Gate};
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
@@ -72,18 +72,21 @@ async fn repair_page_publication() -> Result<(), Error> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = reqwest::Url::parse(&format!("http://{}", listener.local_addr()?)).unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let result = repair_page(
-        &pool,
-        &reqwest::Client::builder().no_proxy().build().unwrap(),
-        &base,
-        &Gate::new(tokio::time::Instant::now()),
-        1,
+    sqlx::query(
+        "INSERT INTO gap_repair_jobs(instrument_id,status) VALUES(1,'running'),(2,'queued')",
     )
-    .await
-    .unwrap()
-    .unwrap();
-    server.abort();
-    assert_eq!(result.filled, 1);
+    .execute(&pool)
+    .await?;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let gate = Gate::new(tokio::time::Instant::now());
+    let (_stop, rx) = tokio::sync::watch::channel(());
+    let run = || run_gap_once(&pool, &client, &base, &gate, &rx);
+    let progress = || {
+        sqlx::query_as::<_,(String,i32,i32,i32)>("SELECT status,gaps_processed,filled_minutes,verified_minutes FROM gap_repair_jobs WHERE instrument_id=1").fetch_one(&pool)
+    };
+    let continued = run().await?;
+    let (status, gaps, filled, verified_count) = progress().await?;
+    assert_eq!((gaps, filled), (1, 1));
     let verified = sqlx::query_as::<_, (DateTime<Utc>, DateTime<Utc>)>(
         "SELECT from_ts,to_ts FROM gap_verifications WHERE source='repair' AND kind='no_trade'",
     )
@@ -92,11 +95,15 @@ async fn repair_page_publication() -> Result<(), Error> {
     let cutoff = first + TimeDelta::minutes(2);
     assert_eq!(
         verified,
-        [(cutoff, cutoff + TimeDelta::minutes(result.verified - 1))]
+        [(
+            cutoff,
+            cutoff + TimeDelta::minutes(i64::from(verified_count) - 1)
+        )]
     );
     if at(5) == first {
-        assert_eq!(result.verified, 1);
-        assert_eq!(result.pending, Some(last - TimeDelta::minutes(1)));
+        assert_eq!(verified_count, 1);
+        assert_eq!(status, "queued");
+        assert!(!continued);
     }
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT close::text FROM candles ORDER BY open_time")
@@ -104,6 +111,14 @@ async fn repair_page_publication() -> Result<(), Error> {
             .await?,
         ["101", "102", "101"]
     );
+    if !continued {
+        assert!(run().await?);
+        assert_eq!(progress().await?, ("done".into(), 2, 2, 1));
+    }
+    assert!(run().await?);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT status='failed' AND error IS NOT NULL FROM gap_repair_jobs WHERE instrument_id=2").fetch_one(&pool).await?);
+    assert!(!run().await?);
+    server.abort();
     sqlx::query("DROP SCHEMA md_repair_page CASCADE")
         .execute(&pool)
         .await?;
