@@ -1855,6 +1855,53 @@ async fn live_bootstrap() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn cold_catchup() -> Result<(), Error> {
+    use market_data::storage::{
+        aggregation::{
+            Limits,
+            capacity::{Capacity, Load, Sample},
+            catchup_workers,
+        },
+        targets::{admit_live, reconcile_live},
+    };
+    use tokio::time::{Duration, timeout};
+    with_connections(async |db,_| {
+        let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
+        let setup=sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options.clone());
+        let pool=sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options);
+        let now=Utc::now().timestamp()/60*60-60;
+        sqlx::query("UPDATE collection_targets SET enabled=instrument_id=1").execute(&mut *db).await?;
+        reconcile_live(&setup,now).await?;
+        insert_candle_batch(db,&[Observation{open_time:DateTime::from_timestamp(now-60,0).unwrap(),..bar(1,1,"102")}],None).await?;
+        assert!(admit_live(&setup,Limits::default(),now).await?);
+        let capacity=Capacity::new(2);
+        capacity.update(Some(Sample{cpus:4,memory_slots:4,connection_slots:4,load:Load::Low}));
+        let (stop,rx)=tokio::sync::watch::channel(());
+        let pressure=Default::default();
+        assert_eq!(pool.size(),0);
+        let worker=catchup_workers(&pool,Limits::default(),30000,50,5000,rx,(&pressure,&capacity));
+        let observe=async {
+            while !sqlx::query_scalar::<_,bool>("SELECT cursor_unix=$1 AND checkpoint#>>'{live,phase}'='fresh' FROM aggregation_jobs WHERE instrument_id=1 AND kind='live'").bind(now).fetch_one(&mut *db).await? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            insert_candle_batch(db,&[Observation{open_time:DateTime::from_timestamp(now,0).unwrap(),..bar(1,2,"103")}],None).await?;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT cursor_unix FROM aggregation_jobs WHERE instrument_id=1 AND kind='live'").fetch_one(&mut *db).await?,now);
+            drop(stop);
+            Ok::<_,Error>(())
+        };
+        timeout(Duration::from_secs(8),async {tokio::join!(worker,observe)}).await.unwrap().1?;
+        assert_eq!(capacity.snapshot().busy,0);
+        assert_eq!(sqlx::query_scalar::<_,String>("SHOW statement_timeout").fetch_one(&pool).await?,"0");
+        pool.close().await;
+        setup.close().await;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn background_live() -> Result<(), Error> {
     use market_data::storage::{
         aggregation::{Limits, live_worker},

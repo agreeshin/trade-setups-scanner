@@ -450,6 +450,54 @@ async fn history_allowed(db: &mut PgConnection, limits: Limits) -> Result<bool, 
         .bind(limits.raw_reserve).bind(limits.bytes).fetch_one(db).await
 }
 
+pub async fn catchup_workers(
+    pool: &sqlx::PgPool,
+    limits: Limits,
+    lease_ms: i32,
+    tick_ms: i32,
+    statement_ms: i32,
+    stop: tokio::sync::watch::Receiver<()>,
+    (pressure, capacity): (&crate::bybit::websocket::Pressure, &capacity::Capacity),
+) {
+    let idle = std::time::Duration::from_millis(tick_ms as u64);
+    let lanes = capacity
+        .snapshot()
+        .configured
+        .min((pool.options().get_max_connections() as usize).saturating_sub(6));
+    futures_util::future::join_all((0..lanes).map(|index| {
+        let mut stop=stop.clone();
+        async move {
+            while matches!(stop.has_changed(),Ok(false)) {
+                let page=async {
+                    if !pressure.allows_history() || index>=capacity.snapshot().limit {return Ok(false);}
+                    // Grow a lazy pool only when the foreground reserve is intact.
+                    if pool.num_idle()==0 && pool.size()<pool.options().get_max_connections() && capacity.connection_slots(pool)>index {
+                        let cold=tokio::select!{biased; _=stop.changed()=>return Ok(false), db=pool.acquire()=>db?};
+                        drop(cold);
+                        tokio::task::yield_now().await;
+                    }
+                    let Some((mut db,_permit))=capacity.try_connection(pool) else {return Ok(false)};
+                    if !capacity.database(history_allowed(&mut db,limits)).await? || !pressure.allows_history() || !matches!(stop.has_changed(),Ok(false)) || index>=capacity.snapshot().limit {return Ok(false);}
+                    let previous:String=sqlx::query_scalar("SHOW statement_timeout").fetch_one(&mut *db).await?;
+                    sqlx::query("SELECT set_config('statement_timeout',$1,false)").bind(statement_ms.to_string()).execute(&mut *db).await?;
+                    let result=run_live_once(&mut db,LiveLane::Catchup{history_allowed:true},lease_ms,limits.page_size,chrono::Utc::now().timestamp()).await;
+                    if let Err(e)=sqlx::query("SELECT set_config('statement_timeout',$1,false)").bind(previous).execute(&mut *db).await {
+                        db.close_on_drop();
+                        return Err(PageError::Database(e));
+                    }
+                    result
+                };
+                match page.await {
+                    Ok(true)=>continue,
+                    Ok(false)=>{},
+                    Err(e)=>eprintln!("market-data catchup failed: {e:?}"),
+                }
+                tokio::select!{biased; _=stop.changed()=>break, _=tokio::time::sleep(idle)=>{}}
+            }
+        }
+    })).await;
+}
+
 pub async fn live_worker(
     pool: &sqlx::PgPool,
     limits: Limits,
