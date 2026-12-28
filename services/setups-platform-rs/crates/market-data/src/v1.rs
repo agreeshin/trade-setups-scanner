@@ -343,32 +343,37 @@ async fn gap_repairs(
 }
 
 #[derive(Clone)]
-pub(crate) struct Listing(pub reqwest::Client, pub reqwest::Url);
+pub(crate) struct Listing(
+    pub reqwest::Client,
+    pub reqwest::Url,
+    pub std::sync::Arc<market_data::bybit::gate::Gate>,
+);
 
 async fn listing(
     State(pool): State<PgPool>,
     source: Option<axum::Extension<Listing>>,
 ) -> Result<Json<Value>, Failure> {
-    let Some(axum::Extension(Listing(client, base))) = source else {
+    let Some(axum::Extension(Listing(client, base, gate))) = source else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":"exchange_listing_unavailable"})),
         ));
     };
-    let symbols = market_data::bybit::linear_perpetual_usdt_symbols(&client, &base)
-        .await
-        .map_err(|error| {
-            use market_data::bybit::ListingError;
-            let error = match error {
-                ListingError::Transport(e) => ListingError::Transport(e.without_url()),
-                other => other,
-            };
-            eprintln!("exchange listing fetch failed: {error:?}");
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error":"exchange_listing_failed"})),
-            )
-        })?;
+    let symbols =
+        market_data::bybit::linear_perpetual_usdt_symbols(&client, &base, &gate, Some(&pool))
+            .await
+            .map_err(|error| {
+                use market_data::bybit::ListingError;
+                let error = match error {
+                    ListingError::Transport(e) => ListingError::Transport(e.without_url()),
+                    other => other,
+                };
+                eprintln!("exchange listing fetch failed: {error:?}");
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({"error":"exchange_listing_failed"})),
+                )
+            })?;
     let mut db = pool.acquire().await.map_err(database)?;
     let rows =
         market_data::storage::instruments::ensure_instruments(&mut db, "bybit", "linear", &symbols)
@@ -847,12 +852,20 @@ mod tests {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let upstream=Router::new().route("/v5/market/instruments-info",get(move ||{
             let n=calls.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-            async move {if n>=2 {Json(json!({"retCode":10006}))}else{Json(json!({"retCode":0,"result":{"list":[{"symbol":"ABCUSDT","status":"Trading","contractType":"LinearPerpetual","quoteCoin":"USDT"}]}}))}}
+            async move {use axum::response::IntoResponse; match n {
+                2=>Json(json!({"retCode":10006})).into_response(),
+                3..=usize::MAX=>(StatusCode::TOO_MANY_REQUESTS,[("retry-after","60")]).into_response(),
+                _=>Json(json!({"retCode":0,"result":{"list":[{"symbol":"ABCUSDT","status":"Trading","contractType":"LinearPerpetual","quoteCoin":"USDT"}]}})).into_response()
+            }}
         }));
         let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let gate = std::sync::Arc::new(
+            market_data::bybit::gate::Gate::restore(&mut *pool.acquire().await?).await?,
+        );
         let app = app.layer(axum::Extension(Listing(
             reqwest::Client::builder().no_proxy().build().unwrap(),
             base,
+            gate.clone(),
         )));
         probe(&app, path, &[], 401).await;
         let mut expected = probe(&app, path, &["first"], 200).await;
@@ -871,6 +884,19 @@ mod tests {
             probe(&app, path, &["first"], 502).await,
             json!({"error":"exchange_listing_failed"})
         );
+        use tokio::time::{Duration, timeout};
+        let started = tokio::time::Instant::now();
+        probe(&app, path, &["first"], 502).await;
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert!(sqlx::query_scalar::<_,bool>("SELECT (value->>'cooldownUntilIso')::timestamptz>now()+interval '50 seconds' FROM service_state WHERE key='bybit_gate'").fetch_one(&pool).await?);
+        let mut pending = std::pin::pin!(probe(&app, path, &["first"], 502));
+        assert!(
+            timeout(Duration::from_millis(30), &mut pending)
+                .await
+                .is_err()
+        );
+        gate.stop();
+        timeout(Duration::from_secs(1), pending).await.unwrap();
         server.abort();
         let _ = server.await;
         assert_eq!(

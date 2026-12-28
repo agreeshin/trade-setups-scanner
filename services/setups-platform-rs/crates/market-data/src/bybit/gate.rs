@@ -178,9 +178,9 @@ impl Gate {
         Ok(Self::new(Instant::now() + remaining))
     }
 
-    pub async fn persist_throttle(
+    pub async fn persist_throttle<'a>(
         &self,
-        db: &mut sqlx::PgConnection,
+        db: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
         until: Instant,
         ip_ban: bool,
     ) -> Result<(), sqlx::Error> {
@@ -196,7 +196,7 @@ impl Gate {
         Ok(())
     }
 
-    fn throttle(&self, until: Instant, ip_ban: bool) -> Instant {
+    pub(super) fn throttle(&self, until: Instant, ip_ban: bool) -> Instant {
         let mut s = self.0.lock().unwrap();
         s.interval_ms = if ip_ban {
             10000

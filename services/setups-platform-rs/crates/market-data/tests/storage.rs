@@ -219,8 +219,8 @@ async fn bybit_cooldown_restart() -> Result<(), Error> {
         let short=Gate::restore(db).await?;
         let long=Gate::restore(other).await?;
         let start=Instant::now();
-        tokio::try_join!(short.persist_throttle(db,start+Duration::from_secs(1),false),long.persist_throttle(other,start,true))?;
-        short.persist_throttle(db,start+Duration::from_secs(2),false).await?;
+        tokio::try_join!(short.persist_throttle(&mut *db,start+Duration::from_secs(1),false),long.persist_throttle(&mut *other,start,true))?;
+        short.persist_throttle(&mut *db,start+Duration::from_secs(2),false).await?;
         let iso:String=sqlx::query_scalar("SELECT value->>'cooldownUntilIso' FROM service_state WHERE key='bybit_gate'").fetch_one(&mut *other).await?;
         assert_eq!(iso.len(),24);
         assert!(iso.ends_with('Z'));
