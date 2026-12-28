@@ -1874,7 +1874,8 @@ async fn background_live() -> Result<(), Error> {
         let (stop,rx)=tokio::sync::watch::channel(());
         let (fresh,mut buffer)=market_data::bybit::websocket::channel(64);
         for n in 0..64 {fresh.enqueue(vec![bar(1,n,"101")]).unwrap();}
-        let worker=live_worker(&pool,Limits::default(),30000,50,5000,rx,&fresh.pressure);
+        let capacity=market_data::storage::aggregation::capacity::Capacity::new(2);
+        let worker=live_worker(&pool,Limits::default(),30000,50,5000,rx,(&fresh.pressure,&capacity));
         let observe=async {
             tokio::time::sleep(Duration::from_millis(150)).await;
             assert!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM aggregation_heads WHERE instrument_id=1)").fetch_one(&mut *db).await?);
@@ -1912,7 +1913,8 @@ async fn background_aggregation() -> Result<(), Error> {
         let (stop,rx)=tokio::sync::watch::channel(());
         let (fresh,buffer)=market_data::bybit::websocket::channel(64);
         for n in 0..64 {fresh.enqueue(vec![bar(1,n,"101")]).unwrap();}
-        let worker=history_worker(&pool,Limits{page_size:1,..Limits::default()},30000,50,5000,rx,&fresh.pressure);
+        let capacity=market_data::storage::aggregation::capacity::Capacity::new(2);
+        let worker=history_worker(&pool,Limits{page_size:1,..Limits::default()},30000,50,5000,rx,(&fresh.pressure,&capacity));
         let observe=async {
             tokio::time::sleep(Duration::from_millis(150)).await;
             assert!(sqlx::query_scalar::<_,bool>("SELECT status='queued' AND cursor_unix=$1 FROM aggregation_jobs WHERE kind='history'").bind(minute(1).timestamp()).fetch_one(&mut *db).await?);

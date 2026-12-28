@@ -218,7 +218,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let aggregate_stop = stopped.clone();
     let mut live_stop = stopped.clone();
     let execution_stop = stopped.clone();
-    let router = app(pool.clone(), &keys, limits).layer(axum::Extension(listing.clone()));
+    let workers = match env::var_os("AGGREGATION_CATCHUP_WORKERS") {
+        None => 0,
+        Some(raw) => raw
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n <= 16)
+            .ok_or("invalid AGGREGATION_CATCHUP_WORKERS")?,
+    };
+    let capacity = std::sync::Arc::new(market_data::storage::aggregation::capacity::Capacity::new(
+        workers,
+    ));
+    let monitor = capacity.clone();
+    let router = app(pool.clone(), &keys, limits)
+        .layer(axum::Extension(listing.clone()))
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let monitor = monitor.clone();
+                async move {
+                    let start = tokio::time::Instant::now();
+                    let response = next.run(request).await;
+                    monitor.foreground(start.elapsed());
+                    response
+                }
+            },
+        ));
     let owner = if env::var("BYBIT_INGEST_ENABLED").as_deref() == Ok("1") {
         Some(market_data::backfill::start(&pool).await?)
     } else {
@@ -296,7 +320,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tick,
                 statement,
                 execution_stop,
-                &pressure,
+                (&pressure, &capacity),
             )
             .await;
             Ok(())
@@ -355,7 +379,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tick,
                 statement,
                 aggregate_stop,
-                &pressure,
+                (&pressure, &capacity),
             )
             .await;
             Ok(())

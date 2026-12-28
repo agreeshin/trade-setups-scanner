@@ -457,7 +457,7 @@ pub async fn live_worker(
     tick_ms: i32,
     statement_ms: i32,
     mut stop: tokio::sync::watch::Receiver<()>,
-    pressure: &crate::bybit::websocket::Pressure,
+    (pressure, capacity): (&crate::bybit::websocket::Pressure, &capacity::Capacity),
 ) {
     let idle = std::time::Duration::from_millis(tick_ms as u64);
     loop {
@@ -471,13 +471,16 @@ pub async fn live_worker(
                 .await?;
             while matches!(stop.has_changed(), Ok(false)) {
                 let now = chrono::Utc::now().timestamp();
+                let start = tokio::time::Instant::now();
                 let fresh =
-                    run_live_once(&mut db, LiveLane::Fresh, lease_ms, limits.page_size, now)
-                        .await?;
+                    run_live_once(&mut db, LiveLane::Fresh, lease_ms, limits.page_size, now).await;
+                capacity.foreground(start.elapsed());
+                let fresh = fresh?;
                 if !matches!(stop.has_changed(), Ok(false)) {
                     break;
                 }
-                let allowed = pressure.allows_history() && history_allowed(&mut db, limits).await?;
+                let allowed = pressure.allows_history()
+                    && capacity.database(history_allowed(&mut db, limits)).await?;
                 if allowed && matches!(stop.has_changed(), Ok(false)) {
                     super::targets::admit_live_on(&mut db, limits, now).await?;
                     if !pressure.allows_history() {
@@ -563,7 +566,7 @@ pub async fn history_worker(
     tick_ms: i32,
     statement_ms: i32,
     mut stop: tokio::sync::watch::Receiver<()>,
-    pressure: &crate::bybit::websocket::Pressure,
+    (pressure, capacity): (&crate::bybit::websocket::Pressure, &capacity::Capacity),
 ) {
     let mut repair_after = 0;
     let mut extrema_cursor = None;
@@ -579,7 +582,8 @@ pub async fn history_worker(
                 .execute(&mut *db)
                 .await?;
             while matches!(stop.has_changed(), Ok(false)) {
-                let allowed = pressure.allows_history() && history_allowed(&mut db, limits).await?;
+                let allowed = pressure.allows_history()
+                    && capacity.database(history_allowed(&mut db, limits)).await?;
                 if !matches!(stop.has_changed(), Ok(false)) {
                     break;
                 }

@@ -179,6 +179,35 @@ impl Capacity {
         self.0.lock().unwrap().view
     }
 
+    pub fn foreground(&self, elapsed: Duration) {
+        if elapsed >= Duration::from_secs(1) {
+            self.slow("foreground", 0);
+        }
+    }
+
+    fn slow(&self, reason: &'static str, ceiling: usize) {
+        let mut state = self.0.lock().unwrap();
+        if state.view.configured == 0 {
+            return;
+        }
+        state.view.limit = state.view.limit.min(ceiling);
+        state.pressure = Some(reason);
+        state.view.limited_by = Some(reason);
+        state.increase_after = Instant::now() + Duration::from_secs(2);
+    }
+
+    pub(super) async fn database<T, E>(
+        &self,
+        query: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        let start = Instant::now();
+        let result = query.await;
+        if result.is_err() || start.elapsed() >= Duration::from_secs(1) {
+            self.slow("database", 1);
+        }
+        result
+    }
+
     pub fn update(&self, sample: Option<Sample>) {
         let mut state = self.0.lock().unwrap();
         let now = Instant::now();
@@ -257,6 +286,37 @@ impl Drop for Permit<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn latency_feedback() {
+        let c = Capacity::new(4);
+        let sample = Some(Sample {
+            cpus: 5,
+            memory_slots: 4,
+            connection_slots: 4,
+            load: Load::Low,
+        });
+        c.update(sample);
+        advance(Duration::from_secs(1)).await;
+        c.update(sample);
+        c.foreground(Duration::from_millis(999));
+        assert_eq!(c.snapshot().limit, 2);
+        c.database(async {
+            advance(Duration::from_secs(1)).await;
+            Ok::<_, ()>(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(c.snapshot().limit, 1);
+        assert_eq!(c.snapshot().limited_by, Some("database"));
+        c.foreground(Duration::from_secs(1));
+        c.update(sample);
+        assert_eq!(c.snapshot().limit, 0);
+        advance(Duration::from_secs(2)).await;
+        c.update(sample);
+        assert_eq!(c.snapshot().limit, 1);
+        assert_eq!(c.database(async { Err::<(), _>(42) }).await, Err(42));
+        assert_eq!(c.snapshot().limited_by, Some("database"));
+    }
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL"]
     async fn pool_reserve() -> Result<(), sqlx::Error> {
