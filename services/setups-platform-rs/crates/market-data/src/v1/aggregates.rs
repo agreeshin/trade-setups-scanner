@@ -49,6 +49,41 @@ pub(super) struct LiveQuery {
     limit: Option<i64>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct JobsQuery {
+    instrument_id: Option<i32>,
+    limit: Option<i64>,
+}
+
+pub(super) async fn jobs(
+    State(pool): State<PgPool>,
+    query: Result<Query<JobsQuery>, QueryRejection>,
+) -> Result<Json<Value>, Failure> {
+    let invalid = || {
+        error(
+            StatusCode::BAD_REQUEST,
+            "invalid_aggregation_request",
+            "Invalid aggregation jobs query",
+        )
+    };
+    let Query(q) = query.map_err(|_| invalid())?;
+    let limit = q.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) || q.instrument_id.is_some_and(|id| id < 1) {
+        return Err(invalid());
+    }
+    let jobs:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object(
+        'id',id,'instrumentId',instrument_id,'kind',kind,'timeframes',timeframes,
+        'fromUnix',from_unix,'toUnix',to_unix,'effectiveFromUnix',effective_from_unix,
+        'effectiveToUnix',effective_to_unix,'cursorUnix',cursor_unix,'status',status,'error',error,
+        'sourceEpoch',source_epoch,'sourceGeneration',source_generation::text,
+        'createdAt',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+        'updatedAt',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))
+        FROM aggregation_jobs WHERE $1::int IS NULL OR instrument_id=$1 ORDER BY created_at DESC LIMIT $2")
+        .bind(q.instrument_id).bind(limit).fetch_all(&pool).await.map_err(db)?;
+    Ok(Json(json!({"jobs":jobs})))
+}
+
 pub(super) async fn live(
     State(pool): State<PgPool>,
     query: Result<Query<LiveQuery>, QueryRejection>,
@@ -424,6 +459,26 @@ pub(super) async fn test_page(app: &axum::Router, pool: &PgPool) -> Result<(), s
     );
     sqlx::query("INSERT INTO aggregation_targets(instrument_id,timeframe,enabled,updated_at) VALUES(1,'15m',false,'2024-07-01T00:00:00Z')").execute(pool).await?;
     let settings = probe(app, targets, &keys, 200).await;
+    let jobs = "/v1/aggregates/jobs";
+    probe(app, jobs, &[], 401).await;
+    for query in ["limit=0", "limit=101", "instrumentId=0"] {
+        probe(app, &format!("{jobs}?{query}"), &keys, 400).await;
+    }
+    sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,source_generation,created_at,status)
+        SELECT gen_random_uuid(),1,'history','test',ARRAY['2m'],0,120,0,120,120,epoch,9007199254740992::bigint+n,to_timestamp(n),'done'
+        FROM candle_source_identity CROSS JOIN generate_series(1,51) n WHERE id=1").execute(pool).await?;
+    let page = probe(app, jobs, &keys, 200).await;
+    assert_eq!(page["jobs"].as_array().unwrap().len(), 50);
+    assert_eq!(page["jobs"][0]["sourceGeneration"], "9007199254741043");
+    assert_eq!(page["jobs"][49]["createdAt"], "1970-01-01T00:00:02.000Z");
+    assert_eq!(
+        probe(app, &format!("{jobs}?instrumentId=1&limit=1"), &keys, 200).await,
+        json!({"jobs":[page["jobs"][0]]})
+    );
+    assert_eq!(
+        probe(app, &format!("{jobs}?instrumentId=2"), &keys, 200).await,
+        json!({"jobs":[]})
+    );
     let url_live = "/v1/aggregates/live?instrumentId=1";
     probe(app, url_live, &[], 401).await;
     probe(app, "/v1/aggregates/live?limit=101", &keys, 400).await;
