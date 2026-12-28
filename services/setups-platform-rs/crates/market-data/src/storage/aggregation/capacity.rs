@@ -39,6 +39,92 @@ struct State {
 
 pub struct Capacity(Mutex<State>);
 
+impl Sample {
+    /// Sample off the async executor before updating the shared controller.
+    pub fn detect(page_size: i64, connection_slots: usize, load: Load) -> Option<Self> {
+        let threads = std::thread::available_parallelism().ok()?.get();
+        let (cpus, free) = host_limits(threads, |p| std::fs::read_to_string(p).ok())?;
+        let memory_slots = page_slots(free, u64::try_from(page_size).ok()?)?;
+        Some(Self {
+            cpus,
+            memory_slots,
+            connection_slots,
+            load,
+        })
+    }
+}
+
+fn page_slots(free: u64, rows: u64) -> Option<usize> {
+    if rows == 0 {
+        return None;
+    }
+    // Same probe, closed buckets and open heads as TS aggregationPageBudget.
+    let projections = (rows.clamp(128, 1000) + 1) * super::FRAMES.len() as u64;
+    let bytes = rows
+        .checked_add(1)?
+        .checked_mul(4096)?
+        .checked_add(projections * 12288)?;
+    usize::try_from(free.saturating_sub(512 << 20) / bytes).ok()
+}
+
+fn host_limits(
+    mut cpus: usize,
+    read: impl Fn(&std::path::Path) -> Option<String>,
+) -> Option<(usize, u64)> {
+    use std::path::{Component, Path};
+    let mut free = read(Path::new("/proc/meminfo"))?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)?;
+    let groups = read(Path::new("/proc/self/cgroup"))?;
+    let group = groups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    if Path::new(group)
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let root = Path::new("/sys/fs/cgroup");
+    for dir in root
+        .join(group)
+        .ancestors()
+        .take_while(|d| d.starts_with(root))
+    {
+        let controllers = read(&dir.join("cgroup.controllers"))?;
+        let inherited = |name| dir == root || !controllers.split_whitespace().any(|c| c == name);
+        if let Some(cpu) = read(&dir.join("cpu.max")) {
+            let mut fields = cpu.split_whitespace();
+            let quota = fields.next()?;
+            let period = fields.next()?.parse::<usize>().ok()?;
+            if period == 0 {
+                return None;
+            }
+            if quota != "max" {
+                cpus = cpus.min((quota.parse::<usize>().ok()? / period).max(1));
+            }
+        } else if !inherited("cpu") {
+            return None;
+        }
+        if let Some(max) = read(&dir.join("memory.max")) {
+            if max.trim() != "max" {
+                let used = read(&dir.join("memory.current"))?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()?;
+                free = free.min(max.trim().parse::<u64>().ok()?.saturating_sub(used));
+            }
+        } else if !inherited("memory") {
+            return None;
+        }
+    }
+    Some((cpus, free))
+}
+
 impl Capacity {
     pub fn new(configured: usize) -> Self {
         assert!(configured <= 16);
@@ -141,6 +227,33 @@ impl Drop for Permit<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inherited_limits_and_page_reserve() {
+        let sample = |used: &str| {
+            host_limits(8, |p| {
+                Some(
+                    match p.to_str()? {
+                        "/proc/self/cgroup" => "0::/parent/leaf",
+                        "/proc/meminfo" => "MemAvailable: 1048576 kB",
+                        "/sys/fs/cgroup/parent/cpu.max" => "350000 100000",
+                        "/sys/fs/cgroup/parent/memory.max" => "2147483648",
+                        "/sys/fs/cgroup/parent/memory.current" => used,
+                        "/sys/fs/cgroup/parent/leaf/memory.max" => "max",
+                        p if p.ends_with("cgroup.controllers") => "memory",
+                        _ => return None,
+                    }
+                    .into(),
+                )
+            })
+        };
+        assert_eq!(sample("0"), Some((3, 1 << 30)));
+        assert_eq!(sample("1610612736"), Some((3, 512 << 20)));
+        assert_eq!(sample("bad"), None);
+        let one = (512 << 20) + 1001 * (4096 + 11 * 12288);
+        assert_eq!(page_slots(one - 1, 1000), Some(0));
+        assert_eq!(page_slots(one, 1000), Some(1));
+        assert_eq!(page_slots(one, u64::MAX), None);
+    }
     use super::*;
     use tokio::time::advance;
 
