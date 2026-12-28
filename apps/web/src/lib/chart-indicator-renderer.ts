@@ -24,7 +24,47 @@ function dash(context: CanvasRenderingContext2D, style: IndicatorPresentation): 
   context.strokeStyle = style.color; context.lineWidth = style.width;
   context.setLineDash(indicatorLineDash(style));
 }
-interface RenderRay { id: string; ray: IndicatorRay; style: IndicatorPresentation; asOf: number }
+const styleKeys = new WeakMap<object, string>();
+/** Presentation objects are rebuilt by React/workspace snapshots; compare their value once. */
+const refreshStyleKey = (style: object): string => { const key = JSON.stringify(style); styleKeys.set(style, key); return key; };
+const styleKey = (style: object): string => {
+  let key = styleKeys.get(style);
+  if (key === undefined) { key = JSON.stringify(style); styleKeys.set(style, key); }
+  return key;
+};
+const sameList = <T>(a: readonly T[], b: readonly T[], same: (x: T, y: T) => boolean): boolean =>
+  a === b || (a.length === b.length && a.every((item, index) => same(item, b[index]!)));
+const sameRayItem = (a: RenderRay, b: RenderRay): boolean => a.id === b.id
+  && a.ray.anchorAt === b.ray.anchorAt && a.ray.availableAt === b.ray.availableAt && a.ray.price === b.ray.price
+  && a.ray.endedAt === b.ray.endedAt && a.ray.endAvailableAt === b.ray.endAvailableAt && a.ray.activeAtFrom === b.ray.activeAtFrom
+  && styleKey(a.style) === styleKey(b.style);
+const sameZoneItem = (a: RenderDivergence, b: RenderDivergence): boolean => a.id === b.id
+  && a.zone.startAt === b.zone.startAt && a.zone.endAt === b.zone.endAt && a.zone.throughAt === b.zone.throughAt
+  && a.zone.direction === b.zone.direction && a.zone.price === b.zone.price && a.zone.rsi === b.zone.rsi
+  && a.zone.multiplicity === b.zone.multiplicity && a.zone.endReason === b.zone.endReason
+  && a.zone.anchor.priceAt === b.zone.anchor.priceAt && a.zone.anchor.rsiAt === b.zone.anchor.rsiAt
+  && a.zone.anchor.price === b.zone.anchor.price && a.zone.anchor.rsi === b.zone.anchor.rsi
+  && styleKey(a.style) === styleKey(b.style);
+const sameSegmentItem = (a: RenderImbalance, b: RenderImbalance): boolean => a.id === b.id
+  && a.segment.startAt === b.segment.startAt && a.segment.endAt === b.segment.endAt
+  && a.segment.lower === b.segment.lower && a.segment.upper === b.segment.upper
+  && a.segment.originalLower === b.segment.originalLower && a.segment.originalUpper === b.segment.originalUpper
+  && a.segment.direction === b.segment.direction && a.segment.timeframe === b.segment.timeframe
+  && styleKey(a.style) === styleKey(b.style);
+const samePole = (a: IndicatorTriangle["pole"], b: IndicatorTriangle["pole"]): boolean => a === b || (!!a && !!b
+  && a.startAt === b.startAt && a.endAt === b.endAt && a.startPrice === b.startPrice && a.endPrice === b.endPrice);
+const sameTriangleItem = (a: RenderTriangle, b: RenderTriangle): boolean => a.id === b.id
+  && a.triangle.startAt === b.triangle.startAt && a.triangle.availableAt === b.triangle.availableAt
+  && a.triangle.endAt === b.triangle.endAt && a.triangle.state === b.triangle.state
+  && a.triangle.direction === b.triangle.direction && a.triangle.kind === b.triangle.kind
+  && a.triangle.timeframe === b.triangle.timeframe && a.triangle.quality === b.triangle.quality
+  && a.triangle.upperStart === b.triangle.upperStart && a.triangle.upperEnd === b.triangle.upperEnd
+  && a.triangle.lowerStart === b.triangle.lowerStart && a.triangle.lowerEnd === b.triangle.lowerEnd
+  && a.triangle.compressionPct === b.triangle.compressionPct && a.triangle.poleRatio === b.triangle.poleRatio
+  && a.triangle.retestAt === b.triangle.retestAt && a.triangle.touches.length === b.triangle.touches.length
+  && a.triangle.touches.every((touch, index) => touch.at === b.triangle.touches[index]!.at && touch.price === b.triangle.touches[index]!.price && touch.side === b.triangle.touches[index]!.side)
+  && samePole(a.triangle.pole, b.triangle.pole) && styleKey(a.style) === styleKey(b.style);
+interface RenderRay { id: string; ray: IndicatorRay; style: IndicatorPresentation }
 interface RayGeometry extends RenderRay { left: number; right: number; y: number }
 interface RenderDivergence { id: string; zone: IndicatorDivergence; style: ChartIndicator["presentation"] }
 interface DivergenceGeometry extends RenderDivergence { left: number; right: number }
@@ -47,7 +87,10 @@ export class ChartTrianglePrimitive implements ISeriesPrimitive, IPrimitivePaneR
   detached(): void { this.requestUpdate = undefined; this.triangles = []; this.geometry = undefined; }
   paneViews() { return this.views; }
   updateAllViews(): void { this.geometry = undefined; }
-  setTriangles(triangles: RenderTriangle[]): void { this.triangles = triangles; this.geometry = undefined; this.requestUpdate?.(); }
+  setTriangles(triangles: RenderTriangle[]): void {
+    if (sameList(this.triangles, triangles, sameTriangleItem)) return;
+    this.triangles = triangles; this.geometry = undefined; this.requestUpdate?.();
+  }
   private coordinates(): TriangleGeometry[] {
     if (this.geometry) return this.geometry;
     if (!this.triangles.length) return [];
@@ -161,7 +204,7 @@ export class ChartImbalancePrimitive implements ISeriesPrimitive, IPrimitivePane
   updateAllViews(): void { this.geometry = undefined; }
   setSegments(segments: RenderImbalance[]): void {
     const paints = new Map<ImbalanceStyle, Map<number, ImbalancePaint>>();
-    this.segments = segments.map((entry) => {
+    const next = segments.map((entry) => {
       const { style, segment } = entry;
       const width = style.widths[segment.timeframe];
       let widths = paints.get(style);
@@ -175,6 +218,8 @@ export class ChartImbalancePrimitive implements ISeriesPrimitive, IPrimitivePane
       // The server timestamps confirmation at C's close; draw from A's open.
       return { ...entry, paint, anchorAt: shiftBucket(segment.startAt, segment.timeframe, -3) };
     });
+    if (sameList(this.segments, next, sameSegmentItem)) return;
+    this.segments = next;
     this.geometry = undefined; this.requestUpdate?.();
   }
   private coordinates(): ImbalanceGeometry[] {
@@ -234,7 +279,10 @@ export class ChartRayPrimitive implements ISeriesPrimitive, IPrimitivePaneRender
   detached(): void { this.requestUpdate = undefined; this.rays = []; this.geometry = undefined; }
   paneViews() { return this.views; }
   updateAllViews(): void { this.geometry = undefined; }
-  setRays(rays: RenderRay[]): void { this.rays = rays; this.geometry = undefined; this.requestUpdate?.(); }
+  setRays(rays: RenderRay[]): void {
+    if (sameList(this.rays, rays, sameRayItem)) return;
+    this.rays = rays; this.geometry = undefined; this.requestUpdate?.();
+  }
   private coordinates(): RayGeometry[] {
     if (this.geometry) return this.geometry;
     const domain = this.domain();
@@ -271,11 +319,11 @@ export class ChartRayPrimitive implements ISeriesPrimitive, IPrimitivePaneRender
     }
     return nearest ? { externalId: nearest.id, zOrder: "normal", distance, cursorStyle: "crosshair" } : null;
   }
-  describe(id: string): string {
+  describe(id: string, asOf?: number): string {
     const item = this.rays.find((ray) => ray.id === id);
     if (!item) return "";
     const ray = item.ray;
-    return `Экстремум ${ray.price} · вершина ${formatUnix(ray.anchorAt)} · подтверждён ${formatUnix(ray.availableAt)} · ${ray.endedAt === null ? `открыт до горизонта ${formatUnix(item.asOf)}` : `перекрыт ${formatUnix(ray.endedAt)} (известно ${formatUnix(ray.endAvailableAt!)})`}`;
+    return `Экстремум ${ray.price} · вершина ${formatUnix(ray.anchorAt)} · подтверждён ${formatUnix(ray.availableAt)} · ${ray.endedAt === null ? `открыт до горизонта ${asOf === undefined ? "—" : formatUnix(asOf)}` : `перекрыт ${formatUnix(ray.endedAt)} (известно ${formatUnix(ray.endAvailableAt!)})`}`;
   }
 }
 export class ChartDivergencePrimitive implements ISeriesPrimitive, IPrimitivePaneRenderer {
@@ -288,7 +336,10 @@ export class ChartDivergencePrimitive implements ISeriesPrimitive, IPrimitivePan
   detached(): void { this.requestUpdate = undefined; this.zones = []; this.geometry = undefined; }
   paneViews() { return this.views; }
   updateAllViews(): void { this.geometry = undefined; }
-  setZones(zones: RenderDivergence[]): void { this.zones = zones; this.geometry = undefined; this.requestUpdate?.(); }
+  setZones(zones: RenderDivergence[]): void {
+    if (sameList(this.zones, zones, sameZoneItem)) return;
+    this.zones = zones; this.geometry = undefined; this.requestUpdate?.();
+  }
   private coordinates(): DivergenceGeometry[] {
     if (this.geometry) return this.geometry;
     const domain = this.domain(); const scale = this.chart.timeScale(); const width = scale.width();
@@ -360,8 +411,7 @@ export class ChartRsiPrimitive implements ISeriesPrimitive, IPrimitivePaneRender
   detached(): void { this.removeSvg(); this.lines = []; this.requestUpdate = undefined; }
   paneViews() { return this.views; }
   setLines(lines: readonly { points: readonly IndicatorValue[]; style: IndicatorPresentation }[]): void {
-    if (lines.length !== this.lines.length) this.removeSvg();
-    this.lines = lines.map(({ points, style }): RsiLine => {
+    const next = lines.map(({ points, style }): RsiLine => {
       const cached = this.lines.find((line) => line.points === points);
       if (cached) return { ...cached, style: { ...style } };
       const origin = points[0]?.openAt ?? 0; const samples: RsiSample[] = [];
@@ -374,6 +424,9 @@ export class ChartRsiPrimitive implements ISeriesPrimitive, IPrimitivePaneRender
       }
       return { points, origin, samples, style: { ...style } };
     });
+    if (sameList(this.lines, next, (a, b) => a.points === b.points && styleKey(a.style) === styleKey(b.style))) return;
+    if (next.length !== this.lines.length) this.removeSvg();
+    this.lines = next;
     this.requestUpdate?.();
   }
   private removeSvg(): void { this.svg?.replaceChildren(); this.svg?.remove(); this.svg = undefined; }
@@ -510,6 +563,10 @@ export class ChartIndicatorRenderer {
   private rsi: RsiLayer | undefined;
   private settings: readonly ChartIndicator[] = [];
   private response: IndicatorResponse | undefined;
+  private settingsKey = "";
+  private rsiKey = "";
+  private resultRefs = new Map<string, IndicatorResult | undefined>();
+  private rsiData: { time: UTCTimestamp; value?: number }[] = [];
   private ratio: number;
   private resizing = false;
   constructor(private readonly chart: IChartApi, private readonly candles: ISeriesApi<"Candlestick">, private readonly timeframe: ChartTimeframe, private readonly domain: () => ChartRange | undefined, ratio: number, private readonly onRatio: (ratio: number) => void, private readonly volumes: ISeriesApi<"Histogram">) {
@@ -519,8 +576,10 @@ export class ChartIndicatorRenderer {
     this.imbalances = new ChartImbalancePrimitive(chart, candles, timeframe, domain); candles.attachPrimitive(this.imbalances);
     this.triangles = new ChartTrianglePrimitive(chart, candles, timeframe, domain); candles.attachPrimitive(this.triangles);
   }
-  update(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined): void {
-    this.settings = settings; this.response = response;
+  update(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined): boolean {
+    const settingsKey = JSON.stringify(settings.map((item) => [item.visible, computationKey(item.computation), item.presentation]));
+    const settingsChanged = settingsKey !== this.settingsKey;
+    this.settingsKey = settingsKey; this.settings = settings; this.response = response;
     const visibleRsi = settings.filter((item) => item.visible && item.computation.definitionId === "rsi-wilder");
     const hadRsi = this.rsi !== undefined;
     if (!visibleRsi.length) this.removeRsi();
@@ -538,71 +597,118 @@ export class ChartIndicatorRenderer {
       this.rsi = { series, primitive, levels: [] };
     }
     if (this.rsi) {
-      const first = visibleRsi[0]!;
-      this.rsi.series.applyOptions({ color: first.presentation.color, lineStyle: lineStyle(first.presentation.lineStyle), title: visibleRsi.length === 1 ? `RSI ${first.computation.definitionId === "rsi-wilder" ? first.computation.params.length : ""}` : `RSI ×${visibleRsi.length}` });
-      for (const level of this.rsi.levels) this.rsi.series.removePriceLine(level);
-      this.rsi.levels = visibleRsi.flatMap((item) => [item.presentation.oversold, item.presentation.overbought].map((price) => this.rsi!.series.createPriceLine({ price, color: item.presentation.color, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: "" })));
-      this.rsi.levels.push(this.rsi.series.createPriceLine({ price: 50, color: "#8b8b95", lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: "" }));
+      const rsiKey = JSON.stringify(visibleRsi.map((item) => [computationKey(item.computation), item.presentation]));
+      if (settingsChanged || rsiKey !== this.rsiKey) {
+        this.rsiKey = rsiKey;
+        const first = visibleRsi[0]!;
+        this.rsi.series.applyOptions({ color: first.presentation.color, lineStyle: lineStyle(first.presentation.lineStyle), title: visibleRsi.length === 1 ? `RSI ${first.computation.definitionId === "rsi-wilder" ? first.computation.params.length : ""}` : `RSI ×${visibleRsi.length}` });
+        for (const level of this.rsi.levels) this.rsi.series.removePriceLine(level);
+        this.rsi.levels = visibleRsi.flatMap((item) => [item.presentation.oversold, item.presentation.overbought].map((price) => this.rsi!.series.createPriceLine({ price, color: item.presentation.color, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: "" })));
+        this.rsi.levels.push(this.rsi.series.createPriceLine({ price: 50, color: "#8b8b95", lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: "" }));
+      }
     }
-    this.chart.applyOptions({ layout: { panes: { enableResize: this.rsi !== undefined } } });
     if (hadRsi !== (this.rsi !== undefined)) this.applyRatio();
-    this.renderData();
+    // Presentation-only edits rebuild styles but never request or recompute a layer. A changed
+    // result reference invalidates only its own primitive; all other layers stay untouched.
+    if (settingsChanged) this.resultRefs.clear();
+    const dirty = new Set<string>();
+    if (settingsChanged) for (const type of ["pivot-high-ray", "rsi-wilder", "rsi-divergence", "imbalance", "triangles", "triangles_bullish", "triangles_bearish"]) dirty.add(type);
+    for (const item of settings) {
+      if (!item.visible) continue;
+      const key = computationKey(item.computation); const result = this.result(item);
+      if (settingsChanged || result !== this.resultRefs.get(key)) { dirty.add(item.computation.definitionId); this.resultRefs.set(key, result); }
+    }
+    for (const key of [...this.resultRefs.keys()]) if (!settings.some((item) => item.visible && computationKey(item.computation) === key)) this.resultRefs.delete(key);
+    if (dirty.size) this.renderData(dirty);
+    if (hadRsi !== (this.rsi !== undefined)) this.chart.applyOptions({ layout: { panes: { enableResize: this.rsi !== undefined } } });
+    return hadRsi !== (this.rsi !== undefined);
   }
   private removeRsi(): void {
     if (!this.rsi) return;
     // v5.3 removeSeries does not invoke primitive.detached(); the owner must detach first.
     this.rsi.series.detachPrimitive(this.rsi.primitive);
-    this.chart.removeSeries(this.rsi.series); this.rsi = undefined;
+    this.chart.removeSeries(this.rsi.series); this.rsi = undefined; this.rsiData = [];
   }
   private result(setting: ChartIndicator): IndicatorResult | undefined { return this.response?.instances.find((entry) => computationKey(entry.instance) === computationKey(setting.computation)); }
   /** Align RSI (including whitespace) only to the already-owned candle domain; an indicator
    * response must never extend/reindex the shared engine axis behind the navigation adapter. */
-  renderData(): void {
+  renderData(dirty?: Set<string>): void {
     const domain = this.domain();
-    if (this.rsi) {
-      const visibleRsi = this.settings.filter((item) => item.visible && item.computation.definitionId === "rsi-wilder");
-      // v5.3 priceToCoordinate needs a real series firstValue even with a fixed
-      // autoscale provider. A cold first instance must not blank ready siblings.
-      const carrier = visibleRsi.map((item) => this.result(item)?.values ?? []).find((values) => values.some((point) => domain && point.openAt >= domain.from && point.openAt < domain.to && point.quality.status === "ready" && point.value !== null)) ?? [];
-      this.rsi.series.setData(carrier.filter((point) => domain && point.openAt >= domain.from && point.openAt < domain.to).map((point) => {
-        const time = point.openAt as UTCTimestamp;
-        return point.value === null ? { time } : { time, value: Number(point.value) };
-      }));
-      this.rsi.primitive.setLines(visibleRsi.map((item) => ({ points: this.result(item)?.values ?? [], style: item.presentation })));
+    for (const item of this.settings) {
+      if (!item.visible) continue;
+      refreshStyleKey(item.presentation);
+      if (item.presentation.imbalanceStyles) for (const style of Object.values(item.presentation.imbalanceStyles)) refreshStyleKey(style);
+      if (item.presentation.triangleStyle) refreshStyleKey(item.presentation.triangleStyle);
     }
-    const rays: RenderRay[] = [];
-    for (const item of this.settings) if (item.visible && item.computation.definitionId === "pivot-high-ray") {
-      for (const ray of this.result(item)?.objects ?? []) rays.push({ id: `${item.computation.instanceId}/${ray.id}`, ray, style: item.presentation, asOf: this.response!.scope.asOf });
-    }
-    this.rays.setRays(rays);
-    const zones: RenderDivergence[] = [];
-    for (const item of this.settings) if (item.visible && item.computation.definitionId === "rsi-divergence") {
-      for (const zone of this.result(item)?.zones ?? []) zones.push({ id: `${item.computation.instanceId}/${zone.id}`, zone, style: item.presentation });
-    }
-    this.divergences.setZones(zones);
-    const segments: RenderImbalance[] = [];
-    for (const item of this.settings) if (item.visible && item.computation.definitionId === "imbalance") {
-      const styles = item.presentation.imbalanceStyles ?? defaultImbalanceStyles();
-      for (const segment of this.result(item)?.imbalanceSegments ?? []) {
-        const style = styles[`${segment.direction}${segment.endAt === null ? "Open" : "Filled"}`];
-        if (style.visible !== false) segments.push({ id: `${item.computation.instanceId}/${imbalanceSegmentKey(segment)}`, segment, style });
+    const wants = (type: string): boolean => !dirty || dirty.has(type);
+    const trianglesWanted = !dirty || [...dirty].some((type) => isTriangleId(type));
+    if (this.rsi && wants("rsi-wilder")) this.alignRsi(domain);
+    if (wants("pivot-high-ray")) {
+      const rays: RenderRay[] = [];
+      for (const item of this.settings) if (item.visible && item.computation.definitionId === "pivot-high-ray") {
+        for (const ray of this.result(item)?.objects ?? []) rays.push({ id: `${item.computation.instanceId}/${ray.id}`, ray, style: item.presentation });
       }
+      this.rays.setRays(rays);
     }
-    this.imbalances.setSegments(segments);
-    const triangles: RenderTriangle[] = [];
-    for (const item of this.settings) if (item.visible && isTriangleId(item.computation.definitionId)) {
-      const style = item.presentation.triangleStyle ?? defaultTriangleStyle();
-      for (const triangle of this.result(item)?.triangles ?? []) {
-        if (triangle.state === "invalidated" ? !style.showInvalidated : triangle.state !== "active" && !style.showCompleted) continue;
-        triangles.push({ id: `${item.computation.instanceId}/${triangle.id}`, triangle, style });
+    if (wants("rsi-divergence")) {
+      const zones: RenderDivergence[] = [];
+      for (const item of this.settings) if (item.visible && item.computation.definitionId === "rsi-divergence") {
+        for (const zone of this.result(item)?.zones ?? []) zones.push({ id: `${item.computation.instanceId}/${zone.id}`, zone, style: item.presentation });
       }
+      this.divergences.setZones(zones);
     }
-    this.triangles.setTriangles(triangles);
+    if (wants("imbalance")) {
+      const segments: RenderImbalance[] = [];
+      for (const item of this.settings) if (item.visible && item.computation.definitionId === "imbalance") {
+        const styles = item.presentation.imbalanceStyles ?? defaultImbalanceStyles();
+        for (const segment of this.result(item)?.imbalanceSegments ?? []) {
+          const style = styles[`${segment.direction}${segment.endAt === null ? "Open" : "Filled"}`];
+          if (style.visible !== false) segments.push({ id: `${item.computation.instanceId}/${imbalanceSegmentKey(segment)}`, segment, style });
+        }
+      }
+      this.imbalances.setSegments(segments);
+    }
+    if (trianglesWanted) {
+      const triangles: RenderTriangle[] = [];
+      for (const item of this.settings) if (item.visible && isTriangleId(item.computation.definitionId)) {
+        const style = item.presentation.triangleStyle ?? defaultTriangleStyle();
+        for (const triangle of this.result(item)?.triangles ?? []) {
+          if (triangle.state === "invalidated" ? !style.showInvalidated : triangle.state !== "active" && !style.showCompleted) continue;
+          triangles.push({ id: `${item.computation.instanceId}/${triangle.id}`, triangle, style });
+        }
+      }
+      this.triangles.setTriangles(triangles);
+    }
   }
+  private alignRsi(domain: ChartRange | undefined): void {
+    if (!this.rsi) return;
+    const visibleRsi = this.settings.filter((item) => item.visible && item.computation.definitionId === "rsi-wilder");
+    // v5.3 priceToCoordinate needs a real series firstValue even with a fixed
+    // autoscale provider. A cold first instance must not blank ready siblings.
+    const carrier = visibleRsi.map((item) => this.result(item)?.values ?? []).find((values) => values.some((point) => domain && point.openAt >= domain.from && point.openAt < domain.to && point.quality.status === "ready" && point.value !== null)) ?? [];
+    const next = carrier.filter((point) => domain && point.openAt >= domain.from && point.openAt < domain.to).map((point) => {
+      const time = point.openAt as UTCTimestamp;
+      return point.value === null ? { time } : { time, value: Number(point.value) };
+    });
+    if (!sameList(this.rsiData, next, (a, b) => a.time === b.time && a.value === b.value)) {
+      // Appending whitespace at the live edge must not reset the whole lower series.
+      if (this.rsiData.length && next.length > this.rsiData.length && this.rsiData.every((point, index) => point.time === next[index]!.time && point.value === next[index]!.value)) {
+        for (const point of next.slice(this.rsiData.length)) {
+          if (point.value === undefined) this.rsi.series.update({ time: point.time });
+          else this.rsi.series.update({ time: point.time, value: point.value });
+        }
+      } else this.rsi.series.setData(next);
+      this.rsiData = next;
+    }
+    this.rsi.primitive.setLines(visibleRsi.map((item) => ({ points: this.result(item)?.values ?? [], style: item.presentation })));
+  }
+  /** A candle-domain change realigns only the native RSI carrier; other primitives keep their
+   * geometry and are repainted by the engine without rebuilding indicator data. */
+  alignDomain(): void { if (this.rsi) this.alignRsi(this.domain()); }
   tooltip(at: number, hoveredId: string | undefined): string {
     const labels: string[] = [];
     if (hoveredId) {
-      const description = this.rays.describe(hoveredId) || (this.divergences.describe(hoveredId) ?? this.imbalances.describe(hoveredId) ?? this.triangles.describe(hoveredId));
+      const description = this.rays.describe(hoveredId, this.response?.scope.asOf) || (this.divergences.describe(hoveredId) ?? this.imbalances.describe(hoveredId) ?? this.triangles.describe(hoveredId));
       if (description) labels.push(description);
     }
     for (const item of this.settings) if (item.visible && item.computation.definitionId === "rsi-wilder") {
@@ -638,5 +744,5 @@ export class ChartIndicatorRenderer {
     this.ratio = next; this.applyRatio(); this.onRatio(next);
   }
   cancelResize(): void { if (this.resizing) { this.resizing = false; this.applyRatio(); } }
-  dispose(): void { this.candles.detachPrimitive(this.rays); this.candles.detachPrimitive(this.divergences); this.candles.detachPrimitive(this.imbalances); this.candles.detachPrimitive(this.triangles); this.removeRsi(); this.settings = []; this.response = undefined; this.resizing = false; }
+  dispose(): void { this.candles.detachPrimitive(this.rays); this.candles.detachPrimitive(this.divergences); this.candles.detachPrimitive(this.imbalances); this.candles.detachPrimitive(this.triangles); this.removeRsi(); this.settings = []; this.response = undefined; this.settingsKey = ""; this.rsiKey = ""; this.resultRefs.clear(); this.rsiData = []; this.resizing = false; }
 }

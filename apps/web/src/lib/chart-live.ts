@@ -107,7 +107,7 @@ export class ChartLiveBook {
     return this.entries.has(entry.openAt);
   }
 }
-interface LiveCallbacks { snapshot: (candles: readonly ChartLiveCandle[]) => void; candle: (candle: ChartLiveCandle) => void; status: (status: ChartLiveStatus) => void }
+interface LiveCallbacks { snapshot: (candles: readonly ChartLiveCandle[], closedThrough: number) => void; candle: (candle: ChartLiveCandle) => void; status: (status: ChartLiveStatus) => void }
 /** One fetch/reader, one retry timer and one liveness timer per active chart. Dispose severs
  * callbacks as well as aborting I/O, so a late/uncancellable transport cannot retain the chart. */
 export class ChartLiveClient {
@@ -156,7 +156,7 @@ export class ChartLiveClient {
           return;
         }
         if (event.kind === "snapshot") {
-          this.book.reconcile(event); this.callbacks?.snapshot(event.candles); this.reconciled = true; this.attempts = 0;
+          this.book.reconcile(event); this.callbacks?.snapshot(event.candles, event.closedThrough); this.reconciled = true; this.attempts = 0;
           this.setStatus({ kind: "live", incomplete: event.candles.some((entry) => !entry.complete) }); return;
         }
         if (!this.reconciled) throw new LiveProtocolError("Нужен снимок до возобновления live-событий.");

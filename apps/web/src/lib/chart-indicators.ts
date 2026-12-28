@@ -119,7 +119,7 @@ export function validImbalanceStyles(value: unknown): value is ImbalanceStyles {
 }
 export const validTriangleTimeframes = (value: unknown): value is ChartTimeframe[] => Array.isArray(value) && value.length > 0 && value.length <= TRIANGLE_TIMEFRAMES.length
   && new Set(value).size === value.length && value.every((tf: unknown) => TRIANGLE_TIMEFRAMES.includes(tf as ChartTimeframe));
-export function validTriangleParams(value: unknown, id: TriangleId = "triangles", version: number = 1): value is TriangleParams {
+export function validTriangleParams(value: unknown, id: TriangleId = "triangles", version = 1): value is TriangleParams {
   const flags = triangleBooleanKeys(id);
   if (!isTriangleId(id) || !record(value) || (version !== 1 && version !== 2) || !validTriangleTimeframes(value.timeframes)
     || Object.keys(value).length !== 1 + flags.length + TRIANGLE_NUMBER_KEYS.length + (version === 2 ? geometryKeys.length : 0)
@@ -346,7 +346,9 @@ export function parseIndicatorResponse(raw: unknown, scope: IndicatorScope, requ
     }
   }
   // Retain only display data: manifests/raw tokens never become a second browser computation state.
-  return { scope, instances: raw.instances as IndicatorResult[] };
+  // Own each result identity: the renderer compares result references to avoid rebuilding
+  // unchanged primitives, so a parsed response must not alias a mutable caller fixture.
+  return { scope, instances: (raw.instances as IndicatorResult[]).map((result) => ({ ...result })) };
 }
 function compareDecimal(a: string, b: string): number {
   const [wholeA = "", fractionA = ""] = a.split("."); const [wholeB = "", fractionB = ""] = b.split(".");
