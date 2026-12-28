@@ -20,7 +20,7 @@ pub async fn mirror(
     Ok(())
 }
 
-fn valid_live(cp: &serde_json::Value) -> bool {
+pub(super) fn valid_live(cp: &serde_json::Value) -> bool {
     let minute = |v: &serde_json::Value| {
         v.as_i64()
             .is_some_and(|t| (0..=9_007_199_254_740_991).contains(&t) && t % 60 == 0)

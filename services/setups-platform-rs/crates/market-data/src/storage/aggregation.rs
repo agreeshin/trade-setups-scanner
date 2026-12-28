@@ -106,6 +106,7 @@ impl From<Error> for PageError {
 }
 
 pub struct HistoryFence {
+    kind: &'static str,
     id: String,
     token: String,
     instrument: i32,
@@ -119,6 +120,61 @@ pub struct HistoryPage {
     pub minutes: Vec<(super::Observation, bool)>, // real candle and overlapping no_trade marker
 }
 
+pub struct LivePage {
+    pub source: HistoryPage,
+    pub available_end: i64,
+    pub goal_end: i64,
+}
+
+pub async fn read_live_page(
+    db: &mut PgConnection,
+    job: &sqlx::postgres::PgRow,
+    now: i64,
+    limit: i64,
+) -> Result<LivePage, PageError> {
+    let cursor: i64 = job.try_get("cursor_unix")?;
+    let cp: serde_json::Value = job.try_get("checkpoint")?;
+    if !super::targets::valid_live(&cp)
+        || !(1..=5000).contains(&limit)
+        || !(0..=8_640_000_000_000).contains(&now)
+    {
+        return Err(Error::Protocol("invalid live page".into()).into());
+    }
+    let latest=sqlx::query_scalar::<_,Option<i64>>("SELECT extract(epoch FROM latest_open_time)::bigint+60 FROM instrument_watermarks WHERE instrument_id=$1")
+        .bind(job.try_get::<i32,_>("instrument_id")?).fetch_optional(&mut *db).await?.flatten().unwrap_or(cursor);
+    let available_end = cursor.max(latest.min(now - now % 60));
+    let goal_end = if cp.get("live").is_some() && cp["live"]["phase"] != "fresh" {
+        available_end.min(
+            cp["live"]["goalUnix"]
+                .as_i64()
+                .ok_or_else(|| Error::Protocol("missing live goal".into()))?,
+        )
+    } else {
+        available_end
+    };
+    let frames: Vec<String> = job.try_get("timeframes")?;
+    let from: i64 = job.try_get("from_unix")?;
+    // Keep every live frame open past this page, even beyond the initial demand.
+    let bounds =
+        serde_json::json!({"historyReuseInitialized":true,"historyFloors":cp["live"]["floors"]});
+    let calendar = crate::aggregation::HistoryCalendar::plan(
+        &frames,
+        from,
+        goal_end.max(from) + 60,
+        cursor,
+        goal_end,
+        limit as usize,
+        &bounds,
+    )
+    .map_err(PageError::Invalid)?;
+    let source = read_page(db, job, calendar.end, limit, "live").await?;
+    Ok(LivePage {
+        source,
+        available_end,
+        goal_end,
+    })
+}
+
 /// The caller caps calendar_end by the output bucket budget and closed-minute cutoff.
 pub async fn read_history_page(
     db: &mut PgConnection,
@@ -126,12 +182,22 @@ pub async fn read_history_page(
     calendar_end: i64,
     limit: i64,
 ) -> Result<HistoryPage, PageError> {
+    read_page(db, job, calendar_end, limit, "history").await
+}
+
+async fn read_page(
+    db: &mut PgConnection,
+    job: &sqlx::postgres::PgRow,
+    calendar_end: i64,
+    limit: i64,
+    kind: &'static str,
+) -> Result<HistoryPage, PageError> {
     let cursor: i64 = job.try_get("cursor_unix")?;
     let id: i32 = job.try_get("instrument_id")?;
     if !(1..=5000).contains(&limit)
         || calendar_end < cursor
         || calendar_end % 60 != 0
-        || calendar_end > job.try_get::<i64, _>("effective_to_unix")?
+        || (kind == "history" && calendar_end > job.try_get::<i64, _>("effective_to_unix")?)
     {
         return Err(Error::InvalidArgument("invalid history page".into()).into());
     }
@@ -151,7 +217,7 @@ pub async fn read_history_page(
     } else {
         calendar_end
     };
-    let fence = HistoryFence::register(db, job, end).await?;
+    let fence = HistoryFence::register_kind(db, job, end, kind).await?;
     // Recheck overflow: a late insert may have committed between the probe and registration.
     let rows=sqlx::query("WITH marks AS MATERIALIZED (
         SELECT from_ts,to_ts FROM gap_verifications WHERE instrument_id=$1 AND kind='no_trade'
@@ -415,7 +481,7 @@ impl HistoryPage {
     ) -> Result<(), PageError> {
         use serde_json::json;
         let through = self.through;
-        if through > job_end {
+        if self.fence.kind != "history" || through > job_end {
             return Err(Error::Protocol("history cursor beyond cutoff".into()).into());
         }
         let rows = self.projections(db, &output).await?;
@@ -535,9 +601,9 @@ impl HistoryFence {
             .bind(self.instrument)
             .execute(&mut *db)
             .await?;
-        if sqlx::query("SELECT 1 FROM aggregation_jobs WHERE id=$1::text::uuid AND kind='history' AND instrument_id=$2
+        if sqlx::query("SELECT 1 FROM aggregation_jobs WHERE id=$1::text::uuid AND kind=$4 AND instrument_id=$2
             AND status='running' AND lease_token=$3::text::uuid FOR UPDATE")
-            .bind(&self.id).bind(self.instrument).bind(&self.token).fetch_optional(db).await?.is_none(){return Err(PageError::OwnershipLost);}
+            .bind(&self.id).bind(self.instrument).bind(&self.token).bind(self.kind).fetch_optional(db).await?.is_none(){return Err(PageError::OwnershipLost);}
         Ok(())
     }
 
@@ -560,6 +626,15 @@ impl HistoryFence {
         job: &sqlx::postgres::PgRow,
         end: i64,
     ) -> Result<Self, PageError> {
+        Self::register_kind(db, job, end, "history").await
+    }
+
+    async fn register_kind(
+        db: &mut PgConnection,
+        job: &sqlx::postgres::PgRow,
+        end: i64,
+        kind: &'static str,
+    ) -> Result<Self, PageError> {
         let cursor: i64 = job.try_get("cursor_unix")?;
         let cp: serde_json::Value = job.try_get("checkpoint")?;
         let invalid = || Error::Protocol("invalid history page bounds or checkpoint".into());
@@ -568,7 +643,7 @@ impl HistoryFence {
             from = from.min(state["openTimeUnix"].as_i64().ok_or_else(invalid)?);
         }
         if from < job.try_get::<i64, _>("effective_from_unix")?
-            || end > job.try_get::<i64, _>("effective_to_unix")?
+            || (kind == "history" && end > job.try_get::<i64, _>("effective_to_unix")?)
             || end < cursor
             || from % 60 != 0
             || end % 60 != 0
@@ -577,6 +652,7 @@ impl HistoryFence {
         }
         let expected: Option<i64> = job.try_get("source_generation")?;
         let mut page = Self {
+            kind,
             id: job.try_get("id")?,
             token: job.try_get("lease_token")?,
             instrument: job.try_get("instrument_id")?,

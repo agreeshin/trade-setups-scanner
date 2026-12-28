@@ -565,6 +565,34 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn live_page() -> Result<(), Error> {
+    use market_data::storage::aggregation::{LiveLane::*, PageError, claim_live, read_live_page};
+    with_connections(async |db,other| {
+        let at=|n|minute(n).timestamp();
+        sqlx::query("INSERT INTO collection_targets(instrument_id,enabled) VALUES(1,true) ON CONFLICT(instrument_id) DO UPDATE SET enabled=true").execute(&mut *db).await?;
+        let cp=json!({"version":1,"accumulators":{},"live":{"version":1,"floors":{},"phase":"fresh","goalUnix":0,"admitted":false,"started":true}});
+        sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,checkpoint)
+            SELECT gen_random_uuid(),1,'live','test',ARRAY['2m'],$1,$2,$1,$2,$1,epoch,$3 FROM candle_source_identity WHERE id=1").bind(at(1)).bind(at(3)).bind(cp.clone()).execute(&mut *db).await?;
+        let job=claim_live(db,Fresh,30000,10,at(8)).await?.unwrap();
+        let empty=read_live_page(db,&job,at(8),10).await.unwrap();
+        assert_eq!(empty.source.through,at(1));
+        insert_candle_batch(other,&[bar(1,1,"101"),bar(1,3,"102"),bar(1,5,"103")],None).await?;
+        let page=read_live_page(db,&job,at(5)+59,10).await.unwrap();
+        assert_eq!((page.source.through,page.source.minutes.len()),(at(5),2));
+        insert_candle_batch(other,&[bar(1,2,"100")],None).await?;
+        assert!(matches!(page.source.fence.publication(db).await,Err(PageError::SourceChanged)));
+        let mut saved=cp;
+        saved["live"]["phase"]=json!("catchup");saved["live"]["goalUnix"]=json!(at(4));saved["live"]["admitted"]=json!(true);
+        sqlx::query("UPDATE aggregation_jobs SET status='queued',lease_token=NULL,lease_until=NULL,checkpoint=$1").bind(saved).execute(&mut *db).await?;
+        let job=claim_live(db,Catchup{history_allowed:true},30000,10,at(8)).await?.unwrap();
+        let page=read_live_page(db,&job,at(8),10).await.unwrap();
+        assert_eq!((page.available_end,page.goal_end,page.source.through,page.source.minutes.len()),(at(6),at(4),at(4),3));
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn live_claim() -> Result<(), Error> {
     use market_data::storage::aggregation::{LiveLane::*, claim_live};
     use sqlx::Row;
