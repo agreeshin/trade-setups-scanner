@@ -1,3 +1,5 @@
+pub mod gate;
+
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use std::{collections::BTreeSet, time::Duration};
