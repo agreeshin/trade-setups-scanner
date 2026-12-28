@@ -275,6 +275,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         async {
             let mut pulse = tokio::time::interval(Duration::from_millis(tick as u64));
             let mut after = 0;
+            let mut dirty_after = 0;
             pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {biased; _=live_stop.changed()=>break, _=pulse.tick()=>{}}
@@ -289,6 +290,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "market-data live reconciliation failed sqlstate={:?}",
                         e.as_database_error().and_then(|d| d.code())
                     );
+                }
+                let now = Utc::now().timestamp();
+                let cleanup = async {
+                    market_data::storage::aggregation::clear_published_minute(
+                        &mut *pool.acquire().await?,
+                        dirty_after,
+                        now - now % 60,
+                    )
+                    .await
+                };
+                match cleanup.await {
+                    Ok(next) => dirty_after = next,
+                    Err(e) => eprintln!(
+                        "market-data minute acknowledgement failed sqlstate={:?}",
+                        e.as_database_error().and_then(|d| d.code())
+                    ),
                 }
             }
             Ok(())

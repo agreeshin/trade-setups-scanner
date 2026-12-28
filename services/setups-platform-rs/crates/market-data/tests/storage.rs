@@ -565,6 +565,36 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn published_minute() -> Result<(), Error> {
+    use market_data::storage::aggregation::clear_published_minute;
+    use sqlx::Connection;
+    with_connections(async |db,other| {
+        let lo=minute(1).timestamp();
+        let end=lo+60;
+        sqlx::query("INSERT INTO aggregation_dirty(instrument_id,spans) VALUES(1,int8multirange(int8range($1,$2)))").bind(lo).bind(end).execute(&mut *db).await?;
+        // The fixture starts at midnight UTC on Monday, July 1.
+        sqlx::query("INSERT INTO aggregation_heads(instrument_id,timeframe,open_time_unix,end_time_unix,real_minutes,expected_minutes,quality,provenance)
+            SELECT 1,tf,$1,$1::bigint+120,1,2,'{}',jsonb_build_object('sourceThroughUnix',$2::bigint) FROM unnest(ARRAY['2m','5m','10m','15m','30m','1h','2h','4h','1d','1w']) tf").bind(lo).bind(end).execute(&mut *db).await?;
+        let count="SELECT count(*) FROM aggregation_dirty";
+        clear_published_minute(db,0,end).await?;
+        assert_eq!(sqlx::query_scalar::<_,i64>(count).fetch_one(&mut *db).await?,1);
+        sqlx::query("INSERT INTO aggregated_candles(instrument_id,timeframe,open_time_unix,end_time_unix,real_minutes,expected_minutes,quality,provenance)
+            SELECT 1,'1M',open_time_unix,end_time_unix,1,2,quality,provenance FROM aggregation_heads LIMIT 1").execute(&mut *db).await?;
+        let mut writer=other.begin().await?;
+        sqlx::query("UPDATE aggregation_dirty SET generation=nextval('aggregation_generation_seq')").execute(&mut *writer).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(2),clear_published_minute(db,0,end)).await.unwrap()?;
+        writer.commit().await?;
+        clear_published_minute(db,0,end).await?;
+        assert_eq!(sqlx::query_scalar::<_,i64>(count).fetch_one(&mut *db).await?,1);
+        sqlx::raw_sql("UPDATE aggregation_heads SET revision=nextval('aggregation_generation_seq'); UPDATE aggregated_candles SET revision=nextval('aggregation_generation_seq')").execute(&mut *db).await?;
+        clear_published_minute(db,0,end).await?;
+        assert_eq!(sqlx::query_scalar::<_,i64>(count).fetch_one(other).await?,0);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn live_rewind() -> Result<(), Error> {
     use market_data::storage::aggregation::{
         LiveLane::*, PageError, claim_live, publish_live_page, run_live_once,

@@ -248,6 +248,43 @@ async fn read_page(
     })
 }
 
+/// Acknowledge only isolated last-minute changes proven by all published frames.
+pub async fn clear_published_minute(
+    db: &mut PgConnection,
+    after: i32,
+    through: i64,
+) -> Result<i32, Error> {
+    if through < 60 || through % 60 != 0 {
+        return Err(Error::InvalidArgument("invalid closed minute".into()));
+    }
+    let mut opens = Vec::with_capacity(FRAMES.len());
+    for tf in FRAMES {
+        opens.push(
+            crate::aggregation::Accumulator::bounds(tf, through - 60)
+                .map_err(|_| Error::Protocol("invalid minute bounds".into()))?
+                .0,
+        );
+    }
+    // Rotate past unproven rows as well. Never wait behind a concurrent raw writer.
+    sqlx::query_scalar("WITH batch AS MATERIALIZED (
+        SELECT instrument_id,generation,spans FROM aggregation_dirty WHERE instrument_id>$1
+          AND spans=int8multirange(int8range($2::bigint-60,$2)) ORDER BY instrument_id LIMIT 64
+    ), proven AS MATERIALIZED (
+        SELECT b.* FROM batch b WHERE NOT EXISTS (SELECT FROM aggregation_jobs j WHERE j.instrument_id=b.instrument_id
+            AND j.kind='repair' AND j.status IN ('queued','running'))
+        AND NOT EXISTS (SELECT FROM unnest($3::text[],$4::bigint[]) k(tf,lo) WHERE NOT EXISTS (
+            SELECT FROM (SELECT * FROM aggregated_candles UNION ALL SELECT * FROM aggregation_heads) c
+            WHERE c.instrument_id=b.instrument_id AND c.timeframe=k.tf AND c.open_time_unix=k.lo
+              AND c.revision>b.generation AND (c.provenance->>'sourceThroughUnix')::bigint>=$2))
+    ), locked AS MATERIALIZED (
+        SELECT d.instrument_id,d.generation,d.spans FROM aggregation_dirty d JOIN proven USING(instrument_id,generation,spans)
+        ORDER BY d.instrument_id FOR UPDATE OF d SKIP LOCKED
+    ), cleared AS (
+        DELETE FROM aggregation_dirty d USING locked l WHERE d.instrument_id=l.instrument_id AND d.generation=l.generation AND d.spans=l.spans
+    ) SELECT CASE WHEN count(*)=64 THEN max(instrument_id) ELSE 0 END FROM batch")
+        .bind(after).bind(through).bind(&FRAMES[..]).bind(opens).fetch_one(db).await
+}
+
 async fn history_allowed(db: &mut PgConnection, limits: Limits) -> Result<bool, Error> {
     sqlx::query_scalar("SELECT pg_database_size(current_database()) + $1::bigint +
         coalesce(sum((greatest(0,extract(epoch FROM (to_ts-from_ts))/60)+1)*512+4096),0) < $2::bigint
