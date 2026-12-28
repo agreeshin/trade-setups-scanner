@@ -59,7 +59,7 @@ async fn repair_budget_resume() -> Result<(), Error> {
     setup(&mut db).await?;
     insert_candle_batch(
         &mut db,
-        &[bar(1, 0, "101"), bar(1, 1442, "101"), bar(1, 200003, "101")],
+        &[bar(1, 0, "101"), bar(1, 1442, "101"), bar(1, 201443, "101")],
         None,
     )
     .await?;
@@ -67,18 +67,25 @@ async fn repair_budget_resume() -> Result<(), Error> {
         .execute(&mut *db)
         .await?;
     drop(db);
+    let (stop, interrupted) = tokio::sync::watch::channel(());
     let app = axum::Router::new().route(
         "/v5/market/kline",
         axum::routing::get(
-            |axum::extract::Query(q): axum::extract::Query<
+            move |axum::extract::Query(q): axum::extract::Query<
                 std::collections::HashMap<String, String>,
-            >| async move {
-                let list = if q["start"] == minute(0).timestamp_millis().to_string() {
-                    json!([[q["start"], "100", "105", "98", "101", "1", "100"]])
-                } else {
-                    json!([])
-                };
-                axum::Json(json!({"retCode":0,"result":{"list":list}}))
+            >| {
+                let stop = stop.clone();
+                async move {
+                    if q["start"] == minute(1001).timestamp_millis().to_string() {
+                        stop.send(()).unwrap();
+                    }
+                    let list = if q["start"] == minute(0).timestamp_millis().to_string() {
+                        json!([[q["start"], "100", "105", "98", "101", "1", "100"]])
+                    } else {
+                        json!([])
+                    };
+                    axum::Json(json!({"retCode":0,"result":{"list":list}}))
+                }
             },
         ),
     );
@@ -88,7 +95,20 @@ async fn repair_budget_resume() -> Result<(), Error> {
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let gate = Gate::new(tokio::time::Instant::now());
     let (_stop, rx) = tokio::sync::watch::channel(());
-    for (status, gaps, minutes) in [("running", 2, 200000), ("done", 3, 200001)] {
+    assert!(!run_gap_once(&pool, &client, &base, &gate, &interrupted).await?);
+    assert_eq!(
+        sqlx::query_as::<_, (String, i32, i32)>(
+            "SELECT status,gaps_processed,verified_minutes FROM gap_repair_jobs"
+        )
+        .fetch_one(&pool)
+        .await?,
+        ("queued".into(), 0, 1440)
+    );
+    assert_eq!(
+        market_data::storage::backfill::internal_gaps(&mut *pool.acquire().await?, 1).await?[0],
+        (minute(1441), minute(1441))
+    );
+    for (status, gaps, minutes) in [("running", 2, 201440), ("done", 3, 201441)] {
         assert!(run_gap_once(&pool, &client, &base, &gate, &rx).await?);
         assert_eq!(
             sqlx::query_as::<_, (String, i32, i32)>(
@@ -101,7 +121,7 @@ async fn repair_budget_resume() -> Result<(), Error> {
         let remaining =
             market_data::storage::backfill::internal_gaps(&mut *pool.acquire().await?, 1).await?;
         if status == "running" {
-            assert_eq!(remaining, [(minute(200002), minute(200002))]);
+            assert_eq!(remaining, [(minute(201442), minute(201442))]);
         } else {
             assert!(remaining.is_empty());
         }

@@ -220,18 +220,19 @@ pub async fn run_once(
 #[derive(Default, Debug)]
 pub struct RepairPage {
     more: bool,
-    processed: i32,
     pub filled: usize,
     pub verified: i64,
     pub pending: Option<DateTime<Utc>>,
 }
 
-pub async fn repair_page(
+async fn repair_page(
     pool: &PgPool,
     client: &reqwest::Client,
     base: &reqwest::Url,
     gate: &Gate,
     id: i32,
+    job: i32,
+    stop: &tokio::sync::watch::Receiver<()>,
 ) -> Result<Option<RepairPage>, RepairError> {
     let gaps = checked_gaps(pool, client, base, gate, id).await?;
     if gaps.is_empty() {
@@ -254,6 +255,10 @@ pub async fn repair_page(
         let length = ((to - from).num_minutes() + 1).min(budget);
         let end = from + TimeDelta::minutes(length - 1);
         while from <= end {
+            if !matches!(stop.has_changed(), Ok(false)) {
+                total.more = true;
+                return Ok(Some(total));
+            }
             let last =
                 end.min(from + TimeDelta::minutes(crate::storage::MAX_BATCH_ROWS as i64 - 1));
             let page = fill_page(
@@ -267,12 +272,21 @@ pub async fn repair_page(
             )
             .await
             .map_err(RepairError::Exchange)?;
-            total.filled += page.filled;
-            total.verified += page.verified;
+            sqlx::query(
+                "UPDATE gap_repair_jobs SET gaps_processed=gaps_processed+$2,
+                filled_minutes=filled_minutes+$3,verified_minutes=verified_minutes+$4,
+                updated_at=statement_timestamp() WHERE id=$1",
+            )
+            .bind(job)
+            .bind(i32::from(last == end))
+            .bind(page.filled as i32)
+            .bind(page.verified as i32)
+            .execute(pool)
+            .await
+            .map_err(RepairError::Database)?;
             total.pending = total.pending.or(page.pending);
             from = last + TimeDelta::minutes(1);
         }
-        total.processed += 1;
         budget -= length;
         total.more |= end < to;
     }
@@ -290,20 +304,22 @@ pub async fn run_gap_once(
     let Some((job,id))=sqlx::query_as::<_,(i32,i32)>("UPDATE gap_repair_jobs SET status='running',updated_at=statement_timestamp()
         WHERE id=(SELECT id FROM gap_repair_jobs WHERE status IN ('queued','running') ORDER BY id LIMIT 1 FOR UPDATE)
         RETURNING id,instrument_id").fetch_optional(pool).await? else{return Ok(false)};
-    let result = repair_page(pool, client, base, gate, id).await;
-    let (status, page, error) = match result {
+    let result = repair_page(pool, client, base, gate, id, job, stop).await;
+    let (status, error) = match result {
         Ok(Some(page)) => {
-            let status = if page.pending.is_some() {
+            let status = if page.pending.is_some()
+                || (page.more && !matches!(stop.has_changed(), Ok(false)))
+            {
                 "queued"
             } else if page.more {
                 "running"
             } else {
                 "done"
             };
-            (status, Some(page), None)
+            (status, None)
         }
-        Ok(None) => ("done", None, None),
-        Err(_) if !matches!(stop.has_changed(), Ok(false)) => ("queued", None, None),
+        Ok(None) => ("done", None),
+        Err(_) if !matches!(stop.has_changed(), Ok(false)) => ("queued", None),
         Err(reason) => {
             let message = match reason {
                 RepairError::NoHistory => "no stored history to anchor the repair",
@@ -315,13 +331,11 @@ pub async fn run_gap_once(
                 }
                 RepairError::Exchange(_) => "gap repair exchange request failed",
             };
-            ("failed", None, Some(message))
+            ("failed", Some(message))
         }
     };
-    let page = page.unwrap_or_default();
-    sqlx::query("UPDATE gap_repair_jobs SET status=$2,error=$3,gaps_processed=gaps_processed+$4,
-        filled_minutes=filled_minutes+$5,verified_minutes=verified_minutes+$6,updated_at=statement_timestamp() WHERE id=$1")
-        .bind(job).bind(status).bind(error).bind(page.processed).bind(page.filled as i32).bind(page.verified as i32).execute(pool).await?;
+    sqlx::query("UPDATE gap_repair_jobs SET status=$2,error=$3,updated_at=statement_timestamp() WHERE id=$1")
+        .bind(job).bind(status).bind(error).execute(pool).await?;
     Ok(status != "queued")
 }
 
