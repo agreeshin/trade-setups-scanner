@@ -59,6 +59,7 @@ pub fn routes(keys: &str) -> Router<PgPool> {
             "/collection-targets/{id}",
             axum::routing::put(targets::single),
         )
+        .route("/instruments/listing", get(listing))
         .route("/instruments", get(instruments))
         .route("/instruments/coverage-summary", get(summary))
         .route("/instruments/{id}/coverage", get(coverage))
@@ -341,6 +342,42 @@ async fn gap_repairs(
     Ok(Json(json!({"jobs":jobs})))
 }
 
+#[derive(Clone)]
+pub(crate) struct Listing(pub reqwest::Client, pub reqwest::Url);
+
+async fn listing(
+    State(pool): State<PgPool>,
+    source: Option<axum::Extension<Listing>>,
+) -> Result<Json<Value>, Failure> {
+    let Some(axum::Extension(Listing(client, base))) = source else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"exchange_listing_unavailable"})),
+        ));
+    };
+    let symbols = market_data::bybit::linear_perpetual_usdt_symbols(&client, &base)
+        .await
+        .map_err(|error| {
+            use market_data::bybit::ListingError;
+            let error = match error {
+                ListingError::Transport(e) => ListingError::Transport(e.without_url()),
+                other => other,
+            };
+            eprintln!("exchange listing fetch failed: {error:?}");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error":"exchange_listing_failed"})),
+            )
+        })?;
+    let mut db = pool.acquire().await.map_err(database)?;
+    let rows =
+        market_data::storage::instruments::ensure_instruments(&mut db, "bybit", "linear", &symbols)
+            .await
+            .map_err(database)?;
+    let instruments:Vec<_>=rows.into_iter().map(|row|json!({"id":row.id,"exchange":"bybit","category":"linear","symbol":row.symbol,"status":row.status})).collect();
+    Ok(Json(json!({"instruments":instruments})))
+}
+
 async fn instruments(State(pool): State<PgPool>) -> Result<Json<Value>, Failure> {
     let rows = sqlx::query_scalar::<_, Value>(
         "SELECT jsonb_build_object('id',i.id,'exchange',e.code,'category',i.category,
@@ -584,6 +621,7 @@ mod tests {
                 "/v1/backfill-plans",
                 "/v1/backfill-jobs",
                 "/v1/collection-targets",
+                "/v1/instruments/listing",
                 "/v1/instruments",
                 "/v1/instruments/coverage-summary",
                 "/v1/instruments/1/coverage",
@@ -798,6 +836,50 @@ mod tests {
         );
         let rows=sqlx::query_as::<_,(i32,bool)>("SELECT instrument_id,status='queued' AND gaps_processed=0 AND filled_minutes=0 AND verified_minutes=0 AND error IS NULL FROM gap_repair_jobs WHERE id>101 ORDER BY id").fetch_all(&pool).await?;
         assert_eq!(rows, [(3, true), (1, true)]);
+        let path = "/v1/instruments/listing";
+        assert_eq!(
+            probe(&app, path, &["first"], 503).await,
+            json!({"error":"exchange_listing_unavailable"})
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base =
+            reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let upstream=Router::new().route("/v5/market/instruments-info",get(move ||{
+            let n=calls.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            async move {if n>=2 {Json(json!({"retCode":10006}))}else{Json(json!({"retCode":0,"result":{"list":[{"symbol":"ABCUSDT","status":"Trading","contractType":"LinearPerpetual","quoteCoin":"USDT"}]}}))}}
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let app = app.layer(axum::Extension(Listing(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            base,
+        )));
+        probe(&app, path, &[], 401).await;
+        let mut expected = probe(&app, path, &["first"], 200).await;
+        let id = expected["instruments"][0]["id"].as_i64().unwrap() as i32;
+        assert_eq!(
+            expected,
+            json!({"instruments":[{"id":id,"exchange":"bybit","category":"linear","symbol":"ABCUSDT","status":"active"}]})
+        );
+        sqlx::query("UPDATE instruments SET status='delisted' WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        expected["instruments"][0]["status"] = json!("delisted");
+        assert_eq!(probe(&app, path, &["first"], 200).await, expected);
+        assert_eq!(
+            probe(&app, path, &["first"], 502).await,
+            json!({"error":"exchange_listing_failed"})
+        );
+        server.abort();
+        let _ = server.await;
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM instruments WHERE id=$1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await?,
+            "delisted"
+        );
         sqlx::query("DROP SCHEMA md_http CASCADE")
             .execute(&pool)
             .await?;

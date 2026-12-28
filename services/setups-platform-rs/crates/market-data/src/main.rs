@@ -163,11 +163,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("market-data listening on {}", listener.local_addr()?);
     let (stop, stopped) = watch::channel(());
     let keys = env::var("API_KEYS").unwrap_or_default();
-    let server = axum::serve(listener, app(pool.clone(), &keys, backfill_limits()?))
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            drop(stop);
-        });
+    let listing = v1::Listing(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?,
+        reqwest::Url::parse("https://api.bybit.com")?,
+    );
+    let router = app(pool.clone(), &keys, backfill_limits()?).layer(axum::Extension(listing));
+    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+        shutdown.await;
+        drop(stop);
+    });
     let (result, ()) = tokio::join!(async { server.await }, summary_builder(&pool, stopped));
     pool.close().await;
     result?;
