@@ -368,11 +368,12 @@ mod tests {
         assert_eq!(a["plan"]["counts"]["total"], 2);
         assert_eq!(sqlx::query_as::<_,(i32,bool,bool)>("SELECT instrument_id,raw_ready,job_id IS NOT NULL FROM backfill_plan_items WHERE plan_id>2 ORDER BY instrument_id").fetch_all(&pool).await?,[(1,false,true),(2,true,false)]);
         let child = a["plan"]["id"].as_i64().unwrap() as i32;
+        assert_eq!(sqlx::query_as::<_,(String,i64,i64)>("SELECT request_hash,effective_from_unix,effective_to_unix FROM aggregation_jobs WHERE kind='history'").fetch_all(&pool).await?,[("934d41cb296f7de5d4b403d814685809555ef19fefb070e5e98a60d3b4ef1337".to_owned(),-259200,2678400)]);
         sqlx::raw_sql("UPDATE backfill_jobs SET requested_by=array_append(requested_by,'continuous');
             WITH jobs AS (INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,status,lease_token,lease_until)
-            SELECT gen_random_uuid(),2,k,'test',ARRAY['15m'],0,60,0,60,0,gen_random_uuid(),'running',gen_random_uuid(),now() FROM (VALUES ('live'),('history')) t(k) RETURNING id)
-            INSERT INTO aggregation_fences(job_id,instrument_id,from_unix,to_unix) SELECT id,2,0,60 FROM jobs;
-            UPDATE backfill_plan_items SET aggregation_job_id=(SELECT id FROM aggregation_jobs WHERE kind='history') WHERE plan_id>2 AND instrument_id=2").execute(&pool).await?;
+            SELECT gen_random_uuid(),2,'live','test',ARRAY['15m'],0,60,0,60,0,gen_random_uuid(),'running',gen_random_uuid(),now() RETURNING id)
+            INSERT INTO aggregation_fences(job_id,instrument_id,from_unix,to_unix) SELECT id,2,0,60 FROM jobs UNION ALL SELECT id,2,0,60 FROM aggregation_jobs WHERE kind='history';
+            UPDATE aggregation_jobs SET status='running',lease_token=gen_random_uuid(),lease_until=now() WHERE kind='history'").execute(&pool).await?;
         let cancel = |id: i32, key: &str, status: u16| {
             let req = Request::post(format!("/v1/backfill-plans/{id}/cancel"))
                 .header("x-api-key", key)

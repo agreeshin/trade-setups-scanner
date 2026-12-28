@@ -92,6 +92,34 @@ fn backfill_limits() -> Result<Limits, String> {
                 .ok_or_else(|| format!("{name} must be a positive safe integer"))?;
         }
     }
+    let a = &mut limits.aggregation;
+    a.bytes = limits.bytes;
+    for (key, value, min, max) in [
+        ("AGGREGATION_PAGE_SIZE", &mut a.page_size, 1, 5000),
+        ("AGGREGATION_MAX_PENDING_JOBS", &mut a.jobs, 1, 1000),
+        ("AGGREGATION_MAX_WORK_MINUTES", &mut a.minutes, 1, i64::MAX),
+        (
+            "AGGREGATION_RAW_RESERVE_BYTES",
+            &mut a.raw_reserve,
+            1,
+            i64::MAX,
+        ),
+        ("AGGREGATION_MAX_INSTRUMENTS", &mut a.targets, 1, 10000),
+        (
+            "AGGREGATION_LIVE_RESERVE_JOBS",
+            &mut a.live_reserve,
+            0,
+            1000,
+        ),
+    ] {
+        if let Ok(raw) = env::var(key) {
+            *value = raw
+                .parse()
+                .ok()
+                .filter(|v| (min..=max).contains(v))
+                .ok_or_else(|| format!("invalid {key}"))?;
+        }
+    }
     Ok(limits)
 }
 

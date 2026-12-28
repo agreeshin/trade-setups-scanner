@@ -3,6 +3,7 @@ use sqlx::{Connection, Error, PgConnection};
 
 #[derive(Clone, Copy)]
 pub struct Limits {
+    pub aggregation: super::aggregation::Limits,
     pub jobs: i64,
     pub minutes: i64,
     pub bytes: i64,
@@ -11,6 +12,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            aggregation: Default::default(),
             jobs: 100,
             minutes: 2_635_200,
             bytes: 100 * 1024 * 1024 * 1024,
@@ -219,9 +221,10 @@ pub async fn dispatch_plan(
     plan: impl Into<Option<i32>>,
     limits: Limits,
 ) -> Result<(), Error> {
+    let plan = plan.into();
     let ids=sqlx::query_as::<_,(i32,i32)>("SELECT i.plan_id,i.instrument_id FROM backfill_plan_items i JOIN backfill_plans p ON p.id=i.plan_id
         WHERE ($1::int IS NULL OR i.plan_id=$1) AND p.status='active' AND i.status='pending'
-        ORDER BY i.updated_at,i.plan_id,i.instrument_id LIMIT 64").bind(plan.into()).fetch_all(pool).await?;
+        ORDER BY i.updated_at,i.plan_id,i.instrument_id LIMIT 64").bind(plan).fetch_all(pool).await?;
     let mut plans = std::collections::BTreeSet::new();
     for (plan, id) in ids {
         plans.insert(plan);
@@ -249,6 +252,5 @@ pub async fn dispatch_plan(
     if !plans.is_empty() {
         sqlx::query("UPDATE backfill_plans p SET status='completed',updated_at=now() WHERE id=ANY($1) AND status='active' AND NOT EXISTS(SELECT FROM backfill_plan_items WHERE plan_id=p.id AND status='pending')").bind(plans.into_iter().collect::<Vec<_>>()).execute(pool).await?;
     }
-    // TODO: advance ready items here when HTF history admission is ported.
-    Ok(())
+    super::aggregation::advance(pool, plan, &limits.aggregation).await
 }
