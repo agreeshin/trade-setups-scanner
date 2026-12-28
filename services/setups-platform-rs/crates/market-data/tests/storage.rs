@@ -1855,6 +1855,69 @@ async fn live_bootstrap() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn parallel_catchup() -> Result<(), Error> {
+    use market_data::storage::{
+        aggregation::{
+            Limits, LiveLane,
+            capacity::{Capacity, Load, Sample},
+            catchup_workers, run_live_once,
+        },
+        targets::{admit_live, reconcile_live},
+    };
+    use tokio::time::{Duration, sleep, timeout};
+    let now = minute(31).timestamp();
+    let mut results = Vec::new();
+    for parallel in [false, true] {
+        with_connections(async |db,other| {
+            let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+            let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
+            let pool=sqlx::postgres::PgPoolOptions::new().min_connections(3).connect_with(options).await?;
+            sqlx::query("UPDATE collection_targets SET enabled=true").execute(&mut *db).await?;
+            reconcile_live(&pool,minute(1).timestamp()).await?;
+            // Resume from identical persisted frame floors rather than bootstrapping at the goal.
+            sqlx::query("UPDATE aggregation_jobs SET checkpoint=jsonb_set(checkpoint,'{live,floors}',(SELECT jsonb_object_agg(tf,$1::bigint) FROM unnest(timeframes) tf)) WHERE kind='live'").bind(minute(1).timestamp()).execute(&mut *db).await?;
+            for id in [1,2] {
+                insert_candle_batch(db,&[Observation{open_time:DateTime::from_timestamp(now-60,0).unwrap(),..bar(id,1,if id==1 {"101"} else {"102"})}],None).await?;
+                assert!(admit_live(&pool,Limits::default(),now).await?);
+            }
+            if parallel {
+                let c=Capacity::new(2);
+                let sample=Sample{cpus:4,memory_slots:4,connection_slots:4,load:Load::Low};
+                c.update(Some(sample));
+                sleep(Duration::from_secs(1)).await;
+                c.update(Some(sample));
+                let mut lock=other.begin().await?;
+                sqlx::query("LOCK TABLE aggregated_candles IN SHARE MODE").execute(&mut *lock).await?;
+                let (stop,rx)=tokio::sync::watch::channel(());
+                let pressure=Default::default();
+                let workers=catchup_workers(&pool,Limits::default(),30000,25,5000,rx,(&pressure,&c));
+                let check=async {
+                    while sqlx::query_scalar::<_,i64>("SELECT count(DISTINCT instrument_id) FROM aggregation_jobs WHERE kind='live' AND status='running' AND lease_token IS NOT NULL").fetch_one(&mut *db).await?!=2 {sleep(Duration::from_millis(10)).await;}
+                    c.update(Some(Sample{load:Load::Database,..sample}));
+                    assert_eq!((c.snapshot().limit,c.snapshot().busy),(1,2));
+                    assert!(c.try_connection(&pool).is_none());
+                    lock.commit().await?;
+                    drop(stop);
+                    Ok::<_,Error>(())
+                };
+                timeout(Duration::from_secs(7),async{tokio::join!(workers,check)}).await.unwrap().1?;
+                assert_eq!(c.snapshot().busy,0);
+            } else {
+                for _ in 0..2 {assert!(run_live_once(db,LiveLane::Catchup{history_allowed:true},30000,Limits::default().page_size,now).await.unwrap());}
+            }
+            let rows=sqlx::query_as::<_,(i32,i64,String,String)>("SELECT instrument_id,cursor_unix,checkpoint::text,jsonb_agg(to_jsonb(h)-'computed_at'-'revision'-'provenance' ORDER BY timeframe,open_time_unix)::text FROM aggregation_jobs j JOIN aggregated_candles h USING(instrument_id) WHERE kind='live' AND status='queued' AND lease_token IS NULL AND checkpoint#>>'{live,phase}'='fresh' GROUP BY instrument_id,cursor_unix,checkpoint HAVING count(DISTINCT timeframe)=5 ORDER BY instrument_id").fetch_all(&mut *db).await?;
+            assert_eq!(rows.len(),2);
+            results.push(rows);
+            pool.close().await;
+            Ok(())
+        }).await?;
+    }
+    assert!(results[0] == results[1], "catchup results differ");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn cold_catchup() -> Result<(), Error> {
     use market_data::storage::{
         aggregation::{
