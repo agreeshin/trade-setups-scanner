@@ -46,6 +46,73 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn fresh_tail_partial_retry() -> Result<(), Error> {
+    use market_data::{backfill::run_once, bybit::gate::Gate, storage::backfill::collect_once};
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await?;
+    let mut db = pool.acquire().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_partial; SET search_path=md_partial")
+        .execute(&mut *db)
+        .await?;
+    setup(&mut db).await?;
+    let now = DateTime::from_timestamp(Utc::now().timestamp().div_euclid(60) * 60, 0).unwrap();
+    let first = now - TimeDelta::minutes(3);
+    let last = now - TimeDelta::minutes(1);
+    sqlx::query("UPDATE collection_targets SET enabled=true,tail_next_ts=$1 WHERE instrument_id=1")
+        .bind(first)
+        .execute(&mut *db)
+        .await?;
+    drop(db);
+    let (send, mut requests) = tokio::sync::mpsc::channel(4);
+    let app = axum::Router::new().route(
+        "/v5/market/kline",
+        axum::routing::get(
+            move |axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| async move {
+                let start = q["start"].parse::<i64>().unwrap();
+                send.try_send((start, q["end"].parse::<i64>().unwrap()))
+                    .unwrap();
+                let row =
+                    |at: i64| json!([at.to_string(), "100", "105", "98", "101", "1.50", "150.25"]);
+                let list = if start == first.timestamp_millis() {
+                    vec![row(start + 60000), row(start)]
+                } else {
+                    vec![row(start)]
+                };
+                axum::Json(json!({"retCode":0,"result":{"list":list}}))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = reqwest::Url::parse(&format!("http://{}", listener.local_addr()?)).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let gate = Gate::new(tokio::time::Instant::now());
+    for (from, tail, count) in [(first, last, 2i64), (last, now, 3)] {
+        collect_once(&mut *pool.acquire().await?, now, Default::default()).await?;
+        assert!(run_once(&pool, &client, &base, &gate, || true).await?);
+        assert_eq!(
+            requests.try_recv().unwrap(),
+            (from.timestamp_millis(), last.timestamp_millis())
+        );
+        let state=sqlx::query_as::<_,(DateTime<Utc>,i64,i64)>("SELECT tail_next_ts,(SELECT count(*) FROM candles),(SELECT count(*) FROM gap_verifications) FROM collection_targets WHERE instrument_id=1").fetch_one(&pool).await?;
+        assert_eq!(state, (tail, count, 0));
+    }
+    collect_once(&mut *pool.acquire().await?, now, Default::default()).await?;
+    assert!(!run_once(&pool, &client, &base, &gate, || true).await?);
+    assert!(requests.try_recv().is_err());
+    server.abort();
+    sqlx::query("DROP SCHEMA md_partial CASCADE")
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn fresh_tail_admission() -> Result<(), Error> {
     use market_data::storage::backfill::{Limits, collect_once};
     let mut db = connect().await?;
