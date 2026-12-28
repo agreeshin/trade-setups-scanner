@@ -25,6 +25,26 @@ pub enum Failure {
     Backpressure,
 }
 
+/// Drain only ready messages. Each validated envelope contains at most ten minutes.
+pub async fn write_batch(
+    pool: &sqlx::PgPool,
+    input: &mut mpsc::Receiver<Vec<Observation>>,
+    timeout_ms: u32,
+) -> Result<Option<crate::storage::InsertResult>, sqlx::Error> {
+    let Some(mut rows) = input.recv().await else {
+        return Ok(None);
+    };
+    const MAX_ROWS: usize = 200;
+    while rows.len() <= MAX_ROWS - 10 {
+        let Ok(next) = input.try_recv() else { break };
+        rows.extend(next);
+    }
+    let mut db = pool.acquire().await?;
+    crate::storage::insert_candle_batch(&mut db, &rows, Some(timeout_ms))
+        .await
+        .map(Some)
+}
+
 pub async fn maintain(
     url: &str,
     ids: &HashMap<String, i32>,

@@ -46,6 +46,77 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn ws_batch_replay() -> Result<(), Error> {
+    use futures_util::{SinkExt, StreamExt};
+    use market_data::bybit::websocket::{maintain, write_batch};
+    use tokio_tungstenite::tungstenite::Message;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await?;
+    let mut db = pool.acquire().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_ws_batch; SET search_path=md_ws_batch")
+        .execute(&mut *db)
+        .await?;
+    setup(&mut db).await?;
+    drop(db);
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", server.local_addr()?);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let client = tokio::spawn(async move {
+        maintain(
+            &url,
+            &std::collections::HashMap::from([("A".into(), 1), ("B".into(), 2)]),
+            || minute(1).timestamp_millis(),
+            &tx,
+        )
+        .await
+    });
+    let mut ws = tokio_tungstenite::accept_async(server.accept().await?.0)
+        .await
+        .unwrap();
+    ws.next().await.unwrap().unwrap();
+    ws.send(Message::text(
+        r#"{"op":"subscribe","req_id":"closed-1m","success":true}"#,
+    ))
+    .await
+    .unwrap();
+    let start = minute(0).timestamp_millis();
+    let price = "100.000000000000000001";
+    for (round, inserted) in [2, 0].into_iter().enumerate() {
+        for (symbol, close) in [("A", price), ("B", if round == 0 { "101" } else { "102" })] {
+            ws.send(Message::text(json!({"topic":format!("kline.1.{symbol}"),"data":[{"confirm":true,"interval":"1","start":start,"end":start+59999,"open":"100","high":"105","low":"98","close":close,"volume":"1.50","turnover":"150.25"}]}).to_string())).await.unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while rx.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            write_batch(&pool, &mut rx, 5000).await?,
+            Some(InsertResult {
+                inserted,
+                conflicting: round
+            })
+        );
+    }
+    drop(rx);
+    assert_eq!(client.await.unwrap(), Ok(()));
+    let stored =
+        sqlx::query_scalar::<_, String>("SELECT close::text FROM candles ORDER BY instrument_id")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(stored, [price, "101"]);
+    sqlx::query("DROP SCHEMA md_ws_batch CASCADE")
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn precise_first_value_conflicts_and_late_minutes() -> Result<(), Error> {
     let mut db = connect().await?;
     let mut tx = db.begin().await?;
