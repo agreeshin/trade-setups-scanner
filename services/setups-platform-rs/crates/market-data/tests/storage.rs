@@ -173,6 +173,22 @@ async fn repair_page_publication() -> Result<(), Error> {
     let progress = || {
         sqlx::query_as::<_,(String,i32,i32,i32)>("SELECT status,gaps_processed,filled_minutes,verified_minutes FROM gap_repair_jobs WHERE instrument_id=1").fetch_one(&pool)
     };
+    sqlx::query(
+        "ALTER TABLE gap_repair_jobs ADD CONSTRAINT reject_progress CHECK (filled_minutes=0)",
+    )
+    .execute(&pool)
+    .await?;
+    assert!(run().await?);
+    assert_eq!(progress().await?, ("failed".into(), 0, 0, 0));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM candles),(SELECT count(*) FROM gap_verifications)"
+        )
+        .fetch_one(&pool)
+        .await?,
+        (2, 0)
+    );
+    sqlx::raw_sql("ALTER TABLE gap_repair_jobs DROP CONSTRAINT reject_progress; UPDATE gap_repair_jobs SET status='queued' WHERE instrument_id=1").execute(&pool).await?;
     let continued = run().await?;
     let (status, gaps, filled, verified_count) = progress().await?;
     assert_eq!((gaps, filled), (1, 1));

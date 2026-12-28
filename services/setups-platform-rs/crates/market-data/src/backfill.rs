@@ -268,22 +268,10 @@ async fn repair_page(
                 gate,
                 (id, &symbol),
                 (from, last),
-                "repair",
+                Some((job, last == end)),
             )
             .await
             .map_err(RepairError::Exchange)?;
-            sqlx::query(
-                "UPDATE gap_repair_jobs SET gaps_processed=gaps_processed+$2,
-                filled_minutes=filled_minutes+$3,verified_minutes=verified_minutes+$4,
-                updated_at=statement_timestamp() WHERE id=$1",
-            )
-            .bind(job)
-            .bind(i32::from(last == end))
-            .bind(page.filled as i32)
-            .bind(page.verified as i32)
-            .execute(pool)
-            .await
-            .map_err(RepairError::Database)?;
             total.pending = total.pending.or(page.pending);
             from = last + TimeDelta::minutes(1);
         }
@@ -350,7 +338,7 @@ pub async fn download_chunk(
     range: (DateTime<Utc>, DateTime<Utc>),
 ) -> Result<Option<DateTime<Utc>>, ListingError> {
     Ok(
-        fill_page(pool, client, base, gate, (id, symbol), range, "download")
+        fill_page(pool, client, base, gate, (id, symbol), range, None)
             .await?
             .pending,
     )
@@ -363,7 +351,7 @@ async fn fill_page(
     gate: &Gate,
     (id, symbol): (i32, &str),
     range: (DateTime<Utc>, DateTime<Utc>),
-    source: &str,
+    repair: Option<(i32, bool)>,
 ) -> Result<RepairPage, ListingError> {
     let gaps = {
         let mut db = pool.acquire().await.map_err(ListingError::Persistence)?;
@@ -372,6 +360,7 @@ async fn fill_page(
             .map_err(ListingError::Persistence)?
     };
     let mut page = RepairPage::default();
+    let mut batch = Vec::new();
     for (from, to) in gaps {
         let rows = minutes::fetch(
             client,
@@ -388,35 +377,62 @@ async fn fill_page(
             },
         )
         .await?;
+        if repair.is_some() {
+            batch.extend(rows);
+            continue;
+        }
         let mut db = pool.acquire().await.map_err(ListingError::Persistence)?;
-        page.filled += insert_candle_batch(&mut db, &rows, None)
-            .await
-            .map_err(ListingError::Persistence)?
-            .inserted;
-        let minute = TimeDelta::minutes(1);
-        let cutoff =
-            DateTime::from_timestamp((Utc::now().timestamp().div_euclid(60) - 3) * 60, 0).unwrap();
-        // Recheck after the write so concurrent live arrivals are not marked no_trade.
-        let mut starts = Vec::new();
-        let mut ends = Vec::new();
-        for (start, end) in missing_ranges(&mut db, id, from, to)
-            .await
-            .map_err(ListingError::Persistence)?
-        {
-            if end > cutoff {
-                page.pending.get_or_insert(start.max(cutoff + minute));
-            }
-            if start <= cutoff {
-                page.verified += (end.min(cutoff) - start).num_minutes() + 1;
-                starts.push(start);
-                ends.push(end.min(cutoff));
-            }
-        }
-        if !starts.is_empty() {
-            sqlx::query("INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,kind,source)
-                SELECT $1,a,b,'no_trade',$4 FROM unnest($2::timestamptz[],$3::timestamptz[]) t(a,b)")
-                .bind(id).bind(starts).bind(ends).bind(source).execute(&mut *db).await.map_err(ListingError::Persistence)?;
-        }
+        persist_range(&mut db, id, (from, to), &rows, "download", &mut page).await?;
+    }
+    if let Some((job, complete)) = repair {
+        // All HTTP reads precede this transaction; a repair page holds at most MAX_BATCH_ROWS.
+        let mut tx = pool.begin().await.map_err(ListingError::Persistence)?;
+        persist_range(&mut tx, id, range, &batch, "repair", &mut page).await?;
+        sqlx::query_scalar::<_,i32>("UPDATE gap_repair_jobs SET gaps_processed=gaps_processed+$2,
+            filled_minutes=filled_minutes+$3,verified_minutes=verified_minutes+$4,
+            updated_at=statement_timestamp() WHERE id=$1 AND status='running' AND instrument_id=$5 RETURNING id")
+            .bind(job).bind(i32::from(complete)).bind(page.filled as i32).bind(page.verified as i32).bind(id)
+            .fetch_one(&mut *tx).await.map_err(ListingError::Persistence)?;
+        tx.commit().await.map_err(ListingError::Persistence)?;
     }
     Ok(page)
+}
+
+async fn persist_range(
+    db: &mut sqlx::PgConnection,
+    id: i32,
+    (from, to): (DateTime<Utc>, DateTime<Utc>),
+    rows: &[crate::storage::Observation],
+    source: &str,
+    page: &mut RepairPage,
+) -> Result<(), ListingError> {
+    page.filled += insert_candle_batch(db, rows, None)
+        .await
+        .map_err(ListingError::Persistence)?
+        .inserted;
+    let minute = TimeDelta::minutes(1);
+    let cutoff =
+        DateTime::from_timestamp((Utc::now().timestamp().div_euclid(60) - 3) * 60, 0).unwrap();
+    // Recheck after the write so concurrent live arrivals are not marked no_trade.
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    for (start, end) in missing_ranges(db, id, from, to)
+        .await
+        .map_err(ListingError::Persistence)?
+    {
+        if end > cutoff {
+            page.pending.get_or_insert(start.max(cutoff + minute));
+        }
+        if start <= cutoff {
+            page.verified += (end.min(cutoff) - start).num_minutes() + 1;
+            starts.push(start);
+            ends.push(end.min(cutoff));
+        }
+    }
+    if !starts.is_empty() {
+        sqlx::query("INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,kind,source)
+                SELECT $1,a,b,'no_trade',$4 FROM unnest($2::timestamptz[],$3::timestamptz[]) t(a,b)")
+                .bind(id).bind(starts).bind(ends).bind(source).execute(&mut *db).await.map_err(ListingError::Persistence)?;
+    }
+    Ok(())
 }
