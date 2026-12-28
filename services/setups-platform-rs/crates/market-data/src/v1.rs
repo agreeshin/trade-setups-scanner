@@ -1,4 +1,5 @@
 mod jobs;
+mod plans;
 mod targets;
 
 use axum::{
@@ -37,6 +38,7 @@ pub fn routes(keys: &str) -> Router<PgPool> {
     );
     Router::new()
         .route("/backfill-jobs/{id}/cancel", post(jobs::cancel))
+        .route("/backfill-plans", get(plans::list))
         .route("/backfill-jobs/batch", post(jobs::batch))
         .route("/backfill-jobs", get(jobs::list).post(jobs::create))
         .route("/candles", get(candles))
@@ -494,6 +496,7 @@ mod tests {
             let app = crate::app(pool.clone(), keys, Default::default());
             for path in [
                 "/v1/candles?instrumentId=1&fromUnix=0&toUnix=120",
+                "/v1/backfill-plans",
                 "/v1/backfill-jobs",
                 "/v1/collection-targets",
                 "/v1/instruments",
