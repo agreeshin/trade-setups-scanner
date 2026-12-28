@@ -205,6 +205,47 @@ pub async fn run_once(
     Ok(true)
 }
 
+#[derive(Default, Debug)]
+pub struct RepairPage {
+    pub filled: usize,
+    pub verified: i64,
+    pub pending: Option<DateTime<Utc>>,
+}
+
+pub async fn repair_page(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    gate: &Gate,
+    id: i32,
+) -> Result<Option<RepairPage>, RepairError> {
+    let Some((from, to)) = checked_gaps(pool, client, base, gate, id)
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    let symbol: String = sqlx::query_scalar("SELECT symbol FROM instruments WHERE id=$1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .map_err(RepairError::Database)?;
+    let end = to.min(from + TimeDelta::minutes(crate::storage::MAX_BATCH_ROWS as i64 - 1));
+    fill_page(
+        pool,
+        client,
+        base,
+        gate,
+        (id, &symbol),
+        (from, end),
+        "repair",
+    )
+    .await
+    .map(Some)
+    .map_err(RepairError::Exchange)
+}
+
 /// Returns the first minute still awaiting exchange publication, not a job checkpoint.
 pub async fn download_chunk(
     pool: &PgPool,
@@ -215,13 +256,29 @@ pub async fn download_chunk(
     symbol: &str,
     range: (DateTime<Utc>, DateTime<Utc>),
 ) -> Result<Option<DateTime<Utc>>, ListingError> {
+    Ok(
+        fill_page(pool, client, base, gate, (id, symbol), range, "download")
+            .await?
+            .pending,
+    )
+}
+
+async fn fill_page(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    gate: &Gate,
+    (id, symbol): (i32, &str),
+    range: (DateTime<Utc>, DateTime<Utc>),
+    source: &str,
+) -> Result<RepairPage, ListingError> {
     let gaps = {
         let mut db = pool.acquire().await.map_err(ListingError::Persistence)?;
         missing_ranges(&mut db, id, range.0, range.1)
             .await
             .map_err(ListingError::Persistence)?
     };
-    let mut pending = None;
+    let mut page = RepairPage::default();
     for (from, to) in gaps {
         let rows = minutes::fetch(
             client,
@@ -239,9 +296,10 @@ pub async fn download_chunk(
         )
         .await?;
         let mut db = pool.acquire().await.map_err(ListingError::Persistence)?;
-        insert_candle_batch(&mut db, &rows, None)
+        page.filled += insert_candle_batch(&mut db, &rows, None)
             .await
-            .map_err(ListingError::Persistence)?;
+            .map_err(ListingError::Persistence)?
+            .inserted;
         let minute = TimeDelta::minutes(1);
         let cutoff =
             DateTime::from_timestamp((Utc::now().timestamp().div_euclid(60) - 3) * 60, 0).unwrap();
@@ -253,18 +311,19 @@ pub async fn download_chunk(
             .map_err(ListingError::Persistence)?
         {
             if end > cutoff {
-                pending.get_or_insert(start.max(cutoff + minute));
+                page.pending.get_or_insert(start.max(cutoff + minute));
             }
             if start <= cutoff {
+                page.verified += (end.min(cutoff) - start).num_minutes() + 1;
                 starts.push(start);
                 ends.push(end.min(cutoff));
             }
         }
         if !starts.is_empty() {
             sqlx::query("INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,kind,source)
-                SELECT $1,a,b,'no_trade','download' FROM unnest($2::timestamptz[],$3::timestamptz[]) t(a,b)")
-                .bind(id).bind(starts).bind(ends).execute(&mut *db).await.map_err(ListingError::Persistence)?;
+                SELECT $1,a,b,'no_trade',$4 FROM unnest($2::timestamptz[],$3::timestamptz[]) t(a,b)")
+                .bind(id).bind(starts).bind(ends).bind(source).execute(&mut *db).await.map_err(ListingError::Persistence)?;
         }
     }
-    Ok(pending)
+    Ok(page)
 }

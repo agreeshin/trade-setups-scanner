@@ -46,6 +46,72 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn repair_page_publication() -> Result<(), Error> {
+    use market_data::{backfill::repair_page, bybit::gate::Gate};
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await?;
+    let mut db = pool.acquire().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_repair_page; SET search_path=md_repair_page")
+        .execute(&mut *db)
+        .await?;
+    setup(&mut db).await?;
+    let at = |n: i64| DateTime::from_timestamp((Utc::now().timestamp() / 60 - n) * 60, 0).unwrap();
+    let first = at(5);
+    let last = first + TimeDelta::minutes(4);
+    let mut a = bar(1, 0, "101");
+    a.open_time = first;
+    let mut b = a.clone();
+    b.open_time = last;
+    insert_candle_batch(&mut db, &[a, b], None).await?;
+    drop(db);
+    let app=axum::Router::new().route("/v5/market/kline",axum::routing::get(|axum::extract::Query(q):axum::extract::Query<std::collections::HashMap<String,String>>|async move{
+        axum::Json(json!({"retCode":0,"result":{"list":[[q["start"],"100","105","98","102","1.50","150.25"]]}}))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = reqwest::Url::parse(&format!("http://{}", listener.local_addr()?)).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = repair_page(
+        &pool,
+        &reqwest::Client::builder().no_proxy().build().unwrap(),
+        &base,
+        &Gate::new(tokio::time::Instant::now()),
+        1,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.abort();
+    assert_eq!(result.filled, 1);
+    let verified = sqlx::query_as::<_, (DateTime<Utc>, DateTime<Utc>)>(
+        "SELECT from_ts,to_ts FROM gap_verifications WHERE source='repair' AND kind='no_trade'",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let cutoff = first + TimeDelta::minutes(2);
+    assert_eq!(
+        verified,
+        [(cutoff, cutoff + TimeDelta::minutes(result.verified - 1))]
+    );
+    if at(5) == first {
+        assert_eq!(result.verified, 1);
+        assert_eq!(result.pending, Some(last - TimeDelta::minutes(1)));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT close::text FROM candles ORDER BY open_time")
+            .fetch_all(&pool)
+            .await?,
+        ["101", "102", "101"]
+    );
+    sqlx::query("DROP SCHEMA md_repair_page CASCADE")
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn repair_sanity_window() -> Result<(), Error> {
     use market_data::{
         backfill::{RepairError, checked_gaps},
