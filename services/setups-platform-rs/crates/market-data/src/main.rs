@@ -242,6 +242,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             tokio::try_join!(
                 schedule,
+                market_data::bybit::minutes::fallback(
+                    &pool,
+                    &listing.0,
+                    &listing.1,
+                    &listing.2,
+                    history_stop.clone()
+                ),
                 market_data::bybit::websocket::worker(
                     &pool,
                     "wss://stream.bybit.com/v5/public/linear",

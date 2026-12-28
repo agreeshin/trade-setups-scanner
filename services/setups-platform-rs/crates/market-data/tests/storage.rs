@@ -46,6 +46,71 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn fresh_background_retry() -> Result<(), Error> {
+    use market_data::bybit::{gate::Gate, minutes::fallback};
+    use tokio::time::{Duration, Instant, timeout};
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await?;
+    let mut db = pool.acquire().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_retry_rest; SET search_path=md_retry_rest")
+        .execute(&mut *db)
+        .await?;
+    setup(&mut db).await?;
+    sqlx::query("UPDATE collection_targets SET enabled=true")
+        .execute(&mut *db)
+        .await?;
+    drop(db);
+    let (events, mut seen) = tokio::sync::mpsc::channel(16);
+    let app = axum::Router::new().route(
+        "/v5/market/kline",
+        axum::routing::get(
+            move |axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| async move {
+                let a = q["symbol"] == "A";
+                events.send((a, Instant::now())).await.unwrap();
+                axum::Json(json!({"retCode":if a {0}else{10001},"result":{"list":[]}}))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = reqwest::Url::parse(&format!("http://{}", listener.local_addr()?)).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gate = Gate::new(Instant::now());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let (stop, rx) = tokio::sync::watch::channel(());
+    let check = async {
+        let mut first = [None; 2];
+        for _ in 0..4 {
+            let (a, at) = seen.recv().await.unwrap();
+            if let Some(start) = first[a as usize].replace(at) {
+                let elapsed = at.duration_since(start).as_secs();
+                assert!(if a {
+                    (10..15).contains(&elapsed)
+                } else {
+                    (15..20).contains(&elapsed)
+                });
+            }
+        }
+        drop(stop);
+    };
+    let (result, ()) = timeout(Duration::from_secs(22), async {
+        tokio::join!(fallback(&pool, &client, &base, &gate, rx), check)
+    })
+    .await
+    .unwrap();
+    server.abort();
+    result?;
+    sqlx::query("DROP SCHEMA md_retry_rest CASCADE")
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn fresh_rest_race() -> Result<(), Error> {
     use market_data::bybit::{gate::Gate, minutes::missing_recent, websocket::write_batch};
     let pool = sqlx::postgres::PgPoolOptions::new()

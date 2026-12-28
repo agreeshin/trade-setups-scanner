@@ -43,6 +43,76 @@ pub async fn missing_recent(
         .collect())
 }
 
+pub async fn fallback(
+    pool: &sqlx::PgPool,
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    gate: &Gate,
+    mut stop: tokio::sync::watch::Receiver<()>,
+) -> Result<(), sqlx::Error> {
+    use futures_util::{StreamExt, stream};
+    use tokio::time::{Duration, Instant};
+    let mut retry = BTreeMap::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {biased; _=stop.changed()=>return Ok(()),_=tick.tick()=>{}}
+        let targets: BTreeMap<_, _> = match super::websocket::targets(pool, 4096).await {
+            Ok(rows) => rows.into_iter().map(|(symbol, id)| (id, symbol)).collect(),
+            Err(e) => {
+                eprintln!("fresh targets failed: {e}");
+                continue;
+            }
+        };
+        let now = Instant::now();
+        retry.retain(|id, at| targets.contains_key(id) && *at > now);
+        let ids: Vec<_> = targets
+            .keys()
+            .copied()
+            .filter(|id| !retry.contains_key(id))
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let scan = async {
+            missing_recent(
+                &mut *pool.acquire().await?,
+                &ids,
+                Utc::now().timestamp_millis(),
+            )
+            .await
+        };
+        let windows = match scan.await {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("fresh scan failed: {e}");
+                continue;
+            }
+        };
+        let mut jobs = stream::iter(windows)
+            .take_while(|_| std::future::ready(matches!(stop.has_changed(), Ok(false))))
+            .map(|window| {
+                let id = window.instrument_id;
+                let symbol = &targets[&id];
+                async move { (id, window.repair(client, base, gate, pool, symbol).await) }
+            })
+            .buffer_unordered(8);
+        let mut failures = 0;
+        while let Some((id, result)) = jobs.next().await {
+            let seconds = if let Err(error) = result {
+                failures += 1;
+                if failures == 1 {
+                    eprintln!("fresh REST failed instrument={id}: {error:?}");
+                }
+                15
+            } else {
+                10
+            };
+            retry.insert(id, Instant::now() + Duration::from_secs(seconds));
+        }
+    }
+}
+
 impl RepairWindow {
     pub async fn repair(
         &self,

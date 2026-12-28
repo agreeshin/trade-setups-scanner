@@ -39,6 +39,20 @@ impl Drop for Shard {
 #[derive(Default)]
 pub struct Subscriptions(Vec<Shard>);
 
+pub(super) async fn targets(
+    pool: &sqlx::PgPool,
+    max_symbols: u32,
+) -> Result<Vec<(String, i32)>, sqlx::Error> {
+    let rows=sqlx::query_as::<_,(String,i32)>("SELECT i.symbol,i.id FROM collection_targets t JOIN instruments i ON i.id=t.instrument_id JOIN exchanges e ON e.id=i.exchange_id WHERE t.enabled AND i.status='active' AND i.category='linear' AND e.code='bybit' ORDER BY i.symbol COLLATE \"C\" LIMIT $1")
+        .bind(i64::from(max_symbols)+1).fetch_all(pool).await?;
+    if rows.len() > max_symbols as usize {
+        return Err(sqlx::Error::InvalidArgument(
+            "fresh symbol budget exceeded".into(),
+        ));
+    }
+    Ok(rows)
+}
+
 impl Subscriptions {
     pub async fn refresh(
         &mut self,
@@ -52,13 +66,7 @@ impl Subscriptions {
         if !(1..=200).contains(&group_size) {
             return Err(sqlx::Error::InvalidArgument("invalid WS shard size".into()));
         }
-        let rows=sqlx::query_as::<_,(String,i32)>("SELECT i.symbol,i.id FROM collection_targets t JOIN instruments i ON i.id=t.instrument_id JOIN exchanges e ON e.id=i.exchange_id WHERE t.enabled AND i.status='active' AND i.category='linear' AND e.code='bybit' ORDER BY i.symbol COLLATE \"C\" LIMIT $1")
-            .bind(i64::from(max_symbols)+1).fetch_all(pool).await?;
-        if rows.len() > max_symbols as usize {
-            return Err(sqlx::Error::InvalidArgument(
-                "fresh symbol budget exceeded".into(),
-            ));
-        }
+        let rows = targets(pool, max_symbols).await?;
         // Even 200 maximum-length ASCII topics fit the 21,000-byte argument budget.
         if rows.iter().any(|(s, _)| {
             !(1..=64).contains(&s.len())
