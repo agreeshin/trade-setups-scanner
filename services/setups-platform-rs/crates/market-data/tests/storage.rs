@@ -46,6 +46,98 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn fresh_rest_race() -> Result<(), Error> {
+    use market_data::bybit::{gate::Gate, minutes::missing_recent, websocket::write_batch};
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await?;
+    let mut db = pool.acquire().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_rest_race; SET search_path=md_rest_race")
+        .execute(&mut *db)
+        .await?;
+    setup(&mut db).await?;
+    sqlx::query("UPDATE collection_targets SET enabled=true")
+        .execute(&mut *db)
+        .await?;
+    let now = minute(5).timestamp_millis() + 3000;
+    let window = missing_recent(&mut db, &[1], now).await?.remove(0);
+    drop(db);
+    let writer = pool.clone();
+    let app = axum::Router::new().route(
+        "/v5/market/kline",
+        axum::routing::get(
+            move |axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| async move {
+                assert_eq!(q["symbol"], "A");
+                assert_eq!(q["start"], minute(0).timestamp_millis().to_string());
+                assert_eq!(q["end"], minute(4).timestamp_millis().to_string());
+                let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                tx.send(vec![bar(1, 0, "101")]).await.unwrap();
+                assert_eq!(
+                    write_batch(&writer, &mut rx, 5000)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .inserted,
+                    1
+                );
+                let list = (0..5)
+                    .map(|n| {
+                        json!([
+                            minute(n).timestamp_millis().to_string(),
+                            "100",
+                            "105",
+                            "98",
+                            "102",
+                            "1.50",
+                            "150.25"
+                        ])
+                    })
+                    .collect::<Vec<_>>();
+                axum::Json(json!({"retCode":0,"result":{"list":list}}))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = reqwest::Url::parse(&format!("http://{}", listener.local_addr()?)).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = window
+        .repair(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            &base,
+            &Gate::new(tokio::time::Instant::now()),
+            &pool,
+            "A",
+        )
+        .await;
+    server.abort();
+    assert_eq!(
+        result.unwrap(),
+        InsertResult {
+            inserted: 4,
+            conflicting: 1
+        }
+    );
+    let mut db = pool.acquire().await?;
+    assert!(missing_recent(&mut db, &[1], now).await?.is_empty());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT close::text FROM candles ORDER BY open_time LIMIT 1"
+        )
+        .fetch_one(&mut *db)
+        .await?,
+        "101"
+    );
+    sqlx::query("DROP SCHEMA md_rest_race CASCADE")
+        .execute(&mut *db)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn fresh_window_edges() -> Result<(), Error> {
     use market_data::bybit::minutes::{RepairWindow, missing_recent};
     let mut db = connect().await?;

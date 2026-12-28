@@ -43,6 +43,53 @@ pub async fn missing_recent(
         .collect())
 }
 
+impl RepairWindow {
+    pub async fn repair(
+        &self,
+        client: &reqwest::Client,
+        base: &reqwest::Url,
+        gate: &Gate,
+        pool: &sqlx::PgPool,
+        symbol: &str,
+    ) -> Result<crate::storage::InsertResult, Error> {
+        if self.start_ms > self.end_ms || self.end_ms.saturating_sub(self.start_ms) > 4 * 60000 {
+            return Err(Error::InvalidPage);
+        }
+        let rows = fetch(
+            client,
+            base,
+            gate,
+            Some(pool),
+            Window {
+                symbol,
+                instrument_id: self.instrument_id,
+                start_ms: self.start_ms,
+                end_ms: self.end_ms,
+                priority: Priority::Fresh,
+                attempts: 1,
+            },
+        )
+        .await?;
+        if rows.is_empty() {
+            return Ok(Default::default());
+        }
+        // Do not hold a connection during HTTP. The target may have changed meanwhile.
+        let mut tx = pool.begin().await.map_err(Error::Persistence)?;
+        let active=sqlx::query_scalar::<_,i32>("SELECT i.id FROM collection_targets t JOIN instruments i ON i.id=t.instrument_id
+            JOIN exchanges e ON e.id=i.exchange_id WHERE t.enabled AND i.status='active' AND i.category='linear'
+            AND e.code='bybit' AND i.id=$1 AND i.symbol=$2 FOR SHARE OF t,i")
+            .bind(self.instrument_id).bind(symbol).fetch_optional(&mut *tx).await.map_err(Error::Persistence)?;
+        if active.is_none() {
+            return Ok(Default::default());
+        }
+        let result = crate::storage::insert_candle_batch(&mut tx, &rows, Some(5000))
+            .await
+            .map_err(Error::Persistence)?;
+        tx.commit().await.map_err(Error::Persistence)?;
+        Ok(result)
+    }
+}
+
 pub struct Window<'a> {
     pub symbol: &'a str,
     pub instrument_id: i32,
