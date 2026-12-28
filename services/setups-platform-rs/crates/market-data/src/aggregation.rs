@@ -90,6 +90,82 @@ fn sum(a: &str, b: &str) -> String {
     render(std::str::from_utf8(&out).expect("decimal digits"))
 }
 
+pub struct HistoryCalendar<'a> {
+    pub frames: Vec<(&'a str, i64, i64)>,
+    pub end: i64,
+    pub projections: usize,
+    pub estimated_bytes: usize,
+}
+
+impl<'a> HistoryCalendar<'a> {
+    pub fn plan(
+        frames: &'a [String],
+        from: i64,
+        to: i64,
+        cursor: i64,
+        mut end: i64,
+        page_size: usize,
+        checkpoint: &Value,
+    ) -> Result<Self, Invalid> {
+        if !(1..=11).contains(&frames.len()) || !(1..=5000).contains(&page_size) {
+            return Err(Invalid::Checkpoint);
+        }
+        if from >= to
+            || cursor > end
+            || [from, to, cursor, end]
+                .iter()
+                .any(|t| t % 60 != 0 || t.unsigned_abs() > 8_640_000_000_000)
+        {
+            return Err(Invalid::Timestamp);
+        }
+        let budget = page_size.clamp(128, 1000);
+        let projections = (budget + 1) * frames.len();
+        let estimated_bytes = (page_size + 1) * 4096 + projections * 12288;
+        let mut ranges = Vec::with_capacity(frames.len());
+        for (i, tf) in frames.iter().enumerate() {
+            if frames[..i].contains(tf) {
+                return Err(Invalid::Timeframe);
+            }
+            let mut floor = Accumulator::bounds(tf, from)?.0;
+            let ceiling = Accumulator::bounds(tf, to - 60)?.1;
+            if checkpoint["historyReuseInitialized"] == true
+                && let Some(saved) = checkpoint["historyFloors"].get(tf)
+            {
+                floor = saved.as_i64().ok_or(Invalid::Checkpoint)?;
+                if Accumulator::bounds(tf, floor)?.0 != floor {
+                    return Err(Invalid::Checkpoint);
+                }
+            }
+            ranges.push((tf.as_str(), floor, ceiling));
+            let start = cursor.max(floor);
+            if start >= ceiling.min(end) {
+                continue;
+            }
+            // Count calendar buckets even across gaps. Only months have variable width.
+            let (open, mut boundary) = Accumulator::bounds(tf, start)?;
+            if tf == "1M" {
+                for _ in 1..budget {
+                    if boundary >= ceiling.min(end) {
+                        break;
+                    }
+                    boundary = Accumulator::bounds(tf, boundary)?.1;
+                }
+            } else {
+                boundary = open + (boundary - open) * budget as i64;
+            }
+            if boundary < ceiling {
+                end = end.min(boundary);
+            }
+        }
+        Ok(Self {
+            frames: ranges,
+            end,
+            projections,
+            estimated_bytes,
+        })
+    }
+}
+
 impl Accumulator {
     pub fn restore(row: &Value) -> Result<Self, Invalid> {
         use Invalid::Checkpoint;
@@ -228,7 +304,7 @@ impl Accumulator {
         }
         Ok(result)
     }
-    pub fn new(tf: &str, t: i64) -> Result<Self, Invalid> {
+    fn bounds(tf: &str, t: i64) -> Result<(i64, i64), Invalid> {
         if t.unsigned_abs() > 8_640_000_000_000 {
             return Err(Invalid::Timestamp);
         }
@@ -265,6 +341,10 @@ impl Accumulator {
         if start < -8_640_000_000_000 || end > 8_640_000_000_000 {
             return Err(Invalid::Timestamp);
         }
+        Ok((start, end))
+    }
+    pub fn new(tf: &str, t: i64) -> Result<Self, Invalid> {
+        let (start, end) = Self::bounds(tf, t)?;
         Ok(Self {
             version: 1,
             timeframe: tf.into(),
@@ -343,6 +423,36 @@ fn validate_prices(open: &str, high: &str, low: &str, close: &str) -> Result<(),
         return Err(Invalid::Ohlc);
     }
     Ok(())
+}
+
+#[test]
+fn sparse_calendar() {
+    let frames = ["2m".to_owned(), "1M".to_owned()];
+    let feb = 1706745600;
+    let leap = 1709164800;
+    let march = 1709251200;
+    let page = |to, cursor, cp: &Value| {
+        HistoryCalendar::plan(&frames, leap, to, cursor, march, 1, cp).unwrap()
+    };
+    let fits = page(1709180160, feb, &Value::Null);
+    assert_eq!(fits.frames, [("2m", leap, 1709180160), ("1M", feb, march)]);
+    assert_eq!(fits.end, march);
+    assert_eq!(fits.projections, 258);
+    assert_eq!(fits.estimated_bytes, 8192 + 258 * 12288);
+    let first = page(1709180280, feb, &Value::Null);
+    assert_eq!(first.end, 1709180160);
+    assert_eq!(page(1709180280, first.end, &Value::Null).end, march);
+    assert_eq!(
+        page(
+            1709180280,
+            feb,
+            &json!({"historyReuseInitialized":true,"historyFloors":{"2m":leap+120}})
+        )
+        .end,
+        march
+    );
+    let large = HistoryCalendar::plan(&frames, 0, 300000, 0, 300000, 5000, &Value::Null).unwrap();
+    assert_eq!(large.end, 120000);
 }
 
 #[test]
