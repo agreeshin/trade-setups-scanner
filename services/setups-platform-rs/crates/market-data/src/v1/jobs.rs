@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
-fn caller(headers: &HeaderMap) -> String {
+pub(super) fn caller(headers: &HeaderMap) -> String {
     format!("api:{:x}", Sha256::digest(headers["x-api-key"].as_bytes()))
 }
 
@@ -125,7 +125,7 @@ fn invalid_range() -> Failure {
     )
 }
 type Timestamp = chrono::DateTime<chrono::Utc>;
-fn range(lo: i64, hi: i64) -> Result<(Timestamp, Timestamp), Failure> {
+pub(super) fn range(lo: i64, hi: i64) -> Result<(Timestamp, Timestamp), Failure> {
     if lo < 0
         || hi <= lo
         || lo % 60 != 0

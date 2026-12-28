@@ -43,6 +43,20 @@ pub async fn request_backfill(
     owner: &str,
     limits: Limits,
 ) -> Result<i32, AdmissionError> {
+    admit(db, id, from, to, owner, limits, false)
+        .await?
+        .ok_or_else(|| Error::Protocol("missing backfill job".into()).into())
+}
+
+async fn admit(
+    db: &mut PgConnection,
+    id: i32,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    owner: &str,
+    limits: Limits,
+    skip_covered: bool,
+) -> Result<Option<i32>, AdmissionError> {
     if from > to
         || [from, to]
             .iter()
@@ -52,7 +66,7 @@ pub async fn request_backfill(
         return Err(Error::InvalidArgument("invalid backfill interval or estimate".into()).into());
     }
     // A savepoint cannot release the outer transaction's advisory lock.
-    let mut inspect = db.is_in_transaction();
+    let mut inspect = skip_covered || db.is_in_transaction();
     loop {
         let work = if inspect {
             let n: i64 = sqlx::query_scalar(include_str!("missing_minutes.sql"))
@@ -63,6 +77,9 @@ pub async fn request_backfill(
                 .await?;
             if n < 0 {
                 return Err(Error::Protocol("negative missing minute count".into()).into());
+            }
+            if skip_covered && n == 0 {
+                return Ok(None);
             }
             Some(n)
         } else {
@@ -80,7 +97,7 @@ pub async fn request_backfill(
             .bind(id).bind(from).bind(to).bind(owner).fetch_optional(&mut *tx).await?;
         if let Some(job) = existing {
             tx.commit().await?;
-            return Ok(job);
+            return Ok(Some(job));
         }
         let (jobs,reserved):(i64,i64)=sqlx::query_as("SELECT count(*),coalesce(sum(extract(epoch FROM (to_ts-from_ts))/60+1),0)::bigint FROM backfill_jobs WHERE status IN ('queued','running','cancel_requested')").fetch_one(&mut *tx).await?;
         if jobs >= limits.jobs {
@@ -121,6 +138,45 @@ pub async fn request_backfill(
         }
         let job=sqlx::query_scalar("INSERT INTO backfill_jobs(instrument_id,from_ts,to_ts,requested_by) VALUES ($1,$2,$3,ARRAY[$4]::text[]) RETURNING id").bind(id).bind(from).bind(to).bind(owner).fetch_one(&mut *tx).await?;
         tx.commit().await?;
-        return Ok(job);
+        return Ok(Some(job));
     }
+}
+
+pub async fn dispatch_plan(pool: &sqlx::PgPool, plan: i32, limits: Limits) -> Result<(), Error> {
+    let ids=sqlx::query_scalar::<_,i32>("SELECT instrument_id FROM backfill_plan_items WHERE plan_id=$1 AND status='pending' ORDER BY updated_at,instrument_id LIMIT 64").bind(plan).fetch_all(pool).await?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    for id in ids {
+        let mut tx = pool.begin().await?;
+        let Some((from,to,owner))=sqlx::query_as::<_,(DateTime<Utc>,DateTime<Utc>,String)>("SELECT from_ts,to_ts,requested_by FROM backfill_plans WHERE id=$1 AND status='active' AND workflow_version=1 FOR UPDATE").bind(plan).fetch_optional(&mut *tx).await? else{return Ok(());};
+        if sqlx::query("SELECT 1 FROM backfill_plan_items WHERE plan_id=$1 AND instrument_id=$2 AND status='pending' FOR UPDATE").bind(plan).bind(id).fetch_optional(&mut *tx).await?.is_none(){continue;}
+        match admit(
+            &mut tx,
+            id,
+            from,
+            to,
+            &format!("{owner}:plan:{plan}"),
+            limits,
+            true,
+        )
+        .await
+        {
+            Ok(job) => {
+                sqlx::query("UPDATE backfill_plan_items SET status='enqueued',job_id=$3,raw_ready=($3::int IS NULL),aggregation_status=CASE WHEN $3 IS NULL THEN 'pending' ELSE 'waiting_raw' END,error=NULL,updated_at=statement_timestamp() WHERE plan_id=$1 AND instrument_id=$2").bind(plan).bind(id).bind(job).execute(&mut *tx).await?;
+            }
+            Err(AdmissionError::Database(e)) => return Err(e),
+            Err(AdmissionError::Limit {
+                resource,
+                requested,
+                limit,
+            }) => {
+                sqlx::query("UPDATE backfill_plan_items SET status=$3,error=$4,updated_at=statement_timestamp() WHERE plan_id=$1 AND instrument_id=$2").bind(plan).bind(id).bind(if resource=="work_minutes"{"failed"}else{"pending"}).bind(format!("{resource}_exceeded:{requested}:{limit}")).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+    }
+    sqlx::query("UPDATE backfill_plans SET status='completed',updated_at=now() WHERE id=$1 AND status='active' AND NOT EXISTS(SELECT FROM backfill_plan_items WHERE plan_id=$1 AND status='pending')").bind(plan).execute(pool).await?;
+    // TODO: advance ready items here when HTF history admission is ported.
+    Ok(())
 }

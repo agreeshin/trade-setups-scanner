@@ -4,8 +4,115 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
     http::StatusCode,
 };
+use market_data::storage::backfill::{Limits, dispatch_plan};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Create {
+    instrument_ids: Vec<i32>,
+    from_unix: i64,
+    to_unix: i64,
+    #[serde(default, deserialize_with = "explicit_key")]
+    idempotency_key: Option<String>,
+}
+fn explicit_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(d).map(Some)
+}
+
+pub(super) async fn create(
+    State(pool): State<PgPool>,
+    axum::Extension(limits): axum::Extension<Limits>,
+    headers: axum::http::HeaderMap,
+    body: Result<Json<Create>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid plan"})),
+        )
+    };
+    let Json(Create {
+        instrument_ids: mut ids,
+        from_unix,
+        to_unix,
+        idempotency_key: key,
+    }) = body.map_err(|_| invalid())?;
+    if !(1..=1000).contains(&ids.len())
+        || key.as_ref().is_some_and(|k| {
+            !(1..=128).contains(&k.len())
+                || !k
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        })
+    {
+        return Err(invalid());
+    }
+    ids.sort_unstable();
+    if ids[0] < 1 || ids.windows(2).any(|p| p[0] == p[1]) {
+        return Err(invalid());
+    }
+    let (from, to) = super::jobs::range(from_unix, to_unix)?;
+    let owner = super::jobs::caller(&headers);
+    let canonical = json!([
+        ids,
+        from.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        to.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    ]);
+    let hash = format!("{:x}", Sha256::digest(canonical.to_string()));
+    let mut tx = pool.begin().await.map_err(database)?;
+    let found: i64 = sqlx::query_scalar("SELECT count(*) FROM instruments WHERE id=ANY($1)")
+        .bind(&ids)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database)?;
+    if found != ids.len() as i64 {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"instrument_not_found"})),
+        ));
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock(72423413)")
+        .execute(&mut *tx)
+        .await
+        .map_err(database)?;
+    let previous = sqlx::query_as::<_, (i32, Option<String>)>(
+        "SELECT id,request_hash FROM backfill_plans WHERE requested_by=$1 AND idempotency_key=$2",
+    )
+    .bind(&owner)
+    .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(database)?;
+    let id = if let Some((id, saved)) = previous {
+        if saved.as_ref() != Some(&hash) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({"error":"idempotency_conflict"})),
+            ));
+        }
+        id
+    } else {
+        let id:i32=sqlx::query_scalar("INSERT INTO backfill_plans(from_ts,to_ts,requested_by,workflow_version,idempotency_key,request_hash) VALUES($1,$2,$3,1,$4,$5) RETURNING id").bind(from).bind(to).bind(owner).bind(key).bind(hash).fetch_one(&mut *tx).await.map_err(database)?;
+        sqlx::query(
+            "INSERT INTO backfill_plan_items(plan_id,instrument_id) SELECT $1,unnest($2::int[])",
+        )
+        .bind(id)
+        .bind(ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(database)?;
+        id
+    };
+    tx.commit().await.map_err(database)?;
+    dispatch_plan(&pool, id, limits).await.map_err(database)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        detail(State(pool), Ok(Path(id))).await?,
+    ))
+}
 
 const PLANS: &str = concat!(include_str!("item_states.sql"), include_str!("plans.sql"));
 
@@ -161,6 +268,55 @@ mod tests {
             probe(&app, &format!("{url}?afterInstrumentId=2"), &["test"], 200).await,
             json!({"items":[],"nextAfterInstrumentId":null})
         );
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        sqlx::raw_sql("INSERT INTO exchanges(code,name) VALUES ('bybit','Bybit'); INSERT INTO instruments(exchange_id,category,symbol) VALUES (1,'linear','A'),(1,'linear','B')").execute(&pool).await?;
+        let post = |body: Value, status: u16| {
+            let req = Request::post(path)
+                .header("content-type", "application/json")
+                .header("x-api-key", "test")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let router = app.clone();
+            async move {
+                let res = router.oneshot(req).await.unwrap();
+                assert_eq!(res.status(), status);
+                serde_json::from_slice::<Value>(&to_bytes(res.into_body(), 8192).await.unwrap())
+                    .unwrap()
+            }
+        };
+        let mut body =
+            json!({"instrumentIds":[2,1],"fromUnix":0,"toUnix":120,"idempotencyKey":"test:1"});
+        let created = post(body.clone(), 202).await;
+        assert_eq!(created["plan"]["activeJobs"], 2);
+        assert_eq!(created["plan"]["status"], "completed");
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT request_hash FROM backfill_plans WHERE idempotency_key='test:1'"
+            )
+            .fetch_one(&pool)
+            .await?,
+            "9c50cc35a0bb0002d5e66607280d636d6288b4f1d731c2d6108683967d10b57a"
+        );
+        body["instrumentIds"] = json!([1, 2]);
+        assert_eq!(post(body.clone(), 202).await, created);
+        body["toUnix"] = json!(180);
+        assert_eq!(
+            post(body.clone(), 409).await,
+            json!({"error":"idempotency_conflict"})
+        );
+        body.as_object_mut().unwrap().remove("idempotencyKey");
+        assert_ne!(
+            post(body.clone(), 202).await["plan"]["id"],
+            post(body.clone(), 202).await["plan"]["id"]
+        );
+        body["instrumentIds"] = json!([1, 1]);
+        post(body.clone(), 400).await;
+        body["instrumentIds"] = json!([99]);
+        post(body, 404).await;
         sqlx::query("DROP SCHEMA md_plans CASCADE")
             .execute(&pool)
             .await?;
