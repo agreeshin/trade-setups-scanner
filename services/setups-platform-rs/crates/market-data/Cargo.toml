@@ -17,6 +17,7 @@ sqlx.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-util.workspace = true
 tempfile = "3"
+rustix = { version = "1", features = ["fs"] }
 percent-encoding = "2"
 
 [dev-dependencies]

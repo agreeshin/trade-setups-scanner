@@ -40,7 +40,7 @@ pub fn routes(keys: &str) -> Router<PgPool> {
             .collect(),
     );
     Router::new()
-        .route("/admin/restore", get(backup::status))
+        .route("/admin/restore", get(backup::status).post(backup::stage))
         .route(
             "/admin/backup",
             get(backup::download).layer(axum::Extension(Arc::new(tokio::sync::Semaphore::new(1)))),

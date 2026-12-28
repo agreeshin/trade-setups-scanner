@@ -12,6 +12,174 @@ use tokio_util::io::ReaderStream;
 const MAGIC: &str = "TRADE_SETUPS_BACKUP_V1";
 const HEADER: usize = 4096;
 
+type Failure = (StatusCode, Json<Value>);
+fn failure(status: StatusCode, code: &str) -> Failure {
+    (status, Json(json!({"error":code})))
+}
+fn internal(e: io::Error) -> Failure {
+    eprintln!("market-data stage failed: {:?}", e.kind());
+    failure(StatusCode::INTERNAL_SERVER_ERROR, "restore_failed")
+}
+
+pub(super) async fn stage(
+    State(pool): State<sqlx::PgPool>,
+    headers: axum::http::HeaderMap,
+    body: Body,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    use futures_util::TryStreamExt;
+    use tokio_util::io::StreamReader;
+    if headers
+        .get("x-restore-confirmation")
+        .and_then(|v| v.to_str().ok())
+        != Some("RESTORE market-data")
+    {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "confirmation_required: RESTORE market-data",
+        ));
+    }
+    if !headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| {
+            s.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("application/octet-stream")
+        })
+    {
+        return Err(failure(StatusCode::BAD_REQUEST, "binary_backup_required"));
+    }
+    let invalid = || failure(StatusCode::BAD_REQUEST, "invalid_backup");
+    let busy = || failure(StatusCode::CONFLICT, "restore_already_pending");
+    let large = || failure(StatusCode::PAYLOAD_TOO_LARGE, "backup_too_large");
+    let limit = match std::env::var_os("BACKUP_MAX_UPLOAD_BYTES") {
+        None => 120u64 << 30,
+        Some(s) => s
+            .to_str()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| internal(io::Error::other("upload limit")))?,
+    };
+    if headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|n| n > limit)
+    {
+        return Err(large());
+    }
+    let dir = directory();
+    tokio::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .await
+        .map_err(internal)?;
+    let lock = dir.join("market-data.restore.lock");
+    std::fs::File::create_new(&lock).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            busy()
+        } else {
+            internal(e)
+        }
+    })?;
+    let _guard = tempfile::TempPath::try_from_path(lock).map_err(internal)?;
+    let marker = dir.join("market-data.restore.pending");
+    let dump = dir.join("market-data.restore.pending.dump");
+    if marker.try_exists().map_err(internal)? || dump.try_exists().map_err(internal)? {
+        return Err(busy());
+    }
+    let mut reader = StreamReader::new(body.into_data_stream().map_err(io::Error::other));
+    let mut header = [0; HEADER];
+    reader
+        .read_exact(&mut header)
+        .await
+        .map_err(|_| invalid())?;
+    let mut lines = header.split(|b| *b == b'\n');
+    if lines.next() != Some(MAGIC.as_bytes()) {
+        return Err(invalid());
+    }
+    let mut manifest: Value =
+        serde_json::from_slice(lines.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    if manifest["scope"] != "market-data" || manifest["format"] != MAGIC {
+        return Err(invalid());
+    }
+    let size = manifest["payloadBytes"].as_u64().ok_or_else(invalid)?;
+    if size > limit.saturating_sub(HEADER as u64) {
+        return Err(large());
+    }
+    let db: i64 = sqlx::query_scalar("SELECT pg_database_size(current_database())")
+        .fetch_one(&pool)
+        .await
+        .map_err(|e| internal(io::Error::other(e)))?;
+    let fs = rustix::fs::statvfs(&dir).map_err(|e| internal(e.into()))?;
+    if u128::from(fs.f_bavail) * u128::from(fs.f_frsize)
+        < u128::from(size) + (db as u128 * 6).div_ceil(5) + (64 << 20)
+    {
+        return Err(failure(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "insufficient_restore_space",
+        ));
+    }
+    let (file, path) = tempfile::NamedTempFile::new_in(&dir)
+        .map_err(internal)?
+        .into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 65536];
+    let mut bytes = 0u64;
+    loop {
+        let n = reader.read(&mut buf).await.map_err(|_| invalid())?;
+        if n == 0 {
+            break;
+        }
+        bytes += n as u64;
+        if bytes > size {
+            return Err(invalid());
+        }
+        hash.update(&buf[..n]);
+        file.write_all(&buf[..n]).await.map_err(internal)?;
+    }
+    if bytes != size || manifest["payloadSha256"] != format!("{:x}", hash.finalize()) {
+        return Err(invalid());
+    }
+    file.flush().await.map_err(internal)?;
+    file.sync_all().await.map_err(internal)?;
+    if !Command::new("pg_restore")
+        .arg("--list")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .map_err(internal)?
+        .success()
+    {
+        return Err(invalid());
+    }
+    manifest["stagedAt"] =
+        json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let mut meta = tempfile::NamedTempFile::new_in(&dir).map_err(internal)?;
+    std::io::Write::write_all(&mut meta, format!("{manifest}\n").as_bytes()).map_err(internal)?;
+    meta.as_file().sync_all().map_err(internal)?;
+    // No await between publication steps: cancellation must not strand half a pair.
+    path.persist_noclobber(&dump)
+        .map_err(|e| internal(e.error))?;
+    if let Err(e) = meta.persist_noclobber(marker) {
+        std::fs::remove_file(dump).map_err(internal)?;
+        return Err(internal(e.error));
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(
+            json!({"status":"staged","scope":"market-data","restartRequired":true,"manifest":manifest}),
+        ),
+    ))
+}
+
 fn directory() -> std::path::PathBuf {
     std::env::var_os("BACKUP_DIR")
         .map(Into::into)
