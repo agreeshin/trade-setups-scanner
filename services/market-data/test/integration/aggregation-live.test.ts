@@ -97,6 +97,33 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(errors).toEqual([]);
   });
 
+  it("clears published minutes together but preserves locked, newer, partial and late work", async () => {
+    const second = await instrument(), locked = await instrument(), partial = await instrument(), late = await instrument();
+    const targets = [id, second, locked, partial, late];
+    const batch = (at: number) => insertCandleBatch(db, targets.map(instrumentId => ({ instrumentId, candle: {
+      openTime: new Date(at * 1000), open: "10", high: "12", low: "9", close: "11", volume: "1", quoteTurnover: "11" } })));
+    await batch(BASE);
+    await setCollectionTargets(db, targets, true);
+    await worker(BASE + 60).pollOnce(32);
+    await batch(BASE + 60);
+    const runner = new AggregationWorker(db, limits, () => BASE + 120, e => errors.push(e), { liveOnly: true });
+    workers.push(runner);
+    expect(await runner.pollOnce(16)).toBe(5);
+    expect(errors).toEqual([]);
+    await sql`DELETE FROM aggregation_heads WHERE instrument_id=${partial} AND timeframe='1M'`.execute(db);
+    await sql`SELECT mark_aggregation_dirty(${late},${BASE - 180},${BASE - 120})`.execute(db);
+    const pending = async () => (await db.selectFrom("aggregation_dirty").select("instrument_id").orderBy("instrument_id").execute()).map(r => r.instrument_id);
+    expect(await pending()).toEqual(targets);
+    const lane = runner as unknown as { prepareRepair(): Promise<boolean>; clearPublishedMinute(first:number, through:number): Promise<boolean> };
+    await db.transaction().execute(async tx => {
+      await sql`SELECT mark_aggregation_dirty(${locked},${BASE + 60},${BASE + 120})`.execute(tx);
+      expect(await lane.prepareRepair()).toBe(true);
+      expect(await pending()).toEqual([locked, partial, late]);
+    });
+    expect(await lane.clearPublishedMinute(locked, BASE + 120)).toBe(false);
+    expect(await pending()).toEqual([locked, partial, late]);
+  });
+
   it("repairs a late minute behind a repeatedly refreshed dirty prefix", async () => {
     const tail = await instrument();
     const batch = (at: number, targets = [id, tail]) => insertCandleBatch(db, targets.map(instrumentId => ({ instrumentId,

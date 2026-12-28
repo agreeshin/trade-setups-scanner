@@ -65,6 +65,10 @@ it.skipIf(!url || process.env.AGGREGATION_FRESH_LOAD !== "1")("publishes 848 sim
     });
     const times = ids.map(id => seen.get(id)!).sort((a, b) => a - b);
     console.info({ insertMs, p50: times[423], p95: times[805], max: times.at(-1), within5s: times.filter(t => t <= 5000).length });
+    const pending = async () => Number((await sql<{n:string}>`SELECT count(*) n FROM aggregation_dirty`.execute(db)).rows[0]!.n);
+    const left = await pending();
+    await wait(async () => await pending() === 0);
+    console.info({left, drainedMs: performance.now()-start});
     expect(errors).toEqual([]);
   } finally {
     await Promise.all(workers.map(worker => worker.stop()));

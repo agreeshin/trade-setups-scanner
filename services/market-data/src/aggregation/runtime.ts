@@ -514,6 +514,28 @@ export class AggregationWorker {
       return result.rows[0];
     });
   }
+  private async clearPublishedMinute(first:number,through:number):Promise<boolean> {
+    const frames=JSON.stringify(TIMEFRAMES.map(tf=>({tf,lo:bucketBounds(tf,through-60).openTimeUnix})));
+    // Prove coverage before taking any dirty locks. Recheck the exact mutation
+    // under lock; a new generation or a sibling span needs its own inspection.
+    const result=await sql<{instrument_id:number}>`WITH batch AS MATERIALIZED (
+      SELECT instrument_id,generation,spans FROM aggregation_dirty WHERE instrument_id>=${first}
+        AND spans=int8multirange(int8range(${through-60}::bigint,${through}::bigint,'[)'))
+      ORDER BY instrument_id LIMIT 64
+    ), proven AS MATERIALIZED (
+      SELECT b.* FROM batch b WHERE NOT EXISTS (SELECT 1 FROM aggregation_jobs j
+        WHERE j.instrument_id=b.instrument_id AND j.kind='repair' AND j.status IN ('queued','running'))
+      AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset(${frames}::jsonb) k(tf text,lo bigint) WHERE NOT EXISTS (
+        SELECT 1 FROM (SELECT * FROM aggregated_candles UNION ALL SELECT * FROM aggregation_heads) c
+        WHERE c.instrument_id=b.instrument_id AND c.timeframe=k.tf AND c.open_time_unix=k.lo
+          AND c.revision>b.generation AND (c.provenance->>'sourceThroughUnix')::bigint>=${through}::bigint))
+    ), locked AS MATERIALIZED (
+      SELECT d.instrument_id,d.generation FROM aggregation_dirty d JOIN proven p USING(instrument_id,generation,spans)
+      ORDER BY d.instrument_id FOR UPDATE OF d SKIP LOCKED
+    ) DELETE FROM aggregation_dirty d USING locked l WHERE d.instrument_id=l.instrument_id AND d.generation=l.generation
+      RETURNING d.instrument_id`.execute(this.db);
+    return result.rows.some(row=>row.instrument_id===first);
+  }
   private async prepareRepair():Promise<boolean> {
     // Each new batch refreshes updated_at even for outstanding late minutes.
     // Rotate instruments, but keep the earliest dirty span first within each one.
@@ -525,6 +547,8 @@ export class AggregationWorker {
     if(!d&&await this.enqueueExtremaRepair())d=(await nextDirty()).rows[0];
     if(!d)return false;
     this.repairAfter=d.instrument_id;
+    const closed=Math.floor(this.now()/60)*60;
+    if(Number(d.lo)===closed-60&&Number(d.hi)===closed&&await this.clearPublishedMinute(d.instrument_id,closed))return true;
     // Ownership is not a request to rebuild. It only identifies buckets to
     // inspect, including empty interiors with no OHLCV row. The actual repair
     // selector below is per timeframe AND bucket, not an unconditional fallback.
