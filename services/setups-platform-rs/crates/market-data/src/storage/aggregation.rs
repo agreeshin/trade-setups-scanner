@@ -101,7 +101,7 @@ async fn claim_batch(
         ORDER BY updated_at,id FOR UPDATE SKIP LOCKED LIMIT 1
     ) UPDATE aggregation_jobs j SET status='running',lease_token=gen_random_uuid(),error=NULL,
         lease_until=now()+$1::int*interval '1 millisecond',updated_at=now()
-        FROM candidate c WHERE j.id=c.id RETURNING j.id::text,lease_token::text,instrument_id,timeframes,
+        FROM candidate c WHERE j.id=c.id RETURNING j.id::text,j.kind,lease_token::text,instrument_id,timeframes,
         from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,checkpoint,source_epoch::text,source_generation,idempotency_key")
         .bind(lease_ms).bind(kind).fetch_optional(db).await
 }
@@ -584,6 +584,23 @@ pub async fn run_history_once(
     finish_page(db, &job, result, None).await
 }
 
+pub async fn run_repair_once(
+    db: &mut PgConnection,
+    allowed: bool,
+    lease_ms: i32,
+    page_size: i64,
+    now: i64,
+) -> Result<bool, PageError> {
+    if !(1..=5000).contains(&page_size) || !(0..=8_640_000_000_000).contains(&now) {
+        return Err(Error::InvalidArgument("invalid repair page size or clock".into()).into());
+    }
+    let Some(job) = claim_repair(db, allowed, lease_ms).await? else {
+        return Ok(false);
+    };
+    let result = process_repair(db, &job, page_size, now).await;
+    finish_page(db, &job, result, None).await
+}
+
 pub async fn run_live_once(
     db: &mut PgConnection,
     lane: LiveLane,
@@ -611,7 +628,15 @@ async fn finish_page(
     let id = job.try_get::<String, _>("id")?;
     let token = job.try_get::<String, _>("lease_token")?;
     let reset = matches!(error, PageError::SourceChanged);
-    let retry = live_goal.is_none()
+    let repair = live_goal.is_none() && job.try_get::<&str, _>("kind")? == "repair";
+    if reset && repair {
+        // Re-select all affected frames. The fence cascades; dirty spans survive.
+        sqlx::query("DELETE FROM aggregation_jobs WHERE id=$1::text::uuid AND kind='repair' AND status='running' AND lease_token=$2::text::uuid")
+            .bind(id).bind(token).execute(db).await?;
+        return Ok(true);
+    }
+    let retry = !repair
+        && live_goal.is_none()
         && job
             .try_get::<Option<String>, _>("idempotency_key")?
             .is_some_and(|k| k.starts_with("live-warmup:window:"))

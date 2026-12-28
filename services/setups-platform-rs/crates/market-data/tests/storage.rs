@@ -618,8 +618,10 @@ async fn repair_fence() -> Result<(), Error> {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn repair_selection() -> Result<(), Error> {
-    use market_data::storage::aggregation::plan_repair;
-    with_connections(async |db,_| {
+    use market_data::storage::aggregation::{
+        PageError, claim_repair, plan_repair, process_repair, run_repair_once,
+    };
+    with_connections(async |db,other| {
         let lo=minute(1).timestamp();
         let end=lo+90000;
         sqlx::query("INSERT INTO aggregation_dirty(instrument_id,spans) VALUES(1,int8multirange(int8range($1,$2)))").bind(lo-60).bind(end).execute(&mut *db).await?;
@@ -632,18 +634,30 @@ async fn repair_selection() -> Result<(), Error> {
         let plan=plan_repair(db,0,end).await?.unwrap();
         assert_eq!((plan.dirty_from,plan.from,plan.to),(lo-60,lo,lo+86400));
         assert_eq!(plan.frames,["2m"]);
-        sqlx::query("UPDATE aggregation_dirty SET generation=nextval('aggregation_generation_seq')").execute(&mut *db).await?;
         use market_data::storage::aggregation::Limits;
         let limits=Limits::default();
+        assert!(!plan.enqueue(db,Limits{bytes:1,..limits}).await?);
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT lower(spans) FROM aggregation_dirty").fetch_one(&mut *db).await?,lo-60);
+        assert!(plan.enqueue(db,limits).await?);
+        let stale=claim_repair(db,true,30000).await?.unwrap();
+        sqlx::query("UPDATE aggregation_jobs SET lease_until=now()-interval '1 second' WHERE kind='repair'").execute(&mut *other).await?;
+        let owner=claim_repair(other,true,30000).await?.unwrap();
+        assert!(matches!(process_repair(db,&stale,10,end).await,Err(PageError::OwnershipLost)));
+        insert_candle_batch(db,&[bar(1,3,"102")],None).await?;
+        assert!(matches!(process_repair(other,&owner,10,end).await,Err(PageError::SourceChanged)));
+        // Flush SQLx's queued rollback on the lease owner's connection first.
+        sqlx::query("UPDATE aggregation_jobs SET lease_until=now()-interval '1 second' WHERE kind='repair'").execute(&mut *other).await?;
+        assert!(run_repair_once(db,true,30000,10,end).await.unwrap());
         assert!(!plan.enqueue(db,limits).await?);
         let next=plan_repair(db,0,end).await?.unwrap();
         assert_eq!(next.frames,["2m","5m"]);
-        assert!(!next.enqueue(db,Limits{bytes:1,..limits}).await?);
-        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT lower(spans) FROM aggregation_dirty").fetch_one(&mut *db).await?,lo-60);
         assert!(next.enqueue(db,limits).await?);
         assert!(!next.enqueue(db,limits).await?);
         assert_eq!(sqlx::query_scalar::<_,bool>("SELECT j.source_generation=f.generation AND f.from_unix=$1 AND f.to_unix=$2 AND j.status='queued'
-            AND (j.checkpoint->>'ackTo')::bigint=$2 AND d.spans=int8multirange(int8range($1,$3)) FROM aggregation_jobs j JOIN aggregation_fences f ON f.job_id=j.id JOIN aggregation_dirty d ON d.instrument_id=j.instrument_id WHERE j.kind='repair'").bind(lo).bind(lo+86400).bind(end).fetch_all(db).await?,[true]);
+            AND (j.checkpoint->>'ackTo')::bigint=$2 AND d.spans=int8multirange(int8range($1,$3)) FROM aggregation_jobs j JOIN aggregation_fences f ON f.job_id=j.id JOIN aggregation_dirty d ON d.instrument_id=j.instrument_id WHERE j.kind='repair'").bind(lo).bind(lo+86400).bind(end).fetch_all(&mut *db).await?,[true]);
+        sqlx::query("UPDATE aggregation_jobs SET source_epoch=gen_random_uuid() WHERE kind='repair'").execute(&mut *db).await?;
+        assert!(matches!(run_repair_once(db,true,30000,10,end).await,Err(PageError::EpochChanged)));
+        assert!(sqlx::query_scalar::<_,bool>("SELECT status='failed' AND lease_token IS NULL AND NOT EXISTS(SELECT FROM aggregation_fences) AND EXISTS(SELECT FROM aggregation_dirty) FROM aggregation_jobs WHERE kind='repair'").fetch_one(other).await?);
         Ok(())
     }).await
 }
