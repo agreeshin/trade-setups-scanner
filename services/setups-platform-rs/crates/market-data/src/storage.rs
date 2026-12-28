@@ -1,4 +1,5 @@
 pub mod backfill;
+pub mod instruments;
 pub mod read;
 pub mod summaries;
 pub mod targets;

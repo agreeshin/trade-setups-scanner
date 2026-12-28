@@ -186,6 +186,30 @@ async fn with_connections(
     result
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn catalog_refresh() -> Result<(), Error> {
+    use market_data::storage::instruments::ensure_instruments;
+    with_connections(async |db,other| {
+        assert!(ensure_instruments(db,"empty","linear",&[]).await?.is_empty());
+        let symbols=[String::from("ZUSDT"),String::from("AUSDT"),String::from("ZUSDT")];
+        let (a,b)=tokio::try_join!(ensure_instruments(db,"catalog","linear",&symbols),ensure_instruments(other,"catalog","linear",&symbols))?;
+        assert_eq!(a,b);
+        assert_eq!(a.len(),2);
+        assert_eq!(a[0].symbol,"AUSDT");
+        assert_eq!(a[1].status,"active");
+        let id=a[0].id;
+        sqlx::query("UPDATE instruments SET status='delisted',delisted_at=to_timestamp(60) WHERE id=$1").bind(id).execute(&mut *db).await?;
+        sqlx::query("INSERT INTO collection_targets(instrument_id,enabled) VALUES($1,false)").bind(id).execute(&mut *db).await?;
+        let refreshed=ensure_instruments(db,"catalog","linear",&symbols).await?;
+        assert_eq!(refreshed[0].id,id);
+        assert_eq!(refreshed[0].status,"delisted");
+        assert!(sqlx::query_scalar::<_,bool>("SELECT NOT enabled AND delisted_at=to_timestamp(60) FROM instruments JOIN collection_targets ON instrument_id=id WHERE id=$1").bind(id).fetch_one(&mut *db).await?);
+        assert_ne!(ensure_instruments(db,"catalog","spot",&symbols).await?[0].id,id);
+        Ok(())
+    }).await
+}
+
 async fn concurrent(db: &mut PgConnection, other: &mut PgConnection) -> Result<(), Error> {
     insert_candle_batch(db, &[bar(1, 0, "101")], None).await?;
     let a = [bar(2, 1, "102"), bar(1, 1, "103")];
