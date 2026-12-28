@@ -108,6 +108,36 @@ pub async fn missing_ranges(
         .bind(instrument_id).bind(from).bind(to).fetch_all(db).await
 }
 
+pub async fn collect_once(
+    db: &mut PgConnection,
+    now: DateTime<Utc>,
+    limits: Limits,
+) -> Result<(), Error> {
+    use chrono::DurationRound;
+    let minute = chrono::TimeDelta::minutes(1);
+    let last = now
+        .duration_trunc(minute)
+        .map_err(|e| Error::InvalidArgument(e.to_string()))?
+        - minute;
+    super::targets::advance_tails(db, now).await?;
+    let mut after = 0;
+    loop {
+        let rows=sqlx::query_as::<_,(i32,DateTime<Utc>)>("SELECT instrument_id,tail_next_ts FROM collection_targets
+            WHERE enabled AND tail_next_ts <= $1 AND instrument_id > $2 ORDER BY instrument_id LIMIT 64")
+            .bind(last).bind(after).fetch_all(&mut *db).await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for (id, from) in rows {
+            after = id;
+            match request_backfill(db, id, from, last, "continuous", limits).await {
+                Ok(_) | Err(AdmissionError::Limit { .. }) => {}
+                Err(AdmissionError::Database(e)) => return Err(e),
+            }
+        }
+    }
+}
+
 /// Both endpoints are inclusive closed minute opens, as stored in backfill_jobs.
 pub async fn request_backfill(
     db: &mut PgConnection,

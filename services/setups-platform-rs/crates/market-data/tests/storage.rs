@@ -46,6 +46,41 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn fresh_tail_admission() -> Result<(), Error> {
+    use market_data::storage::backfill::{Limits, collect_once};
+    let mut db = connect().await?;
+    let mut tx = db.begin().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_collect; SET LOCAL search_path=md_collect")
+        .execute(&mut *tx)
+        .await?;
+    setup(&mut tx).await?;
+    sqlx::query("UPDATE collection_targets SET enabled=true,tail_next_ts=$1")
+        .bind(minute(0))
+        .execute(&mut *tx)
+        .await?;
+    insert_candle_batch(&mut tx, &[bar(1, 34, "101")], None).await?;
+    for jobs in [1, 1, 2] {
+        collect_once(
+            &mut tx,
+            minute(35) + TimeDelta::seconds(59),
+            Limits {
+                jobs,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM backfill_jobs")
+            .fetch_one(&mut *tx)
+            .await?;
+        assert_eq!(count, jobs);
+    }
+    let ids=sqlx::query_scalar::<_,i32>("SELECT instrument_id FROM backfill_jobs JOIN collection_targets USING(instrument_id) WHERE from_ts=tail_next_ts AND from_ts=$1 AND to_ts=$2 AND requested_by=ARRAY['continuous']::text[] ORDER BY instrument_id").bind(minute(0)).bind(minute(34)).fetch_all(&mut *tx).await?;
+    assert_eq!(ids, [1, 2]);
+    tx.rollback().await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn fresh_tail_continuity() -> Result<(), Error> {
     use market_data::storage::targets::advance_tails;
     let mut db = connect().await?;

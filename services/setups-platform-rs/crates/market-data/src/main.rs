@@ -234,9 +234,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 loop {
                     tokio::select! {biased; _=stop_plans.changed()=>return Ok(()), _=pulse.tick()=>{}}
                     let advance = async {
-                        market_data::storage::targets::advance_tails(
+                        market_data::storage::backfill::collect_once(
                             &mut *pool.acquire().await?,
                             Utc::now(),
+                            limits,
                         )
                         .await
                     };
