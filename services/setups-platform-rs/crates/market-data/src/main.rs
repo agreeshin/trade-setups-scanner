@@ -233,6 +233,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {biased; _=stop_plans.changed()=>return Ok(()), _=pulse.tick()=>{}}
+                    let advance = async {
+                        market_data::storage::targets::advance_tails(
+                            &mut *pool.acquire().await?,
+                            Utc::now(),
+                        )
+                        .await
+                    };
+                    if let Err(e) = advance.await {
+                        eprintln!("collection_tail_failed: {e}");
+                    }
                     if let Err(e) =
                         market_data::storage::backfill::dispatch_plan(&pool, None, limits).await
                     {

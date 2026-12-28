@@ -1,8 +1,31 @@
+use chrono::DurationRound;
 use sqlx::{Error, PgPool, Postgres, Transaction};
 
 pub const FRAMES: [&str; 11] = [
     "2m", "5m", "10m", "15m", "30m", "1h", "2h", "4h", "1d", "1w", "1M",
 ];
+
+pub async fn advance_tails(
+    db: &mut sqlx::PgConnection,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, Error> {
+    let through = now
+        .duration_trunc(chrono::TimeDelta::minutes(1))
+        .map_err(|e| Error::InvalidArgument(e.to_string()))?;
+    // Both endpoints count: 30 minutes behind the last closed bar means 31 real bars.
+    Ok(sqlx::query(
+        "UPDATE collection_targets t SET tail_next_ts = $1
+        WHERE t.enabled AND t.tail_next_ts >= $1::timestamptz - interval '31 minutes'
+          AND t.tail_next_ts < $1
+          AND (SELECT count(*) FROM candles c WHERE c.instrument_id=t.instrument_id
+               AND c.open_time >= t.tail_next_ts AND c.open_time < $1)
+              = extract(epoch FROM ($1::timestamptz - t.tail_next_ts)) / 60",
+    )
+    .bind(through)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
 
 pub async fn mirror(
     tx: &mut Transaction<'_, Postgres>,

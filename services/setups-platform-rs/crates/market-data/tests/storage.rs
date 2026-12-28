@@ -46,6 +46,42 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn fresh_tail_continuity() -> Result<(), Error> {
+    use market_data::storage::targets::advance_tails;
+    let mut db = connect().await?;
+    let mut tx = db.begin().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_contiguous; SET LOCAL search_path=md_contiguous")
+        .execute(&mut *tx)
+        .await?;
+    setup(&mut tx).await?;
+    sqlx::query("UPDATE collection_targets SET enabled=true,tail_next_ts=$1")
+        .bind(minute(0))
+        .execute(&mut *tx)
+        .await?;
+    let rows = (0..32)
+        .filter(|n| *n != 15)
+        .map(|n| bar(1, n, "100"))
+        .collect::<Vec<_>>();
+    insert_candle_batch(&mut tx, &rows, None).await?;
+    let now = minute(31) + TimeDelta::seconds(59);
+    assert_eq!(advance_tails(&mut tx, now).await?, 0);
+    insert_candle_batch(&mut tx, &[bar(1, 15, "101")], None).await?;
+    assert_eq!(advance_tails(&mut tx, minute(32)).await?, 0);
+    assert_eq!(advance_tails(&mut tx, now).await?, 1);
+    assert_eq!(advance_tails(&mut tx, now).await?, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, DateTime<Utc>>(
+            "SELECT tail_next_ts FROM collection_targets ORDER BY instrument_id"
+        )
+        .fetch_all(&mut *tx)
+        .await?,
+        [minute(31), minute(0)]
+    );
+    tx.rollback().await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn fresh_tail_restart() -> Result<(), Error> {
     use market_data::bybit::websocket::Subscriptions;
     let pool = sqlx::postgres::PgPoolOptions::new()
