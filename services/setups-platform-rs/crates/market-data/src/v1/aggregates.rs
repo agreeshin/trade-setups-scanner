@@ -72,16 +72,59 @@ pub(super) async fn jobs(
     if !(1..=100).contains(&limit) || q.instrument_id.is_some_and(|id| id < 1) {
         return Err(invalid());
     }
-    let jobs:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object(
+    let jobs: Vec<Value> = sqlx::query_scalar(&format!(
+        "{JOB_SELECT} WHERE $1::int IS NULL OR instrument_id=$1 ORDER BY created_at DESC LIMIT $2"
+    ))
+    .bind(q.instrument_id)
+    .bind(limit)
+    .fetch_all(&pool)
+    .await
+    .map_err(db)?;
+    Ok(Json(json!({"jobs":jobs})))
+}
+
+const JOB_SELECT: &str = "SELECT jsonb_build_object(
         'id',id,'instrumentId',instrument_id,'kind',kind,'timeframes',timeframes,
         'fromUnix',from_unix,'toUnix',to_unix,'effectiveFromUnix',effective_from_unix,
         'effectiveToUnix',effective_to_unix,'cursorUnix',cursor_unix,'status',status,'error',error,
         'sourceEpoch',source_epoch,'sourceGeneration',source_generation::text,
         'createdAt',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
         'updatedAt',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))
-        FROM aggregation_jobs WHERE $1::int IS NULL OR instrument_id=$1 ORDER BY created_at DESC LIMIT $2")
-        .bind(q.instrument_id).bind(limit).fetch_all(&pool).await.map_err(db)?;
-    Ok(Json(json!({"jobs":jobs})))
+        FROM aggregation_jobs";
+
+pub(super) async fn job(
+    State(pool): State<PgPool>,
+    path: Result<super::Path<String>, super::PathRejection>,
+) -> Result<Json<Value>, Failure> {
+    let invalid = || {
+        error(
+            StatusCode::BAD_REQUEST,
+            "invalid_aggregation_request",
+            "Invalid aggregation job UUID",
+        )
+    };
+    let super::Path(id) = path.map_err(|_| invalid())?;
+    if id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    {
+        return Err(invalid());
+    }
+    let job: Value = sqlx::query_scalar(&format!("{JOB_SELECT} WHERE id=$1::text::uuid"))
+        .bind(id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| {
+            error(
+                StatusCode::NOT_FOUND,
+                "job_not_found",
+                "Aggregation job not found",
+            )
+        })?;
+    Ok(Json(json!({"job":job})))
 }
 
 pub(super) async fn live(
@@ -470,6 +513,35 @@ pub(super) async fn test_page(app: &axum::Router, pool: &PgPool) -> Result<(), s
     let page = probe(app, jobs, &keys, 200).await;
     assert_eq!(page["jobs"].as_array().unwrap().len(), 50);
     assert_eq!(page["jobs"][0]["sourceGeneration"], "9007199254741043");
+    let id = page["jobs"][0]["id"].as_str().unwrap();
+    let detail = format!("{jobs}/{id}");
+    probe(app, &detail, &[], 401).await;
+    assert_eq!(
+        probe(app, &detail, &keys, 200).await,
+        json!({"job":page["jobs"][0]})
+    );
+    let oldest: String =
+        sqlx::query_scalar("SELECT id::text FROM aggregation_jobs ORDER BY created_at LIMIT 1")
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(
+        probe(app, &format!("{jobs}/{oldest}"), &keys, 200).await["job"]["id"],
+        oldest
+    );
+    assert_eq!(
+        probe(app, &format!("{jobs}/bad"), &keys, 400).await["error"],
+        "invalid_aggregation_request"
+    );
+    assert_eq!(
+        probe(
+            app,
+            &format!("{jobs}/00000000-0000-4000-8000-000000000000"),
+            &keys,
+            404
+        )
+        .await["error"],
+        "job_not_found"
+    );
     assert_eq!(page["jobs"][49]["createdAt"], "1970-01-01T00:00:02.000Z");
     assert_eq!(
         probe(app, &format!("{jobs}?instrumentId=1&limit=1"), &keys, 200).await,
