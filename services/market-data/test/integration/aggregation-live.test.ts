@@ -346,6 +346,21 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(errors).toEqual([]);
   });
 
+  it("rejects a live publication when the source epoch changes after reading", async () => {
+    await seed([BASE]); await setCollectionTarget(db, id, true);
+    const source = db.updateTable("candle_source_identity").where("id", "=", 1);
+    const { epoch } = await db.selectFrom("candle_source_identity").select("epoch").where("id", "=", 1).executeTakeFirstOrThrow();
+    try {
+      await worker(BASE + 60, () => true, async () => {
+        await source.set({ epoch: randomUUID() }).execute();
+      }).pollOnce(1);
+      expect(errors).toEqual([new Error("Aggregation source epoch changed during publication")]);
+      expect(await db.selectFrom("aggregation_heads").select("timeframe").where("instrument_id", "=", id).execute()).toEqual([]);
+    } finally {
+      await source.set({ epoch }).execute();
+    }
+  });
+
   it("raw disable invalidates an active page but retains heads, history and its checkpoint", async () => {
     await seed([BASE]); await setCollectionTarget(db, id, true);
     await worker(BASE + 60).pollOnce(1);

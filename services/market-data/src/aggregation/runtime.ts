@@ -890,12 +890,23 @@ export class AggregationWorker {
       await sql`SELECT pg_advisory_xact_lock(716243923,${job.instrument_id})`.execute(tx);
       const owned=await tx.selectFrom("aggregation_jobs").select(["status","lease_token"]).where("id","=",job.id).forUpdate().executeTakeFirstOrThrow();
       if(owned.status!=="running"||owned.lease_token!==job.lease_token)throw new OwnershipLost();
-      if(job.kind==="live"&&!await tx.selectFrom("collection_targets").select("instrument_id").where("instrument_id","=",job.instrument_id)
-        .where("enabled","=",true).executeTakeFirst())throw new OwnershipLost();
-      const fence=await tx.selectFrom("aggregation_fences").select("generation").where("job_id","=",job.id).forUpdate().executeTakeFirst();
-      if(fence?.generation!==generation)throw new SourceChanged();
-      const epoch=await tx.selectFrom("candle_source_identity").select("epoch").where("id","=",1).executeTakeFirstOrThrow();
+      if(job.kind==="live") {
+        const gate=(await sql<{generation:string|null}>`SELECT
+          (SELECT generation FROM aggregation_fences WHERE job_id=${job.id} FOR UPDATE) AS generation
+          FROM collection_targets WHERE instrument_id=${job.instrument_id} AND enabled`.execute(tx)).rows[0];
+        if(!gate)throw new OwnershipLost();
+        if(gate.generation!==generation)throw new SourceChanged();
+      } else {
+        const fence=await tx.selectFrom("aggregation_fences").select("generation").where("job_id","=",job.id).forUpdate().executeTakeFirst();
+        if(fence?.generation!==generation)throw new SourceChanged();
+      }
+      // Take a fresh snapshot after any fence wait. Live intent changes serialize on the job lock.
+      const identity=tx.selectFrom("candle_source_identity").select("epoch").where("id","=",1);
+      const epoch=await identity.$if(job.kind==="live",q=>q.select(sql<string[]>`ARRAY(
+        SELECT timeframe::text FROM aggregation_targets WHERE instrument_id=${job.instrument_id} AND enabled
+      )`.as("targets"))).executeTakeFirstOrThrow();
       if(epoch.epoch!==job.source_epoch)throw new Error("Aggregation source epoch changed during publication");
+      const liveTargets=epoch.targets;
       const closed=rows.filter((row)=>Number(row.end_time_unix)<=now);
       if(closed.length)await tx.insertInto("aggregated_candles").values(closed)
         .onConflict((oc)=>oc.columns(["instrument_id","timeframe","open_time_unix"]).doUpdateSet((eb)=>({
@@ -925,7 +936,8 @@ export class AggregationWorker {
             is distinct from (excluded.provenance - '{jobId,sourceGeneration,sourceThroughUnix}'::text[])`,
         ]))).execute();
       let current=rows.filter((r)=>Number(r.end_time_unix)>now);
-      if(current.length && job.kind!=="history") {
+      if(liveTargets)current=current.filter(row=>liveTargets.includes(row.timeframe));
+      else if(current.length && job.kind!=="history") {
         const enabled=await tx.selectFrom("aggregation_targets").select("timeframe").where("instrument_id","=",job.instrument_id)
           .where("enabled","=",true).execute();
         current=current.filter((row)=>enabled.some((target)=>target.timeframe===row.timeframe));
