@@ -246,6 +246,84 @@ async fn resumable_summary() -> Result<(), Error> {
     with_connections(check_summary).await
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn backfill_admission() -> Result<(), Error> {
+    with_connections(check_admission).await
+}
+
+async fn check_admission(db: &mut PgConnection, other: &mut PgConnection) -> Result<(), Error> {
+    use market_data::storage::backfill::{
+        AdmissionError::Limit, Limits, request_backfill as admit,
+    };
+    insert_candle_batch(db, &[bar(1, 0, "100"), bar(1, 2, "100")], None).await?;
+    sqlx::query("INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,source) VALUES(1,$1,$2,'test'),(1,$2,$3,'test')").bind(minute(1)).bind(minute(2)).bind(minute(3)).execute(&mut *db).await?;
+    let limits = Limits {
+        minutes: 1,
+        jobs: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        admit(db, 1, minute(0), minute(5), "a", limits).await,
+        Err(Limit {
+            resource: "work_minutes",
+            requested: 2,
+            ..
+        })
+    ));
+    assert!(matches!(
+        admit(
+            db,
+            1,
+            minute(0),
+            minute(4),
+            "a",
+            Limits { bytes: 1, ..limits }
+        )
+        .await,
+        Err(Limit {
+            resource: "database_bytes",
+            ..
+        })
+    ));
+    let (a, b) = tokio::join!(
+        admit(db, 1, minute(0), minute(4), "a", limits),
+        admit(other, 1, minute(0), minute(4), "b", limits)
+    );
+    let job = a.unwrap();
+    assert_eq!(job, b.unwrap());
+    sqlx::query("UPDATE backfill_jobs SET status='cancel_requested'")
+        .execute(&mut *db)
+        .await?;
+    assert_eq!(
+        job,
+        admit(db, 1, minute(1), minute(3), "a", limits)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        admit(db, 1, minute(3), minute(5), "a", limits).await,
+        Err(Limit {
+            resource: "queue_jobs",
+            requested: 2,
+            ..
+        })
+    ));
+    assert!(sqlx::query_scalar::<_,bool>("SELECT status='queued' AND cardinality(requested_by)=2 AND requested_by @> ARRAY['a','b'] FROM backfill_jobs").fetch_one(&mut *db).await?);
+    let mut tx = db.begin().await?;
+    admit(&mut tx, 2, minute(0), minute(0), "plan", Limits::default())
+        .await
+        .unwrap();
+    tx.rollback().await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM backfill_jobs")
+            .fetch_one(db)
+            .await?,
+        1
+    );
+    Ok(())
+}
+
 async fn check_summary(db: &mut PgConnection, writer: &mut PgConnection) -> Result<(), Error> {
     async fn summary(db: &mut PgConnection) -> Result<Value, Error> {
         Ok(coverage_summaries(db)
