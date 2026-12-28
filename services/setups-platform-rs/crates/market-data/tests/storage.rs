@@ -234,6 +234,25 @@ async fn bybit_cooldown_restart() -> Result<(), Error> {
     }).await
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn exclusive_history_claim() -> Result<(), Error> {
+    use market_data::storage::backfill::{Claim, claim_backfill};
+    with_connections(async |db,other| {
+        sqlx::query("INSERT INTO backfill_jobs(instrument_id,from_ts,to_ts,requested_by,status,checkpoint_ts) VALUES
+            (1,to_timestamp(0),to_timestamp(120),'{}','cancel_requested',NULL),
+            (2,to_timestamp(0),to_timestamp(180),ARRAY['owner'],'queued',to_timestamp(60))").execute(&mut *db).await?;
+        assert_eq!(claim_backfill(db,false).await?,Some(Claim::Cancelled(1)));
+        assert_eq!(claim_backfill(db,false).await?,None);
+        let (a,b)=tokio::try_join!(claim_backfill(db,true),claim_backfill(other,true))?;
+        assert_ne!(a.is_some(),b.is_some());
+        assert_eq!(a.or(b),Some(Claim::Running{id:2,instrument_id:2,symbol:"B".into(),next:chrono::DateTime::from_timestamp(120,0).unwrap(),end:chrono::DateTime::from_timestamp(180,0).unwrap()}));
+        assert_eq!(claim_backfill(db,true).await?,None);
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM backfill_jobs ORDER BY id").fetch_all(db).await?,["cancelled","running"]);
+        Ok(())
+    }).await
+}
+
 async fn concurrent(db: &mut PgConnection, other: &mut PgConnection) -> Result<(), Error> {
     insert_candle_batch(db, &[bar(1, 0, "101")], None).await?;
     let a = [bar(2, 1, "102"), bar(1, 1, "103")];

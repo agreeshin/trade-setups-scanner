@@ -34,6 +34,51 @@ impl From<Error> for AdmissionError {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Claim {
+    Cancelled(i32),
+    Running {
+        id: i32,
+        instrument_id: i32,
+        symbol: String,
+        next: DateTime<Utc>,
+        end: DateTime<Utc>,
+    },
+}
+
+pub async fn claim_backfill(
+    db: &mut PgConnection,
+    can_run_history: bool,
+) -> Result<Option<Claim>, Error> {
+    // Inspect the oldest job before applying fresh-data pressure: cancellation needs no HTTP.
+    let row=sqlx::query_as::<_,(i32,bool,i32,String,DateTime<Utc>,DateTime<Utc>)>(
+        "WITH candidate AS (
+            SELECT id FROM backfill_jobs WHERE status IN ('queued','cancel_requested')
+            ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+        ) UPDATE backfill_jobs j SET updated_at=statement_timestamp(),
+            status=CASE WHEN j.status='queued' THEN 'running' ELSE 'cancelled' END
+          FROM candidate c,instruments i WHERE j.id=c.id AND i.id=j.instrument_id
+            AND (($1 AND j.status='queued') OR (j.status='cancel_requested' AND cardinality(j.requested_by)=0))
+          RETURNING j.id,j.status='cancelled',j.instrument_id,i.symbol,
+            coalesce(j.checkpoint_ts+interval '1 minute',j.from_ts),j.to_ts")
+        .bind(can_run_history).fetch_optional(db).await?;
+    Ok(
+        row.map(|(id, cancelled, instrument_id, symbol, next, end)| {
+            if cancelled {
+                Claim::Cancelled(id)
+            } else {
+                Claim::Running {
+                    id,
+                    instrument_id,
+                    symbol,
+                    next,
+                    end,
+                }
+            }
+        }),
+    )
+}
+
 /// Both endpoints are inclusive closed minute opens, as stored in backfill_jobs.
 pub async fn request_backfill(
     db: &mut PgConnection,
