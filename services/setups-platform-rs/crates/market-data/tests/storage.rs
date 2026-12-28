@@ -1,4 +1,5 @@
 use chrono::{DateTime, TimeDelta, Utc};
+use market_data::storage::read::coverage::{Gap, RangeQuery};
 use market_data::storage::read::tail::{TailError, TailQuery};
 use market_data::storage::read::{GuardInput, Purpose, Snapshot, Status};
 use market_data::{
@@ -234,6 +235,124 @@ async fn concurrent(db: &mut PgConnection, other: &mut PgConnection) -> Result<(
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn pages_and_guards_share_a_snapshot() -> Result<(), Error> {
     with_connections(read_during_insert).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn coverage_ranges_and_legacy_intervals() -> Result<(), Error> {
+    with_connections(check_coverage).await
+}
+
+async fn check_coverage(db: &mut PgConnection, writer: &mut PgConnection) -> Result<(), Error> {
+    let at = |n| minute(n).timestamp();
+    let rows = [1, 2, 5, 8].map(|n| bar(1, n, "100"));
+    insert_candle_batch(writer, &rows, None).await?;
+    sqlx::query(
+        "INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,source) VALUES(1,$1,$2,'test')",
+    )
+    .bind(minute(3))
+    .bind(minute(4))
+    .execute(&mut *writer)
+    .await?;
+    let mut snap = Snapshot::begin(db).await?;
+    let legacy = snap.coverage(1).await?;
+    assert_eq!(
+        (
+            legacy.total_candles,
+            legacy.first_minute_unix,
+            legacy.last_minute_unix
+        ),
+        (4, Some(at(1)), Some(at(8)))
+    );
+    assert_eq!(legacy.intervals.len(), 3);
+    assert_eq!(
+        (legacy.gaps[0].start_unix, legacy.gaps[0].end_unix),
+        (at(3), at(4))
+    );
+    assert!(snap.coverage(2).await?.intervals.is_empty());
+    let mut q = RangeQuery {
+        from_unix: at(0),
+        to_unix: at(10),
+        split_unix: at(5),
+        limit: Some(2),
+        offset: None,
+    };
+    let gap = |a, b| Gap {
+        from_unix: at(a),
+        to_unix: at(b),
+    };
+    let first = snap.coverage_range(1, &q).await?.unwrap();
+    assert_eq!(
+        (
+            first.expected_minutes,
+            first.present_minutes,
+            first.verified_minutes,
+            first.missing_minutes
+        ),
+        (10, 4, 2, 4)
+    );
+    assert_eq!(
+        (first.warmup_present_minutes, first.signal_present_minutes),
+        (2, 2)
+    );
+    assert_eq!(first.gaps, [gap(0, 1), gap(3, 5)]);
+    q.offset = Some(2);
+    let next = snap.coverage_range(1, &q).await?.unwrap();
+    assert_eq!(
+        (first.gap_count, next.gap_count, next.present_minutes),
+        (4, 4, 4)
+    );
+    assert_eq!(next.gaps, [gap(6, 8), gap(9, 10)]);
+    q.offset = None;
+    insert_candle_batch(writer, &[bar(1, 3, "100")], None).await?;
+    assert_eq!(
+        snap.coverage_range(1, &q).await?.unwrap().present_minutes,
+        4
+    );
+    snap.finish().await?;
+    let mut snap = Snapshot::begin(db).await?;
+    let late = snap.coverage_range(1, &q).await?.unwrap();
+    assert_eq!(
+        (
+            late.present_minutes,
+            late.verified_minutes,
+            late.missing_minutes
+        ),
+        (5, 2, 3)
+    );
+    assert_eq!(late.gaps, [gap(0, 1), gap(4, 5)]);
+    q.from_unix = at(0) + 1;
+    q.split_unix = at(5) + 1;
+    q.to_unix -= 1;
+    let rounded = snap.coverage_range(1, &q).await?.unwrap();
+    assert_eq!(
+        (rounded.from_unix, rounded.split_unix, rounded.to_unix),
+        (at(1), at(6), at(10))
+    );
+    q.split_unix = q.from_unix;
+    q.to_unix = q.from_unix + 1;
+    let empty = snap.coverage_range(1, &q).await?.unwrap();
+    assert_eq!((empty.expected_minutes, empty.gap_count), (0, 0));
+    q.from_unix = -62_135_596_800;
+    q.to_unix = 253_402_300_740;
+    q.split_unix = 0;
+    let huge = snap.coverage_range(2, &q).await?.unwrap();
+    assert_eq!(
+        huge.gaps,
+        [Gap {
+            from_unix: q.from_unix,
+            to_unix: q.to_unix
+        }]
+    );
+    assert!(snap.coverage_range(3, &q).await?.is_none());
+    q.from_unix = -119;
+    assert_eq!(snap.coverage_range(2, &q).await?.unwrap().from_unix, -60);
+    q.limit = Some(101);
+    assert!(matches!(
+        snap.coverage_range(1, &q).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    snap.finish().await
 }
 
 #[tokio::test]

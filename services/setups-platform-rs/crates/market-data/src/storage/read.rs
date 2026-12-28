@@ -1,3 +1,4 @@
+pub mod coverage;
 pub mod tail;
 
 use chrono::{DateTime, Utc};
