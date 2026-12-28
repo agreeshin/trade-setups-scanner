@@ -40,6 +40,7 @@ pub fn routes(keys: &str) -> Router<PgPool> {
     Router::new()
         .route("/aggregates/jobs", get(aggregates::jobs))
         .route("/aggregates/jobs/{id}", get(aggregates::job))
+        .route("/aggregates/jobs/{id}/cancel", post(aggregates::cancel))
         .route("/aggregates/live", get(aggregates::live))
         .route("/aggregates/targets", get(aggregates::targets))
         .route(
@@ -459,7 +460,13 @@ mod tests {
         post_json(app, "/v1/candles/tail-batch", body, key, status).await
     }
 
-    async fn post_json(app: &Router, path: &str, body: &Value, key: &str, status: u16) -> Value {
+    pub(super) async fn post_json(
+        app: &Router,
+        path: &str,
+        body: &Value,
+        key: &str,
+        status: u16,
+    ) -> Value {
         let req = Request::post(path)
             .header("content-type", "application/json")
             .header("x-api-key", key)

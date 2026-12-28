@@ -92,10 +92,7 @@ const JOB_SELECT: &str = "SELECT jsonb_build_object(
         'updatedAt',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))
         FROM aggregation_jobs";
 
-pub(super) async fn job(
-    State(pool): State<PgPool>,
-    path: Result<super::Path<String>, super::PathRejection>,
-) -> Result<Json<Value>, Failure> {
+fn job_id(path: Result<super::Path<String>, super::PathRejection>) -> Result<String, Failure> {
     let invalid = || {
         error(
             StatusCode::BAD_REQUEST,
@@ -112,9 +109,61 @@ pub(super) async fn job(
     {
         return Err(invalid());
     }
+    Ok(id)
+}
+
+pub(super) async fn cancel(
+    State(pool): State<PgPool>,
+    path: Result<super::Path<String>, super::PathRejection>,
+) -> Result<Json<Value>, Failure> {
+    let id = job_id(path)?;
+    let mut tx = pool.begin().await.map_err(db)?;
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM aggregation_jobs WHERE id=$1::text::uuid FOR UPDATE")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+    match kind.as_deref() {
+        None => {
+            return Err(error(
+                StatusCode::NOT_FOUND,
+                "job_not_found",
+                "Aggregation job not found",
+            ));
+        }
+        Some("history") => {}
+        _ => {
+            return Err(error(
+                StatusCode::CONFLICT,
+                "managed_job",
+                "Live jobs are managed through targets",
+            ));
+        }
+    }
+    sqlx::query("UPDATE aggregation_jobs SET status='cancelled',lease_token=NULL,lease_until=NULL,updated_at=clock_timestamp()
+        WHERE id=$1::text::uuid AND status IN ('queued','running')").bind(&id).execute(&mut *tx).await.map_err(db)?;
+    sqlx::query("DELETE FROM aggregation_fences WHERE job_id=$1::text::uuid")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    let response = load_job(&mut *tx, id).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(response)
+}
+
+pub(super) async fn job(
+    State(pool): State<PgPool>,
+    path: Result<super::Path<String>, super::PathRejection>,
+) -> Result<Json<Value>, Failure> {
+    load_job(&pool, job_id(path)?).await
+}
+
+async fn load_job(executor: impl sqlx::PgExecutor<'_>, id: String) -> Result<Json<Value>, Failure> {
     let job: Value = sqlx::query_scalar(&format!("{JOB_SELECT} WHERE id=$1::text::uuid"))
         .bind(id)
-        .fetch_optional(&pool)
+        .fetch_optional(executor)
         .await
         .map_err(db)?
         .ok_or_else(|| {
@@ -551,6 +600,54 @@ pub(super) async fn test_page(app: &axum::Router, pool: &PgPool) -> Result<(), s
         probe(app, &format!("{jobs}?instrumentId=2"), &keys, 200).await,
         json!({"jobs":[]})
     );
+    use super::tests::post_json;
+    let cancel = format!("{detail}/cancel");
+    let body = json!({});
+    post_json(app, &cancel, &body, "wrong", 401).await;
+    post_json(app, &format!("{jobs}/bad/cancel"), &body, "first", 400).await;
+    post_json(
+        app,
+        &format!("{jobs}/00000000-0000-4000-8000-000000000000/cancel"),
+        &body,
+        "first",
+        404,
+    )
+    .await;
+    assert_eq!(
+        post_json(app, &cancel, &body, "first", 200).await["job"],
+        page["jobs"][0]
+    );
+    sqlx::query("UPDATE aggregation_jobs SET kind='repair',status='queued',cursor_unix=0 WHERE id=$1::text::uuid").bind(id).execute(pool).await?;
+    assert_eq!(
+        post_json(app, &cancel, &body, "first", 409).await["error"],
+        "managed_job"
+    );
+    sqlx::query(
+        "UPDATE aggregation_jobs SET kind='history',source_generation=NULL WHERE id=$1::text::uuid",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    use market_data::storage::aggregation::{PageError, claim_history, read_history_page};
+    let fence = {
+        let mut conn = pool.acquire().await?;
+        let running = claim_history(&mut conn, true, 30000).await?.unwrap();
+        read_history_page(&mut conn, &running, 120, 10)
+            .await
+            .unwrap()
+            .fence
+    };
+    let cancelled = post_json(app, &cancel, &body, "first", 200).await;
+    assert_eq!(cancelled["job"]["status"], "cancelled");
+    assert_eq!(
+        post_json(app, &cancel, &body, "first", 200).await,
+        cancelled
+    );
+    assert!(matches!(
+        fence.publication(&mut *pool.acquire().await?).await,
+        Err(PageError::OwnershipLost)
+    ));
+    assert!(sqlx::query_scalar::<_,bool>("SELECT lease_token IS NULL AND lease_until IS NULL AND NOT EXISTS(SELECT FROM aggregation_fences WHERE job_id=j.id) AND (SELECT count(*) FROM aggregated_candles)=3 FROM aggregation_jobs j WHERE id=$1::text::uuid").bind(id).fetch_one(pool).await?);
     let url_live = "/v1/aggregates/live?instrumentId=1";
     probe(app, url_live, &[], 401).await;
     probe(app, "/v1/aggregates/live?limit=101", &keys, 400).await;
