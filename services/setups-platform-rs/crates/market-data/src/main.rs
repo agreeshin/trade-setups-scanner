@@ -218,6 +218,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let aggregate_stop = stopped.clone();
     let mut live_stop = stopped.clone();
     let execution_stop = stopped.clone();
+    let monitor_stop = stopped.clone();
     let workers = match env::var_os("AGGREGATION_CATCHUP_WORKERS") {
         None => 0,
         Some(raw) => raw
@@ -312,6 +313,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         drop(stop);
     });
     let result = tokio::try_join!(
+        async {
+            capacity
+                .monitor(&pool, limits.aggregation.page_size, &pressure, monitor_stop)
+                .await?;
+            Ok(())
+        },
         async {
             market_data::storage::aggregation::live_worker(
                 &pool,

@@ -126,6 +126,51 @@ fn host_limits(
 }
 
 impl Capacity {
+    pub async fn monitor(
+        &self,
+        pool: &sqlx::PgPool,
+        page_size: i64,
+        pressure: &crate::bybit::websocket::Pressure,
+        mut stop: tokio::sync::watch::Receiver<()>,
+    ) -> Result<(), tokio::task::JoinError> {
+        if self.snapshot().configured == 0 {
+            return Ok(());
+        }
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let scheduled =
+                tokio::select! {biased; _=stop.changed()=>break, at=interval.tick()=>at};
+            let lag = scheduled.elapsed();
+            let slots = self.connection_slots(pool);
+            let mut sample =
+                tokio::task::spawn_blocking(move || Sample::detect(page_size, slots, Load::Steady))
+                    .await?;
+            if !matches!(stop.has_changed(), Ok(false)) {
+                break;
+            }
+            if let Some(s) = &mut sample {
+                s.load = Self::load(lag, pressure.allows_history());
+            }
+            self.update(sample);
+        }
+        self.update(None);
+        Ok(())
+    }
+
+    fn load(lag: Duration, fresh_clear: bool) -> Load {
+        // Provisional wake-up latency bands, not CPU utilization.
+        if !fresh_clear {
+            Load::Fresh
+        } else if lag >= Duration::from_millis(100) {
+            Load::Runtime
+        } else if lag >= Duration::from_millis(20) {
+            Load::Steady
+        } else {
+            Load::Low
+        }
+    }
+
     /// Three long-lived owners (ingest, live, history) plus room for WS, REST and API.
     pub fn connection_slots(&self, pool: &sqlx::PgPool) -> usize {
         if pool.is_closed() {
@@ -286,6 +331,48 @@ impl Drop for Permit<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn monitor_shutdown_and_lag() {
+        assert!(matches!(
+            Capacity::load(Duration::from_millis(19), true),
+            Load::Low
+        ));
+        assert!(matches!(
+            Capacity::load(Duration::from_millis(20), true),
+            Load::Steady
+        ));
+        assert!(matches!(
+            Capacity::load(Duration::from_millis(100), true),
+            Load::Runtime
+        ));
+        assert!(matches!(
+            Capacity::load(Duration::from_secs(1), false),
+            Load::Fresh
+        ));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql:///unused")
+            .unwrap();
+        let pressure = Default::default();
+        let c = Capacity::new(4);
+        let (stop, rx) = tokio::sync::watch::channel(());
+        let observe = async {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let v = c.snapshot();
+            if v.cpu_ceiling == 0 {
+                assert_eq!(v.limit, 0);
+            } else {
+                assert!(v.limit <= v.cpu_ceiling);
+            }
+            eprintln!(
+                "sample cpu_ceiling={} limit={} reason={:?}",
+                v.cpu_ceiling, v.limit, v.limited_by
+            );
+            drop(stop);
+        };
+        let (result, ()) = tokio::join!(c.monitor(&pool, 1000, &pressure, rx), observe);
+        result.unwrap();
+        assert_eq!(c.snapshot().limit, 0);
+    }
     #[tokio::test(start_paused = true)]
     async fn latency_feedback() {
         let c = Capacity::new(4);
