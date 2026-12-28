@@ -25,12 +25,37 @@ pub enum Failure {
     Backpressure,
 }
 
-/// One subscription generation. Dropping this future closes its socket and timers.
-pub async fn receive(
+pub async fn maintain(
     url: &str,
     ids: &HashMap<String, i32>,
     now: impl Fn() -> i64,
     output: &mpsc::Sender<Vec<Observation>>,
+) -> Result<(), Failure> {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let result = tokio::select! {
+            _ = output.closed() => return Ok(()),
+            result = receive(url,ids,&now,output,&mut delay) => result,
+        };
+        match result {
+            Ok(()) | Err(Failure::InvalidShard | Failure::Backpressure) => return result,
+            Err(reason) => eprintln!("market-data WS reconnect: {reason:?}, delay={delay:?}"),
+        }
+        tokio::select! {
+            _ = output.closed() => return Ok(()),
+            _ = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// One subscription generation. Dropping this future closes its socket and timers.
+async fn receive(
+    url: &str,
+    ids: &HashMap<String, i32>,
+    now: impl Fn() -> i64,
+    output: &mpsc::Sender<Vec<Observation>>,
+    delay: &mut Duration,
 ) -> Result<(), Failure> {
     use Failure::*;
     if ids.is_empty() || ids.len() > 200 || ids.keys().any(|s| s.is_empty() || s.len() > 21000) {
@@ -76,8 +101,10 @@ pub async fn receive(
                         if msg["req_id"]!="closed-1m"||msg["success"]!=true{return Err(Rejected);}
                         if !acknowledged{acknowledged=true;deadline=None;}
                     }
-                    Some("pong") if acknowledged=>deadline=None,
-                    Some("ping") if acknowledged&&msg["ret_msg"]=="pong"=>deadline=None,
+                    Some(op) if acknowledged && (op=="pong" || (op=="ping" && msg["ret_msg"]=="pong"))=>{
+                        deadline=None;
+                        *delay=Duration::from_secs(1);
+                    }
                     _ if acknowledged=>{
                         let bars=super::minutes::confirmed_bars(&msg,ids,now()).map_err(|_|InvalidMessage)?;
                         if !bars.is_empty(){match output.try_send(bars){
@@ -96,13 +123,96 @@ pub async fn receive(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn missed_pong_requires_new_ack() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (tx, mut rx) = mpsc::channel(2);
+        let client = tokio::spawn(async move {
+            maintain(&url, &HashMap::from([("ABC".into(), 7)]), || 120000, &tx).await
+        });
+        for generation in 0..2 {
+            let (tcp, _) = timeout(Duration::from_secs(4), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            tcp.set_nodelay(true).unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert!(
+                socket
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_text()
+                    .unwrap()
+                    .contains("closed-1m")
+            );
+            let bar = |price: &str| {
+                Message::text(json!({"topic":"kline.1.ABC","data":[{"confirm":true,"interval":"1","start":60000,"end":119999,"open":"1","high":"2","low":"1","close":price,"volume":"0","turnover":"0"}]}).to_string())
+            };
+            socket.send(bar("1")).await.unwrap();
+            socket
+                .send(Message::text(
+                    r#"{"op":"subscribe","req_id":"closed-1m","success":true}"#,
+                ))
+                .await
+                .unwrap();
+            socket.send(bar("2")).await.unwrap();
+            assert_eq!(
+                timeout(WAIT, rx.recv()).await.unwrap().unwrap()[0].close,
+                "2"
+            );
+            if generation == 1 {
+                break;
+            }
+            for respond in [true, false] {
+                tokio::time::pause();
+                tokio::time::advance(HEARTBEAT).await;
+                tokio::time::resume();
+                assert_eq!(
+                    timeout(Duration::from_secs(2), socket.next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap(),
+                    Message::text(r#"{"op":"ping"}"#)
+                );
+                if respond {
+                    socket
+                        .send(Message::text(r#"{"op":"ping","ret_msg":"pong"}"#))
+                        .await
+                        .unwrap();
+                    socket.send(bar("2")).await.unwrap();
+                    assert!(timeout(WAIT, rx.recv()).await.unwrap().is_some());
+                }
+            }
+            tokio::time::pause();
+            tokio::time::advance(WAIT).await;
+            tokio::time::resume();
+            assert!(
+                timeout(Duration::from_millis(300), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+        drop(rx);
+        assert_eq!(timeout(WAIT, client).await.unwrap().unwrap(), Ok(()));
+    }
+    #[tokio::test]
     async fn subscription_gate() {
         for ack in ["wrong", "closed-1m", "timeout"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
             let (tx, mut rx) = mpsc::channel(1);
             let client = tokio::spawn(async move {
-                receive(&url, &HashMap::from([("ABC".into(), 7)]), || 120000, &tx).await
+                receive(
+                    &url,
+                    &HashMap::from([("ABC".into(), 7)]),
+                    || 120000,
+                    &tx,
+                    &mut Duration::from_secs(1),
+                )
+                .await
             });
             let mut socket = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
                 .await
