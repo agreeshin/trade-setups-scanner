@@ -21,22 +21,24 @@ pub async fn mirror(
 }
 
 pub(super) fn valid_live(cp: &serde_json::Value) -> bool {
+    cp["version"] == 1
+        && cp["accumulators"].is_object()
+        && cp.get("live").is_none_or(valid_progress)
+}
+
+pub fn valid_progress(v: &serde_json::Value) -> bool {
     let minute = |v: &serde_json::Value| {
         v.as_i64()
             .is_some_and(|t| (0..=9_007_199_254_740_991).contains(&t) && t % 60 == 0)
     };
-    cp["version"] == 1
-        && cp["accumulators"].is_object()
-        && cp.get("live").is_none_or(|v| {
-            v["version"] == 1
-                && matches!(v["phase"].as_str(), Some("bootstrap" | "catchup" | "fresh"))
-                && minute(&v["goalUnix"])
-                && v["started"].is_boolean()
-                && v["admitted"].is_boolean()
-                && v["floors"].as_object().is_some_and(|m| {
-                    m.iter()
-                        .all(|(k, f)| FRAMES.contains(&k.as_str()) && minute(f))
-                })
+    v["version"] == 1
+        && matches!(v["phase"].as_str(), Some("bootstrap" | "catchup" | "fresh"))
+        && minute(&v["goalUnix"])
+        && v["started"].is_boolean()
+        && v["admitted"].is_boolean()
+        && v["floors"].as_object().is_some_and(|m| {
+            m.iter()
+                .all(|(k, f)| FRAMES.contains(&k.as_str()) && minute(f))
         })
 }
 

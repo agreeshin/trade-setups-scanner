@@ -41,6 +41,75 @@ pub(super) struct Selection {
     instrument_id: i32,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LiveQuery {
+    instrument_id: Option<i32>,
+    after_instrument_id: Option<i32>,
+    limit: Option<i64>,
+}
+
+pub(super) async fn live(
+    State(pool): State<PgPool>,
+    query: Result<Query<LiveQuery>, QueryRejection>,
+) -> Result<Json<Value>, Failure> {
+    use market_data::storage::targets::{FRAMES, valid_progress};
+    let invalid = || {
+        error(
+            StatusCode::BAD_REQUEST,
+            "invalid_aggregation_request",
+            "Invalid live query",
+        )
+    };
+    let Query(q) = query.map_err(|_| invalid())?;
+    let limit = q.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit)
+        || q.instrument_id.is_some_and(|i| i < 1)
+        || q.after_instrument_id.is_some_and(|i| i < 1)
+    {
+        return Err(invalid());
+    }
+    let now = Utc::now().timestamp();
+    let closed = now - now % 60;
+    let opens = FRAMES
+        .iter()
+        .map(|tf| {
+            market_data::aggregation::Accumulator::bounds(tf, closed)
+                .map(|b| b.0)
+                .map_err(|_| invalid())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = sqlx::query_as::<_, (Value, Option<Value>)>(include_str!("live.sql"))
+        .bind(q.instrument_id)
+        .bind(q.after_instrument_id.unwrap_or(0))
+        .bind(limit + 1)
+        .bind(closed)
+        .bind(&FRAMES[..])
+        .bind(opens)
+        .fetch_all(&pool)
+        .await
+        .map_err(db)?;
+    let mut items: Vec<Value> = Vec::new();
+    let mut next = None;
+    for (item, progress) in rows {
+        if items.len() == limit as usize {
+            next = Some(items[limit as usize - 1]["instrumentId"].clone());
+            break;
+        }
+        if progress.as_ref().is_some_and(|v| !valid_progress(v)) {
+            return Err(error(
+                StatusCode::CONFLICT,
+                "incompatible_live_checkpoint",
+                "Incompatible saved live progress",
+            ));
+        }
+        items.push(item);
+    }
+    Ok(Json(
+        json!({"version":1,"control":"collection_targets","checkedAt":chrono::DateTime::from_timestamp(now,0).unwrap().to_rfc3339_opts(SecondsFormat::Millis,true),"timeframes":FRAMES,"items":items,"nextAfterInstrumentId":next}),
+    ))
+}
+
 pub(super) async fn managed(
     path: Result<super::Path<i32>, super::PathRejection>,
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
@@ -355,6 +424,26 @@ pub(super) async fn test_page(app: &axum::Router, pool: &PgPool) -> Result<(), s
     );
     sqlx::query("INSERT INTO aggregation_targets(instrument_id,timeframe,enabled,updated_at) VALUES(1,'15m',false,'2024-07-01T00:00:00Z')").execute(pool).await?;
     let settings = probe(app, targets, &keys, 200).await;
+    let url_live = "/v1/aggregates/live?instrumentId=1";
+    probe(app, url_live, &[], 401).await;
+    probe(app, "/v1/aggregates/live?limit=101", &keys, 400).await;
+    let overview = probe(app, url_live, &keys, 200).await;
+    let item = &overview["items"][0];
+    assert_eq!(item["instrumentId"], 1);
+    assert_eq!(item["timeframes"].as_array().unwrap().len(), 11);
+    assert_eq!(item["timeframes"][0]["head"]["stale"], true);
+    assert_eq!(
+        item["timeframes"][0]["state"],
+        if item["rawEnabled"] == true {
+            "waiting_raw"
+        } else {
+            "disabled"
+        }
+    );
+    assert_eq!(
+        probe(app, &format!("{url_live}&afterInstrumentId=1"), &keys, 200).await["items"],
+        json!([])
+    );
     let rows = settings["targets"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["timeframe"], "15m");
