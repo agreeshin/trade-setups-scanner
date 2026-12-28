@@ -1,4 +1,5 @@
 use chrono::{DateTime, TimeDelta, Utc};
+use market_data::storage::read::{GuardInput, Purpose, Snapshot, Status};
 use market_data::{
     migrations,
     storage::{InsertResult, MAX_BATCH_ROWS, Observation, insert_candle_batch},
@@ -151,6 +152,12 @@ async fn coverage_prefix_revision_gap_and_journal_limit() -> Result<(), Error> {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn overlapping_writers_timeout_and_atomic_failure() -> Result<(), Error> {
+    with_connections(concurrent).await
+}
+
+async fn with_connections(
+    test: impl AsyncFnOnce(&mut PgConnection, &mut PgConnection) -> Result<(), Error>,
+) -> Result<(), Error> {
     let mut db = connect().await?;
     let mut other = connect().await?;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -160,24 +167,20 @@ async fn overlapping_writers_timeout_and_atomic_failure() -> Result<(), Error> {
     sqlx::query(&format!("CREATE SCHEMA {schema}"))
         .execute(&mut db)
         .await?;
-    let result = concurrent(&mut db, &mut other, &schema).await;
+    for conn in [&mut db, &mut other] {
+        sqlx::query(&format!("SET search_path={schema}"))
+            .execute(conn)
+            .await?;
+    }
+    setup(&mut db).await?;
+    let result = test(&mut db, &mut other).await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&mut db)
         .await?;
     result
 }
 
-async fn concurrent(
-    db: &mut PgConnection,
-    other: &mut PgConnection,
-    schema: &str,
-) -> Result<(), Error> {
-    for conn in [&mut *db, &mut *other] {
-        sqlx::query(&format!("SET search_path={schema}"))
-            .execute(conn)
-            .await?;
-    }
-    setup(db).await?;
+async fn concurrent(db: &mut PgConnection, other: &mut PgConnection) -> Result<(), Error> {
     insert_candle_batch(db, &[bar(1, 0, "101")], None).await?;
     let a = [bar(2, 1, "102"), bar(1, 1, "103")];
     let b = [bar(1, 1, "104"), bar(2, 1, "105")];
@@ -222,5 +225,105 @@ async fn concurrent(
                 (SELECT max(latest_open_time) FROM instrument_watermarks), (SELECT upper(spans) FROM aggregation_dirty WHERE instrument_id=1)"
     ).fetch_one(other).await?;
     assert_eq!(counts, (3, 2, 3, 3, minute(1), minute(2).timestamp()));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn pages_and_guards_share_a_snapshot() -> Result<(), Error> {
+    with_connections(read_during_insert).await
+}
+
+async fn read_during_insert(db: &mut PgConnection, writer: &mut PgConnection) -> Result<(), Error> {
+    let price = "100.000000000000000000000000012300";
+    insert_candle_batch(
+        writer,
+        &[
+            bar(1, -1, "99"),
+            bar(1, 0, price),
+            bar(1, 2, "102"),
+            bar(1, 3, "103"),
+        ],
+        None,
+    )
+    .await?;
+    let mut snapshot = Snapshot::begin(db).await?;
+    let first = snapshot
+        .page(1, minute(0), minute(3), None, Some(1), Purpose::Standard)
+        .await?;
+    assert_eq!(first.next_cursor_unix, Some(minute(0).timestamp()));
+    assert_eq!(first.candles[0].close, price);
+    assert_eq!(first.candles[0].quote_turnover, "150.25");
+    insert_candle_batch(writer, &[bar(1, 1, "101")], None).await?;
+    let second = snapshot
+        .page(
+            1,
+            minute(0),
+            minute(3),
+            first.next_cursor_unix,
+            Some(1),
+            Purpose::Standard,
+        )
+        .await?;
+    assert_eq!(second.candles[0].open_time_unix, minute(2).timestamp());
+    assert_eq!(second.next_cursor_unix, None);
+    let guard = |instrument_id, previous| GuardInput {
+        instrument_id,
+        from_unix: minute(1).timestamp(),
+        to_unix: minute(2).timestamp(),
+        previous,
+    };
+    let initial = snapshot
+        .guards(&[guard(1, None), guard(2, None), guard(3, None)])
+        .await?;
+    assert_eq!(initial[&1].status, Status::Valid);
+    assert_eq!(initial[&2].token.as_ref().unwrap().revision, "0");
+    assert_eq!(initial[&3].status, Status::Unknown);
+    assert!(initial[&3].token.is_none());
+    let previous = initial[&1].token.clone().unwrap();
+    assert_eq!(previous.revision, "1");
+    snapshot.finish().await?;
+    let mut fresh = Snapshot::begin(db).await?;
+    let page = fresh
+        .page(1, minute(0), minute(3), None, None, Purpose::WindowWarmup)
+        .await?;
+    assert_eq!(page.candles.len(), 3);
+    let mut input = guard(1, Some(previous.clone()));
+    let changed = fresh.guards(std::slice::from_ref(&input)).await?;
+    assert_eq!(changed[&1].status, Status::Invalid);
+    assert_eq!(changed[&1].token.as_ref().unwrap().revision, "2");
+    for (lo, hi) in [(0, 1), (1, 1), (2, 3)] {
+        input.from_unix = minute(lo).timestamp();
+        input.to_unix = minute(hi).timestamp();
+        assert_eq!(
+            fresh.guards(std::slice::from_ref(&input)).await?[&1].status,
+            Status::Valid
+        );
+    }
+    input.to_unix = 9_007_199_254_740_960;
+    input.previous.as_mut().unwrap().revision = "9".repeat(128);
+    assert_eq!(fresh.guards(&[input]).await?[&1].status, Status::Unknown);
+    fresh.finish().await?;
+    for (sql, has_token) in [
+        (
+            "UPDATE candle_insert_heads SET pruned_through_revision=2 WHERE instrument_id=1",
+            true,
+        ),
+        (
+            "UPDATE candle_insert_heads SET pruned_through_revision=0 WHERE instrument_id=1; UPDATE candle_source_identity SET epoch=gen_random_uuid()",
+            true,
+        ),
+        (
+            "DELETE FROM candle_insert_journal WHERE instrument_id=1 AND revision=1",
+            false,
+        ),
+    ] {
+        sqlx::raw_sql(sql).execute(&mut *writer).await?;
+        let mut snapshot = Snapshot::begin(db).await?;
+        let checked = snapshot.guards(&[guard(1, Some(previous.clone()))]).await?;
+        assert_eq!(checked[&1].status, Status::Unknown);
+        assert_eq!(checked[&1].token.is_some(), has_token);
+        snapshot.finish().await?;
+    }
     Ok(())
 }
