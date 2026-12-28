@@ -35,6 +35,36 @@ pub(super) struct HeadQuery {
     timeframe: String,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Selection {
+    instrument_id: i32,
+}
+
+pub(super) async fn targets(
+    State(pool): State<PgPool>,
+    query: Result<Query<Selection>, QueryRejection>,
+) -> Result<Json<Value>, Failure> {
+    let invalid = || {
+        error(
+            StatusCode::BAD_REQUEST,
+            "invalid_aggregation_request",
+            "Invalid instrumentId",
+        )
+    };
+    let Query(q) = query.map_err(|_| invalid())?;
+    if q.instrument_id < 1 {
+        return Err(invalid());
+    }
+    let targets:Value=sqlx::query_scalar("SELECT coalesce((SELECT jsonb_agg(jsonb_build_object(
+        'instrumentId',instrument_id,'timeframe',timeframe,'enabled',enabled,'revision',revision::text,
+        'updatedAt',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')) ORDER BY timeframe)
+        FROM aggregation_targets WHERE instrument_id=i.id),'[]'::jsonb) FROM instruments i WHERE i.id=$1")
+        .bind(q.instrument_id).fetch_optional(&pool).await.map_err(db)?
+        .ok_or_else(||error(StatusCode::NOT_FOUND,"instrument_not_found","Instrument not found"))?;
+    Ok(Json(json!({"targets":targets})))
+}
+
 pub(super) async fn heads(
     State(pool): State<PgPool>,
     query: Result<Query<HeadQuery>, QueryRejection>,
@@ -270,6 +300,29 @@ pub(super) async fn test_page(app: &axum::Router, pool: &PgPool) -> Result<(), s
     assert_eq!(empty["snapshot"]["revision"], "0");
     sqlx::query("INSERT INTO aggregation_targets(instrument_id,timeframe,enabled) VALUES(1,'2m',true) ON CONFLICT(instrument_id,timeframe) DO UPDATE SET enabled=true").execute(pool).await?;
     let enabled = probe(app, heads, &keys, 200).await;
+    let targets = "/v1/aggregates/targets?instrumentId=1";
+    probe(app, targets, &[], 401).await;
+    probe(app, "/v1/aggregates/targets?instrumentId=0", &keys, 400).await;
+    assert_eq!(
+        probe(
+            app,
+            "/v1/aggregates/targets?instrumentId=2147483647",
+            &keys,
+            404
+        )
+        .await["error"],
+        "instrument_not_found"
+    );
+    sqlx::query("INSERT INTO aggregation_targets(instrument_id,timeframe,enabled,updated_at) VALUES(1,'15m',false,'2024-07-01T00:00:00Z')").execute(pool).await?;
+    let settings = probe(app, targets, &keys, 200).await;
+    let rows = settings["targets"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["timeframe"], "15m");
+    assert_eq!(rows[0]["enabled"], false);
+    assert_eq!(rows[0]["updatedAt"], "2024-07-01T00:00:00.000Z");
+    assert!(rows[0]["revision"].is_string());
+    assert_eq!(rows[1]["timeframe"], "2m");
+    assert_eq!(rows[1]["enabled"], true);
     assert_eq!(enabled["heads"][0]["stale"], false);
     assert_eq!(enabled["heads"][0]["liveEnabled"], true);
     probe(app, &format!("{url}&afterUnix=0"), &keys, 400).await;
