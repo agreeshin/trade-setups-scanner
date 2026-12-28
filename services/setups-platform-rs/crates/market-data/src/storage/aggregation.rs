@@ -1,3 +1,5 @@
+pub mod capacity;
+
 use sqlx::{Error, Postgres, Transaction};
 
 use super::targets::FRAMES;
