@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mergeIndicatorPage, sameIndicatorResult } from "./chart-indicator-layers";
+import { indicatorDue, mergeIndicatorPage, sameIndicatorResult } from "./chart-indicator-layers";
 import type { IndicatorComputation, IndicatorRay, IndicatorResult, IndicatorTriangle } from "./chart-indicators";
 
 const pivot = { instanceId: "pivot", definitionId: "pivot-high-ray", version: 1, params: { leftMinutes: 720, rightMinutes: 720 } } as IndicatorComputation;
@@ -14,6 +14,18 @@ const triangle = (id: string, startAt: number, endAt = startAt + 900): Indicator
 const domain = { from: 0, to: 10_000 };
 
 describe("incremental indicator layer merge", () => {
+  it("refreshes a layer only after its own calculation period closes", () => {
+    const bull15 = { ...bull, params: { timeframes: ["15m"] } } as unknown as IndicatorComputation;
+    const imbalance = { instanceId: "imbalance", definitionId: "imbalance", version: 1, params: { timeframes: ["1h"], minWidthPercent: 1 } } as IndicatorComputation;
+    const rsi = { instanceId: "rsi", definitionId: "rsi-wilder", version: 1, params: { length: 14 } } as IndicatorComputation;
+    expect(indicatorDue(bull15, 60_000, 60_060, "1m")).toBe(false);
+    expect(indicatorDue(bull15, 60_000, 60_900, "1m")).toBe(true);
+    expect(indicatorDue(pivot, 60_000, 60_060, "1m")).toBe(true);
+    expect(indicatorDue(imbalance, 60_000, 60_060, "1m")).toBe(false);
+    expect(indicatorDue(imbalance, 60_000, 63_600, "1m")).toBe(true);
+    expect(indicatorDue(rsi, 60_000, 60_060, "5m")).toBe(false);
+    expect(indicatorDue(rsi, 60_000, 60_300, "5m")).toBe(true);
+  });
   it("accepts the first page and reports a change", () => {
     const page = result(pivot, [ray("a", 100)]);
     const merged = mergeIndicatorPage(undefined, page, { from: 0, to: 500 }, domain);

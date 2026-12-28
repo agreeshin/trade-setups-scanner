@@ -1,10 +1,18 @@
-import { type ChartRange } from "./chart-api";
+import { bucketAt, shiftBucket, type ChartRange, type ChartTimeframe } from "./chart-api";
 import {
-  computationKey, imbalanceSegmentKey,
-  type IndicatorDivergence, type IndicatorEvent, type IndicatorImbalanceSegment, type IndicatorRay, type IndicatorResult, type IndicatorTriangle, type IndicatorValue,
+  computationKey, imbalanceSegmentKey, isTriangleComputation,
+  type IndicatorComputation, type IndicatorDivergence, type IndicatorEvent, type IndicatorImbalanceSegment, type IndicatorRay, type IndicatorResult, type IndicatorTriangle, type IndicatorValue,
 } from "./chart-indicators";
 
 export interface IndicatorPageMerge { result: IndicatorResult; changed: boolean }
+
+/** A layer is refreshed only after its own calculation period closes a new candle. */
+export function indicatorDue(instance: IndicatorComputation, previousAsOf: number, asOf: number, chartTimeframe: ChartTimeframe): boolean {
+  const periods: readonly ChartTimeframe[] = instance.definitionId === "pivot-high-ray" ? ["1m"]
+    : instance.definitionId === "imbalance" ? instance.params.timeframes
+      : isTriangleComputation(instance) ? instance.params.timeframes : [chartTimeframe];
+  return periods.some((period) => shiftBucket(bucketAt(previousAsOf, period), period, 1) <= asOf);
+}
 
 const sameQuality = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 const sameOutputs = (a: readonly { name: string; quality: unknown }[], b: readonly { name: string; quality: unknown }[]): boolean =>

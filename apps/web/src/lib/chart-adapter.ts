@@ -11,8 +11,8 @@ import { effectiveTimezone, formatUnix, subscribeInterfaceSettings } from "./dat
 import { randomRequestId } from "./utils";
 import { centeredPriceRange, chartRequestRange, logicalToView, screenBuckets, timeAtLogical, viewToLogical, zoomLogicalRange, type ChartPriceRange, type ChartView } from "./chart-navigation";
 import { ChartIndicatorRenderer } from "./chart-indicator-renderer";
-import { mergeIndicatorPage } from "./chart-indicator-layers";
-import { MAX_CHART_INDICATORS, MAX_INDICATOR_ITEMS, computationKey, indicatorName, isTriangleComputation, qualityLabel, requestChartIndicators, type ChartIndicator, type IndicatorComputation, type IndicatorResponse, type IndicatorResult, type IndicatorScope, type IndicatorStatus } from "./chart-indicators";
+import { indicatorDue, mergeIndicatorPage } from "./chart-indicator-layers";
+import { MAX_CHART_INDICATORS, MAX_INDICATOR_ITEMS, computationKey, indicatorName, qualityLabel, requestChartIndicators, type ChartIndicator, type IndicatorComputation, type IndicatorResponse, type IndicatorResult, type IndicatorScope, type IndicatorStatus } from "./chart-indicators";
 import { ChartLiveClient, MAX_LIVE_CANDLES, type ChartLiveCandle, type ChartLiveStatus, type ChartLiveTransport } from "./chart-live";
 import { ChartSavedPositionPrimitive, type ChartSavedPosition } from "./chart-saved-position";
 import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-causes";
@@ -907,20 +907,20 @@ export class ChartAdapter {
     const local = instance.definitionId === "rsi-wilder" || instance.definitionId === "rsi-divergence";
     const asOf = local ? Math.min(scope.asOf, target.to) : scope.asOf;
     const coverage = this.indicatorCoverage.get(key) ?? [];
-    const ranges = missingChartRanges(target, coverage);
+    let ranges = missingChartRanges(target, coverage);
     const previousHorizon = this.indicatorHorizons.get(key);
-    if (previousHorizon !== undefined && asOf > previousHorizon && this.indicatorDue(instance, previousHorizon, asOf)) {
-      const from = bucketAt(Math.max(previousHorizon, target.from), this.timeframe); const to = bucketAt(Math.min(asOf, target.to), this.timeframe);
-      const fresh = this.indicatorHorizons.get(key) === asOf ? this.indicatorFresh.get(key) ?? [] : [];
-      if (from < to) ranges.push(...missingChartRanges({ from, to }, fresh));
+    if (previousHorizon !== undefined && asOf > previousHorizon) {
+      if (indicatorDue(instance, previousHorizon, asOf, this.timeframe)) {
+        const from = bucketAt(Math.max(previousHorizon, target.from), this.timeframe); const to = bucketAt(Math.min(asOf, target.to), this.timeframe);
+        const fresh = this.indicatorHorizons.get(key) === asOf ? this.indicatorFresh.get(key) ?? [] : [];
+        if (from < to) ranges.push(...missingChartRanges({ from, to }, fresh));
+      } else {
+        // The live tail is not computable for this layer until its own period closes. Keep
+        // loading uncovered history to the left, but do not request the un-closed live tail.
+        ranges = ranges.flatMap((range) => range.from < previousHorizon ? [{ from: range.from, to: Math.min(range.to, previousHorizon) }] : []);
+      }
     }
     return mergeChartRanges(ranges);
-  }
-  private indicatorDue(instance: IndicatorComputation, previousAsOf: number, asOf: number): boolean {
-    const periods: readonly ChartTimeframe[] = instance.definitionId === "pivot-high-ray" ? ["1m"]
-      : instance.definitionId === "imbalance" ? instance.params.timeframes
-        : isTriangleComputation(instance) ? instance.params.timeframes : [this.timeframe];
-    return periods.some((period) => shiftBucket(bucketAt(previousAsOf, period), period, 1) <= asOf);
   }
   private applyBars(incoming: ChartBar[], page: ChartRange, initial: boolean): void {
     const oldDomain = this.domain;
