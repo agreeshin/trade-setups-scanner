@@ -109,6 +109,69 @@ pub struct HistoryOutput {
 }
 
 impl<'a> HistoryCalendar<'a> {
+    pub fn plan_live(
+        frames: &'a [String],
+        from: i64,
+        cursor: i64,
+        end: i64,
+        page_size: usize,
+        cp: &Value,
+    ) -> Result<Self, Invalid> {
+        let bounds = json!({"historyReuseInitialized":true,"historyFloors":cp["live"]["floors"]});
+        let mut plan = Self::plan(
+            frames,
+            from,
+            end.max(from).checked_add(60).ok_or(Invalid::Timestamp)?,
+            cursor,
+            end,
+            page_size,
+            &bounds,
+        )?;
+        // Live demand has no upper calendar boundary. Allow one extra visible head per frame.
+        plan.to = i64::MAX;
+        for (_, _, ceiling) in &mut plan.frames {
+            *ceiling = i64::MAX;
+        }
+        plan.projections += frames.len();
+        plan.estimated_bytes += frames.len() * 12288;
+        Ok(plan)
+    }
+
+    pub fn consume_live(
+        &self,
+        cp: Value,
+        minutes: &[(Observation, bool)],
+        through: i64,
+        now: i64,
+        available_end: i64,
+    ) -> Result<HistoryOutput, Invalid> {
+        if through > available_end || self.to != i64::MAX {
+            return Err(Invalid::Checkpoint);
+        }
+        let edge = through == available_end && cp["live"]["phase"] == "fresh";
+        let mut out = self.consume(cp, minutes, through, now)?;
+        if edge {
+            // Clock rollover changes visibility, not the source cursor or saved prefix.
+            for &(tf, _, _) in &self.frames {
+                let Some(saved) = out.checkpoint["accumulators"].get(tf) else {
+                    continue;
+                };
+                let acc = Accumulator::restore(saved)?;
+                if acc.end_time_unix <= now {
+                    let marked = out.checkpoint["markedReal"][tf]
+                        .as_i64()
+                        .ok_or(Invalid::Checkpoint)?;
+                    out.closed.push((acc.project(now)?, marked));
+                    out.heads.push((
+                        Accumulator::new(tf, now - now.rem_euclid(60))?.project(now)?,
+                        0,
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn consume(
         &self,
         mut cp: Value,
@@ -543,6 +606,50 @@ fn validate_prices(open: &str, high: &str, low: &str, close: &str) -> Result<(),
         return Err(Invalid::Ohlc);
     }
     Ok(())
+}
+
+#[test]
+fn live_rollover_retains_late_minute() {
+    let frames = ["2m".into(), "5m".into()];
+    let bar = |t| {
+        (
+            Observation {
+                instrument_id: 1,
+                open_time: DateTime::from_timestamp(t, 0).unwrap(),
+                open: "1".into(),
+                high: "1".into(),
+                low: "1".into(),
+                close: "1".into(),
+                volume: "1".into(),
+                quote_turnover: "1".into(),
+            },
+            t == 0,
+        )
+    };
+    let cp = json!({"version":1,"accumulators":{},"live":{"phase":"fresh","floors":{}}});
+    let run = |cursor, end, now, available, cp: Value, data: &[(Observation, bool)]| {
+        HistoryCalendar::plan_live(&frames, 0, cursor, end, 10, &cp)
+            .unwrap()
+            .consume_live(cp, data, end, now, available)
+            .unwrap()
+    };
+    let first = run(0, 60, 61, 60, cp, &[bar(0)]);
+    let cp = first.checkpoint;
+    let rolled = run(60, 60, 125, 60, cp.clone(), &[]);
+    assert_eq!(rolled.checkpoint, cp);
+    assert_eq!(rolled.closed.len(), 1);
+    assert_eq!(rolled.closed[0].1, 1);
+    assert!(rolled.heads.iter().any(|(p, n)| p["timeframe"] == "2m"
+        && p["openTimeUnix"] == 120
+        && p["observedMinutes"] == 0
+        && *n == 0));
+    assert!(run(60, 60, 125, 120, cp.clone(), &[]).closed.is_empty());
+    let mut catchup = cp.clone();
+    catchup["live"]["phase"] = json!("catchup");
+    assert!(run(60, 60, 125, 60, catchup, &[]).closed.is_empty());
+    let late = run(60, 120, 130, 120, cp, &[bar(60)]);
+    assert_eq!(late.closed[0].0["observedMinutes"], 2);
+    assert_eq!(late.checkpoint["accumulators"]["5m"]["observedMinutes"], 2);
 }
 
 #[test]

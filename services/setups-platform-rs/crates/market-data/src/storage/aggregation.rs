@@ -154,17 +154,13 @@ pub async fn read_live_page(
     };
     let frames: Vec<String> = job.try_get("timeframes")?;
     let from: i64 = job.try_get("from_unix")?;
-    // Keep every live frame open past this page, even beyond the initial demand.
-    let bounds =
-        serde_json::json!({"historyReuseInitialized":true,"historyFloors":cp["live"]["floors"]});
-    let calendar = crate::aggregation::HistoryCalendar::plan(
+    let calendar = crate::aggregation::HistoryCalendar::plan_live(
         &frames,
         from,
-        goal_end.max(from) + 60,
         cursor,
         goal_end,
         limit as usize,
-        &bounds,
+        &cp,
     )
     .map_err(PageError::Invalid)?;
     let source = read_page(db, job, calendar.end, limit, "live").await?;
