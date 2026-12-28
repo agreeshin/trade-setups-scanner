@@ -1,3 +1,5 @@
+mod targets;
+
 use axum::{
     Json, Router,
     extract::{
@@ -38,7 +40,14 @@ pub fn routes(keys: &str) -> Router<PgPool> {
             "/candles/tail-batch",
             post(tail_batch).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
         )
-        .route("/collection-targets", get(collection_targets))
+        .route(
+            "/collection-targets",
+            get(collection_targets).put(targets::bulk),
+        )
+        .route(
+            "/collection-targets/{id}",
+            axum::routing::put(targets::single),
+        )
         .route("/instruments", get(instruments))
         .route("/instruments/coverage-summary", get(summary))
         .route("/instruments/{id}/coverage", get(coverage))
@@ -241,9 +250,8 @@ async fn collection_targets(
             })
         })
         .collect();
-    // TODO: advertise only after the bulk PUT supports atomic insert-only admission.
     Ok(Json(
-        json!({"targets":targets,"nextAfterInstrumentId":next,"onlyMissingSupported":false}),
+        json!({"targets":targets,"nextAfterInstrumentId":next,"onlyMissingSupported":true}),
     ))
 }
 
@@ -331,6 +339,101 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), status, "{path}");
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+    async fn collection_writes() -> Result<(), sqlx::Error> {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(|db, _| {
+                Box::pin(async move {
+                    sqlx::query("SET search_path=md_put").execute(db).await?;
+                    Ok(())
+                })
+            })
+            .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await?;
+        sqlx::query("CREATE SCHEMA md_put").execute(&pool).await?;
+        market_data::migrations::run(&mut *pool.acquire().await?).await?;
+        sqlx::raw_sql("INSERT INTO exchanges(code,name) VALUES ('bybit','Bybit'); INSERT INTO instruments(exchange_id,category,symbol) VALUES (1,'linear','A'),(1,'linear','B')").execute(&pool).await?;
+        let app = crate::app(pool.clone(), "test");
+        let put = |suffix: &str, body: Value, key: &str, status: u16| {
+            let req = Request::put(format!("/v1/collection-targets{suffix}"))
+                .header("x-api-key", key)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let router = app.clone();
+            async move {
+                let res = router.oneshot(req).await.unwrap();
+                assert_eq!(res.status(), status);
+                serde_json::from_slice::<Value>(&to_bytes(res.into_body(), 8192).await.unwrap())
+                    .unwrap()
+            }
+        };
+        put("/1", json!({"enabled":true}), "wrong", 401).await;
+        put(
+            "",
+            json!({"instrumentIds":[1,1],"enabled":true}),
+            "test",
+            400,
+        )
+        .await;
+        put(
+            "",
+            json!({"instrumentIds":[1,3],"enabled":true}),
+            "test",
+            404,
+        )
+        .await;
+        assert_eq!(
+            probe(&app, "/v1/collection-targets", &["test"], 200).await["targets"],
+            json!([])
+        );
+        let missing = json!({"instrumentIds":[2,1],"enabled":true,"onlyMissing":true});
+        let (admin, bulk) = tokio::join!(
+            put("/1", json!({"enabled":false}), "test", 200),
+            put("", missing.clone(), "test", 200)
+        );
+        assert_eq!(admin, json!({"instrumentId":1,"enabled":false}));
+        assert!(matches!(bulk["updated"].as_i64(), Some(1 | 2)));
+        assert_eq!(put("", missing, "test", 200).await["updated"], 0);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM aggregation_targets WHERE enabled=(instrument_id=2)"
+            )
+            .fetch_one(&pool)
+            .await?,
+            22
+        );
+        sqlx::raw_sql("WITH jobs AS (INSERT INTO aggregation_jobs(id,instrument_id,kind,idempotency_key,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,status,lease_token,lease_until)
+            SELECT gen_random_uuid(),2,k,key,'test',ARRAY['15m'],0,60,0,60,0,gen_random_uuid(),'running',gen_random_uuid(),now() FROM (VALUES ('live','live'),('history','live-warmup:window:test'),('history','manual')) t(k,key) RETURNING id)
+            INSERT INTO aggregation_fences(job_id,instrument_id,from_unix,to_unix) SELECT id,2,0,60 FROM jobs").execute(&pool).await?;
+        assert_eq!(
+            put(
+                "",
+                json!({"instrumentIds":[2],"enabled":false}),
+                "test",
+                200
+            )
+            .await["updated"],
+            1
+        );
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM aggregation_jobs WHERE status='cancelled' AND lease_token IS NULL AND lease_until IS NULL").fetch_one(&pool).await?,2);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT idempotency_key FROM aggregation_jobs JOIN aggregation_fences ON job_id=id"
+            )
+            .fetch_all(&pool)
+            .await?,
+            ["manual"]
+        );
+        sqlx::query("DROP SCHEMA md_put CASCADE")
+            .execute(&pool)
+            .await?;
+        pool.close().await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -486,7 +589,7 @@ mod tests {
         let url = "/v1/collection-targets";
         assert_eq!(
             probe(&app, url, &["first"], 200).await,
-            json!({"targets":[],"nextAfterInstrumentId":null,"onlyMissingSupported":false})
+            json!({"targets":[],"nextAfterInstrumentId":null,"onlyMissingSupported":true})
         );
         sqlx::query("INSERT INTO collection_targets(instrument_id,enabled,last_collected_ts,updated_at) VALUES (3,true,to_timestamp(120),now()),(1,false,NULL,to_timestamp(0))").execute(&pool).await?;
         let page = probe(&app, &format!("{url}?limit=1"), &["first"], 200).await;
