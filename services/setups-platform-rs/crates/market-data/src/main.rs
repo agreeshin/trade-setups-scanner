@@ -261,12 +261,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = tokio::try_join!(
         async {
             let mut pulse = tokio::time::interval(Duration::from_millis(tick as u64));
+            let mut after = 0;
             pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {biased; _=live_stop.changed()=>break, _=pulse.tick()=>{}}
-                if let Err(e) =
-                    market_data::storage::targets::reconcile_live(&pool, Utc::now().timestamp())
-                        .await
+                if let Err(e) = market_data::storage::targets::reconcile_page(
+                    &pool,
+                    Utc::now().timestamp(),
+                    &mut after,
+                )
+                .await
                 {
                     eprintln!(
                         "market-data live reconciliation failed sqlstate={:?}",

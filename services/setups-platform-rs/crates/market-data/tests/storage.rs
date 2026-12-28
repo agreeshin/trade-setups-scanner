@@ -581,6 +581,17 @@ async fn live_bootstrap() -> Result<(), Error> {
         sqlx::query("UPDATE collection_targets SET enabled=false").execute(&pool).await?;
         reconcile_live(&pool,now+180).await?;
         assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM aggregation_jobs").fetch_all(&pool).await?,["cancelled"]);
+        sqlx::query("UPDATE collection_targets SET enabled=true WHERE instrument_id=1").execute(&pool).await?;
+        reconcile_live(&pool,now+180).await?;
+        assert_eq!(sqlx::query_scalar::<_,bool>("SELECT checkpoint#>>'{live,phase}'='catchup' AND (checkpoint#>>'{live,floors,5m}')::bigint=$1 AND cursor_unix<=$1 FROM aggregation_jobs WHERE status='queued'").bind(now).fetch_all(&pool).await?,[true]);
+        for attempt in 0..2 {
+            sqlx::query("UPDATE aggregation_jobs SET status='failed',updated_at=now() WHERE status='queued'").execute(&pool).await?;
+            reconcile_live(&pool,now+180).await?;
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM aggregation_jobs WHERE status='queued'").fetch_one(&pool).await?,0);
+            sqlx::query("UPDATE aggregation_jobs SET updated_at=updated_at-interval '31 seconds'").execute(&pool).await?;
+            reconcile_live(&pool,now+180).await?;
+            assert_eq!(sqlx::query_as::<_,(i64,i64)>("SELECT count(*),count(*) FILTER(WHERE status='queued') FROM aggregation_jobs").fetch_one(&pool).await?,(3,1),"attempt {attempt}");
+        }
         pool.close().await;
         Ok(())
     }).await
