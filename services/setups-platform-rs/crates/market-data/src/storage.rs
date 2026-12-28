@@ -1,3 +1,4 @@
+pub mod aggregation;
 pub mod backfill;
 pub mod instruments;
 pub mod read;

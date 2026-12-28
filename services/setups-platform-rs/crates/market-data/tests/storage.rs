@@ -563,6 +563,30 @@ async fn history_pages() -> Result<(), Error> {
     }).await
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn history_capacity() -> Result<(), Error> {
+    use market_data::storage::aggregation::{Limits, history_rejection};
+    use sqlx::Connection;
+    with_connections(async |db,_| {
+        let mut tx=db.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(716243921)").execute(&mut *tx).await?;
+        let mut limits=Limits{jobs:2,live_reserve:1,minutes:60,bytes:i64::MAX,raw_reserve:0,targets:1,page_size:1000};
+        let capacity=Some("aggregation_capacity".to_owned());
+        assert_eq!(history_rejection(&mut tx,1,60,&limits).await?,None);
+        assert_eq!(history_rejection(&mut tx,1,61,&limits).await?,capacity);
+        sqlx::raw_sql("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch)
+            VALUES(gen_random_uuid(),1,'history','test',ARRAY['15m'],0,60,0,900,0,gen_random_uuid())").execute(&mut *tx).await?;
+        assert_eq!(history_rejection(&mut tx,1,60,&limits).await?,capacity);
+        limits.live_reserve=0;
+        assert_eq!(history_rejection(&mut tx,1,60,&limits).await?,None);
+        assert_eq!(history_rejection(&mut tx,2,60,&limits).await?.as_deref(),Some("target_limit"));
+        limits.raw_reserve=limits.bytes;
+        assert_eq!(history_rejection(&mut tx,1,1,&limits).await?,capacity);
+        tx.rollback().await
+    }).await
+}
+
 async fn check_admission(db: &mut PgConnection, other: &mut PgConnection) -> Result<(), Error> {
     use market_data::storage::backfill::{
         AdmissionError::Limit, Limits, request_backfill as admit,
