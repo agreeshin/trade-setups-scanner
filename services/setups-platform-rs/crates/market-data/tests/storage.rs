@@ -886,6 +886,19 @@ async fn ws_batch_replay() -> Result<(), Error> {
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("ws://{}", server.local_addr()?);
     let (tx, mut rx) = market_data::bybit::websocket::channel(4);
+    let pressure = tx.pressure.clone();
+    sqlx::raw_sql("CREATE SEQUENCE attempts;
+        CREATE FUNCTION fail_once() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            CASE nextval('attempts')
+                WHEN 1 THEN RAISE EXCEPTION 'temporary failure' USING ERRCODE='40001';
+                WHEN 2 THEN PERFORM pg_sleep(1.5);
+                ELSE NULL;
+            END CASE;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER retry_batch BEFORE INSERT ON candles FOR EACH ROW EXECUTE FUNCTION fail_once()")
+        .execute(&pool).await?;
     let client = tokio::spawn(async move {
         maintain(
             &url,
@@ -917,13 +930,32 @@ async fn ws_batch_replay() -> Result<(), Error> {
         })
         .await
         .unwrap();
+        let write = write_batch(&pool, &mut rx, 5000);
+        tokio::pin!(write);
+        if round == 0 {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(1100), &mut write)
+                    .await
+                    .is_err()
+            );
+            assert!(!pressure.allows_history());
+        }
         assert_eq!(
-            write_batch(&pool, &mut rx, 5000).await?,
+            write.await?,
             Some(InsertResult {
                 inserted,
                 conflicting: round
             })
         );
+        assert!(pressure.allows_history());
+        if round == 0 {
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT last_value FROM attempts")
+                    .fetch_one(&pool)
+                    .await?,
+                3
+            );
+        }
     }
     drop(rx);
     assert_eq!(client.await.unwrap(), Ok(()));

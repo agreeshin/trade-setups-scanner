@@ -278,9 +278,16 @@ pub async fn worker(
     };
     // Dropping subscriptions closes all senders; finish accepted batches before releasing ownership.
     let writer = async {
-        while let Some(result) = write_batch(pool, &mut rx, 5000).await? {
-            if result.conflicting > 0 {
-                eprintln!("market-data WS conflicts={}", result.conflicting);
+        loop {
+            match write_batch(pool, &mut rx, 5000).await {
+                Ok(None) => break,
+                Ok(Some(result)) if result.conflicting > 0 => {
+                    eprintln!("market-data WS conflicts={}", result.conflicting)
+                }
+                Ok(Some(_)) => {}
+                Err(sqlx::Error::PoolClosed) => return Err(sqlx::Error::PoolClosed),
+                // REST fallback and continuous collection recover missing minutes.
+                Err(e) => eprintln!("market-data WS batch failed after retry: {e}"),
             }
         }
         Ok(())
@@ -309,10 +316,24 @@ pub async fn write_batch(
         next.drain_into(&mut rows);
         guards.push(next);
     }
-    let mut db = pool.acquire().await?;
-    crate::storage::insert_candle_batch(&mut db, &rows, Some(timeout_ms))
-        .await
-        .map(Some)
+    // Keep the same rows and pressure guards across an uncertain commit acknowledgement.
+    let write = || async {
+        let mut db = pool.acquire().await?;
+        crate::storage::insert_candle_batch(&mut db, &rows, Some(timeout_ms))
+            .await
+            .map(Some)
+    };
+    match write().await {
+        Err(e) if !pool.is_closed() => {
+            eprintln!(
+                "market-data WS retry rows={} sqlstate={:?}",
+                rows.len(),
+                e.as_database_error().and_then(|db| db.code())
+            );
+            write().await
+        }
+        result => result,
+    }
 }
 
 pub async fn maintain(
