@@ -26,7 +26,7 @@ export const DEFAULT_FRESH_OPTIONS: FreshOptions = {
   tickMs: 2000, fallbackDelayMs: 3000, repairMinutes: 5,
   maxSymbols: 4096, concurrency: 8, maxBufferedItems: 4096,
   maxBufferedBytes: 4 * 1024 * 1024, ws: DEFAULT_WS_OPTIONS,
-  batchMaxRows: 64, batchMaxBytes: 64 * 1024, batchDwellMs: 25, batchTransactionTimeoutMs: 5000,
+  batchMaxRows: 256, batchMaxBytes: 64 * 1024, batchDwellMs: 25, batchTransactionTimeoutMs: 5000,
 };
 interface Target { id: number; symbol: string; retryAt: number }
 interface Repair { target: Target; from: number; to: number }
@@ -217,7 +217,8 @@ export class FreshCollector {
 
   canRunHistory(): boolean {
     const { oldestAgeMs, queued, bufferedBytes } = this.diagnostics();
-    return oldestAgeMs < 1000 && queued < this.options.batchMaxRows && bufferedBytes < this.options.maxBufferedBytes / 2;
+    // Larger writes must not admit history earlier during a fresh burst.
+    return oldestAgeMs < 1000 && queued < Math.min(64, this.options.batchMaxRows) && bufferedBytes < this.options.maxBufferedBytes / 2;
   }
 
   diagnostics() {

@@ -104,7 +104,7 @@ it.skipIf(!url || process.env.AGGREGATION_FRESH_LOAD !== "1")("publishes 848 sim
     const times = ids.map(id => seen.get(id)!).sort((a, b) => a - b);
     if (collector) {
       await collector.idle();
-      expect(collector.diagnostics()).toMatchObject({ inserted: 848, batches: 14, failed: 0, retries: 0, pending: 0 });
+      expect(collector.diagnostics()).toMatchObject({ inserted: 848, batches: 4, failed: 0, retries: 0, pending: 0 });
     }
     expect(ack.size).toBe(848);
     expect(times.every(Number.isFinite)).toBe(true);

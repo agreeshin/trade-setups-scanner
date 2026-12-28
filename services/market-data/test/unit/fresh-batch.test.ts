@@ -86,18 +86,26 @@ describe("bounded confirmed WS microbatches", () => {
       expect(live.diagnostics()).toEqual({ views: 0, minutes: 0 });
     } finally { live.close(); }
   });
-  it("amortizes a full 819-instrument burst into 13 bounded transactions rather than 819", async () => {
+  it.each([[256, 64], [32, 32]] as const)("limits history during a %i-row write at %i queued rows", async (batchMaxRows, threshold) => {
+    const fresh = await make(1, { batchMaxRows });
+    for (let i = 0; i < batchMaxRows + threshold - 1; i++) fresh.enqueue("TEST0USDT", bar(i));
+    expect(fresh.diagnostics()).toMatchObject({ inFlight: batchMaxRows, queued: threshold - 1 });
+    expect(fresh.canRunHistory()).toBe(true);
+    fresh.enqueue("TEST0USDT", bar(batchMaxRows + threshold - 1));
+    expect(fresh.canRunHistory()).toBe(false);
+    await fresh.idle();
+    expect(fresh.canRunHistory()).toBe(true);
+  });
+  it("amortizes a full 819-instrument burst into four bounded transactions", async () => {
     const fresh = await make(819);
     for (let n = 0; n < 819; n++) expect(fresh.enqueue(`TEST${n}USDT`, bar())).toBe(true);
     await fresh.idle();
-    expect(writer).toHaveBeenCalledTimes(13);
-    expect(writer.mock.calls.flatMap((call) => call[1])).toHaveLength(819);
-    expect(writer.mock.calls.every((call) => call[1].length <= 64)).toBe(true);
+    expect(writer.mock.calls.map((call) => call[1].length)).toEqual([256, 256, 256, 51]);
     expect(fresh.diagnostics()).toMatchObject({ committed: 819, pending: 0, bufferedBytes: 0, overflow: 0 });
     // A second burst must not be retained/deduplicated by a completed-key cache.
     for (let n = 0; n < 819; n++) fresh.enqueue(`TEST${n}USDT`, bar());
     await fresh.idle();
-    expect(writer).toHaveBeenCalledTimes(26);
+    expect(writer).toHaveBeenCalledTimes(8);
     expect(fresh.diagnostics()).toMatchObject({ pending: 0, bufferedBytes: 0, duplicates: 0 });
   });
   it("flushes a partial batch at dwell without waiting for another instrument", async () => {

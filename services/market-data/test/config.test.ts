@@ -24,8 +24,9 @@ describe("market-data resource config", () => {
   });
   it("bounds fresh microbatch rows, bytes, dwell and transaction timeout", () => {
     expect(loadConfig({ DATABASE_URL: "postgresql://example/market" }).bybit.fresh).toMatchObject({
-      batchMaxRows: 64, batchMaxBytes: 65536, batchDwellMs: 25, batchTransactionTimeoutMs: 5000,
+      batchMaxRows: 256, batchMaxBytes: 65536, batchDwellMs: 25, batchTransactionTimeoutMs: 5000,
     });
+    expect(loadConfig({ DATABASE_URL: "postgresql://example/market", BYBIT_FRESH_BATCH_MAX_ROWS: "32" }).bybit.fresh.batchMaxRows).toBe(32);
     for (const [key, value] of [["BYBIT_FRESH_BATCH_MAX_ROWS", "257"], ["BYBIT_FRESH_BATCH_MAX_BYTES", "1048577"],
       ["BYBIT_FRESH_BATCH_DWELL_MS", "0"], ["BYBIT_FRESH_BATCH_TRANSACTION_TIMEOUT_MS", "30001"]])
       expect(() => loadConfig({ DATABASE_URL: "postgresql://example/market", [key!]: value })).toThrow(key);
