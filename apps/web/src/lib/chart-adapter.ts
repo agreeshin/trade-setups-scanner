@@ -759,7 +759,8 @@ export class ChartAdapter {
       this.ensureLive();
       // A live close may arrive before the saved-history page that proves it. Confirm the
       // horizon with one metadata-only raw read instead of querying indicators beyond saved data.
-      if (this.horizonCandidate !== undefined && this.horizonCandidate > (this.latestCloseAt ?? -1)) {
+      const horizonCandidate = this.horizonCandidate;
+      if (horizonCandidate !== undefined && horizonCandidate > (this.latestCloseAt ?? -1)) {
         try {
           const latest = await this.readBars("1m", undefined, controller.signal, 1);
           if (!latest || controller.signal.aborted || !this.canLoad()) return;
@@ -768,7 +769,7 @@ export class ChartAdapter {
           // Horizon confirmation is best-effort; the next live close retries it and the
           // already drawn indicators remain on the last proven saved horizon.
         }
-        this.horizonCandidate = undefined;
+        if (this.horizonCandidate === horizonCandidate) this.horizonCandidate = undefined;
       }
       if (!this.loadAgain && this.target && !missingChartRanges(this.target, this.covered).length && !this.dragging && !this.wheelPending && this.canLoad() && !controller.signal.aborted) void this.loadIndicators(controller.signal);
     } catch (error) {
