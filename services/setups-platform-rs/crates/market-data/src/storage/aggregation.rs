@@ -72,6 +72,23 @@ pub async fn claim_history(
     allowed: bool,
     lease_ms: i32,
 ) -> Result<Option<sqlx::postgres::PgRow>, Error> {
+    claim_batch(db, allowed, lease_ms, "history").await
+}
+
+pub async fn claim_repair(
+    db: &mut PgConnection,
+    allowed: bool,
+    lease_ms: i32,
+) -> Result<Option<sqlx::postgres::PgRow>, Error> {
+    claim_batch(db, allowed, lease_ms, "repair").await
+}
+
+async fn claim_batch(
+    db: &mut PgConnection,
+    allowed: bool,
+    lease_ms: i32,
+    kind: &str,
+) -> Result<Option<sqlx::postgres::PgRow>, Error> {
     if !allowed {
         return Ok(None);
     }
@@ -79,14 +96,14 @@ pub async fn claim_history(
         return Err(Error::InvalidArgument("invalid aggregation lease".into()));
     }
     sqlx::query("WITH candidate AS (
-        SELECT id FROM aggregation_jobs WHERE kind='history' AND
+        SELECT id FROM aggregation_jobs WHERE kind=$2 AND
           ((status='queued' AND not_before<=now()) OR (status='running' AND lease_until<now()))
         ORDER BY updated_at,id FOR UPDATE SKIP LOCKED LIMIT 1
     ) UPDATE aggregation_jobs j SET status='running',lease_token=gen_random_uuid(),error=NULL,
         lease_until=now()+$1::int*interval '1 millisecond',updated_at=now()
         FROM candidate c WHERE j.id=c.id RETURNING j.id::text,lease_token::text,instrument_id,timeframes,
         from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,checkpoint,source_epoch::text,source_generation,idempotency_key")
-        .bind(lease_ms).fetch_optional(db).await
+        .bind(lease_ms).bind(kind).fetch_optional(db).await
 }
 
 use sqlx::{Connection, PgConnection, Row};
@@ -181,6 +198,15 @@ pub async fn read_history_page(
     read_page(db, job, calendar_end, limit, "history").await
 }
 
+pub async fn read_repair_page(
+    db: &mut PgConnection,
+    job: &sqlx::postgres::PgRow,
+    calendar_end: i64,
+    limit: i64,
+) -> Result<HistoryPage, PageError> {
+    read_page(db, job, calendar_end, limit, "repair").await
+}
+
 async fn read_page(
     db: &mut PgConnection,
     job: &sqlx::postgres::PgRow,
@@ -193,7 +219,7 @@ async fn read_page(
     if !(1..=5000).contains(&limit)
         || calendar_end < cursor
         || calendar_end % 60 != 0
-        || (kind == "history" && calendar_end > job.try_get::<i64, _>("effective_to_unix")?)
+        || (kind != "live" && calendar_end > job.try_get::<i64, _>("effective_to_unix")?)
     {
         return Err(Error::InvalidArgument("invalid history page".into()).into());
     }
@@ -997,13 +1023,26 @@ impl HistoryFence {
             from = from.min(state["openTimeUnix"].as_i64().ok_or_else(invalid)?);
         }
         if from < job.try_get::<i64, _>("effective_from_unix")?
-            || (kind == "history" && end > job.try_get::<i64, _>("effective_to_unix")?)
+            || (kind != "live" && end > job.try_get::<i64, _>("effective_to_unix")?)
             || end < cursor
             || from % 60 != 0
             || end % 60 != 0
         {
             return Err(invalid().into());
         }
+        // Repair acknowledges the full span only after the last page.
+        let end = if kind == "repair" {
+            from = job.try_get("effective_from_unix")?;
+            let ack_to = job.try_get::<i64, _>("to_unix")?;
+            if cp["ackFrom"].as_i64() != Some(job.try_get("from_unix")?)
+                || cp["ackTo"].as_i64() != Some(ack_to)
+            {
+                return Err(invalid().into());
+            }
+            end.max(ack_to)
+        } else {
+            end
+        };
         let expected: Option<i64> = job.try_get("source_generation")?;
         let mut page = Self {
             kind,

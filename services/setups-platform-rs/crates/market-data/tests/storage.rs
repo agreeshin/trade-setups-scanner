@@ -565,6 +565,32 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn repair_fence() -> Result<(), Error> {
+    use market_data::storage::aggregation::{
+        Limits, PageError, RepairPlan, claim_repair, read_repair_page,
+    };
+    for late in [1, 9] {
+        with_connections(async |db,other| {
+            let lo=minute(1).timestamp();
+            let generation=sqlx::query_scalar("INSERT INTO aggregation_dirty(instrument_id,spans) VALUES(1,int8multirange(int8range($1,$2))) RETURNING generation").bind(lo+60).bind(lo+540).fetch_one(&mut *db).await?;
+            let plan=RepairPlan{instrument:1,generation,dirty_from:lo+60,from:lo+60,to:lo+540,frames:vec!["5m".into()]};
+            assert!(plan.enqueue(db,Limits::default()).await?);
+            // Resume at the second bucket without any retained accumulators.
+            sqlx::query("UPDATE aggregation_jobs SET cursor_unix=$1 WHERE kind='repair'").bind(lo+300).execute(&mut *db).await?;
+            let job=claim_repair(db,true,30000).await?.unwrap();
+            assert!(claim_repair(other,true,30000).await?.is_none());
+            let page=read_repair_page(db,&job,lo+420,10).await.unwrap();
+            assert_eq!(page.through,lo+420);
+            insert_candle_batch(other,&[bar(1,late,"102")],None).await?;
+            assert!(matches!(page.fence.publication(db).await,Err(PageError::SourceChanged)));
+            Ok(())
+        }).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn repair_selection() -> Result<(), Error> {
     use market_data::storage::aggregation::plan_repair;
     with_connections(async |db,_| {
