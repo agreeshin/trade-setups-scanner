@@ -565,6 +565,27 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn history_reuse() -> Result<(), Error> {
+    use market_data::storage::aggregation::run_history_once;
+    with_connections(async |db,other| {
+        let at=|n|minute(n).timestamp();
+        for (key,end) in [("first",13),("reuse",16),("dirty",21)] {
+            if key=="dirty" {
+                sqlx::query("INSERT INTO aggregation_dirty(instrument_id,spans) VALUES(1,int8multirange(int8range($1,$2)))").bind(at(2)).bind(at(3)).execute(&mut *other).await?;
+            }
+            sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch)
+                SELECT gen_random_uuid(),1,'history',$3,ARRAY['2m','5m'],$1,$2,$1,$2,$1,epoch FROM candle_source_identity WHERE id=1").bind(at(1)).bind(at(end)).bind(key).execute(&mut *db).await?;
+            assert!(run_history_once(db,true,30000,10,at(end)).await.unwrap());
+            let cp:serde_json::Value=sqlx::query_scalar("SELECT checkpoint FROM aggregation_jobs WHERE request_hash=$1 AND status='done'").bind(key).fetch_one(&mut *other).await?;
+            assert_eq!(cp["historyReuseInitialized"],true);
+            if key=="reuse" {assert_eq!(cp["historyFloors"],json!({"2m":at(11),"5m":at(11)}));}else{assert!(cp.get("historyFloors").is_none());}
+        }
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn history_rewind() -> Result<(), Error> {
     use market_data::storage::aggregation::{PageError, run_history_once};
     with_connections(async |db,other| {

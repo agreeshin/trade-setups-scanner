@@ -220,12 +220,73 @@ pub async fn run_history_once(
     }
 }
 
+async fn initialize_history_reuse(
+    db: &mut PgConnection,
+    job: &sqlx::postgres::PgRow,
+) -> Result<Option<sqlx::postgres::PgRow>, PageError> {
+    let mut cp: serde_json::Value = job.try_get("checkpoint")?;
+    let mut cursor: i64 = job.try_get("effective_from_unix")?;
+    if job.try_get::<i64, _>("cursor_unix")? != cursor
+        || job
+            .try_get::<Option<i64>, _>("source_generation")?
+            .is_some()
+        || cp.get("historyReuseInitialized").is_some()
+        || cp["accumulators"] != serde_json::json!({})
+        || cp["version"] != 1
+    {
+        return Ok(None);
+    }
+    let id = job.try_get::<String, _>("id")?;
+    let token = job.try_get::<String, _>("lease_token")?;
+    let mut tx = db.begin().await?;
+    let instrument:i32=sqlx::query_scalar("SELECT instrument_id FROM aggregation_jobs WHERE id=$1::text::uuid AND status='running' AND lease_token=$2::text::uuid FOR UPDATE")
+        .bind(&id).bind(&token).fetch_optional(&mut *tx).await?.ok_or(PageError::OwnershipLost)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(716243922,$1)")
+        .bind(instrument)
+        .execute(&mut *tx)
+        .await?;
+    let Some((epoch_ok,coverage))=sqlx::query_as::<_,(bool,Option<i64>)>("SELECT a.source_epoch=s.epoch,
+        CASE WHEN NOT EXISTS(SELECT FROM aggregation_dirty d WHERE d.instrument_id=a.instrument_id
+            AND d.spans && int8multirange(int8range(a.effective_from_unix,donor.hi))) THEN donor.hi END
+        FROM aggregation_jobs a JOIN candle_source_identity s ON s.id=1
+        LEFT JOIN LATERAL (SELECT least(j.cursor_unix,j.to_unix,a.to_unix) hi FROM aggregation_jobs j
+          WHERE j.instrument_id=a.instrument_id AND j.kind='history' AND j.status='done' AND j.source_epoch=a.source_epoch
+          AND j.from_unix<=a.from_unix AND j.timeframes @> a.timeframes AND least(j.cursor_unix,j.to_unix,a.to_unix)>a.from_unix
+          AND ((NOT j.checkpoint ? 'historyReuseInitialized' AND NOT j.checkpoint ? 'historyCoverage') OR
+            (j.checkpoint#>>'{historyCoverage,version}'='1' AND j.checkpoint#>>'{historyCoverage,throughUnix}'=j.cursor_unix::text))
+          ORDER BY hi DESC,j.id LIMIT 1) donor ON true
+        WHERE a.id=$1::text::uuid AND NOT EXISTS(SELECT FROM aggregation_fences WHERE job_id=a.id)")
+        .bind(&id).fetch_optional(&mut *tx).await? else {tx.commit().await?;return Ok(None)};
+    if !epoch_ok {
+        return Err(PageError::EpochChanged);
+    }
+    if let Some(end) = coverage {
+        let from: i64 = job.try_get("from_unix")?;
+        cursor = end;
+        for tf in job.try_get::<Vec<String>, _>("timeframes")? {
+            let floor = crate::aggregation::Accumulator::bounds(&tf, from.max(end - 60))
+                .map_err(PageError::Invalid)?
+                .0;
+            cp["historyFloors"][&tf] = floor.into();
+            cursor = cursor.min(floor);
+        }
+    }
+    cp["historyReuseInitialized"] = true.into();
+    let updated=sqlx::query("UPDATE aggregation_jobs SET cursor_unix=$2,checkpoint=$3,updated_at=now() WHERE id=$1::text::uuid AND lease_token=$4::text::uuid
+        RETURNING id::text,lease_token::text,instrument_id,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,checkpoint,source_epoch::text,source_generation,idempotency_key")
+        .bind(id).bind(cursor).bind(cp).bind(token).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Some(updated))
+}
+
 async fn process_history(
     db: &mut PgConnection,
     job: &sqlx::postgres::PgRow,
     page_size: i64,
     now: i64,
 ) -> Result<(), PageError> {
+    let initialized = initialize_history_reuse(db, job).await?;
+    let job = initialized.as_ref().unwrap_or(job);
     let cursor: i64 = job.try_get("cursor_unix")?;
     let end = job
         .try_get::<i64, _>("effective_to_unix")?

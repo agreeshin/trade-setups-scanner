@@ -424,7 +424,7 @@ impl Accumulator {
         }
         Ok(result)
     }
-    fn bounds(tf: &str, t: i64) -> Result<(i64, i64), Invalid> {
+    pub(crate) fn bounds(tf: &str, t: i64) -> Result<(i64, i64), Invalid> {
         if t.unsigned_abs() > 8_640_000_000_000 {
             return Err(Invalid::Timestamp);
         }
