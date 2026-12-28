@@ -81,6 +81,7 @@ pub async fn worker(
     gate: &Gate,
     owner: &mut sqlx::PgConnection,
     mut stop: tokio::sync::watch::Receiver<()>,
+    pressure: &crate::bybit::websocket::Pressure,
 ) -> Result<(), sqlx::Error> {
     use sqlx::Connection;
     let mut pulse = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -90,7 +91,7 @@ pub async fn worker(
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
         while stop.has_changed().is_ok() && tokio::time::Instant::now() < deadline {
             owner.ping().await?;
-            match run_gap_once(pool, client, base, gate, &stop).await {
+            match run_gap_once(pool, client, base, gate, &stop, pressure).await {
                 Ok(true) => continue,
                 Ok(false) => break,
                 Err(e) => {
@@ -101,7 +102,11 @@ pub async fn worker(
         }
         while stop.has_changed().is_ok() {
             owner.ping().await?;
-            match run_once(pool, client, base, gate, || stop.has_changed().is_ok()).await {
+            match run_once(pool, client, base, gate, || {
+                stop.has_changed().is_ok() && pressure.allows_history()
+            })
+            .await
+            {
                 Ok(true) => continue,
                 Ok(false) => break,
                 Err(e) => {
@@ -232,7 +237,7 @@ async fn repair_page(
     gate: &Gate,
     id: i32,
     job: i32,
-    stop: &tokio::sync::watch::Receiver<()>,
+    can_run: impl Fn() -> bool,
 ) -> Result<Option<RepairPage>, RepairError> {
     let gaps = checked_gaps(pool, client, base, gate, id).await?;
     if gaps.is_empty() {
@@ -255,7 +260,7 @@ async fn repair_page(
         let length = ((to - from).num_minutes() + 1).min(budget);
         let end = from + TimeDelta::minutes(length - 1);
         while from <= end {
-            if !matches!(stop.has_changed(), Ok(false)) {
+            if !can_run() {
                 total.more = true;
                 return Ok(Some(total));
             }
@@ -288,11 +293,16 @@ pub async fn run_gap_once(
     base: &reqwest::Url,
     gate: &Gate,
     stop: &tokio::sync::watch::Receiver<()>,
+    pressure: &crate::bybit::websocket::Pressure,
 ) -> Result<bool, sqlx::Error> {
+    let allowed = || matches!(stop.has_changed(), Ok(false)) && pressure.allows_history();
+    if !allowed() {
+        return Ok(false);
+    }
     let Some((job,id))=sqlx::query_as::<_,(i32,i32)>("UPDATE gap_repair_jobs SET status='running',updated_at=statement_timestamp()
         WHERE id=(SELECT id FROM gap_repair_jobs WHERE status IN ('queued','running') ORDER BY id LIMIT 1 FOR UPDATE)
         RETURNING id,instrument_id").fetch_optional(pool).await? else{return Ok(false)};
-    let result = repair_page(pool, client, base, gate, id, job, stop).await;
+    let result = repair_page(pool, client, base, gate, id, job, allowed).await;
     let (status, error) = match result {
         Ok(Some(page)) => {
             let status = if page.pending.is_some()
@@ -324,7 +334,7 @@ pub async fn run_gap_once(
     };
     sqlx::query("UPDATE gap_repair_jobs SET status=$2,error=$3,updated_at=statement_timestamp() WHERE id=$1")
         .bind(job).bind(status).bind(error).execute(pool).await?;
-    Ok(status != "queued")
+    Ok(status != "queued" && allowed())
 }
 
 /// Returns the first minute still awaiting exchange publication, not a job checkpoint.

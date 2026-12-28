@@ -95,7 +95,19 @@ async fn repair_budget_resume() -> Result<(), Error> {
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let gate = Gate::new(tokio::time::Instant::now());
     let (_stop, rx) = tokio::sync::watch::channel(());
-    assert!(!run_gap_once(&pool, &client, &base, &gate, &interrupted).await?);
+    let (fresh, buffer) = market_data::bybit::websocket::channel(64);
+    for n in 0..64 {
+        fresh.enqueue(vec![bar(1, n, "101")]).unwrap();
+    }
+    assert!(!run_gap_once(&pool, &client, &base, &gate, &rx, &fresh.pressure).await?);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM gap_repair_jobs")
+            .fetch_one(&pool)
+            .await?,
+        "queued"
+    );
+    drop(buffer);
+    assert!(!run_gap_once(&pool, &client, &base, &gate, &interrupted, &fresh.pressure).await?);
     assert_eq!(
         sqlx::query_as::<_, (String, i32, i32)>(
             "SELECT status,gaps_processed,verified_minutes FROM gap_repair_jobs"
@@ -109,7 +121,7 @@ async fn repair_budget_resume() -> Result<(), Error> {
         (minute(1441), minute(1441))
     );
     for (status, gaps, minutes) in [("running", 2, 201440), ("done", 3, 201441)] {
-        assert!(run_gap_once(&pool, &client, &base, &gate, &rx).await?);
+        assert!(run_gap_once(&pool, &client, &base, &gate, &rx, &fresh.pressure).await?);
         assert_eq!(
             sqlx::query_as::<_, (String, i32, i32)>(
                 "SELECT status,gaps_processed,verified_minutes FROM gap_repair_jobs"
@@ -169,7 +181,8 @@ async fn repair_page_publication() -> Result<(), Error> {
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let gate = Gate::new(tokio::time::Instant::now());
     let (_stop, rx) = tokio::sync::watch::channel(());
-    let run = || run_gap_once(&pool, &client, &base, &gate, &rx);
+    let pressure = Default::default();
+    let run = || run_gap_once(&pool, &client, &base, &gate, &rx, &pressure);
     let progress = || {
         sqlx::query_as::<_,(String,i32,i32,i32)>("SELECT status,gaps_processed,filled_minutes,verified_minutes FROM gap_repair_jobs WHERE instrument_id=1").fetch_one(&pool)
     };
@@ -388,7 +401,15 @@ async fn fresh_tail_partial_retry() -> Result<(), Error> {
     let gate = Gate::new(tokio::time::Instant::now());
     for (from, tail, count) in [(first, last, 2i64), (last, now, 3)] {
         collect_once(&mut *pool.acquire().await?, now, Default::default()).await?;
-        assert!(run_once(&pool, &client, &base, &gate, || true).await?);
+        let (fresh, buffer) = market_data::bybit::websocket::channel(64);
+        for n in 0..64 {
+            fresh.enqueue(vec![bar(1, n, "101")]).unwrap();
+        }
+        let allowed = || fresh.pressure.allows_history();
+        assert!(!run_once(&pool, &client, &base, &gate, allowed).await?);
+        assert!(requests.try_recv().is_err());
+        drop(buffer);
+        assert!(run_once(&pool, &client, &base, &gate, allowed).await?);
         assert_eq!(
             requests.try_recv().unwrap(),
             (from.timestamp_millis(), last.timestamp_millis())
@@ -741,7 +762,12 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("ws://{}", listener.local_addr()?);
     let (stop, rx) = tokio::sync::watch::channel(());
-    let run = market_data::bybit::websocket::worker(&pool, &url, rx);
+    let run = market_data::bybit::websocket::worker(
+        &pool,
+        &url,
+        rx,
+        market_data::bybit::websocket::channel(4096),
+    );
     let feed = async {
         let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
             .await
@@ -1382,7 +1408,16 @@ async fn background_history() -> Result<(), Error> {
             tokio::join!(
                 async {
                     let mut owner = owner;
-                    backfill::worker(&pool, &client, &base, &gate, &mut owner, rx).await?;
+                    backfill::worker(
+                        &pool,
+                        &client,
+                        &base,
+                        &gate,
+                        &mut owner,
+                        rx,
+                        &Default::default(),
+                    )
+                    .await?;
                     owner.close().await
                 },
                 async {

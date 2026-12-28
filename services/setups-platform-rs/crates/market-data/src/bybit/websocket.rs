@@ -252,8 +252,8 @@ pub async fn worker(
     pool: &sqlx::PgPool,
     url: &str,
     mut stop: tokio::sync::watch::Receiver<()>,
+    (tx, mut rx): (Sender, mpsc::Receiver<Envelope>),
 ) -> Result<(), sqlx::Error> {
-    let (tx, mut rx) = channel(4096);
     let subscriptions = async move {
         let mut groups = Subscriptions::default();
         let mut tick = tokio::time::interval(Duration::from_secs(5));

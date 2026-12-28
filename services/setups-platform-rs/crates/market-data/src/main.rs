@@ -227,6 +227,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let history_stop = stopped.clone();
     let history = async {
         if let Some(mut owner) = owner {
+            let queue = market_data::bybit::websocket::channel(4096);
+            let pressure = queue.0.pressure.clone();
             let mut stop_plans = history_stop.clone();
             let schedule = async {
                 let mut pulse = tokio::time::interval(Duration::from_secs(30));
@@ -263,7 +265,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 market_data::bybit::websocket::worker(
                     &pool,
                     "wss://stream.bybit.com/v5/public/linear",
-                    history_stop.clone()
+                    history_stop.clone(),
+                    queue
                 ),
                 market_data::backfill::worker(
                     &pool,
@@ -272,6 +275,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &listing.2,
                     &mut owner,
                     history_stop,
+                    &pressure,
                 )
             )?;
             owner.close().await?;
