@@ -592,6 +592,19 @@ async fn live_bootstrap() -> Result<(), Error> {
             reconcile_live(&pool,now+180).await?;
             assert_eq!(sqlx::query_as::<_,(i64,i64)>("SELECT count(*),count(*) FILTER(WHERE status='queued') FROM aggregation_jobs").fetch_one(&pool).await?,(3,1),"attempt {attempt}");
         }
+        use market_data::storage::{aggregation::Limits,targets::admit_live};
+        let mut budget=Limits{jobs:1,bytes:1,..Limits::default()};
+        assert!(!admit_live(&pool,budget,now+180).await?);
+        assert!(sqlx::query_scalar::<_,bool>("SELECT error='waiting_live_capacity' AND checkpoint#>>'{live,admitted}'='false' FROM aggregation_jobs WHERE status='queued'").fetch_one(&pool).await?);
+        budget.bytes=i64::MAX;
+        let (a,b)=tokio::try_join!(admit_live(&pool,budget,now+180),admit_live(&pool,budget,now+180))?;
+        assert_ne!(a,b);
+        assert!(sqlx::query_scalar::<_,bool>("SELECT error IS NULL AND checkpoint#>>'{live,admitted}'='true' AND (checkpoint#>>'{live,goalUnix}')::bigint=$1 FROM aggregation_jobs WHERE status='queued'").bind(now+180).fetch_one(&pool).await?);
+        sqlx::query("UPDATE collection_targets SET enabled=true WHERE instrument_id=2").execute(&pool).await?;
+        reconcile_live(&pool,now+180).await?;
+        assert!(!admit_live(&pool,budget,now+180).await?);
+        budget.jobs=2;
+        assert!(admit_live(&pool,budget,now+180).await?);
         pool.close().await;
         Ok(())
     }).await

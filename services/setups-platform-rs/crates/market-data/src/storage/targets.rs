@@ -40,6 +40,88 @@ fn valid_live(cp: &serde_json::Value) -> bool {
         })
 }
 
+/// Admit one finite live warmup under the same lock as history reservations.
+pub async fn admit_live(
+    pool: &PgPool,
+    limits: super::aggregation::Limits,
+    now: i64,
+) -> Result<bool, Error> {
+    use serde_json::json;
+    use sqlx::Row;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(716243921)")
+        .execute(&mut *tx)
+        .await?;
+    let Some(job)=sqlx::query("SELECT j.id::text,j.instrument_id,j.timeframes,j.checkpoint,j.cursor_unix,j.from_unix,j.effective_from_unix
+        FROM aggregation_jobs j JOIN collection_targets c USING(instrument_id)
+        LEFT JOIN instrument_watermarks w USING(instrument_id)
+        WHERE j.kind='live' AND j.status='queued' AND c.enabled AND NOT coalesce((checkpoint#>>'{live,admitted}')::boolean,false)
+          AND (coalesce(checkpoint#>>'{live,phase}','fresh')<>'fresh' OR extract(epoch FROM w.latest_open_time)+60-j.cursor_unix>$1)
+          AND (j.not_before<=now() OR extract(epoch FROM w.latest_open_time)+60>j.cursor_unix)
+        ORDER BY j.updated_at,j.id LIMIT 1 FOR UPDATE OF j").bind((limits.page_size*60).max(120)).fetch_optional(&mut *tx).await? else {tx.commit().await?;return Ok(false)};
+    let current = now - now.rem_euclid(60);
+    let mut cp: serde_json::Value = job.try_get("checkpoint")?;
+    let frames: Vec<String> = job.try_get("timeframes")?;
+    let mut cursor: i64 = job.try_get("cursor_unix")?;
+    let invalid = || Error::Protocol("invalid live checkpoint".into());
+    if !valid_live(&cp) || frames.is_empty() {
+        return Err(invalid());
+    }
+    let legacy = cp.get("live").is_none();
+    if legacy {
+        let started = cursor > job.try_get::<i64, _>("effective_from_unix")?
+            || cp["accumulators"] != json!({});
+        cp["live"] = json!({"version":1,"floors":{},"phase":if started{"catchup"}else{"bootstrap"},"goalUnix":if started{current}else{0},"admitted":false,"started":started});
+    }
+    let started = cp["live"]["started"] == true;
+    let mut progress = cp["live"].clone();
+    let mut end = current + 60;
+    for tf in frames {
+        let bounds = |t| crate::aggregation::Accumulator::bounds(&tf, t).map_err(|_| invalid());
+        let (open, close) = bounds(current)?;
+        end = end.max(close);
+        if legacy && started {
+            cp["live"]["floors"][&tf] = bounds(job.try_get("from_unix")?)?.0.into();
+        }
+        progress["floors"][&tf] = cp["live"]["floors"][&tf].as_i64().unwrap_or(open).into();
+    }
+    if !started {
+        cursor = progress["floors"]
+            .as_object()
+            .ok_or_else(invalid)?
+            .values()
+            .filter_map(|f| f.as_i64())
+            .min()
+            .ok_or_else(invalid)?;
+    }
+    let goal = current.max(cursor);
+    let minutes = (goal - cursor) / 60;
+    let allowed=minutes<=limits.minutes && sqlx::query_scalar::<_,bool>("WITH derived AS (
+        SELECT count(*) pending,coalesce(sum(greatest(0,(CASE WHEN kind='live' THEN (checkpoint#>>'{live,goalUnix}')::bigint ELSE effective_to_unix END)-cursor_unix)/60),0) minutes
+        FROM aggregation_jobs WHERE status IN ('queued','running') AND (kind IN ('history','repair') OR (kind='live' AND (checkpoint#>>'{live,admitted}')::boolean))
+        ), raw AS (SELECT coalesce(sum((greatest(0,extract(epoch FROM (to_ts-from_ts))/60)+1)*512+4096),0) bytes
+        FROM backfill_jobs WHERE status IN ('queued','running','cancel_requested'))
+        SELECT pending<$1 AND (SELECT count(*) FROM collection_targets WHERE enabled AND instrument_id<=$2)<=$3
+        AND pg_database_size(current_database())+raw.bytes+(derived.minutes+$4::bigint)*512+$5::bigint<=$6::bigint FROM derived,raw")
+        .bind(limits.jobs).bind(job.try_get::<i32,_>("instrument_id")?).bind(limits.targets).bind(minutes).bind(limits.raw_reserve).bind(limits.bytes).fetch_one(&mut *tx).await?;
+    if allowed {
+        if progress["phase"] == "fresh" {
+            progress["phase"] = json!("catchup");
+        }
+        progress["goalUnix"] = goal.into();
+        progress["started"] = true.into();
+        progress["admitted"] = true.into();
+        cp["live"] = progress;
+    }
+    sqlx::query("UPDATE aggregation_jobs SET checkpoint=$2,error=CASE WHEN $3 THEN NULL ELSE 'waiting_live_capacity' END,updated_at=now(),
+        cursor_unix=CASE WHEN $4 THEN $5 ELSE cursor_unix END,from_unix=CASE WHEN $4 THEN $5 ELSE from_unix END,
+        effective_from_unix=CASE WHEN $4 THEN $5 ELSE effective_from_unix END,to_unix=CASE WHEN $4 THEN $6 ELSE to_unix END,
+        effective_to_unix=CASE WHEN $4 THEN $7 ELSE effective_to_unix END WHERE id=$1::text::uuid")
+        .bind(job.try_get::<String,_>("id")?).bind(cp).bind(allowed).bind(allowed&&!started).bind(cursor).bind(current+60).bind(end).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(allowed)
+}
+
 pub async fn reconcile_live(pool: &PgPool, now: i64) -> Result<(), Error> {
     reconcile_page(pool, now, &mut 0).await
 }
