@@ -538,6 +538,31 @@ async fn background_history() -> Result<(), Error> {
     .await
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn history_pages() -> Result<(), Error> {
+    use market_data::storage::backfill::{Limits, dispatch_plan};
+    with_connections(async |db,_| {
+        let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await?;
+        sqlx::raw_sql("INSERT INTO instruments(exchange_id,category,symbol) SELECT 1,'linear','PAGE'||n FROM generate_series(1,67) n;
+        INSERT INTO backfill_plans(from_ts,to_ts,requested_by,workflow_version) SELECT to_timestamp(0),to_timestamp(60),'test',v FROM (VALUES(1),(1),(0)) t(v);
+        INSERT INTO backfill_plan_items(plan_id,instrument_id) SELECT CASE WHEN id<=67 THEN 1 WHEN id=68 THEN 2 ELSE 3 END,id FROM instruments WHERE symbol LIKE 'PAGE%' ORDER BY id").execute(&pool).await?;
+        let count=||async {sqlx::query_scalar::<_,i64>("SELECT count(*) FROM backfill_jobs").fetch_one(&pool).await};
+        let limits=Limits{jobs:64,..Default::default()};
+        dispatch_plan(&pool,None,limits).await?;
+        assert_eq!(count().await?,64);
+        dispatch_plan(&pool,None,limits).await?;
+        assert_eq!(count().await?,64);
+        sqlx::raw_sql("UPDATE backfill_plans SET status='cancelled' WHERE id=2; UPDATE backfill_jobs SET status='done'").execute(&pool).await?;
+        dispatch_plan(&pool,None,limits).await?;
+        assert_eq!(count().await?,66);
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM backfill_plans ORDER BY id").fetch_all(&pool).await?,["completed","cancelled","completed"]);
+        pool.close().await;Ok(())
+    }).await
+}
+
 async fn check_admission(db: &mut PgConnection, other: &mut PgConnection) -> Result<(), Error> {
     use market_data::storage::backfill::{
         AdmissionError::Limit, Limits, request_backfill as admit,

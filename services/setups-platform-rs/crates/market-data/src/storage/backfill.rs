@@ -214,26 +214,24 @@ async fn admit(
     }
 }
 
-pub async fn dispatch_plan(pool: &sqlx::PgPool, plan: i32, limits: Limits) -> Result<(), Error> {
-    let ids=sqlx::query_scalar::<_,i32>("SELECT instrument_id FROM backfill_plan_items WHERE plan_id=$1 AND status='pending' ORDER BY updated_at,instrument_id LIMIT 64").bind(plan).fetch_all(pool).await?;
-    if ids.is_empty() {
-        return Ok(());
-    }
-    for id in ids {
+pub async fn dispatch_plan(
+    pool: &sqlx::PgPool,
+    plan: impl Into<Option<i32>>,
+    limits: Limits,
+) -> Result<(), Error> {
+    let ids=sqlx::query_as::<_,(i32,i32)>("SELECT i.plan_id,i.instrument_id FROM backfill_plan_items i JOIN backfill_plans p ON p.id=i.plan_id
+        WHERE ($1::int IS NULL OR i.plan_id=$1) AND p.status='active' AND i.status='pending'
+        ORDER BY i.updated_at,i.plan_id,i.instrument_id LIMIT 64").bind(plan.into()).fetch_all(pool).await?;
+    let mut plans = std::collections::BTreeSet::new();
+    for (plan, id) in ids {
+        plans.insert(plan);
         let mut tx = pool.begin().await?;
-        let Some((from,to,owner))=sqlx::query_as::<_,(DateTime<Utc>,DateTime<Utc>,String)>("SELECT from_ts,to_ts,requested_by FROM backfill_plans WHERE id=$1 AND status='active' AND workflow_version=1 FOR UPDATE").bind(plan).fetch_optional(&mut *tx).await? else{return Ok(());};
+        let Some((from,to,mut owner,version))=sqlx::query_as::<_,(DateTime<Utc>,DateTime<Utc>,String,i32)>("SELECT from_ts,to_ts,requested_by,workflow_version FROM backfill_plans WHERE id=$1 AND status='active' FOR UPDATE").bind(plan).fetch_optional(&mut *tx).await? else{continue;};
+        if version == 1 {
+            owner.push_str(&format!(":plan:{plan}"));
+        }
         if sqlx::query("SELECT 1 FROM backfill_plan_items WHERE plan_id=$1 AND instrument_id=$2 AND status='pending' FOR UPDATE").bind(plan).bind(id).fetch_optional(&mut *tx).await?.is_none(){continue;}
-        match admit(
-            &mut tx,
-            id,
-            from,
-            to,
-            &format!("{owner}:plan:{plan}"),
-            limits,
-            true,
-        )
-        .await
-        {
+        match admit(&mut tx, id, from, to, &owner, limits, version == 1).await {
             Ok(job) => {
                 sqlx::query("UPDATE backfill_plan_items SET status='enqueued',job_id=$3,raw_ready=($3::int IS NULL),aggregation_status=CASE WHEN $3 IS NULL THEN 'pending' ELSE 'waiting_raw' END,error=NULL,updated_at=statement_timestamp() WHERE plan_id=$1 AND instrument_id=$2").bind(plan).bind(id).bind(job).execute(&mut *tx).await?;
             }
@@ -248,7 +246,9 @@ pub async fn dispatch_plan(pool: &sqlx::PgPool, plan: i32, limits: Limits) -> Re
         }
         tx.commit().await?;
     }
-    sqlx::query("UPDATE backfill_plans SET status='completed',updated_at=now() WHERE id=$1 AND status='active' AND NOT EXISTS(SELECT FROM backfill_plan_items WHERE plan_id=$1 AND status='pending')").bind(plan).execute(pool).await?;
+    if !plans.is_empty() {
+        sqlx::query("UPDATE backfill_plans p SET status='completed',updated_at=now() WHERE id=ANY($1) AND status='active' AND NOT EXISTS(SELECT FROM backfill_plan_items WHERE plan_id=p.id AND status='pending')").bind(plans.into_iter().collect::<Vec<_>>()).execute(pool).await?;
+    }
     // TODO: advance ready items here when HTF history admission is ported.
     Ok(())
 }

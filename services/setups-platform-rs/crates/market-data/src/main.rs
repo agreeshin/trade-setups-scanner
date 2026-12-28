@@ -173,8 +173,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         reqwest::Url::parse("https://api.bybit.com")?,
         gate.clone(),
     );
-    let router =
-        app(pool.clone(), &keys, backfill_limits()?).layer(axum::Extension(listing.clone()));
+    let limits = backfill_limits()?;
+    let router = app(pool.clone(), &keys, limits).layer(axum::Extension(listing.clone()));
     let owner = if env::var("BYBIT_INGEST_ENABLED").as_deref() == Ok("1") {
         Some(market_data::backfill::start(&pool).await?)
     } else {
@@ -183,15 +183,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let history_stop = stopped.clone();
     let history = async {
         if let Some(owner) = owner {
-            market_data::backfill::worker(
-                &pool,
-                &listing.0,
-                &listing.1,
-                &listing.2,
-                owner,
-                history_stop,
-            )
-            .await?;
+            let mut stop_plans = history_stop.clone();
+            let schedule = async {
+                let mut pulse = tokio::time::interval(Duration::from_secs(30));
+                pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {biased; _=stop_plans.changed()=>return Ok(()), _=pulse.tick()=>{}}
+                    if let Err(e) =
+                        market_data::storage::backfill::dispatch_plan(&pool, None, limits).await
+                    {
+                        eprintln!("history_schedule_failed: {e}");
+                    }
+                }
+            };
+            tokio::try_join!(
+                schedule,
+                market_data::backfill::worker(
+                    &pool,
+                    &listing.0,
+                    &listing.1,
+                    &listing.2,
+                    owner,
+                    history_stop,
+                )
+            )?;
         }
         Ok::<(), Box<dyn std::error::Error>>(())
     };
