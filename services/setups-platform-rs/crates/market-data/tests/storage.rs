@@ -1938,6 +1938,13 @@ async fn cold_catchup() -> Result<(), Error> {
         reconcile_live(&setup,now).await?;
         insert_candle_batch(db,&[Observation{open_time:DateTime::from_timestamp(now-60,0).unwrap(),..bar(1,1,"102")}],None).await?;
         assert!(admit_live(&setup,Limits::default(),now).await?);
+        sqlx::raw_sql("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,idempotency_key)
+            SELECT gen_random_uuid(),2,'history','test',ARRAY['15m'],0,900,0,900,0,epoch,'live-warmup:window:cold' FROM candle_source_identity WHERE id=1;
+            CREATE TABLE claim_order (seq int GENERATED ALWAYS AS IDENTITY, kind text);
+            CREATE FUNCTION record_claim() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                INSERT INTO claim_order(kind) VALUES (NEW.kind); RETURN NEW;
+            END $$;
+            CREATE TRIGGER record_claim AFTER UPDATE ON aggregation_jobs FOR EACH ROW WHEN (NEW.status='running' AND OLD.status='queued') EXECUTE FUNCTION record_claim();").execute(&mut *db).await?;
         let capacity=Capacity::new(2);
         capacity.update(Some(Sample{cpus:4,memory_slots:4,connection_slots:4,load:Load::Low}));
         let (stop,rx)=tokio::sync::watch::channel(());
@@ -1948,6 +1955,10 @@ async fn cold_catchup() -> Result<(), Error> {
             while !sqlx::query_scalar::<_,bool>("SELECT cursor_unix=$1 AND checkpoint#>>'{live,phase}'='fresh' FROM aggregation_jobs WHERE instrument_id=1 AND kind='live'").bind(now).fetch_one(&mut *db).await? {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            while !sqlx::query_scalar::<_,bool>("SELECT status='done' FROM aggregation_jobs WHERE idempotency_key='live-warmup:window:cold'").fetch_one(&mut *db).await? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(sqlx::query_scalar::<_,String>("SELECT kind FROM claim_order ORDER BY seq").fetch_all(&mut *db).await?,["live","history"]);
             insert_candle_batch(db,&[Observation{open_time:DateTime::from_timestamp(now,0).unwrap(),..bar(1,2,"103")}],None).await?;
             tokio::time::sleep(Duration::from_millis(150)).await;
             assert_eq!(sqlx::query_scalar::<_,i64>("SELECT cursor_unix FROM aggregation_jobs WHERE instrument_id=1 AND kind='live'").fetch_one(&mut *db).await?,now);

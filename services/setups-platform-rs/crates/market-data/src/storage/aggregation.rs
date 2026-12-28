@@ -492,7 +492,15 @@ pub async fn catchup_workers(
                     if !capacity.database(history_allowed(&mut db,limits)).await? || !pressure.allows_history() || !matches!(stop.has_changed(),Ok(false)) || index>=capacity.snapshot().limit {return Ok(false);}
                     let previous:String=sqlx::query_scalar("SHOW statement_timeout").fetch_one(&mut *db).await?;
                     sqlx::query("SELECT set_config('statement_timeout',$1,false)").bind(statement_ms.to_string()).execute(&mut *db).await?;
-                    let result=run_live_once(&mut db,LiveLane::Catchup{history_allowed:true},lease_ms,limits.page_size,chrono::Utc::now().timestamp()).await;
+                    // Keep both claims under one permit and restore the timeout even on error.
+                    let result=async {
+                        if run_live_once(&mut db,LiveLane::Catchup{history_allowed:true},lease_ms,limits.page_size,chrono::Utc::now().timestamp()).await? {
+                            return Ok(true);
+                        }
+                        if !capacity.database(history_allowed(&mut db,limits)).await? || !pressure.allows_history() || !matches!(stop.has_changed(),Ok(false)) || index>=capacity.snapshot().limit {return Ok(false);}
+                        let Some(job)=claim_window(&mut db,true,lease_ms).await? else {return Ok(false)};
+                        run_claimed_history(&mut db,&job,limits.page_size,chrono::Utc::now().timestamp()).await
+                    }.await;
                     if let Err(e)=sqlx::query("SELECT set_config('statement_timeout',$1,false)").bind(previous).execute(&mut *db).await {
                         db.close_on_drop();
                         return Err(PageError::Database(e));
@@ -713,8 +721,17 @@ pub async fn run_history_once(
     let Some(job) = claim_history(db, allowed, lease_ms).await? else {
         return Ok(false);
     };
-    let result = process_history(db, &job, page_size, now).await;
-    finish_page(db, &job, result, None).await
+    run_claimed_history(db, &job, page_size, now).await
+}
+
+async fn run_claimed_history(
+    db: &mut PgConnection,
+    job: &sqlx::postgres::PgRow,
+    page_size: i64,
+    now: i64,
+) -> Result<bool, PageError> {
+    let result = process_history(db, job, page_size, now).await;
+    finish_page(db, job, result, None).await
 }
 
 pub async fn run_repair_once(
