@@ -9,6 +9,52 @@ use crate::{
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::PgPool;
 
+#[derive(Debug)]
+pub enum RepairError {
+    NoHistory,
+    SymbolUnavailable,
+    Database(sqlx::Error),
+    Exchange(ListingError),
+}
+
+pub async fn checked_gaps(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    gate: &Gate,
+    id: i32,
+) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, RepairError> {
+    let (symbol,first,last)=sqlx::query_as::<_,(String,DateTime<Utc>,DateTime<Utc>)>(
+        "SELECT i.symbol,b.first_ts,b.last_ts FROM instruments i CROSS JOIN LATERAL
+         (SELECT min(open_time) first_ts,max(open_time) last_ts FROM candles WHERE instrument_id=i.id) b
+         WHERE i.id=$1 AND b.first_ts IS NOT NULL")
+        .bind(id).fetch_optional(pool).await.map_err(RepairError::Database)?.ok_or(RepairError::NoHistory)?;
+    // An empty response for known history cannot establish absence of trading.
+    let bars = minutes::fetch(
+        client,
+        base,
+        gate,
+        Some(pool),
+        Window {
+            symbol: &symbol,
+            instrument_id: id,
+            start_ms: first.timestamp_millis(),
+            end_ms: last.min(first + TimeDelta::minutes(719)).timestamp_millis(),
+            priority: Priority::History,
+            attempts: 6,
+        },
+    )
+    .await
+    .map_err(RepairError::Exchange)?;
+    if bars.is_empty() {
+        return Err(RepairError::SymbolUnavailable);
+    }
+    let mut db = pool.acquire().await.map_err(RepairError::Database)?;
+    crate::storage::backfill::internal_gaps(&mut db, id)
+        .await
+        .map_err(RepairError::Database)
+}
+
 // Keep the session lock out of the idle pool, including on startup failure.
 pub async fn start(
     pool: &PgPool,

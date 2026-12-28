@@ -46,6 +46,71 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn repair_sanity_window() -> Result<(), Error> {
+    use market_data::{
+        backfill::{RepairError, checked_gaps},
+        bybit::gate::Gate,
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await?;
+    let mut db = pool.acquire().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_sanity; SET search_path=md_sanity")
+        .execute(&mut *db)
+        .await?;
+    setup(&mut db).await?;
+    insert_candle_batch(&mut db, &[bar(1, 0, "100"), bar(1, 4, "101")], None).await?;
+    drop(db);
+    let app = axum::Router::new().route(
+        "/v5/market/kline",
+        axum::routing::get(
+            |axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| async move {
+                assert_eq!(q["symbol"], "A");
+                assert_eq!(q["start"], minute(0).timestamp_millis().to_string());
+                let list = if q["end"] == minute(4).timestamp_millis().to_string() {
+                    json!([])
+                } else {
+                    assert_eq!(q["end"], minute(719).timestamp_millis().to_string());
+                    json!([[q["start"], "100", "105", "98", "100", "1.50", "150.25"]])
+                };
+                axum::Json(json!({"retCode":0,"result":{"list":list}}))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = reqwest::Url::parse(&format!("http://{}", listener.local_addr()?)).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let gate = Gate::new(tokio::time::Instant::now());
+    let check = |id| checked_gaps(&pool, &client, &base, &gate, id);
+    assert!(matches!(check(2).await, Err(RepairError::NoHistory)));
+    assert!(matches!(
+        check(1).await,
+        Err(RepairError::SymbolUnavailable)
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM gap_verifications")
+            .fetch_one(&pool)
+            .await?,
+        0
+    );
+    insert_candle_batch(&mut *pool.acquire().await?, &[bar(1, 800, "102")], None).await?;
+    assert_eq!(
+        check(1).await.unwrap(),
+        [(minute(1), minute(3)), (minute(5), minute(799))]
+    );
+    server.abort();
+    sqlx::query("DROP SCHEMA md_sanity CASCADE")
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn internal_gap_edges() -> Result<(), Error> {
     use market_data::storage::backfill::internal_gaps;
     let mut db = connect().await?;
