@@ -319,6 +319,25 @@ async fn backfill_admission() -> Result<(), Error> {
     with_connections(check_admission).await
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn backfill_missing_ranges() -> Result<(), Error> {
+    use market_data::storage::backfill::missing_ranges;
+    with_connections(async |db,other| {
+        assert_eq!(missing_ranges(db,1,minute(0),minute(1439)).await?,[(minute(0),minute(1439))]);
+        assert!(missing_ranges(db,1,minute(0),minute(1440)).await.is_err());
+        insert_candle_batch(other,&[bar(1,1,"100"),bar(1,4,"100"),bar(1,1438,"100"),bar(2,0,"100")],None).await?;
+        sqlx::query("INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,source) VALUES(1,$1,$2,'test'),(1,$2,$3,'test')")
+            .bind(minute(3)).bind(minute(4)).bind(minute(6)).execute(&mut *other).await?;
+        assert_eq!(missing_ranges(db,1,minute(0),minute(1439)).await?,[
+            (minute(0),minute(0)),(minute(2),minute(2)),(minute(7),minute(1437)),(minute(1439),minute(1439))]);
+        assert!(missing_ranges(db,1,minute(4),minute(5)).await?.is_empty());
+        insert_candle_batch(other,&[bar(1,2,"100")],None).await?;
+        assert!(missing_ranges(db,1,minute(1),minute(6)).await?.is_empty());
+        Ok(())
+    }).await
+}
+
 async fn check_admission(db: &mut PgConnection, other: &mut PgConnection) -> Result<(), Error> {
     use market_data::storage::backfill::{
         AdmissionError::Limit, Limits, request_backfill as admit,

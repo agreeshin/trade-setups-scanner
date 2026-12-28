@@ -79,6 +79,33 @@ pub async fn claim_backfill(
     )
 }
 
+/// Inclusive minute opens, bounded to one backfill batch. Never scan the full job here.
+pub async fn missing_ranges(
+    db: &mut PgConnection,
+    instrument_id: i32,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, Error> {
+    if [from, to]
+        .iter()
+        .any(|t| t.timestamp() % 60 != 0 || t.timestamp_subsec_nanos() != 0)
+        || !(0..super::MAX_BATCH_ROWS as i64).contains(&(to - from).num_minutes())
+    {
+        return Err(Error::Protocol("invalid backfill minute window".into()));
+    }
+    sqlx::query_as("WITH covered AS (
+        SELECT tstzrange(open_time,open_time+interval '1 minute') AS span
+        FROM candles WHERE instrument_id=$1 AND open_time BETWEEN $2 AND $3
+        UNION ALL
+        SELECT tstzrange(greatest(from_ts,$2),least(to_ts,$3)+interval '1 minute')
+        FROM gap_verifications WHERE instrument_id=$1 AND kind='no_trade' AND from_ts<=$3 AND to_ts>=$2
+    ), missing AS (
+        SELECT tstzmultirange(tstzrange($2,$3+interval '1 minute')) -
+            coalesce(range_agg(span),'{}'::tstzmultirange) AS spans FROM covered
+    ) SELECT lower(r),upper(r)-interval '1 minute' FROM missing,LATERAL unnest(spans) r ORDER BY lower(r)")
+        .bind(instrument_id).bind(from).bind(to).fetch_all(db).await
+}
+
 /// Both endpoints are inclusive closed minute opens, as stored in backfill_jobs.
 pub async fn request_backfill(
     db: &mut PgConnection,
