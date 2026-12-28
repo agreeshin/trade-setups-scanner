@@ -7,6 +7,42 @@ use crate::storage::{Observation, valid_decimal};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 
+#[derive(Debug, PartialEq)]
+pub struct RepairWindow {
+    pub instrument_id: i32,
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+/// Allow three seconds for WS delivery; REST bounds are inclusive minute opens.
+pub async fn missing_recent(
+    db: &mut sqlx::PgConnection,
+    ids: &[i32],
+    now_ms: i64,
+) -> Result<Vec<RepairWindow>, sqlx::Error> {
+    if ids.len() > 4096 || now_ms < 303_000 {
+        return Err(sqlx::Error::InvalidArgument("invalid fresh window".into()));
+    }
+    let end_ms = (now_ms - 3000) / 60000 * 60000 - 60000;
+    let from = DateTime::from_timestamp_millis(end_ms - 4 * 60000)
+        .ok_or_else(|| sqlx::Error::InvalidArgument("invalid fresh timestamp".into()))?;
+    let missing=sqlx::query_as::<_,(i32,DateTime<Utc>)>(
+        "SELECT t.id,min(m.at_time) FROM unnest($1::int[]) AS t(id)
+         CROSS JOIN generate_series($2::timestamptz,$2::timestamptz+interval '4 minutes',interval '1 minute') AS m(at_time)
+         WHERE NOT EXISTS (SELECT FROM candles c WHERE c.instrument_id=t.id AND c.open_time=m.at_time
+             AND c.open_time BETWEEN $2 AND $2+interval '4 minutes')
+         GROUP BY t.id ORDER BY t.id"
+    ).bind(ids).bind(from).fetch_all(db).await?;
+    Ok(missing
+        .into_iter()
+        .map(|(instrument_id, start)| RepairWindow {
+            instrument_id,
+            start_ms: start.timestamp_millis(),
+            end_ms,
+        })
+        .collect())
+}
+
 pub struct Window<'a> {
     pub symbol: &'a str,
     pub instrument_id: i32,

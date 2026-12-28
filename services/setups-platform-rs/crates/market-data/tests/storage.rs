@@ -46,6 +46,40 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn fresh_window_edges() -> Result<(), Error> {
+    use market_data::bybit::minutes::{RepairWindow, missing_recent};
+    let mut db = connect().await?;
+    let mut tx = db.begin().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_recent; SET LOCAL search_path=md_recent")
+        .execute(&mut *tx)
+        .await?;
+    setup(&mut tx).await?;
+    let rows = (0..5)
+        .map(|n| bar(1, n, "100"))
+        .chain([bar(2, 1, "100"), bar(2, 3, "100")])
+        .collect::<Vec<_>>();
+    insert_candle_batch(&mut tx, &rows, None).await?;
+    let now = minute(6).timestamp_millis();
+    let window = |instrument_id, start, end| RepairWindow {
+        instrument_id,
+        start_ms: minute(start).timestamp_millis(),
+        end_ms: minute(end).timestamp_millis(),
+    };
+    assert_eq!(
+        missing_recent(&mut tx, &[1, 2], now + 2999).await?,
+        [window(2, 0, 4)]
+    );
+    assert_eq!(
+        missing_recent(&mut tx, &[1, 2], now + 3000).await?,
+        [window(1, 5, 5), window(2, 2, 5)]
+    );
+    insert_candle_batch(&mut tx, &[bar(1, 5, "101")], None).await?;
+    assert!(missing_recent(&mut tx, &[1], now + 3000).await?.is_empty());
+    tx.rollback().await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn ws_worker_shutdown() -> Result<(), Error> {
     use futures_util::{SinkExt, StreamExt};
     use tokio::time::{Duration, timeout};
