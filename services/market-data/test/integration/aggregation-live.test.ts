@@ -429,7 +429,7 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     const w = worker(BASE + 60); for (let n = 0; n < 5; n += 1) await w.pollOnce(1);
     const job = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("status", "=", "queued").executeTakeFirstOrThrow();
     expect(liveProgress(job.checkpoint)?.floors).toMatchObject({ "2m": BASE - 240, "5m": BASE });
-    const rows = await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id).execute();
+    const rows = await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id).orderBy("open_time_unix").execute();
     expect(rows.filter((row) => row.timeframe === "2m").map((row) => Number(row.open_time_unix))).toEqual([BASE - 240, BASE - 120]);
     expect(rows.filter((row) => row.timeframe === "5m")).toEqual([]);
     const head = await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).where("timeframe", "=", "5m").executeTakeFirstOrThrow();

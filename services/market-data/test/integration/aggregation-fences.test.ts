@@ -308,6 +308,24 @@ describe.skipIf(!DATABASE_URL)("isolated PostgreSQL aggregation dirty/fence inva
     }
   });
 
+  it.each([9, 10])("bounds a ten-minute read with page size %i", async (pageSize) => {
+    await insertCandles(db, instrumentId, Array.from({ length: 10 }, (_, i) => candle(BASE + i * MINUTE)));
+    const limits = { ...LIMITS, pageSize };
+    const errors: unknown[] = [];
+    const worker = new AggregationWorker(db, limits, () => BASE + 600, e => errors.push(e));
+    try {
+      const job = await createAggregationJob(db, { instrumentId, fromUnix: BASE, toUnix: BASE + 600,
+        timeframes: ["10m"], idempotencyKey: randomUUID() }, limits);
+      await worker.pollOnce(1);
+      expect(await db.selectFrom("aggregation_jobs").select(["cursor_unix", "status"]).where("id", "=", job.id).executeTakeFirstOrThrow())
+        .toEqual({ cursor_unix: String(BASE + pageSize * MINUTE), status: pageSize === 10 ? "done" : "queued" });
+      if (pageSize === 9) await worker.pollOnce(1);
+      expect(await db.selectFrom("aggregated_candles").select(["real_minutes", "volume"]).where("instrument_id", "=", instrumentId)
+        .where("timeframe", "=", "10m").executeTakeFirstOrThrow()).toEqual({ real_minutes: 10, volume: "10" });
+      expect(errors).toEqual([]);
+    } finally { await worker.stop(); }
+  });
+
   it("auditor regression: preserves a complete 10m result when a paged replacement job is cancelled after one page", async () => {
     await insertCandles(db, instrumentId, Array.from({ length: 10 }, (_, index) => candle(BASE + index * MINUTE)));
     const limits = { ...LIMITS, pageSize: 3 };
