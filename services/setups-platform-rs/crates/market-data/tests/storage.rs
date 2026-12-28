@@ -46,6 +46,57 @@ async fn setup(db: &mut PgConnection) -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn fresh_tail_restart() -> Result<(), Error> {
+    use market_data::bybit::websocket::Subscriptions;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await?;
+    let mut db = pool.acquire().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_tail_start; SET search_path=md_tail_start")
+        .execute(&mut *db)
+        .await?;
+    setup(&mut db).await?;
+    sqlx::query("UPDATE collection_targets SET enabled=true")
+        .execute(&mut *db)
+        .await?;
+    drop(db);
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", listener.local_addr()?);
+    for (n, expected) in [
+        (None, None),
+        (Some(0), Some(minute(1))),
+        (Some(20), Some(minute(1))),
+    ] {
+        if let Some(n) = n {
+            let mut db = pool.acquire().await?;
+            insert_candle_batch(&mut db, &[bar(1, n, "100"), bar(2, n, "101")], None).await?;
+            if n == 0 {
+                sqlx::query("DELETE FROM instrument_watermarks")
+                    .execute(&mut *db)
+                    .await?;
+            }
+        }
+        Subscriptions::default()
+            .refresh(&pool, &url, 2, 2, || 0, &tx)
+            .await?;
+        let rows = sqlx::query_as::<_, (Option<DateTime<Utc>>, bool)>(
+            "SELECT tail_next_ts,tail_initialized FROM collection_targets ORDER BY instrument_id",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(rows[0].0, DateTime::from_timestamp(60, 0));
+        assert_eq!(rows[1], (expected, expected.is_some()));
+    }
+    sqlx::query("DROP SCHEMA md_tail_start CASCADE")
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn fresh_background_retry() -> Result<(), Error> {
     use market_data::bybit::{gate::Gate, minutes::fallback};
     use tokio::time::{Duration, Instant, timeout};

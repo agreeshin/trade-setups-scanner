@@ -43,14 +43,39 @@ pub(super) async fn targets(
     pool: &sqlx::PgPool,
     max_symbols: u32,
 ) -> Result<Vec<(String, i32)>, sqlx::Error> {
-    let rows=sqlx::query_as::<_,(String,i32)>("SELECT i.symbol,i.id FROM collection_targets t JOIN instruments i ON i.id=t.instrument_id JOIN exchanges e ON e.id=i.exchange_id WHERE t.enabled AND i.status='active' AND i.category='linear' AND e.code='bybit' ORDER BY i.symbol COLLATE \"C\" LIMIT $1")
+    let rows=sqlx::query_as::<_,(String,i32,bool)>("SELECT i.symbol,i.id,t.tail_next_ts IS NULL FROM collection_targets t JOIN instruments i ON i.id=t.instrument_id JOIN exchanges e ON e.id=i.exchange_id WHERE t.enabled AND i.status='active' AND i.category='linear' AND e.code='bybit' ORDER BY i.symbol COLLATE \"C\" LIMIT $1")
         .bind(i64::from(max_symbols)+1).fetch_all(pool).await?;
     if rows.len() > max_symbols as usize {
         return Err(sqlx::Error::InvalidArgument(
             "fresh symbol budget exceeded".into(),
         ));
     }
-    Ok(rows)
+    // Capture the historical edge before either WS or REST can publish a newer minute.
+    let ids: Vec<_> = rows
+        .iter()
+        .filter_map(|(_, id, missing)| missing.then_some(*id))
+        .collect();
+    if !ids.is_empty() {
+        let mut tx = pool.begin().await?;
+        sqlx::query(include_str!("../storage/ensure_watermarks.sql"))
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE collection_targets t SET tail_initialized=true,
+            tail_next_ts=w.latest_open_time+interval '1 minute' FROM instrument_watermarks w
+            WHERE t.instrument_id=w.instrument_id AND t.instrument_id=ANY($1) AND t.enabled
+            AND t.tail_next_ts IS NULL AND w.latest_open_time IS NOT NULL",
+        )
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(rows
+        .into_iter()
+        .map(|(symbol, id, _)| (symbol, id))
+        .collect())
 }
 
 impl Subscriptions {
