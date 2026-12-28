@@ -1,9 +1,8 @@
-mod migrations;
-
 use std::{env, io, net::Ipv4Addr, time::Duration};
 
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use chrono::{SecondsFormat, Utc};
+use market_data::migrations;
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::{net::TcpListener, time::timeout};
