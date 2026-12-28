@@ -36,6 +36,7 @@ pub fn routes(keys: &str) -> Router<PgPool> {
             .collect(),
     );
     Router::new()
+        .route("/backfill-jobs/{id}/cancel", post(jobs::cancel))
         .route("/backfill-jobs/batch", post(jobs::batch))
         .route("/backfill-jobs", get(jobs::list).post(jobs::create))
         .route("/candles", get(candles))

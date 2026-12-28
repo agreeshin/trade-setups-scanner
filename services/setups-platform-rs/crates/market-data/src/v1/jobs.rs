@@ -153,6 +153,60 @@ async fn submit_job(
         AdmissionError::Database(e)=>database(e),
         AdmissionError::Limit{resource,limit,requested}=>(StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":format!("resource_limit_exceeded:{resource}:{requested}:{limit}"),"resource":resource,"requested":requested,"limit":limit})))
     })?;
+    read_job(db, job_id, owner).await
+}
+
+pub(super) async fn cancel(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    path: Result<axum::extract::Path<i32>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<Value>, Failure> {
+    let id = path.ok().map(|p| p.0).filter(|id| *id > 0).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid job id"})),
+        )
+    })?;
+    let owner = caller(&headers);
+    let mut tx = pool.begin().await.map_err(database)?;
+    // Serialize ownership changes with admission, including revival of cancel_requested jobs.
+    sqlx::query("SELECT pg_advisory_xact_lock(72423413)")
+        .execute(&mut *tx)
+        .await
+        .map_err(database)?;
+    let (direct, plan) = sqlx::query_as::<_, (bool, bool)>(
+        "SELECT $2=ANY(requested_by),
+        EXISTS(SELECT FROM unnest(requested_by) interest WHERE starts_with(interest,$2||':plan:'))
+        FROM backfill_jobs WHERE id=$1 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(&owner)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(database)?
+    .ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"job_not_found"})),
+        )
+    })?;
+    if direct {
+        sqlx::query("UPDATE backfill_jobs SET requested_by=array_remove(requested_by,$2),
+            status=CASE WHEN cardinality(array_remove(requested_by,$2))=0 THEN 'cancel_requested' ELSE status END,
+            updated_at=statement_timestamp() WHERE id=$1 AND status IN ('queued','running','cancel_requested')")
+            .bind(id).bind(&owner).execute(&mut *tx).await.map_err(database)?;
+    } else if plan {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error":"managed_by_history_plan"})),
+        ));
+    }
+    let job = read_job(&mut tx, id, &owner).await?;
+    tx.commit().await.map_err(database)?;
+    Ok(Json(json!({"job":job})))
+}
+
+async fn read_job(db: &mut sqlx::PgConnection, job_id: i32, owner: &str) -> Result<Value, Failure> {
     let job:Value=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'instrumentId',instrument_id,'status',status,'error',left(error,1000),
         'fromUnix',extract(epoch FROM from_ts)::bigint,'toUnix',extract(epoch FROM to_ts)::bigint+60,
         'checkpointUnix',extract(epoch FROM checkpoint_ts)::bigint,
@@ -334,6 +388,48 @@ mod tests {
         assert_eq!(retry["jobs"][0]["id"], partial["jobs"][1]["id"]);
         assert_eq!(retry["jobs"][0]["requestedByCaller"], true);
         assert_eq!(batch(vec![1, 3], "first", 202).await["declined"], 2);
+        let cancel = |id: i64, key: &str, status: u16| {
+            let req = Request::post(format!("{path}/{id}/cancel"))
+                .header("x-api-key", key)
+                .body(Body::empty())
+                .unwrap();
+            let router = app.clone();
+            async move {
+                let res = router.oneshot(req).await.unwrap();
+                assert_eq!(res.status(), status);
+                serde_json::from_slice::<Value>(&to_bytes(res.into_body(), 8192).await.unwrap())
+                    .unwrap()
+            }
+        };
+        let id = partial["jobs"][0]["id"].as_i64().unwrap();
+        cancel(id, "wrong", 401).await;
+        cancel(0, "first", 400).await;
+        cancel(999, "first", 404).await;
+        let released = cancel(id, "first", 200).await;
+        assert_eq!(released["job"]["requestedByCaller"], false);
+        assert_eq!(released["job"]["status"], "queued");
+        assert_eq!(cancel(id, "first", 200).await, released);
+        assert_eq!(
+            cancel(id, "second", 200).await["job"]["status"],
+            "cancel_requested"
+        );
+        sqlx::query("UPDATE backfill_jobs SET requested_by=array_append(requested_by,requested_by[1]||':plan:7') WHERE id=$1").bind(id+1).execute(&pool).await?;
+        assert_eq!(
+            cancel(id + 1, "first", 200).await["job"]["status"],
+            "queued"
+        );
+        assert_eq!(
+            cancel(id + 1, "first", 409).await,
+            json!({"error":"managed_by_history_plan"})
+        );
+        assert_eq!(
+            cancel(id + 1, "second", 200).await["job"]["status"],
+            "queued"
+        );
+        assert_eq!(
+            cancel(1, "first", 200).await["job"]["requestedByCaller"],
+            true
+        );
         sqlx::query("DROP SCHEMA md_jobs CASCADE")
             .execute(&pool)
             .await?;
