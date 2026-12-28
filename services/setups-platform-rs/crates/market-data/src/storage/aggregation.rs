@@ -248,6 +248,77 @@ async fn read_page(
     })
 }
 
+async fn history_allowed(db: &mut PgConnection, limits: Limits) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT pg_database_size(current_database()) + $1::bigint +
+        coalesce(sum((greatest(0,extract(epoch FROM (to_ts-from_ts))/60)+1)*512+4096),0) < $2::bigint
+        FROM backfill_jobs WHERE status IN ('queued','running','cancel_requested')")
+        .bind(limits.raw_reserve).bind(limits.bytes).fetch_one(db).await
+}
+
+pub async fn live_worker(
+    pool: &sqlx::PgPool,
+    limits: Limits,
+    lease_ms: i32,
+    tick_ms: i32,
+    statement_ms: i32,
+    mut stop: tokio::sync::watch::Receiver<()>,
+) {
+    let idle = std::time::Duration::from_millis(tick_ms as u64);
+    loop {
+        let drain = async {
+            let mut db =
+                tokio::select! {biased; _=stop.changed()=>return Ok(()), db=pool.acquire()=>db?};
+            db.close_on_drop();
+            sqlx::query("SELECT set_config('statement_timeout',$1,false)")
+                .bind(statement_ms.to_string())
+                .execute(&mut *db)
+                .await?;
+            while matches!(stop.has_changed(), Ok(false)) {
+                let now = chrono::Utc::now().timestamp();
+                let fresh =
+                    run_live_once(&mut db, LiveLane::Fresh, lease_ms, limits.page_size, now)
+                        .await?;
+                if !matches!(stop.has_changed(), Ok(false)) {
+                    break;
+                }
+                let allowed = history_allowed(&mut db, limits).await?;
+                if allowed && matches!(stop.has_changed(), Ok(false)) {
+                    super::targets::admit_live_on(&mut db, limits, now).await?;
+                    if !matches!(stop.has_changed(), Ok(false)) {
+                        break;
+                    }
+                    if run_live_once(
+                        &mut db,
+                        LiveLane::Catchup {
+                            history_allowed: allowed,
+                        },
+                        lease_ms,
+                        limits.page_size,
+                        now,
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
+                }
+                if !fresh {
+                    tokio::select! {biased; _=stop.changed()=>break, _=tokio::time::sleep(idle)=>{}}
+                }
+            }
+            Ok::<_, PageError>(())
+        };
+        match drain.await {
+            Ok(()) => return,
+            Err(PageError::Database(e)) => eprintln!(
+                "market-data live aggregation failed sqlstate={:?}",
+                e.as_database_error().and_then(|d| d.code())
+            ),
+            Err(e) => eprintln!("market-data live aggregation failed kind={e:?}"),
+        }
+        tokio::select! {biased; _=stop.changed()=>return, _=tokio::time::sleep(idle)=>{}}
+    }
+}
+
 /// A single history lane shares the service pool and bounds memory to one page.
 pub async fn history_worker(
     pool: &sqlx::PgPool,
@@ -268,10 +339,7 @@ pub async fn history_worker(
                 .execute(&mut *db)
                 .await?;
             while matches!(stop.has_changed(), Ok(false)) {
-                let allowed:bool=sqlx::query_scalar("SELECT pg_database_size(current_database()) + $1::bigint +
-                        coalesce(sum((greatest(0,extract(epoch FROM (to_ts-from_ts))/60)+1)*512+4096),0) < $2::bigint
-                        FROM backfill_jobs WHERE status IN ('queued','running','cancel_requested')")
-                        .bind(limits.raw_reserve).bind(limits.bytes).fetch_one(&mut *db).await?;
+                let allowed = history_allowed(&mut db, limits).await?;
                 if !matches!(stop.has_changed(), Ok(false)) {
                     break;
                 }

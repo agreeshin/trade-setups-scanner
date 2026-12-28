@@ -46,9 +46,17 @@ pub async fn admit_live(
     limits: super::aggregation::Limits,
     now: i64,
 ) -> Result<bool, Error> {
+    admit_live_on(&mut *pool.acquire().await?, limits, now).await
+}
+
+pub(super) async fn admit_live_on(
+    db: &mut sqlx::PgConnection,
+    limits: super::aggregation::Limits,
+    now: i64,
+) -> Result<bool, Error> {
     use serde_json::json;
-    use sqlx::Row;
-    let mut tx = pool.begin().await?;
+    use sqlx::{Connection, Row};
+    let mut tx = db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(716243921)")
         .execute(&mut *tx)
         .await?;

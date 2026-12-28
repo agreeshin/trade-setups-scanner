@@ -718,6 +718,38 @@ async fn live_bootstrap() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn background_live() -> Result<(), Error> {
+    use market_data::storage::{
+        aggregation::{Limits, live_worker},
+        targets::reconcile_live,
+    };
+    use tokio::time::{Duration, timeout};
+    with_connections(async |db,_| {
+        let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await?;
+        let now=Utc::now().timestamp()/60*60;
+        sqlx::query("INSERT INTO collection_targets(instrument_id,enabled) VALUES(1,true) ON CONFLICT(instrument_id) DO UPDATE SET enabled=true").execute(&mut *db).await?;
+        reconcile_live(&pool,now).await?;
+        let candle=Observation{open_time:DateTime::from_timestamp(now-60,0).unwrap(),..bar(1,1,"102")};
+        insert_candle_batch(db,&[candle],None).await?;
+        let (stop,rx)=tokio::sync::watch::channel(());
+        let worker=live_worker(&pool,Limits::default(),30000,10000,5000,rx);
+        let observe=async {
+            while !sqlx::query_scalar::<_,bool>("SELECT status='queued' AND lease_token IS NULL AND cursor_unix=$1 AND checkpoint#>>'{live,admitted}'='false' AND EXISTS(SELECT FROM aggregation_heads WHERE instrument_id=1 AND close=102) FROM aggregation_jobs WHERE instrument_id=1 AND kind='live'").bind(now).fetch_one(&mut *db).await? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(stop);
+            Ok::<_,Error>(())
+        };
+        timeout(Duration::from_secs(8),async {tokio::join!(worker,observe)}).await.unwrap().1?;
+        pool.close().await;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn background_aggregation() -> Result<(), Error> {
     use market_data::storage::aggregation::{Limits, history_worker};
     use tokio::time::{Duration, timeout};

@@ -217,6 +217,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let statement = bounded("AGGREGATION_STATEMENT_TIMEOUT_MS", 5000, 30000)?;
     let aggregate_stop = stopped.clone();
     let mut live_stop = stopped.clone();
+    let execution_stop = stopped.clone();
     let router = app(pool.clone(), &keys, limits).layer(axum::Extension(listing.clone()));
     let owner = if env::var("BYBIT_INGEST_ENABLED").as_deref() == Ok("1") {
         Some(market_data::backfill::start(&pool).await?)
@@ -259,6 +260,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         drop(stop);
     });
     let result = tokio::try_join!(
+        async {
+            market_data::storage::aggregation::live_worker(
+                &pool,
+                limits.aggregation,
+                lease,
+                tick,
+                statement,
+                execution_stop,
+            )
+            .await;
+            Ok(())
+        },
         async {
             let mut pulse = tokio::time::interval(Duration::from_millis(tick as u64));
             let mut after = 0;
