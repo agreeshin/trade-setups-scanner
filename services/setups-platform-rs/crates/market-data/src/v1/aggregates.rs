@@ -277,10 +277,30 @@ pub(super) async fn managed(
     )
 }
 
+pub(super) async fn status(
+    State(pool): State<PgPool>,
+    query: Result<Query<Selection>, QueryRejection>,
+) -> Result<Json<Value>, Failure> {
+    let id = selection_id(query)?;
+    let settings = load_targets(&pool, id).await?;
+    let response:Value=sqlx::query_scalar("SELECT jsonb_build_object('targets',$2::jsonb,
+        'pendingJobs',(SELECT count(*) FROM aggregation_jobs WHERE instrument_id=$1 AND status IN ('queued','running')),
+        'dirtyInstruments',count(*),'dirtyBytes',coalesce(sum(pg_column_size(spans)),0),
+        'oldestDirtyAt',to_char(min(updated_at) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))
+        FROM aggregation_dirty WHERE instrument_id=$1")
+        .bind(id).bind(settings).fetch_one(&pool).await.map_err(db)?;
+    Ok(Json(response))
+}
+
 pub(super) async fn targets(
     State(pool): State<PgPool>,
     query: Result<Query<Selection>, QueryRejection>,
 ) -> Result<Json<Value>, Failure> {
+    let targets = load_targets(&pool, selection_id(query)?).await?;
+    Ok(Json(json!({"targets":targets})))
+}
+
+fn selection_id(query: Result<Query<Selection>, QueryRejection>) -> Result<i32, Failure> {
     let invalid = || {
         error(
             StatusCode::BAD_REQUEST,
@@ -292,13 +312,16 @@ pub(super) async fn targets(
     if q.instrument_id < 1 {
         return Err(invalid());
     }
-    let targets:Value=sqlx::query_scalar("SELECT coalesce((SELECT jsonb_agg(jsonb_build_object(
+    Ok(q.instrument_id)
+}
+
+async fn load_targets(pool: &PgPool, id: i32) -> Result<Value, Failure> {
+    sqlx::query_scalar("SELECT coalesce((SELECT jsonb_agg(jsonb_build_object(
         'instrumentId',instrument_id,'timeframe',timeframe,'enabled',enabled,'revision',revision::text,
         'updatedAt',to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')) ORDER BY timeframe)
         FROM aggregation_targets WHERE instrument_id=i.id),'[]'::jsonb) FROM instruments i WHERE i.id=$1")
-        .bind(q.instrument_id).fetch_optional(&pool).await.map_err(db)?
-        .ok_or_else(||error(StatusCode::NOT_FOUND,"instrument_not_found","Instrument not found"))?;
-    Ok(Json(json!({"targets":targets})))
+        .bind(id).fetch_optional(pool).await.map_err(db)?
+        .ok_or_else(||error(StatusCode::NOT_FOUND,"instrument_not_found","Instrument not found"))
 }
 
 pub(super) async fn heads(
@@ -637,7 +660,34 @@ pub(super) async fn test_page(app: &axum::Router, pool: &PgPool) -> Result<(), s
             .unwrap()
             .fence
     };
+    let status_url = "/v1/aggregates/status?instrumentId=1";
+    probe(app, status_url, &[], 401).await;
+    probe(app, "/v1/aggregates/status", &keys, 400).await;
+    probe(
+        app,
+        "/v1/aggregates/status?instrumentId=2147483647",
+        &keys,
+        404,
+    )
+    .await;
+    let status = probe(app, status_url, &keys, 200).await;
+    assert_eq!(status["targets"], settings["targets"]);
+    assert_eq!(status["pendingJobs"], 1);
+    assert_eq!(status["dirtyInstruments"], 0);
+    assert_eq!(status["dirtyBytes"], 0);
+    assert_eq!(status.get("oldestDirtyAt"), Some(&Value::Null));
+    sqlx::query("INSERT INTO aggregation_dirty(instrument_id,spans,updated_at) VALUES(1,int8multirange(int8range(0,120)),'2024-07-01T00:00:00Z')").execute(pool).await?;
+    let status = probe(app, status_url, &keys, 200).await;
+    assert_eq!(status["dirtyInstruments"], 1);
+    let bytes: i32 = sqlx::query_scalar(
+        "SELECT pg_column_size(spans) FROM aggregation_dirty WHERE instrument_id=1",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(status["dirtyBytes"], bytes);
+    assert_eq!(status["oldestDirtyAt"], "2024-07-01T00:00:00.000Z");
     let cancelled = post_json(app, &cancel, &body, "first", 200).await;
+    assert_eq!(probe(app, status_url, &keys, 200).await["pendingJobs"], 0);
     assert_eq!(cancelled["job"]["status"], "cancelled");
     assert_eq!(
         post_json(app, &cancel, &body, "first", 200).await,

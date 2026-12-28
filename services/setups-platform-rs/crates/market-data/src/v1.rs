@@ -42,6 +42,7 @@ pub fn routes(keys: &str) -> Router<PgPool> {
         .route("/aggregates/jobs/{id}", get(aggregates::job))
         .route("/aggregates/jobs/{id}/cancel", post(aggregates::cancel))
         .route("/aggregates/live", get(aggregates::live))
+        .route("/aggregates/status", get(aggregates::status))
         .route("/aggregates/targets", get(aggregates::targets))
         .route(
             "/aggregates/targets/{instrumentId}",
