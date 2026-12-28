@@ -225,10 +225,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let history_stop = stopped.clone();
+    let queue = market_data::bybit::websocket::channel(4096);
+    let pressure = queue.0.pressure.clone();
     let history = async {
         if let Some(mut owner) = owner {
-            let queue = market_data::bybit::websocket::channel(4096);
-            let pressure = queue.0.pressure.clone();
             let mut stop_plans = history_stop.clone();
             let schedule = async {
                 let mut pulse = tokio::time::interval(Duration::from_secs(30));
@@ -296,6 +296,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tick,
                 statement,
                 execution_stop,
+                &pressure,
             )
             .await;
             Ok(())
@@ -354,6 +355,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tick,
                 statement,
                 aggregate_stop,
+                &pressure,
             )
             .await;
             Ok(())

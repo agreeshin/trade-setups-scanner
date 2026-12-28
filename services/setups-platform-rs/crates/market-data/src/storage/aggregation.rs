@@ -455,6 +455,7 @@ pub async fn live_worker(
     tick_ms: i32,
     statement_ms: i32,
     mut stop: tokio::sync::watch::Receiver<()>,
+    pressure: &crate::bybit::websocket::Pressure,
 ) {
     let idle = std::time::Duration::from_millis(tick_ms as u64);
     loop {
@@ -474,9 +475,12 @@ pub async fn live_worker(
                 if !matches!(stop.has_changed(), Ok(false)) {
                     break;
                 }
-                let allowed = history_allowed(&mut db, limits).await?;
+                let allowed = pressure.allows_history() && history_allowed(&mut db, limits).await?;
                 if allowed && matches!(stop.has_changed(), Ok(false)) {
                     super::targets::admit_live_on(&mut db, limits, now).await?;
+                    if !pressure.allows_history() {
+                        continue;
+                    }
                     if !matches!(stop.has_changed(), Ok(false)) {
                         break;
                     }
@@ -557,6 +561,7 @@ pub async fn history_worker(
     tick_ms: i32,
     statement_ms: i32,
     mut stop: tokio::sync::watch::Receiver<()>,
+    pressure: &crate::bybit::websocket::Pressure,
 ) {
     let mut repair_after = 0;
     let mut extrema_cursor = None;
@@ -572,7 +577,7 @@ pub async fn history_worker(
                 .execute(&mut *db)
                 .await?;
             while matches!(stop.has_changed(), Ok(false)) {
-                let allowed = history_allowed(&mut db, limits).await?;
+                let allowed = pressure.allows_history() && history_allowed(&mut db, limits).await?;
                 if !matches!(stop.has_changed(), Ok(false)) {
                     break;
                 }

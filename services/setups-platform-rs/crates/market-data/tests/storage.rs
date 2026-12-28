@@ -1766,15 +1766,27 @@ async fn background_live() -> Result<(), Error> {
         let pool=sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await?;
         let now=Utc::now().timestamp()/60*60;
         sqlx::query("INSERT INTO collection_targets(instrument_id,enabled) VALUES(1,true) ON CONFLICT(instrument_id) DO UPDATE SET enabled=true").execute(&mut *db).await?;
-        reconcile_live(&pool,now).await?;
-        let candle=Observation{open_time:DateTime::from_timestamp(now-60,0).unwrap(),..bar(1,1,"102")};
+        reconcile_live(&pool,now-60).await?;
+        let candle=Observation{open_time:DateTime::from_timestamp(now-120,0).unwrap(),..bar(1,1,"102")};
         insert_candle_batch(db,&[candle],None).await?;
+        assert!(market_data::storage::targets::admit_live(&pool,Limits::default(),now-60).await?);
         let (stop,rx)=tokio::sync::watch::channel(());
-        let worker=live_worker(&pool,Limits::default(),30000,10000,5000,rx);
+        let (fresh,mut buffer)=market_data::bybit::websocket::channel(64);
+        for n in 0..64 {fresh.enqueue(vec![bar(1,n,"101")]).unwrap();}
+        let worker=live_worker(&pool,Limits::default(),30000,50,5000,rx,&fresh.pressure);
         let observe=async {
-            while !sqlx::query_scalar::<_,bool>("SELECT status='queued' AND lease_token IS NULL AND cursor_unix=$1 AND checkpoint#>>'{live,admitted}'='false' AND EXISTS(SELECT FROM aggregation_heads WHERE instrument_id=1 AND close=102) FROM aggregation_jobs WHERE instrument_id=1 AND kind='live'").bind(now).fetch_one(&mut *db).await? {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM aggregation_heads WHERE instrument_id=1)").fetch_one(&mut *db).await?);
+            while buffer.try_recv().is_ok() {}
+            while !sqlx::query_scalar::<_,bool>("SELECT status='queued' AND lease_token IS NULL AND cursor_unix=$1 AND checkpoint#>>'{live,phase}'='fresh' AND checkpoint#>>'{live,admitted}'='false' FROM aggregation_jobs WHERE instrument_id=1 AND kind='live'").bind(now-60).fetch_one(&mut *db).await? {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            for n in 0..64 {fresh.enqueue(vec![bar(1,n,"101")]).unwrap();}
+            insert_candle_batch(db,&[Observation{open_time:DateTime::from_timestamp(now-60,0).unwrap(),..bar(1,2,"103")}],None).await?;
+            while !sqlx::query_scalar::<_,bool>("SELECT cursor_unix=$1 AND EXISTS(SELECT FROM aggregation_heads WHERE instrument_id=1 AND close=103) FROM aggregation_jobs WHERE instrument_id=1 AND kind='live'").bind(now).fetch_one(&mut *db).await? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!fresh.pressure.allows_history());
             drop(stop);
             Ok::<_,Error>(())
         };
@@ -1797,8 +1809,13 @@ async fn background_aggregation() -> Result<(), Error> {
         sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch)
             SELECT gen_random_uuid(),1,'history','test',ARRAY['5m'],$1,$2,$1,$2,$1,epoch FROM candle_source_identity WHERE id=1").bind(minute(1).timestamp()).bind(minute(6).timestamp()).execute(&mut *db).await?;
         let (stop,rx)=tokio::sync::watch::channel(());
-        let worker=history_worker(&pool,Limits{page_size:1,..Limits::default()},30000,50,5000,rx);
+        let (fresh,buffer)=market_data::bybit::websocket::channel(64);
+        for n in 0..64 {fresh.enqueue(vec![bar(1,n,"101")]).unwrap();}
+        let worker=history_worker(&pool,Limits{page_size:1,..Limits::default()},30000,50,5000,rx,&fresh.pressure);
         let observe=async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(sqlx::query_scalar::<_,bool>("SELECT status='queued' AND cursor_unix=$1 FROM aggregation_jobs WHERE kind='history'").bind(minute(1).timestamp()).fetch_one(&mut *db).await?);
+            drop(buffer);
             while !sqlx::query_scalar::<_,bool>("SELECT status='done' AND EXISTS(SELECT FROM aggregated_candles WHERE real_minutes=2) FROM aggregation_jobs WHERE kind='history'").fetch_one(&mut *db).await? {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
