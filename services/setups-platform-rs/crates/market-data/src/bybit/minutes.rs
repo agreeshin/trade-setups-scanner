@@ -47,7 +47,50 @@ fn decimal(value: String) -> Option<String> {
     Some(digits)
 }
 
+// Keep the complete result bounded by one storage batch, even for sparse ranges.
 pub async fn fetch(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    gate: &Gate,
+    pool: Option<&sqlx::PgPool>,
+    window: Window<'_>,
+) -> Result<Vec<Observation>, Error> {
+    let mut start = window.start_ms;
+    let end = window.end_ms;
+    if start > end {
+        return Ok(Vec::new());
+    }
+    if start % 60000 != 0
+        || end % 60000 != 0
+        || end.saturating_sub(start) >= crate::storage::MAX_BATCH_ROWS as i64 * 60000
+        || !(1..=6).contains(&window.attempts)
+    {
+        return Err(Error::InvalidPage);
+    }
+    let mut result = Vec::new();
+    loop {
+        let last = start.saturating_add(999 * 60000).min(end);
+        let page = fetch_page(
+            client,
+            base,
+            gate,
+            pool,
+            Window {
+                start_ms: start,
+                end_ms: last,
+                ..window
+            },
+        )
+        .await?;
+        result.extend(page);
+        if last == end {
+            return Ok(result);
+        }
+        start = last + 60000;
+    }
+}
+
+async fn fetch_page(
     client: &reqwest::Client,
     base: &reqwest::Url,
     gate: &Gate,
@@ -62,13 +105,6 @@ pub async fn fetch(
         priority,
         attempts,
     } = window;
-    if start_ms % 60000 != 0
-        || end_ms % 60000 != 0
-        || !(0..=999 * 60000).contains(&end_ms.saturating_sub(start_ms))
-        || !(1..=6).contains(&attempts)
-    {
-        return Err(Error::InvalidPage);
-    }
     let mut url = base.clone();
     url.set_path("/v5/market/kline");
     url.set_query(None);
@@ -81,9 +117,19 @@ pub async fn fetch(
         .append_pair("limit", "1000");
     let page = request_page::<[String; 7]>(client, url, gate, pool, priority, attempts).await?;
     let now = Utc::now().timestamp_millis();
+    closed_rows(page.list, instrument_id, start_ms, end_ms, now)
+}
+
+fn closed_rows(
+    rows: Vec<[String; 7]>,
+    instrument_id: i32,
+    start_ms: i64,
+    end_ms: i64,
+    now: i64,
+) -> Result<Vec<Observation>, Error> {
     let current = now - now.rem_euclid(60000);
     let mut bars = BTreeMap::new();
-    for [time, o, h, l, c, v, q] in page.list {
+    for [time, o, h, l, c, v, q] in rows {
         let at_ms = time.parse::<i64>().map_err(|_| Error::InvalidPage)?;
         if at_ms % 60000 != 0 {
             return Err(Error::InvalidPage);
@@ -114,6 +160,83 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+    #[test]
+    fn excludes_open_minute() {
+        let rows = ["60000", "120000"].map(|t| [t, "1", "1", "1", "1", "0", "0"].map(String::from));
+        let bars = closed_rows(rows.into(), 1, 60000, 120000, 179999).unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].open_time.timestamp_millis(), 60000);
+    }
+
+    #[tokio::test]
+    async fn daily_batch() {
+        let app = Router::new().route(
+            "/v5/market/kline",
+            get(|Query(q): Query<BTreeMap<String, String>>| async move {
+                let start = q["start"].parse::<i64>().unwrap() / 60000;
+                let end = q["end"].parse::<i64>().unwrap() / 60000;
+                assert!(matches!(
+                    (start, end),
+                    (0, 999) | (1000, 1439) | (1000, 1000)
+                ));
+                if start == 1000 && q["symbol"] == "FAIL" {
+                    return reqwest::StatusCode::BAD_GATEWAY.into_response();
+                }
+                let list: Vec<_> = (start..=end)
+                    .rev()
+                    .map(|n| {
+                        [
+                            (n * 60000).to_string(),
+                            "1".into(),
+                            "1".into(),
+                            "1".into(),
+                            "1".into(),
+                            "0".into(),
+                            "0".into(),
+                        ]
+                    })
+                    .collect();
+                Json(serde_json::json!({"retCode":0,"result":{"list":list}})).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base =
+            reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let gate = Gate::new(tokio::time::Instant::now());
+        let load = |symbol: &'static str, count: i64| {
+            fetch(
+                &client,
+                &base,
+                &gate,
+                None,
+                Window {
+                    symbol,
+                    instrument_id: 1,
+                    start_ms: 0,
+                    end_ms: (count - 1) * 60000,
+                    priority: Priority::History,
+                    attempts: 1,
+                },
+            )
+        };
+        for count in [1000, 1001, 1440] {
+            let bars = load("OK", count).await.unwrap();
+            assert!(
+                bars.iter()
+                    .map(|b| b.open_time.timestamp_millis())
+                    .eq((0..count).map(|n| n * 60000))
+            );
+        }
+        assert!(
+            matches!(load("FAIL",1440).await,Err(Error::Transport(e)) if e.status()==Some(reqwest::StatusCode::BAD_GATEWAY))
+        );
+        assert!(matches!(load("OK", 1441).await, Err(Error::InvalidPage)));
+        server.abort();
+        let _ = server.await;
+    }
+
     #[test]
     fn exact_decimal() {
         for (raw, expected) in [
