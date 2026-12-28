@@ -313,7 +313,12 @@ async fn create(pool: &sqlx::PgPool) -> io::Result<(tokio::fs::File, u64, String
         )
         .env("PGPORT", url.port().unwrap_or(5432).to_string())
         .env("PGUSER", decode(url.username())?)
-        .env("PGPASSWORD", decode(url.password().unwrap_or_default())?)
+        .envs(
+            url.password()
+                .map(decode)
+                .transpose()?
+                .map(|password| ("PGPASSWORD", password)),
+        )
         .env("PGDATABASE", decode(url.path().trim_start_matches('/'))?)
         .kill_on_drop(true)
         .stdout(Stdio::piped())
