@@ -97,6 +97,27 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(errors).toEqual([]);
   });
 
+  it("preserves exact live decimals and a newer head across another timeframe's rollover", async () => {
+    const minute = (at: number) => insertCandles(db, id, [{ openTime: new Date(at * 1000), open: "10", high: "12",
+      low: "9", close: "11", volume: "0.123456789012345679", quoteTurnover: "1.358024679135802469" }]);
+    const head = (tf: string) => db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id)
+      .where("timeframe", "=", tf).executeTakeFirstOrThrow();
+    await minute(BASE);
+    await setCollectionTarget(db, id, true);
+    await worker(BASE + 60).pollOnce(16);
+    expect(await head("2m")).toMatchObject({ volume: "0.123456789012345679", provenance: { sourceThroughUnix: BASE + 60 } });
+    await sql`UPDATE aggregation_heads SET provenance=provenance || jsonb_build_object('sourceThroughUnix',${BASE + 180}::bigint)
+      WHERE instrument_id=${id} AND timeframe='5m'`.execute(db);
+    const newer = await head("5m");
+    await minute(BASE + 60);
+    await worker(BASE + 120).pollOnce(16);
+    expect(await head("5m")).toEqual(newer);
+    expect(await head("10m")).toMatchObject({ volume: "0.246913578024691358", quote_turnover: "2.716049358271604938",
+      provenance: { sourceThroughUnix: BASE + 120, highTimeUnix: BASE, lowTimeUnix: BASE } });
+    expect(await head("2m")).toMatchObject({ open_time_unix: String(BASE + 120), real_minutes: 0, volume: null });
+    expect(errors).toEqual([]);
+  });
+
   it("clears published minutes together but preserves locked, newer, partial and late work", async () => {
     const second = await instrument(), locked = await instrument(), partial = await instrument(), late = await instrument();
     const targets = [id, second, locked, partial, late];
