@@ -51,6 +51,124 @@ pub async fn claim_history(
         .bind(lease_ms).fetch_optional(db).await
 }
 
+use sqlx::{Connection, PgConnection, Row};
+
+#[derive(Debug)]
+pub enum PageError {
+    OwnershipLost,
+    SourceChanged,
+    EpochChanged,
+    Database(Error),
+}
+impl From<Error> for PageError {
+    fn from(e: Error) -> Self {
+        Self::Database(e)
+    }
+}
+
+pub struct HistoryFence {
+    id: String,
+    token: String,
+    instrument: i32,
+    epoch: String,
+    generation: i64,
+}
+
+impl HistoryFence {
+    async fn lock_owner(&self, db: &mut PgConnection, lock: i32) -> Result<(), PageError> {
+        sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+            .bind(lock)
+            .bind(self.instrument)
+            .execute(&mut *db)
+            .await?;
+        if sqlx::query("SELECT 1 FROM aggregation_jobs WHERE id=$1::text::uuid AND kind='history' AND instrument_id=$2
+            AND status='running' AND lease_token=$3::text::uuid FOR UPDATE")
+            .bind(&self.id).bind(self.instrument).bind(&self.token).fetch_optional(db).await?.is_none(){return Err(PageError::OwnershipLost);}
+        Ok(())
+    }
+
+    async fn check_epoch(&self, db: &mut PgConnection) -> Result<(), PageError> {
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT epoch::text=$1 FROM candle_source_identity WHERE id=1",
+        )
+        .bind(&self.epoch)
+        .fetch_one(db)
+        .await?
+        {
+            return Err(PageError::EpochChanged);
+        }
+        Ok(())
+    }
+
+    /// Register the dependency interval before reading, serialized with the raw writer trigger.
+    pub async fn register(
+        db: &mut PgConnection,
+        job: &sqlx::postgres::PgRow,
+        end: i64,
+    ) -> Result<Self, PageError> {
+        let cursor: i64 = job.try_get("cursor_unix")?;
+        let cp: serde_json::Value = job.try_get("checkpoint")?;
+        let invalid = || Error::Protocol("invalid history page bounds or checkpoint".into());
+        let mut from = cursor;
+        for state in cp["accumulators"].as_object().ok_or_else(invalid)?.values() {
+            from = from.min(state["openTimeUnix"].as_i64().ok_or_else(invalid)?);
+        }
+        if from < job.try_get::<i64, _>("effective_from_unix")?
+            || end > job.try_get::<i64, _>("effective_to_unix")?
+            || end <= cursor
+            || from % 60 != 0
+            || end % 60 != 0
+        {
+            return Err(invalid().into());
+        }
+        let expected: Option<i64> = job.try_get("source_generation")?;
+        let mut page = Self {
+            id: job.try_get("id")?,
+            token: job.try_get("lease_token")?,
+            instrument: job.try_get("instrument_id")?,
+            epoch: job.try_get("source_epoch")?,
+            generation: 0,
+        };
+        let mut tx = db.begin().await?;
+        page.lock_owner(&mut tx, 716243922).await?;
+        page.check_epoch(&mut tx).await?;
+        let current = sqlx::query_scalar::<_, i64>(
+            "SELECT generation FROM aggregation_fences WHERE job_id=$1::text::uuid FOR UPDATE",
+        )
+        .bind(&page.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if expected.is_some() && current != expected {
+            return Err(PageError::SourceChanged);
+        }
+        page.generation=sqlx::query_scalar("INSERT INTO aggregation_fences(job_id,instrument_id,from_unix,to_unix) VALUES($1::text::uuid,$2,$3,$4)
+            ON CONFLICT(job_id) DO UPDATE SET from_unix=excluded.from_unix,to_unix=excluded.to_unix RETURNING generation")
+            .bind(&page.id).bind(page.instrument).bind(from).bind(end).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(page)
+    }
+
+    /// Publish and checkpoint only inside the returned transaction, holding both row locks.
+    pub async fn publication(
+        self,
+        db: &mut PgConnection,
+    ) -> Result<(Transaction<'_, Postgres>, i64), PageError> {
+        let mut tx = db.begin().await?;
+        self.lock_owner(&mut tx, 716243923).await?;
+        let current = sqlx::query_scalar::<_, i64>(
+            "SELECT generation FROM aggregation_fences WHERE job_id=$1::text::uuid FOR UPDATE",
+        )
+        .bind(&self.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current != Some(self.generation) {
+            return Err(PageError::SourceChanged);
+        }
+        self.check_epoch(&mut tx).await?;
+        Ok((tx, self.generation))
+    }
+}
+
 pub(super) async fn advance(
     pool: &sqlx::PgPool,
     only: Option<i32>,

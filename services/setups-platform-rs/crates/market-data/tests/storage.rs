@@ -565,6 +565,33 @@ async fn history_pages() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn history_fence() -> Result<(), Error> {
+    use market_data::storage::aggregation::{HistoryFence, PageError, claim_history};
+    with_connections(async |db,other| {
+        sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch)
+            SELECT gen_random_uuid(),1,'history','test',ARRAY['15m'],0,900,0,900,0,epoch FROM candle_source_identity WHERE id=1").execute(&mut *db).await?;
+        let job=claim_history(db,true,30000).await?.unwrap();
+        let page=HistoryFence::register(db,&job,180).await.unwrap();
+        sqlx::query("SELECT mark_aggregation_dirty(1,180,240)").execute(&mut *other).await?;
+        let (tx,_)=page.publication(db).await.unwrap();tx.commit().await?;
+        let page=HistoryFence::register(db,&job,240).await.unwrap();
+        sqlx::query("SELECT mark_aggregation_dirty(1,180,240)").execute(&mut *other).await?;
+        assert!(matches!(page.publication(db).await,Err(PageError::SourceChanged)));
+        let page=HistoryFence::register(db,&job,240).await.unwrap();
+        sqlx::query("UPDATE aggregation_jobs SET lease_until=now()-interval '1 second'").execute(&mut *other).await?;
+        let next=claim_history(other,true,30000).await?.unwrap();
+        assert!(matches!(page.publication(db).await,Err(PageError::OwnershipLost)));
+        assert!(matches!(HistoryFence::register(db,&job,240).await,Err(PageError::OwnershipLost)));
+        let page=HistoryFence::register(db,&next,240).await.unwrap();
+        sqlx::query("UPDATE candle_source_identity SET epoch=gen_random_uuid() WHERE id=1").execute(&mut *other).await?;
+        assert!(matches!(page.publication(db).await,Err(PageError::EpochChanged)));
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT cursor_unix FROM aggregation_jobs").fetch_one(db).await?,0);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn history_lease() -> Result<(), Error> {
     use market_data::storage::aggregation::claim_history;
     use sqlx::Row;
