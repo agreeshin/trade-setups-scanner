@@ -2023,7 +2023,7 @@ async fn parallel_catchup() -> Result<(), Error> {
         with_connections(async |db,other| {
             let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
             let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
-            let pool=sqlx::postgres::PgPoolOptions::new().max_connections(5).min_connections(3).connect_with(options).await?;
+            let pool=sqlx::postgres::PgPoolOptions::new().max_connections(5).min_connections(3).connect_with(options.clone()).await?;
             sqlx::query("UPDATE collection_targets SET enabled=true").execute(&mut *db).await?;
             reconcile_live(&pool,minute(1).timestamp()).await?;
             // Resume from identical persisted frame floors rather than bootstrapping at the goal.
@@ -2034,6 +2034,8 @@ async fn parallel_catchup() -> Result<(), Error> {
             }
             if parallel {
                 let c=Capacity::new(2);
+                let api=sqlx::postgres::PgPoolOptions::new().max_connections(5).connect_with(options).await?;
+                sqlx::raw_sql("INSERT INTO instruments(exchange_id,category,symbol) VALUES(1,'linear','CUSDT'); INSERT INTO collection_targets(instrument_id,enabled) VALUES(3,true)").execute(&api).await?;
                 let sample=Sample{cpus:4,memory_slots:4,connection_slots:4,load:Load::Low};
                 c.update(Some(sample));
                 sleep(Duration::from_secs(1)).await;
@@ -2048,16 +2050,36 @@ async fn parallel_catchup() -> Result<(), Error> {
                     c.update(Some(Sample{load:Load::Database,..sample}));
                     assert_eq!((c.snapshot().limit,c.snapshot().busy),(1,2));
                     assert!(c.try_connection(&pool).is_none());
+                    // Keep both publications blocked while a new target enters through the raw pool.
+                    reconcile_live(&pool,now-60).await?;
+                    assert_eq!(insert_candle_batch(&mut *api.acquire().await?,&[bar(3,30,"103")],None).await?.inserted,1);
+                    let mut reader=api.acquire().await?;
+                    let mut snapshot=Snapshot::begin(&mut reader).await?;
+                    let page=snapshot.page(3,minute(30),minute(31),None,None,Purpose::Standard).await?;
+                    assert_eq!(page.candles[0].open_time_unix,now-60);
+                    snapshot.finish().await?;
+                    drop(reader);
+                    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM aggregation_jobs WHERE instrument_id=3 AND kind='live')").fetch_one(&api).await?);
+                    api.close().await;
                     lock.commit().await?;
                     drop(stop);
                     Ok::<_,Error>(())
                 };
                 timeout(Duration::from_secs(7),async{tokio::join!(workers,check)}).await.unwrap().1?;
                 assert_eq!(c.snapshot().busy,0);
+                let dirty="SELECT count(*) FROM aggregation_dirty WHERE instrument_id=3";
+                market_data::storage::aggregation::clear_published_minute(&mut *pool.acquire().await?,0,now).await?;
+                assert_eq!(sqlx::query_scalar::<_,i64>(dirty).fetch_one(&pool).await?,1);
+                sqlx::query("UPDATE aggregation_jobs SET checkpoint=jsonb_set(checkpoint,'{live,floors}',(SELECT jsonb_object_agg(tf,$1::bigint) FROM unnest(timeframes) tf)) WHERE kind='live' AND instrument_id=3").bind(minute(1).timestamp()).execute(&pool).await?;
+                assert!(admit_live(&pool,Limits::default(),now).await?);
+                assert!(run_live_once(&mut *pool.acquire().await?,LiveLane::Catchup{history_allowed:true},30000,Limits::default().page_size,now).await.unwrap());
+                assert_eq!(sqlx::query_scalar::<_,i64>(dirty).fetch_one(&pool).await?,1);
+                market_data::storage::aggregation::clear_published_minute(&mut *pool.acquire().await?,0,now).await?;
+                assert_eq!(sqlx::query_scalar::<_,i64>(dirty).fetch_one(&pool).await?,0);
             } else {
                 for _ in 0..2 {assert!(run_live_once(db,LiveLane::Catchup{history_allowed:true},30000,Limits::default().page_size,now).await.unwrap());}
             }
-            let rows=sqlx::query_as::<_,(i32,i64,String,String)>("SELECT instrument_id,cursor_unix,checkpoint::text,jsonb_agg(to_jsonb(h)-'computed_at'-'revision'-'provenance' ORDER BY timeframe,open_time_unix)::text FROM aggregation_jobs j JOIN aggregated_candles h USING(instrument_id) WHERE kind='live' AND status='queued' AND lease_token IS NULL AND checkpoint#>>'{live,phase}'='fresh' GROUP BY instrument_id,cursor_unix,checkpoint HAVING count(DISTINCT timeframe)=5 ORDER BY instrument_id").fetch_all(&mut *db).await?;
+            let rows=sqlx::query_as::<_,(i32,i64,String,String)>("SELECT instrument_id,cursor_unix,checkpoint::text,jsonb_agg(to_jsonb(h)-'computed_at'-'revision'-'provenance' ORDER BY timeframe,open_time_unix)::text FROM aggregation_jobs j JOIN aggregated_candles h USING(instrument_id) WHERE instrument_id IN (1,2) AND kind='live' AND status='queued' AND lease_token IS NULL AND checkpoint#>>'{live,phase}'='fresh' GROUP BY instrument_id,cursor_unix,checkpoint HAVING count(DISTINCT timeframe)=5 ORDER BY instrument_id").fetch_all(&mut *db).await?;
             assert_eq!(rows.len(),2);
             results.push(rows);
             pool.close().await;
