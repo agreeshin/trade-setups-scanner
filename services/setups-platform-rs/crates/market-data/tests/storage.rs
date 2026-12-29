@@ -746,6 +746,91 @@ async fn fresh_rest_race() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn fresh_rest_waits_before_locking_target() -> Result<(), Error> {
+    use market_data::bybit::{gate::Gate, minutes::missing_recent};
+    use sqlx::Connection;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await?;
+    let mut db = pool.acquire().await?;
+    sqlx::raw_sql("CREATE SCHEMA md_rest_lock; SET search_path=md_rest_lock")
+        .execute(&mut *db)
+        .await?;
+    setup(&mut db).await?;
+    sqlx::query("UPDATE collection_targets SET enabled=true")
+        .execute(&mut *db)
+        .await?;
+    insert_candle_batch(&mut db, &[bar(1, 0, "101")], None).await?;
+    let window = missing_recent(
+        &mut db,
+        &[1],
+        minute(5).timestamp_millis() + 3000,
+        Default::default(),
+    )
+    .await?
+    .remove(0);
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *db)
+        .await?;
+    drop(db);
+    let mut writer = connect().await?;
+    sqlx::query("SET search_path=md_rest_lock")
+        .execute(&mut writer)
+        .await?;
+    let mut tx = writer.begin().await?;
+    sqlx::query("SELECT FROM instrument_watermarks WHERE instrument_id=1 FOR UPDATE")
+        .execute(&mut *tx)
+        .await?;
+    let app=axum::Router::new().route("/v5/market/kline",axum::routing::get(||async{
+        axum::Json(json!({"retCode":0,"result":{"list":[[minute(4).timestamp_millis().to_string(),"100","105","98","102","1.50","150.25"]]}}))
+    }));
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = reqwest::Url::parse(&format!("http://{}", http.local_addr()?)).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let gate = Gate::new(tokio::time::Instant::now());
+    let disable = async {
+        while !sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))")
+            .bind(pid)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sqlx::query("SELECT FROM collection_targets WHERE instrument_id=1 FOR UPDATE NOWAIT")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE collection_targets SET enabled=false WHERE instrument_id=1")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
+    };
+    let server = tokio::spawn(async move { axum::serve(http, app).await.unwrap() });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        tokio::join!(
+            window.repair(&client, &base, &gate, &pool, "A", 5000),
+            disable
+        )
+    })
+    .await;
+    server.abort();
+    let (repair, disabled) = result.unwrap();
+    disabled?;
+    assert_eq!(repair.unwrap(), InsertResult::default());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM candles")
+            .fetch_one(&pool)
+            .await?,
+        1
+    );
+    sqlx::query("DROP SCHEMA md_rest_lock CASCADE")
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn fresh_window_edges() -> Result<(), Error> {
     use market_data::bybit::minutes::{RepairWindow, missing_recent};
     let mut db = connect().await?;

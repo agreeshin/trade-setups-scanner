@@ -89,6 +89,15 @@ pub async fn insert_candle_batch(
     rows: &[Observation],
     timeout_ms: Option<u32>,
 ) -> Result<InsertResult, Error> {
+    insert_batch(db, rows, timeout_ms, None).await
+}
+
+pub(crate) async fn insert_batch(
+    db: &mut PgConnection,
+    rows: &[Observation],
+    timeout_ms: Option<u32>,
+    rest_target: Option<(i32, &str)>,
+) -> Result<InsertResult, Error> {
     let Some(first) = rows.first() else {
         return Ok(InsertResult::default());
     };
@@ -166,6 +175,21 @@ pub async fn insert_candle_batch(
         return Err(Error::Protocol(
             "missing candle watermark or insert head".into(),
         ));
+    }
+    // REST and WS must both lock watermarks before collection targets.
+    if let Some((id, symbol)) = rest_target {
+        if ids != [id] {
+            return Err(Error::Protocol("unexpected REST batch instrument".into()));
+        }
+        let active = sqlx::query_scalar::<_, i32>(
+            "SELECT i.id FROM collection_targets t JOIN instruments i ON i.id=t.instrument_id
+             JOIN exchanges e ON e.id=i.exchange_id WHERE t.enabled AND i.status='active' AND i.category='linear'
+             AND e.code='bybit' AND i.id=$1 AND i.symbol=$2 FOR SHARE OF t,i",
+        ).bind(id).bind(symbol).fetch_optional(&mut *tx).await?;
+        if active.is_none() {
+            tx.rollback().await?;
+            return Ok(InsertResult::default());
+        }
     }
     check_deadline()?;
     let (inserted, changed, logged, covered) =

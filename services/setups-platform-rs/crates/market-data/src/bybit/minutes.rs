@@ -174,24 +174,15 @@ impl RepairWindow {
             return Ok(Default::default());
         }
         // Do not hold a connection during HTTP. The target may have changed meanwhile.
-        let mut tx = pool.begin().await.map_err(Error::Persistence)?;
-        sqlx::query("SELECT set_config('statement_timeout',$1,true)")
-            .bind(timeout_ms.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(Error::Persistence)?;
-        let active=sqlx::query_scalar::<_,i32>("SELECT i.id FROM collection_targets t JOIN instruments i ON i.id=t.instrument_id
-            JOIN exchanges e ON e.id=i.exchange_id WHERE t.enabled AND i.status='active' AND i.category='linear'
-            AND e.code='bybit' AND i.id=$1 AND i.symbol=$2 FOR SHARE OF t,i")
-            .bind(self.instrument_id).bind(symbol).fetch_optional(&mut *tx).await.map_err(Error::Persistence)?;
-        if active.is_none() {
-            return Ok(Default::default());
-        }
-        let result = crate::storage::insert_candle_batch(&mut tx, &rows, Some(timeout_ms))
-            .await
-            .map_err(Error::Persistence)?;
-        tx.commit().await.map_err(Error::Persistence)?;
-        Ok(result)
+        let mut db = pool.acquire().await.map_err(Error::Persistence)?;
+        crate::storage::insert_batch(
+            &mut db,
+            &rows,
+            Some(timeout_ms),
+            Some((self.instrument_id, symbol)),
+        )
+        .await
+        .map_err(Error::Persistence)
     }
 }
 
