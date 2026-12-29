@@ -25,20 +25,26 @@ impl Default for FreshOptions {
     }
 }
 
+fn bounded_options(
+    get: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> impl Fn(&str, usize, usize) -> Result<usize, String> {
+    move |key, default, max| match get(key) {
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        value => value
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(|| format!("{key} must be an integer in 1..={max}")),
+    }
+}
+
 impl FreshOptions {
     pub fn from_env() -> Result<Self, String> {
         Self::parse(|key| std::env::var(key))
     }
 
     fn parse(get: impl Fn(&str) -> Result<String, std::env::VarError>) -> Result<Self, String> {
-        let bounded = |key, default, max| match get(key) {
-            Err(std::env::VarError::NotPresent) => Ok(default),
-            value => value
-                .ok()
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .filter(|n| (1..=max).contains(n))
-                .ok_or_else(|| format!("{key} must be an integer in 1..={max}")),
-        };
+        let bounded = bounded_options(get);
         Ok(Self {
             tick_ms: bounded("BYBIT_FRESH_TICK_MS", 2000, 10000)?,
             fallback_delay_ms: bounded("BYBIT_FRESH_FALLBACK_DELAY_MS", 3000, 60000)?,
@@ -248,7 +254,7 @@ async fn fetch_page<T: serde::de::DeserializeOwned>(
     let read = async {
         let mut response = client
             .get(url)
-            .timeout(Duration::from_secs(15))
+            .timeout(gate.2)
             .send()
             .await
             .map_err(ListingError::Transport)?;
@@ -324,6 +330,38 @@ mod tests {
     use axum::{Json, Router, extract::Query, routing::get};
     use serde_json::json;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn configured_request_timeout() {
+        let options = gate::RestOptions::parse(|key| match key {
+            "BYBIT_REQUEST_TIMEOUT_MS" => Ok("100".into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        let gate = gate::Gate::configured(tokio::time::Instant::now(), options);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let stalled = async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut headers = BufReader::new(&mut socket).lines();
+            while !headers.next_line().await.unwrap().unwrap().is_empty() {}
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n{")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            result = request_page::<Contract>(&client,url,&gate,None,gate::Priority::Fresh,1) => {
+                let error = result.err().expect("incomplete HTTP body");
+                assert!(matches!(&error,ListingError::Transport(e) if e.is_timeout()), "{error:?}");
+            },
+            _ = stalled => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("REST timeout ignored"),
+        }
+    }
 
     #[tokio::test]
     async fn ban_interrupts_inflight_and_stop_cancels_wait() {

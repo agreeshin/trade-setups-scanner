@@ -192,6 +192,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         market_data::bybit::FreshOptions::from_env()?
     };
+    let rest = if migrate_only {
+        Default::default()
+    } else {
+        market_data::bybit::gate::RestOptions::from_env()?
+    };
     let workers = match env::var_os("AGGREGATION_CATCHUP_WORKERS") {
         _ if migrate_only => 0,
         None => 0,
@@ -230,7 +235,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (stop, stopped) = watch::channel(());
     let keys = env::var("API_KEYS").unwrap_or_default();
     let gate = std::sync::Arc::new(
-        market_data::bybit::gate::Gate::restore(&mut *pool.acquire().await?).await?,
+        market_data::bybit::gate::Gate::restore(&mut *pool.acquire().await?, rest).await?,
     );
     let listing = v1::Listing(
         reqwest::Client::builder()

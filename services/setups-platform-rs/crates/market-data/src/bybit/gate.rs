@@ -20,13 +20,46 @@ pub enum AdmissionError {
 }
 
 // One instance per Bybit client, shared across all request lanes.
-pub struct Gate(Mutex<State>, pub(super) tokio::sync::watch::Sender<bool>);
+pub struct Gate(
+    Mutex<State>,
+    pub(super) tokio::sync::watch::Sender<bool>,
+    pub(super) Duration,
+);
+
+pub struct RestOptions {
+    rps: usize,
+    timeout: Duration,
+}
+
+impl RestOptions {
+    pub fn from_env() -> Result<Self, String> {
+        Self::parse(|key| std::env::var(key))
+    }
+
+    pub(super) fn parse(
+        get: impl Fn(&str) -> Result<String, std::env::VarError>,
+    ) -> Result<Self, String> {
+        let bounded = super::bounded_options(get);
+        Ok(Self {
+            rps: bounded("BYBIT_REST_MAX_RPS", 30, 60)?,
+            timeout: Duration::from_millis(bounded("BYBIT_REQUEST_TIMEOUT_MS", 5000, 60000)? as u64),
+        })
+    }
+}
+
+impl Default for RestOptions {
+    fn default() -> Self {
+        Self::parse(|_| Err(std::env::VarError::NotPresent)).expect("valid REST defaults")
+    }
+}
 struct State {
     queue: VecDeque<(Priority, Arc<Notify>)>,
     starts: VecDeque<Instant>,
     active: usize,
     fresh: usize,
     interval_ms: u64,
+    min_interval_ms: u64,
+    max_per_window: usize,
     cooldown: Instant,
     stopped: bool,
 }
@@ -65,7 +98,7 @@ impl State {
         if self.starts.is_empty() {
             self.cooldown = due;
         }
-        if self.starts.len() >= 150 {
+        if self.starts.len() >= self.max_per_window {
             due = due.max(self.starts[0] + window);
         }
         due
@@ -91,17 +124,24 @@ impl Drop for Permit<'_> {
 
 impl Gate {
     pub fn new(cooldown: Instant) -> Self {
+        Self::configured(cooldown, RestOptions::default())
+    }
+    pub(super) fn configured(cooldown: Instant, options: RestOptions) -> Self {
+        let min_interval_ms = 1000_u64.div_ceil(options.rps as u64);
         Self(
             Mutex::new(State {
                 queue: VecDeque::new(),
                 starts: VecDeque::new(),
                 active: 0,
                 fresh: 0,
-                interval_ms: 100,
+                interval_ms: min_interval_ms.max(100),
+                min_interval_ms,
+                max_per_window: options.rps * 5,
                 cooldown,
                 stopped: false,
             }),
             tokio::sync::watch::channel(false).0,
+            options.timeout,
         )
     }
     pub async fn acquire(&self, priority: Priority) -> Result<Permit<'_>, AdmissionError> {
@@ -156,10 +196,13 @@ impl Gate {
     }
     pub fn success(&self) {
         let mut s = self.0.lock().unwrap();
-        s.interval_ms -= (s.interval_ms - 34).div_ceil(20);
+        s.interval_ms -= (s.interval_ms - s.min_interval_ms).div_ceil(20);
         s.wake();
     }
-    pub async fn restore(db: &mut sqlx::PgConnection) -> Result<Self, sqlx::Error> {
+    pub async fn restore(
+        db: &mut sqlx::PgConnection,
+        options: RestOptions,
+    ) -> Result<Self, sqlx::Error> {
         let saved = sqlx::query_scalar::<_, Option<String>>(
             "SELECT value->>'cooldownUntilIso' FROM service_state WHERE key='bybit_gate'",
         )
@@ -178,7 +221,7 @@ impl Gate {
             }
             None => Duration::ZERO,
         };
-        Ok(Self::new(Instant::now() + remaining))
+        Ok(Self::configured(Instant::now() + remaining, options))
     }
 
     pub async fn persist_throttle<'a>(
@@ -230,6 +273,42 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::{Priority::*, *};
+    #[tokio::test(start_paused = true)]
+    async fn configured_rate() {
+        for (rps, minimum) in [(1, 1000), (30, 34), (60, 17)] {
+            let start = Instant::now();
+            let gate = Gate::configured(
+                start,
+                RestOptions {
+                    rps,
+                    ..Default::default()
+                },
+            );
+            drop(gate.acquire(History).await.unwrap());
+            drop(gate.acquire(Fresh).await.unwrap());
+            assert_eq!(start.elapsed(), Duration::from_millis(minimum.max(100)));
+            for _ in 0..200 {
+                gate.success();
+            }
+            let s = gate.0.lock().unwrap();
+            assert_eq!(s.interval_ms, minimum);
+            assert_eq!(s.max_per_window, 5 * rps);
+        }
+        for (key, value) in [
+            ("BYBIT_REST_MAX_RPS", "61"),
+            ("BYBIT_REQUEST_TIMEOUT_MS", "60001"),
+            ("BYBIT_REST_MAX_RPS", "0"),
+        ] {
+            assert!(
+                RestOptions::parse(|k| if k == key {
+                    Ok(value.into())
+                } else {
+                    Err(std::env::VarError::NotPresent)
+                })
+                .is_err()
+            );
+        }
+    }
     #[tokio::test(start_paused = true)]
     async fn cooldown() {
         let start = Instant::now();

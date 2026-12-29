@@ -910,7 +910,11 @@ mod tests {
         }));
         let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
         let gate = std::sync::Arc::new(
-            market_data::bybit::gate::Gate::restore(&mut *pool.acquire().await?).await?,
+            market_data::bybit::gate::Gate::restore(
+                &mut *pool.acquire().await?,
+                Default::default(),
+            )
+            .await?,
         );
         let app = app.layer(axum::Extension(Listing(
             reqwest::Client::builder().no_proxy().build().unwrap(),
