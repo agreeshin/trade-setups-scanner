@@ -8,6 +8,8 @@ use std::{collections::BTreeSet, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FreshOptions {
+    pub ws_shard_symbols: usize,
+    pub ws_max_payload_bytes: usize,
     pub tick_ms: usize,
     pub fallback_delay_ms: usize,
     pub repair_minutes: usize,
@@ -46,6 +48,8 @@ impl FreshOptions {
     fn parse(get: impl Fn(&str) -> Result<String, std::env::VarError>) -> Result<Self, String> {
         let bounded = bounded_options(get);
         Ok(Self {
+            ws_shard_symbols: bounded("BYBIT_WS_SHARD_SYMBOLS", 200, 200)?,
+            ws_max_payload_bytes: bounded("BYBIT_WS_MAX_PAYLOAD_BYTES", 256 * 1024, 1024 * 1024)?,
             tick_ms: bounded("BYBIT_FRESH_TICK_MS", 2000, 10000)?,
             fallback_delay_ms: bounded("BYBIT_FRESH_FALLBACK_DELAY_MS", 3000, 60000)?,
             repair_minutes: bounded("BYBIT_FRESH_REPAIR_MINUTES", 5, 30)?,
@@ -70,6 +74,8 @@ fn fresh_options() {
     assert_eq!(
         defaults,
         FreshOptions {
+            ws_shard_symbols: 200,
+            ws_max_payload_bytes: 256 * 1024,
             tick_ms: 2000,
             fallback_delay_ms: 3000,
             repair_minutes: 5,
@@ -82,17 +88,19 @@ fn fresh_options() {
         }
     );
     for (suffix, max) in [
-        ("TICK_MS", 10000),
-        ("FALLBACK_DELAY_MS", 60000),
-        ("REPAIR_MINUTES", 30),
-        ("MAX_SYMBOLS", 10000),
-        ("CONCURRENCY", 16),
-        ("BATCH_MAX_ROWS", 256),
-        ("BATCH_MAX_BYTES", 1048576),
-        ("BATCH_DWELL_MS", 1000),
-        ("BATCH_TRANSACTION_TIMEOUT_MS", 30000),
+        ("WS_SHARD_SYMBOLS", 200),
+        ("WS_MAX_PAYLOAD_BYTES", 1048576),
+        ("FRESH_TICK_MS", 10000),
+        ("FRESH_FALLBACK_DELAY_MS", 60000),
+        ("FRESH_REPAIR_MINUTES", 30),
+        ("FRESH_MAX_SYMBOLS", 10000),
+        ("FRESH_CONCURRENCY", 16),
+        ("FRESH_BATCH_MAX_ROWS", 256),
+        ("FRESH_BATCH_MAX_BYTES", 1048576),
+        ("FRESH_BATCH_DWELL_MS", 1000),
+        ("FRESH_BATCH_TRANSACTION_TIMEOUT_MS", 30000),
     ] {
-        let name = format!("BYBIT_FRESH_{suffix}");
+        let name = format!("BYBIT_{suffix}");
         let load = |raw: &str| {
             FreshOptions::parse(|k| (k == name).then(|| raw.to_owned()).ok_or(NotPresent))
         };

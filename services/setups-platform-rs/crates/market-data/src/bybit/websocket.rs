@@ -298,15 +298,15 @@ impl Subscriptions {
         &mut self,
         pool: &sqlx::PgPool,
         url: &str,
-        max_symbols: u32,
-        group_size: usize,
+        options: super::FreshOptions,
         now: fn() -> i64,
         output: &Sender,
     ) -> Result<(), sqlx::Error> {
+        let group_size = options.ws_shard_symbols;
         if !(1..=200).contains(&group_size) {
             return Err(sqlx::Error::InvalidArgument("invalid WS shard size".into()));
         }
-        let rows = targets(pool, max_symbols).await?;
+        let rows = targets(pool, options.max_symbols as u32).await?;
         // Even 200 maximum-length ASCII topics fit the 21,000-byte argument budget.
         if rows.iter().any(|(s, _)| {
             !(1..=64).contains(&s.len())
@@ -329,7 +329,9 @@ impl Subscriptions {
             let url = url.to_owned();
             let tx = output.clone();
             let task = tokio::spawn(async move {
-                if let Err(reason) = maintain(&url, &ids, now, &tx).await {
+                if let Err(reason) =
+                    maintain(&url, &ids, now, &tx, options.ws_max_payload_bytes).await
+                {
                     eprintln!("market-data WS shard stopped: {reason:?}");
                 }
             });
@@ -360,8 +362,7 @@ pub async fn worker(
                 .refresh(
                     pool,
                     url,
-                    options.max_symbols as u32,
-                    200,
+                    options,
                     || chrono::Utc::now().timestamp_millis(),
                     &tx,
                 )
@@ -451,12 +452,13 @@ pub async fn maintain(
     ids: &HashMap<String, i32>,
     now: impl Fn() -> i64,
     output: &Sender,
+    max_payload: usize,
 ) -> Result<(), Failure> {
     let mut delay = Duration::from_secs(1);
     loop {
         let result = tokio::select! {
             _ = output.tx.closed() => return Ok(()),
-            result = receive(url,ids,&now,output,&mut delay) => result,
+            result = receive(url,ids,&now,output,&mut delay,max_payload) => result,
         };
         match result {
             Ok(()) | Err(Failure::InvalidShard | Failure::Backpressure) => return result,
@@ -477,6 +479,7 @@ async fn receive(
     now: impl Fn() -> i64,
     output: &Sender,
     delay: &mut Duration,
+    max_payload: usize,
 ) -> Result<(), Failure> {
     use Failure::*;
     if ids.is_empty() || ids.len() > 200 || ids.keys().any(|s| s.is_empty() || s.len() > 21000) {
@@ -487,8 +490,8 @@ async fn receive(
         return Err(InvalidShard);
     }
     let config = WebSocketConfig::default()
-        .max_message_size(Some(256 * 1024))
-        .max_frame_size(Some(256 * 1024));
+        .max_message_size(Some(max_payload))
+        .max_frame_size(Some(max_payload));
     let (mut ws, _) = timeout(WAIT, connect_async_with_config(url, Some(config), false))
         .await
         .map_err(|_| Transport)?
@@ -704,7 +707,14 @@ mod tests {
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (tx, mut rx) = channel(2);
         let client = tokio::spawn(async move {
-            maintain(&url, &HashMap::from([("ABC".into(), 7)]), || 120000, &tx).await
+            maintain(
+                &url,
+                &HashMap::from([("ABC".into(), 7)]),
+                || 120000,
+                &tx,
+                1024,
+            )
+            .await
         });
         for generation in 0..2 {
             let (tcp, _) = timeout(Duration::from_secs(4), listener.accept())
@@ -783,7 +793,12 @@ mod tests {
     }
     #[tokio::test]
     async fn subscription_gate() {
-        for ack in ["wrong", "closed-1m", "timeout"] {
+        for (ack, oversized) in [
+            ("wrong", false),
+            ("closed-1m", false),
+            ("closed-1m", true),
+            ("timeout", false),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
             let (tx, mut rx) = channel(1);
@@ -794,6 +809,7 @@ mod tests {
                     || 120000,
                     &tx,
                     &mut Duration::from_secs(1),
+                    256,
                 )
                 .await
             });
@@ -827,15 +843,29 @@ mod tests {
                 assert!(rx.recv().await.is_none());
                 continue;
             }
-            socket.send(candle("1.00000000000000001")).await.unwrap();
+            let exact = format!(
+                "{:<256}",
+                candle("1.00000000000000001").into_text().unwrap().as_str()
+            );
+            assert_eq!(exact.len(), 256);
+            socket.send(Message::text(exact.clone())).await.unwrap();
             let bars = timeout(Duration::from_secs(2), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(bars.row.as_ref().unwrap().instrument_id, 7);
             assert_eq!(bars.row.as_ref().unwrap().close, "1.00000000000000001");
-            drop(rx);
-            assert_eq!(client.await.unwrap(), Ok(()));
+            if !oversized {
+                drop(rx);
+                assert_eq!(client.await.unwrap(), Ok(()));
+                continue;
+            }
+            socket.send(Message::text(exact + " ")).await.unwrap();
+            assert_eq!(
+                timeout(WAIT, client).await.unwrap().unwrap(),
+                Err(Failure::Transport)
+            );
+            assert!(rx.recv().await.is_none());
         }
     }
 }

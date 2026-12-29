@@ -533,7 +533,17 @@ async fn fresh_tail_restart() -> Result<(), Error> {
             }
         }
         Subscriptions::default()
-            .refresh(&pool, &url, 2, 2, || 0, &tx)
+            .refresh(
+                &pool,
+                &url,
+                market_data::bybit::FreshOptions {
+                    max_symbols: 2,
+                    ws_shard_symbols: 2,
+                    ..Default::default()
+                },
+                || 0,
+                &tx,
+            )
             .await?;
         let rows = sqlx::query_as::<_, (Option<DateTime<Utc>>, bool)>(
             "SELECT tail_next_ts,tail_initialized FROM collection_targets ORDER BY instrument_id",
@@ -985,7 +995,14 @@ async fn ws_membership() -> Result<(), Error> {
     let (tx, _rx) = market_data::bybit::websocket::channel(2);
     let mut subscriptions = Subscriptions::default();
     let wait = Duration::from_secs(3);
-    subscriptions.refresh(&pool, &url, 2, 1, || 0, &tx).await?;
+    let options = market_data::bybit::FreshOptions {
+        max_symbols: 2,
+        ws_shard_symbols: 1,
+        ..Default::default()
+    };
+    subscriptions
+        .refresh(&pool, &url, options, || 0, &tx)
+        .await?;
     let mut sockets = std::collections::HashMap::new();
     for _ in 0..2 {
         let (tcp, _) = timeout(wait, listener.accept()).await.unwrap()?;
@@ -996,14 +1013,25 @@ async fn ws_membership() -> Result<(), Error> {
     }
     assert!(
         subscriptions
-            .refresh(&pool, &url, 1, 1, || 0, &tx)
+            .refresh(
+                &pool,
+                &url,
+                market_data::bybit::FreshOptions {
+                    max_symbols: 1,
+                    ..options
+                },
+                || 0,
+                &tx
+            )
             .await
             .is_err()
     );
     sqlx::query("UPDATE collection_targets SET enabled=false WHERE instrument_id=2")
         .execute(&pool)
         .await?;
-    subscriptions.refresh(&pool, &url, 2, 1, || 0, &tx).await?;
+    subscriptions
+        .refresh(&pool, &url, options, || 0, &tx)
+        .await?;
     let mut a = sockets.remove("kline.1.A").unwrap();
     let mut b = sockets.remove("kline.1.B").unwrap();
     assert!(
@@ -1064,6 +1092,7 @@ async fn ws_batch_replay() -> Result<(), Error> {
             &std::collections::HashMap::from([("A".into(), 1), ("B".into(), 2)]),
             || minute(1).timestamp_millis(),
             &tx,
+            256 * 1024,
         )
         .await
     });
