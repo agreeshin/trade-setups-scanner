@@ -2010,6 +2010,30 @@ async fn live_claim() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn fresh_locked_prefix() -> Result<(), Error> {
+    use market_data::storage::aggregation::{LiveLane::Fresh, claim_live};
+    use sqlx::{Connection, Row};
+    with_connections(async |db, other| {
+        sqlx::raw_sql("INSERT INTO instruments(exchange_id,category,symbol) SELECT 1,'linear','S'||n FROM generate_series(3,17) n;
+            INSERT INTO collection_targets(instrument_id,enabled) SELECT id,true FROM instruments ON CONFLICT(instrument_id) DO UPDATE SET enabled=true;
+            INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,updated_at)
+            SELECT gen_random_uuid(),i.id,'live','test',ARRAY['5m'],300,600,300,600,300,epoch,to_timestamp(i.id)
+            FROM instruments i CROSS JOIN candle_source_identity").execute(&mut *db).await?;
+        let mut lock = other.begin().await?;
+        sqlx::query("SELECT id FROM aggregation_jobs WHERE instrument_id<=16 FOR UPDATE")
+            .fetch_all(&mut *lock).await?;
+        let row = claim_live(db, Fresh, 30000, 10, 300).await?.unwrap();
+        assert_eq!(row.get::<i32, _>("instrument_id"), 17);
+        assert!(claim_live(db, Fresh, 30000, 10, 300).await?.is_none());
+        lock.rollback().await?;
+        let row = claim_live(db, Fresh, 30000, 10, 300).await?.unwrap();
+        assert_eq!(row.get::<i32, _>("instrument_id"), 1);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn live_bootstrap() -> Result<(), Error> {
     use market_data::storage::targets::reconcile_live;
     with_connections(async |db,_| {

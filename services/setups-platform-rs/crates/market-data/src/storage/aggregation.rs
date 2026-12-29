@@ -59,14 +59,28 @@ pub async fn claim_live(
             "invalid live claim limits or clock".into(),
         ));
     }
-    sqlx::query(include_str!("claim_live.sql"))
-        .bind(matches!(lane, LiveLane::Fresh))
-        .bind((page_size * 60).max(120))
-        .bind(now - now % 60)
-        .bind(now)
-        .bind(lease_ms)
-        .fetch_optional(db)
-        .await
+    const FULL: &str = include_str!("claim_live.sql");
+    // Bound checkpoint checks when PostgreSQL would sort the entire live queue.
+    static PREFIX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        FULL.replace(
+            "/* fresh_prefix */",
+            "AND j.id IN (SELECT id FROM aggregation_jobs WHERE kind='live' ORDER BY updated_at,id LIMIT 16)",
+        )
+    });
+    let fresh = matches!(lane, LiveLane::Fresh);
+    let claim = |sql: &'static str| {
+        sqlx::query(sql)
+            .bind(fresh)
+            .bind((page_size * 60).max(120))
+            .bind(now - now % 60)
+            .bind(now)
+            .bind(lease_ms)
+    };
+    // A locked or ineligible prefix must not hide work later in the queue.
+    if fresh && let Some(row) = claim(&PREFIX).fetch_optional(&mut *db).await? {
+        return Ok(Some(row));
+    }
+    claim(FULL).fetch_optional(db).await
 }
 
 /// The scheduler supplies the disk/fresh-data budget and history owner availability.

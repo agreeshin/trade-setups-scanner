@@ -3,6 +3,7 @@ WITH candidate AS (
     JOIN collection_targets c USING(instrument_id)
     LEFT JOIN instrument_watermarks w USING(instrument_id)
     WHERE j.kind='live' AND c.enabled
+      /* fresh_prefix */
       AND $1::boolean = (coalesce(j.checkpoint#>>'{live,phase}','fresh')='fresh'
           AND coalesce(extract(epoch FROM w.latest_open_time)::bigint+60,j.cursor_unix)-j.cursor_unix <= $2::bigint)
       AND ($1 OR (j.checkpoint#>>'{live,admitted}')::boolean)
