@@ -19,6 +19,12 @@ pub struct FreshOptions {
     pub batch_transaction_timeout_ms: usize,
 }
 
+impl Default for FreshOptions {
+    fn default() -> Self {
+        Self::parse(|_| Err(std::env::VarError::NotPresent)).expect("valid fresh defaults")
+    }
+}
+
 impl FreshOptions {
     pub fn from_env() -> Result<Self, String> {
         Self::parse(|key| std::env::var(key))

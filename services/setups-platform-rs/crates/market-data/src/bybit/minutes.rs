@@ -1,5 +1,5 @@
 use super::{
-    ListingError as Error,
+    FreshOptions, ListingError as Error,
     gate::{Gate, Priority},
     request_page,
 };
@@ -14,25 +14,33 @@ pub struct RepairWindow {
     pub end_ms: i64,
 }
 
-/// Allow three seconds for WS delivery; REST bounds are inclusive minute opens.
+/// REST bounds are inclusive minute opens after the WS delivery grace period.
 pub async fn missing_recent(
     db: &mut sqlx::PgConnection,
     ids: &[i32],
     now_ms: i64,
+    options: FreshOptions,
 ) -> Result<Vec<RepairWindow>, sqlx::Error> {
-    if ids.len() > 4096 || now_ms < 303_000 {
+    let delay = options.fallback_delay_ms as i64;
+    let minutes = options.repair_minutes as i64;
+    if ids.len() > options.max_symbols
+        || !(1..=30).contains(&minutes)
+        || now_ms < delay + minutes * 60000
+    {
         return Err(sqlx::Error::InvalidArgument("invalid fresh window".into()));
     }
-    let end_ms = (now_ms - 3000) / 60000 * 60000 - 60000;
-    let from = DateTime::from_timestamp_millis(end_ms - 4 * 60000)
+    let end_ms = (now_ms - delay) / 60000 * 60000 - 60000;
+    let end = DateTime::from_timestamp_millis(end_ms)
+        .ok_or_else(|| sqlx::Error::InvalidArgument("invalid fresh timestamp".into()))?;
+    let from = DateTime::from_timestamp_millis(end_ms - (minutes - 1) * 60000)
         .ok_or_else(|| sqlx::Error::InvalidArgument("invalid fresh timestamp".into()))?;
     let missing=sqlx::query_as::<_,(i32,DateTime<Utc>)>(
         "SELECT t.id,min(m.at_time) FROM unnest($1::int[]) AS t(id)
-         CROSS JOIN generate_series($2::timestamptz,$2::timestamptz+interval '4 minutes',interval '1 minute') AS m(at_time)
+         CROSS JOIN generate_series($2::timestamptz,$3::timestamptz,interval '1 minute') AS m(at_time)
          WHERE NOT EXISTS (SELECT FROM candles c WHERE c.instrument_id=t.id AND c.open_time=m.at_time
-             AND c.open_time BETWEEN $2 AND $2+interval '4 minutes')
+             AND c.open_time BETWEEN $2 AND $3)
          GROUP BY t.id ORDER BY t.id"
-    ).bind(ids).bind(from).fetch_all(db).await?;
+    ).bind(ids).bind(from).bind(end).fetch_all(db).await?;
     Ok(missing
         .into_iter()
         .map(|(instrument_id, start)| RepairWindow {
@@ -48,22 +56,24 @@ pub async fn fallback(
     client: &reqwest::Client,
     base: &reqwest::Url,
     gate: &Gate,
+    options: FreshOptions,
     mut stop: tokio::sync::watch::Receiver<()>,
 ) -> Result<(), sqlx::Error> {
     use futures_util::{StreamExt, stream};
     use tokio::time::{Duration, Instant};
     let mut retry = BTreeMap::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut tick = tokio::time::interval(Duration::from_millis(options.tick_ms as u64));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {biased; _=stop.changed()=>return Ok(()),_=tick.tick()=>{}}
-        let targets: BTreeMap<_, _> = match super::websocket::targets(pool, 4096).await {
-            Ok(rows) => rows.into_iter().map(|(symbol, id)| (id, symbol)).collect(),
-            Err(e) => {
-                eprintln!("fresh targets failed: {e}");
-                continue;
-            }
-        };
+        let targets: BTreeMap<_, _> =
+            match super::websocket::targets(pool, options.max_symbols as u32).await {
+                Ok(rows) => rows.into_iter().map(|(symbol, id)| (id, symbol)).collect(),
+                Err(e) => {
+                    eprintln!("fresh targets failed: {e}");
+                    continue;
+                }
+            };
         let now = Instant::now();
         retry.retain(|id, at| targets.contains_key(id) && *at > now);
         let ids: Vec<_> = targets
@@ -79,6 +89,7 @@ pub async fn fallback(
                 &mut *pool.acquire().await?,
                 &ids,
                 Utc::now().timestamp_millis(),
+                options,
             )
             .await
         };
@@ -96,7 +107,7 @@ pub async fn fallback(
                 let symbol = &targets[&id];
                 async move { (id, window.repair(client, base, gate, pool, symbol).await) }
             })
-            .buffer_unordered(8);
+            .buffer_unordered(options.concurrency);
         let mut failures = 0;
         while let Some((id, result)) = jobs.next().await {
             let seconds = if let Err(error) = result {
@@ -122,7 +133,7 @@ impl RepairWindow {
         pool: &sqlx::PgPool,
         symbol: &str,
     ) -> Result<crate::storage::InsertResult, Error> {
-        if self.start_ms > self.end_ms || self.end_ms.saturating_sub(self.start_ms) > 4 * 60000 {
+        if self.start_ms > self.end_ms || self.end_ms.saturating_sub(self.start_ms) > 29 * 60000 {
             return Err(Error::InvalidPage);
         }
         let rows = fetch(

@@ -180,9 +180,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [command] if command == "migrate" => true,
         _ => return Err("usage: market-data [migrate]".into()),
     };
-    if !migrate_only {
-        market_data::bybit::FreshOptions::from_env()?;
-    }
+    let fresh = if migrate_only {
+        Default::default()
+    } else {
+        market_data::bybit::FreshOptions::from_env()?
+    };
     let applied = migrations::run(&mut *pool.acquire().await?).await?;
     eprintln!("market-data migrations applied={applied}");
     if migrate_only {
@@ -290,6 +292,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &listing.0,
                     &listing.1,
                     &listing.2,
+                    fresh,
                     history_stop.clone()
                 ),
                 market_data::bybit::websocket::worker(

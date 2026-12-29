@@ -552,6 +552,7 @@ async fn fresh_tail_restart() -> Result<(), Error> {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn fresh_background_retry() -> Result<(), Error> {
+    use market_data::bybit::FreshOptions;
     use market_data::bybit::{gate::Gate, minutes::fallback};
     use tokio::time::{Duration, Instant, timeout};
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -575,7 +576,12 @@ async fn fresh_background_retry() -> Result<(), Error> {
                 std::collections::HashMap<String, String>,
             >| async move {
                 let a = q["symbol"] == "A";
+                assert_eq!(
+                    q["end"].parse::<i64>().unwrap() - q["start"].parse::<i64>().unwrap(),
+                    29 * 60000
+                );
                 events.send((a, Instant::now())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 axum::Json(json!({"retCode":if a {0}else{10001},"result":{"list":[]}}))
             },
         ),
@@ -586,14 +592,25 @@ async fn fresh_background_retry() -> Result<(), Error> {
     let gate = Gate::new(Instant::now());
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let (stop, rx) = tokio::sync::watch::channel(());
+    let options = FreshOptions {
+        tick_ms: 100,
+        concurrency: 1,
+        repair_minutes: 30,
+        ..Default::default()
+    };
     let check = async {
         let mut first = [None; 2];
-        for _ in 0..4 {
+        for n in 0..4 {
             let (a, at) = seen.recv().await.unwrap();
+            if n == 1 {
+                assert!(
+                    at.duration_since(first[(!a) as usize].unwrap()) >= Duration::from_millis(150)
+                );
+            }
             if let Some(start) = first[a as usize].replace(at) {
                 let elapsed = at.duration_since(start).as_secs();
                 assert!(if a {
-                    (10..15).contains(&elapsed)
+                    (10..12).contains(&elapsed)
                 } else {
                     (15..20).contains(&elapsed)
                 });
@@ -602,7 +619,7 @@ async fn fresh_background_retry() -> Result<(), Error> {
         drop(stop);
     };
     let (result, ()) = timeout(Duration::from_secs(22), async {
-        tokio::join!(fallback(&pool, &client, &base, &gate, rx), check)
+        tokio::join!(fallback(&pool, &client, &base, &gate, options, rx), check)
     })
     .await
     .unwrap();
@@ -631,7 +648,9 @@ async fn fresh_rest_race() -> Result<(), Error> {
         .execute(&mut *db)
         .await?;
     let now = minute(5).timestamp_millis() + 3000;
-    let window = missing_recent(&mut db, &[1], now).await?.remove(0);
+    let window = missing_recent(&mut db, &[1], now, Default::default())
+        .await?
+        .remove(0);
     drop(db);
     let writer = pool.clone();
     let app = axum::Router::new().route(
@@ -691,7 +710,11 @@ async fn fresh_rest_race() -> Result<(), Error> {
         }
     );
     let mut db = pool.acquire().await?;
-    assert!(missing_recent(&mut db, &[1], now).await?.is_empty());
+    assert!(
+        missing_recent(&mut db, &[1], now, Default::default())
+            .await?
+            .is_empty()
+    );
     assert_eq!(
         sqlx::query_scalar::<_, String>(
             "SELECT close::text FROM candles ORDER BY open_time LIMIT 1"
@@ -728,15 +751,38 @@ async fn fresh_window_edges() -> Result<(), Error> {
         end_ms: minute(end).timestamp_millis(),
     };
     assert_eq!(
-        missing_recent(&mut tx, &[1, 2], now + 2999).await?,
+        missing_recent(&mut tx, &[1, 2], now + 2999, Default::default()).await?,
         [window(2, 0, 4)]
     );
     assert_eq!(
-        missing_recent(&mut tx, &[1, 2], now + 3000).await?,
+        missing_recent(&mut tx, &[1, 2], now + 3000, Default::default()).await?,
         [window(1, 5, 5), window(2, 2, 5)]
     );
     insert_candle_batch(&mut tx, &[bar(1, 5, "101")], None).await?;
-    assert!(missing_recent(&mut tx, &[1], now + 3000).await?.is_empty());
+    assert!(
+        missing_recent(&mut tx, &[1], now + 3000, Default::default())
+            .await?
+            .is_empty()
+    );
+    let options = market_data::bybit::FreshOptions {
+        max_symbols: 1,
+        repair_minutes: 1,
+        fallback_delay_ms: 7000,
+        ..Default::default()
+    };
+    assert!(
+        missing_recent(&mut tx, &[1, 2], now, options)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        missing_recent(&mut tx, &[2], now + 6999, options).await?,
+        [window(2, 4, 4)]
+    );
+    assert_eq!(
+        missing_recent(&mut tx, &[2], now + 7000, options).await?,
+        [window(2, 5, 5)]
+    );
     tx.rollback().await
 }
 
@@ -854,7 +900,7 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
         };
         tokio::select! {
             result = axum::serve(http,app) => panic!("REST fixture stopped: {result:?}"),
-            result = async {tokio::join!(market_data::bybit::minutes::fallback(&pool,&client,&base,&gate,done),check)} => result.0.unwrap(),
+            result = async {tokio::join!(market_data::bybit::minutes::fallback(&pool,&client,&base,&gate,Default::default(),done),check)} => result.0.unwrap(),
         }
         assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("SELECT count(*), count(*) FILTER (WHERE open_time=$1 AND close=101), (SELECT count(*) FROM candle_conflicts) FROM candles WHERE instrument_id=1")
             .bind(DateTime::<Utc>::from_timestamp_millis(start+60000).unwrap()).fetch_one(&pool).await.unwrap(),(2,1,1));
