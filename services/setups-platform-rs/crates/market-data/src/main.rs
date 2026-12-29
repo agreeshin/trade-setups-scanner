@@ -201,7 +201,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|n| *n <= 16)
             .ok_or("invalid AGGREGATION_CATCHUP_WORKERS")?,
     };
-    let (pool, aggregation) = pools(&url, workers)?;
+    let extra_live = match env::var_os("AGGREGATION_LIVE_WORKERS") {
+        _ if migrate_only => 0,
+        None => 0,
+        Some(raw) => raw
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=16).contains(n))
+            .ok_or("invalid AGGREGATION_LIVE_WORKERS")?
+            .saturating_sub(1)
+            .min(3),
+    };
+    let (pool, aggregation) = pools(&url, workers + extra_live)?;
     let applied = migrations::run(&mut *pool.acquire().await?).await?;
     eprintln!("market-data migrations applied={applied}");
     if migrate_only {
@@ -242,9 +253,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let execution_stop = stopped.clone();
     let monitor_stop = stopped.clone();
     let catchup_stop = stopped.clone();
-    let capacity = std::sync::Arc::new(market_data::storage::aggregation::capacity::Capacity::new(
-        workers,
-    ));
+    let capacity = std::sync::Arc::new(
+        market_data::storage::aggregation::capacity::Capacity::with_fresh(workers, extra_live),
+    );
     let monitor = capacity.clone();
     let router = app(pool.clone(), &keys, limits)
         .layer(axum::Extension(listing.clone()))

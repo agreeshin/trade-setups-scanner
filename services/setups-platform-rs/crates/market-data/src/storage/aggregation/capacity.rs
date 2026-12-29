@@ -1,4 +1,4 @@
-//! Admission for additional catch-up pages only. The base live lane remains independent.
+//! Admission for extra pages. The base live lane remains independent.
 use std::sync::Mutex;
 use tokio::time::{Duration, Instant};
 
@@ -32,6 +32,8 @@ pub struct Snapshot {
 }
 
 struct State {
+    fresh: usize,
+    fresh_limit: usize,
     view: Snapshot,
     increase_after: Instant,
     pressure: Option<&'static str>,
@@ -133,7 +135,7 @@ impl Capacity {
         pressure: &crate::bybit::websocket::Pressure,
         mut stop: tokio::sync::watch::Receiver<()>,
     ) -> Result<(), tokio::task::JoinError> {
-        if self.snapshot().configured == 0 {
+        if self.snapshot().configured == 0 && self.fresh_workers() == 0 {
             return Ok(());
         }
         let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -171,14 +173,21 @@ impl Capacity {
         }
     }
 
-    /// Three long-lived owners (ingest, live, history) plus room for WS, REST and API.
+    pub(super) fn fresh_workers(&self) -> usize {
+        self.0.lock().unwrap().fresh
+    }
+    pub(super) fn fresh_limit(&self) -> usize {
+        self.0.lock().unwrap().fresh_limit
+    }
+
+    /// Reserve dedicated Fresh lanes even while the base owners are starting.
     pub fn connection_slots(&self, pool: &sqlx::PgPool) -> usize {
         if pool.is_closed() {
             return 0;
         }
         pool.options()
             .get_max_connections()
-            .saturating_sub(BASE_CONNECTIONS) as usize
+            .saturating_sub(BASE_CONNECTIONS + self.fresh_workers() as u32) as usize
     }
 
     /// Never queue ahead of foreground requests, even if the last sample is stale.
@@ -186,8 +195,9 @@ impl Capacity {
         &self,
         pool: &sqlx::PgPool,
     ) -> Option<(sqlx::pool::PoolConnection<sqlx::Postgres>, Permit<'_>)> {
+        let slots = self.connection_slots(pool);
         let mut state = self.0.lock().unwrap();
-        if state.view.busy >= state.view.limit.min(self.connection_slots(pool)) {
+        if state.view.busy >= state.view.limit.min(slots) {
             return None;
         }
         let db = pool.try_acquire()?;
@@ -195,8 +205,14 @@ impl Capacity {
         Some((db, Permit(self, Instant::now())))
     }
     pub fn new(configured: usize) -> Self {
+        Self::with_fresh(configured, 0)
+    }
+    pub fn with_fresh(configured: usize, fresh: usize) -> Self {
+        assert!(fresh <= 3);
         assert!(configured <= 16);
         Self(Mutex::new(State {
+            fresh,
+            fresh_limit: 0,
             view: Snapshot {
                 configured,
                 cpu_ceiling: 0,
@@ -251,6 +267,11 @@ impl Capacity {
         let mut state = self.0.lock().unwrap();
         let now = Instant::now();
         let mut view = state.view;
+        let available = sample
+            .filter(|s| s.cpus > 0)
+            .map_or(0, |s| (s.cpus - 1).max(1).min(s.memory_slots));
+        state.fresh_limit = state.fresh.min(available);
+        let extra = available.saturating_sub(state.fresh_limit);
         if view.configured == 0 {
             return;
         }
@@ -261,7 +282,7 @@ impl Capacity {
             return;
         };
         view.cpu_ceiling = view.configured.min((s.cpus - 1).max(1));
-        let ceiling = view.cpu_ceiling.min(s.memory_slots).min(s.connection_slots);
+        let ceiling = view.cpu_ceiling.min(extra).min(s.connection_slots);
         view.limit = view.limit.min(ceiling);
         match s.load {
             Load::Database | Load::Runtime | Load::Fresh => {

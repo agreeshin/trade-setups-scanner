@@ -2185,6 +2185,51 @@ async fn cold_catchup() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn parallel_fresh() -> Result<(), Error> {
+    use market_data::storage::{
+        aggregation::{
+            Limits,
+            capacity::{Capacity, Load, Sample},
+            live_worker,
+        },
+        targets::reconcile_live,
+    };
+    use tokio::time::{Duration, sleep, timeout};
+    with_connections(async |db,other| {
+        let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(4).connect_with(options).await?;
+        let now=Utc::now().timestamp()/60*60;
+        sqlx::query("UPDATE collection_targets SET enabled=true").execute(&pool).await?;
+        reconcile_live(&pool,now-60).await?;
+        let bars=|at| [1,2].map(|id|Observation{open_time:DateTime::from_timestamp(at,0).unwrap(),..bar(id,1,"102")});
+        insert_candle_batch(db,&bars(now-120),None).await?;
+        for _ in 0..2 {assert!(market_data::storage::targets::admit_live(&pool,Limits::default(),now-60).await?);}
+        let c=Capacity::with_fresh(0,1);
+        c.update(Some(Sample{cpus:4,memory_slots:2,connection_slots:0,load:Load::Low}));
+        let pressure=Default::default();
+        let (stop,rx)=tokio::sync::watch::channel(());
+        let worker=live_worker(&pool,Limits::default(),30000,25,5000,rx,(&pressure,&c));
+        let check=async {
+            let ready="SELECT count(*) FROM aggregation_jobs WHERE kind='live' AND checkpoint#>>'{live,phase}'='fresh' AND cursor_unix=$1 AND lease_token IS NULL";
+            while sqlx::query_scalar::<_,i64>(ready).bind(now-60).fetch_one(&pool).await?!=2 {sleep(Duration::from_millis(10)).await;}
+            let mut lock=other.begin().await?;
+            sqlx::query("LOCK TABLE aggregation_heads IN SHARE MODE").execute(&mut *lock).await?;
+            insert_candle_batch(db,&bars(now-60),None).await?;
+            while sqlx::query_scalar::<_,i64>("SELECT count(DISTINCT instrument_id) FROM aggregation_jobs WHERE kind='live' AND status='running' AND lease_token IS NOT NULL").fetch_one(&pool).await?!=2 {sleep(Duration::from_millis(10)).await;}
+            lock.commit().await?;
+            while sqlx::query_scalar::<_,i64>(ready).bind(now).fetch_one(&pool).await?!=2 {sleep(Duration::from_millis(10)).await;}
+            drop(stop);
+            Ok::<_,Error>(())
+        };
+        timeout(Duration::from_secs(8),async{tokio::try_join!(async{worker.await;Ok::<_,Error>(())},check)}).await.unwrap()?;
+        pool.close().await;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn background_live() -> Result<(), Error> {
     use market_data::storage::{
         aggregation::{Limits, live_worker},

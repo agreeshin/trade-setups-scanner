@@ -540,76 +540,90 @@ pub async fn live_worker(
     lease_ms: i32,
     tick_ms: i32,
     statement_ms: i32,
-    mut stop: tokio::sync::watch::Receiver<()>,
+    stop: tokio::sync::watch::Receiver<()>,
     (pressure, capacity): (&crate::bybit::websocket::Pressure, &capacity::Capacity),
 ) {
     let idle = std::time::Duration::from_millis(tick_ms as u64);
-    loop {
-        let drain = async {
-            let mut db =
-                tokio::select! {biased; _=stop.changed()=>return Ok(()), db=pool.acquire()=>db?};
-            db.close_on_drop();
-            sqlx::query("SELECT set_config('statement_timeout',$1,false)")
-                .bind(statement_ms.to_string())
-                .execute(&mut *db)
-                .await?;
-            let mut next_probe = tokio::time::Instant::now();
-            while matches!(stop.has_changed(), Ok(false)) {
-                let now = chrono::Utc::now().timestamp();
-                let start = tokio::time::Instant::now();
-                let fresh =
-                    run_live_once(&mut db, LiveLane::Fresh, lease_ms, limits.page_size, now).await;
-                capacity.foreground(start.elapsed());
-                let fresh = fresh?;
-                if !matches!(stop.has_changed(), Ok(false)) {
-                    break;
-                }
-                if !catchup_due(fresh, next_probe) {
-                    continue;
-                }
-                let allowed = pressure.allows_history()
-                    && capacity.database(history_allowed(&mut db, limits)).await?;
-                if allowed && matches!(stop.has_changed(), Ok(false)) {
-                    super::targets::admit_live_on(&mut db, limits, now).await?;
-                    if !pressure.allows_history() {
-                        continue;
+    let lane = async |index: usize| {
+        let mut stop = stop.clone();
+        loop {
+            let drain = async {
+                let mut db = tokio::select! {biased; _=stop.changed()=>return Ok(()), db=pool.acquire()=>db?};
+                db.close_on_drop();
+                sqlx::query("SELECT set_config('statement_timeout',$1,false)")
+                    .bind(statement_ms.to_string())
+                    .execute(&mut *db)
+                    .await?;
+                let mut next_probe = tokio::time::Instant::now();
+                while matches!(stop.has_changed(), Ok(false)) {
+                    if index > capacity.fresh_limit() {
+                        tokio::select! {biased; _=stop.changed()=>break, _=tokio::time::sleep(idle)=>continue}
                     }
+                    let now = chrono::Utc::now().timestamp();
+                    let start = tokio::time::Instant::now();
+                    let fresh =
+                        run_live_once(&mut db, LiveLane::Fresh, lease_ms, limits.page_size, now)
+                            .await;
+                    capacity.foreground(start.elapsed());
+                    let fresh = fresh?;
                     if !matches!(stop.has_changed(), Ok(false)) {
                         break;
                     }
-                    if run_live_once(
-                        &mut db,
-                        LiveLane::Catchup {
-                            history_allowed: allowed,
-                        },
-                        lease_ms,
-                        limits.page_size,
-                        now,
-                    )
-                    .await?
-                    {
+                    // Only the base owner may admit or claim catch-up work.
+                    if index != 0 {
+                        if !fresh {
+                            tokio::select! {biased; _=stop.changed()=>break, _=tokio::time::sleep(idle)=>{}}
+                        }
                         continue;
                     }
-                    // Skip repeated empty probes during a burst, never delay an idle worker.
-                    next_probe =
-                        tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+                    if !catchup_due(fresh, next_probe) {
+                        continue;
+                    }
+                    let allowed = pressure.allows_history()
+                        && capacity.database(history_allowed(&mut db, limits)).await?;
+                    if allowed && matches!(stop.has_changed(), Ok(false)) {
+                        super::targets::admit_live_on(&mut db, limits, now).await?;
+                        if !pressure.allows_history() {
+                            continue;
+                        }
+                        if !matches!(stop.has_changed(), Ok(false)) {
+                            break;
+                        }
+                        if run_live_once(
+                            &mut db,
+                            LiveLane::Catchup {
+                                history_allowed: allowed,
+                            },
+                            lease_ms,
+                            limits.page_size,
+                            now,
+                        )
+                        .await?
+                        {
+                            continue;
+                        }
+                        // Skip repeated empty probes during a burst, never delay an idle worker.
+                        next_probe =
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+                    }
+                    if !fresh {
+                        tokio::select! {biased; _=stop.changed()=>break, _=tokio::time::sleep(idle)=>{}}
+                    }
                 }
-                if !fresh {
-                    tokio::select! {biased; _=stop.changed()=>break, _=tokio::time::sleep(idle)=>{}}
-                }
+                Ok::<_, PageError>(())
+            };
+            match drain.await {
+                Ok(()) => return,
+                Err(PageError::Database(e)) => eprintln!(
+                    "market-data live aggregation failed sqlstate={:?}",
+                    e.as_database_error().and_then(|d| d.code())
+                ),
+                Err(e) => eprintln!("market-data live aggregation failed kind={e:?}"),
             }
-            Ok::<_, PageError>(())
-        };
-        match drain.await {
-            Ok(()) => return,
-            Err(PageError::Database(e)) => eprintln!(
-                "market-data live aggregation failed sqlstate={:?}",
-                e.as_database_error().and_then(|d| d.code())
-            ),
-            Err(e) => eprintln!("market-data live aggregation failed kind={e:?}"),
+            tokio::select! {biased; _=stop.changed()=>return, _=tokio::time::sleep(idle)=>{}}
         }
-        tokio::select! {biased; _=stop.changed()=>return, _=tokio::time::sleep(idle)=>{}}
-    }
+    };
+    futures_util::future::join_all((0..=capacity.fresh_workers()).map(lane)).await;
 }
 
 async fn enqueue_extrema_repair(
