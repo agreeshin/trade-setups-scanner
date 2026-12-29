@@ -482,6 +482,7 @@ pub async fn catchup_workers(
         let mut stop=stop.clone();
         async move {
             while matches!(stop.has_changed(),Ok(false)) {
+                let mut delay=idle;
                 let page=async {
                     if !pressure.allows_history() || index>=capacity.snapshot().limit {return Ok(false);}
                     // Grow a lazy pool only when the foreground reserve is intact.
@@ -490,7 +491,11 @@ pub async fn catchup_workers(
                         drop(cold);
                         tokio::task::yield_now().await;
                     }
-                    let Some((mut db,_permit))=capacity.try_connection(pool) else {return Ok(false)};
+                    let Some((mut db,_permit))=capacity.try_connection(pool) else {
+                        // Pool contention does not mean the work queue is empty.
+                        delay=idle.min(std::time::Duration::from_millis(20));
+                        return Ok(false);
+                    };
                     if !capacity.database(history_allowed(&mut db,limits)).await? || !pressure.allows_history() || !matches!(stop.has_changed(),Ok(false)) || index>=capacity.snapshot().limit {return Ok(false);}
                     let previous:String=sqlx::query_scalar("SHOW statement_timeout").fetch_one(&mut *db).await?;
                     sqlx::query("SELECT set_config('statement_timeout',$1,false)").bind(statement_ms.to_string()).execute(&mut *db).await?;
@@ -514,7 +519,7 @@ pub async fn catchup_workers(
                     Ok(false)=>{},
                     Err(e)=>eprintln!("market-data catchup failed: {e:?}"),
                 }
-                tokio::select!{biased; _=stop.changed()=>break, _=tokio::time::sleep(idle)=>{}}
+                tokio::select!{biased; _=stop.changed()=>break, _=tokio::time::sleep(delay)=>{}}
             }
         }
     })).await;

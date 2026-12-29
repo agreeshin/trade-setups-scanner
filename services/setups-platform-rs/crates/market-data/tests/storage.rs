@@ -2148,6 +2148,49 @@ async fn parallel_catchup() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn catchup_pool_retry() -> Result<(), Error> {
+    use market_data::storage::aggregation::{
+        Limits,
+        capacity::{Capacity, Load, Sample},
+        catchup_workers,
+    };
+    use tokio::time::{Duration, sleep, timeout};
+    with_connections(async |db,_| {
+        let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(4).connect_with(options).await?;
+        let mut held=Vec::new();
+        for _ in 0..4 {held.push(pool.acquire().await?);}
+        let capacity=Capacity::new(2);
+        assert_eq!(capacity.connection_slots(&pool),1);
+        capacity.update(Some(Sample{cpus:4,memory_slots:4,connection_slots:1,load:Load::Low}));
+        let (stop,rx)=tokio::sync::watch::channel(());
+        let pressure=Default::default();
+        let worker=catchup_workers(&pool,Limits::default(),30000,30000,5000,rx,(&pressure,&capacity));
+        let check=async {
+            sleep(Duration::from_millis(100)).await;
+            assert_eq!(capacity.snapshot().busy,0);
+            assert!(capacity.snapshot().last_claim_ms.is_none());
+            drop(held.pop().unwrap());
+            while capacity.snapshot().last_claim_ms.is_none() {sleep(Duration::from_millis(10)).await;}
+            // An empty claim must restore the normal tick, even after pool contention.
+            sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,idempotency_key)
+                SELECT gen_random_uuid(),2,'history','test',ARRAY['15m'],0,900,0,900,0,epoch,'live-warmup:window:retry' FROM candle_source_identity WHERE id=1").execute(&mut *db).await?;
+            sleep(Duration::from_millis(250)).await;
+            assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM aggregation_jobs WHERE idempotency_key='live-warmup:window:retry'").fetch_one(&mut *db).await?,"queued");
+            drop(stop);
+            Ok::<_,Error>(())
+        };
+        timeout(Duration::from_secs(3),async {tokio::join!(worker,check)}).await.unwrap().1?;
+        assert_eq!(capacity.snapshot().busy,0);
+        drop(held);
+        pool.close().await;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn cold_catchup() -> Result<(), Error> {
     use market_data::storage::{
         aggregation::{
