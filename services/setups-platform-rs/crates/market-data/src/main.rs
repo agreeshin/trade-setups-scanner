@@ -257,7 +257,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let history_stop = stopped.clone();
-    let queue = market_data::bybit::websocket::channel(4096);
+    let queue = market_data::bybit::websocket::configured_channel(4096, fresh);
     let pressure = queue.0.pressure.clone();
     let history = async {
         if let Some(mut owner) = owner {

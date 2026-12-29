@@ -1102,6 +1102,33 @@ async fn ws_batch_replay() -> Result<(), Error> {
             .fetch_all(&pool)
             .await?;
     assert_eq!(stored, [price, "101"]);
+    let options = market_data::bybit::FreshOptions {
+        batch_max_rows: 2,
+        ..Default::default()
+    };
+    let (tx, mut rx) = market_data::bybit::websocket::configured_channel(3, options);
+    let rows = |n| (1..=n).map(|i| bar(1, i, "101")).collect();
+    assert!(tx.enqueue(rows(4)).is_err());
+    assert!(rx.is_empty());
+    tx.enqueue(rows(3)).unwrap();
+    assert!(!tx.pressure.allows_history());
+    assert_eq!(
+        write_batch(&pool, &mut rx, 5000).await?.unwrap().inserted,
+        2
+    );
+    assert!(tx.pressure.allows_history());
+    tx.enqueue(rows(3)).unwrap();
+    assert_eq!(rx.len(), 3);
+    drop(tx);
+    assert_eq!(
+        write_batch(&pool, &mut rx, 5000).await?.unwrap().inserted,
+        1
+    );
+    assert_eq!(
+        write_batch(&pool, &mut rx, 5000).await?.unwrap().inserted,
+        0
+    );
+    assert!(write_batch(&pool, &mut rx, 5000).await?.is_none());
     sqlx::query("DROP SCHEMA md_ws_batch CASCADE")
         .execute(&pool)
         .await?;

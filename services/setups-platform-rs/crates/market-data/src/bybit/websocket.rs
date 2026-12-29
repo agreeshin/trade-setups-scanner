@@ -22,13 +22,22 @@ struct Load {
     times: std::collections::BTreeMap<Instant, usize>,
 }
 
-#[derive(Clone, Default)]
-pub struct Pressure(Arc<Mutex<Load>>);
+#[derive(Clone)]
+pub struct Pressure(Arc<Mutex<Load>>, usize);
+
+impl Default for Pressure {
+    fn default() -> Self {
+        Self(
+            Default::default(),
+            super::FreshOptions::default().batch_max_rows,
+        )
+    }
+}
 
 impl Pressure {
     pub fn allows_history(&self) -> bool {
         let load = self.0.lock().unwrap();
-        load.queued < 64
+        load.queued < self.1.min(64)
             && load.bytes < MAX_BYTES / 2
             && load
                 .times
@@ -43,20 +52,26 @@ pub struct Sender {
     pub pressure: Pressure,
 }
 pub struct Envelope {
-    rows: Vec<Observation>,
+    row: Option<Observation>,
     pressure: Pressure,
     at: Instant,
-    keys: Vec<Arc<str>>,
+    key: Arc<str>,
     bytes: usize,
-    queued: bool,
 }
 
 pub fn channel(capacity: usize) -> (Sender, mpsc::Receiver<Envelope>) {
+    configured_channel(capacity, Default::default())
+}
+
+pub fn configured_channel(
+    capacity: usize,
+    options: super::FreshOptions,
+) -> (Sender, mpsc::Receiver<Envelope>) {
     let (tx, rx) = mpsc::channel(capacity);
     (
         Sender {
             tx,
-            pressure: Pressure::default(),
+            pressure: Pressure(Default::default(), options.batch_max_rows),
         },
         rx,
     )
@@ -107,7 +122,7 @@ impl Sender {
             return Ok(());
         }
         // Include owned strings, shared keys, channel metadata and serialization scratch.
-        let bytes = rows
+        let sizes = rows
             .iter()
             .map(|r| {
                 512 + 4 * [
@@ -122,45 +137,48 @@ impl Sender {
                 .map(|s| s.capacity())
                 .sum::<usize>()
             })
-            .sum::<usize>();
-        let permit = self.tx.try_reserve().map_err(|_| Failure::Backpressure)?;
+            .collect::<Vec<_>>();
+        let bytes = sizes.iter().sum::<usize>();
+        // Admit the whole message, but release each row with its own batch.
+        let permits = self
+            .tx
+            .try_reserve_many(count)
+            .map_err(|_| Failure::Backpressure)?;
         if load.pending.len() + count > 4096 || load.bytes + bytes > MAX_BYTES {
             return Err(Failure::Backpressure);
         }
         load.pending.extend(keys.iter().cloned());
         load.queued += count;
         load.bytes += bytes;
-        *load.times.entry(at).or_default() += 1;
+        *load.times.entry(at).or_default() += count;
         drop(load);
-        permit.send(Envelope {
-            rows,
-            pressure: self.pressure.clone(),
-            at,
-            keys,
-            bytes,
-            queued: true,
-        });
+        for (((permit, row), key), bytes) in permits.zip(rows).zip(keys).zip(sizes) {
+            permit.send(Envelope {
+                row: Some(row),
+                pressure: self.pressure.clone(),
+                at,
+                key,
+                bytes,
+            });
+        }
         Ok(())
     }
 }
 
 impl Envelope {
     fn drain_into(&mut self, rows: &mut Vec<Observation>) {
-        self.pressure.0.lock().unwrap().queued -= self.keys.len();
-        self.queued = false;
-        rows.append(&mut self.rows);
+        rows.push(self.row.take().expect("queued WS row"));
+        self.pressure.0.lock().unwrap().queued -= 1;
     }
 }
 
 impl Drop for Envelope {
     fn drop(&mut self) {
         let mut load = self.pressure.0.lock().unwrap();
-        if self.queued {
-            load.queued -= self.keys.len();
+        if self.row.is_some() {
+            load.queued -= 1;
         }
-        for key in &self.keys {
-            load.pending.remove(key);
-        }
+        load.pending.remove(&self.key);
         load.bytes -= self.bytes;
         let n = load.times.get_mut(&self.at).unwrap();
         *n -= 1;
@@ -344,11 +362,11 @@ pub async fn write_batch(
     let Some(mut first) = input.recv().await else {
         return Ok(None);
     };
-    const MAX_ROWS: usize = 200;
+    let max_rows = first.pressure.1;
     let mut rows = Vec::new();
     first.drain_into(&mut rows);
     let mut guards = vec![first];
-    while rows.len() <= MAX_ROWS - 10 {
+    while rows.len() < max_rows {
         let Ok(mut next) = input.try_recv() else {
             break;
         };
@@ -565,8 +583,10 @@ mod tests {
         assert_eq!(rows[0].close, "101.00");
         tx.enqueue(vec![same.clone(), different]).unwrap();
         let conflict = rx.try_recv().unwrap();
-        assert_eq!(conflict.rows.len(), 1);
-        assert_eq!(conflict.rows[0].close, "101.000000000000000001");
+        assert_eq!(
+            conflict.row.as_ref().unwrap().close,
+            "101.000000000000000001"
+        );
         drop(guard);
         tx.enqueue(vec![same]).unwrap();
         assert_eq!(rx.len(), 1);
@@ -611,7 +631,14 @@ mod tests {
                 .unwrap();
             socket.send(bar("2")).await.unwrap();
             assert_eq!(
-                timeout(WAIT, rx.recv()).await.unwrap().unwrap().rows[0].close,
+                timeout(WAIT, rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .row
+                    .as_ref()
+                    .unwrap()
+                    .close,
                 "2"
             );
             if generation == 1 {
@@ -701,8 +728,8 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(bars.rows[0].instrument_id, 7);
-            assert_eq!(bars.rows[0].close, "1.00000000000000001");
+            assert_eq!(bars.row.as_ref().unwrap().instrument_id, 7);
+            assert_eq!(bars.row.as_ref().unwrap().close, "1.00000000000000001");
             drop(rx);
             assert_eq!(client.await.unwrap(), Ok(()));
         }
