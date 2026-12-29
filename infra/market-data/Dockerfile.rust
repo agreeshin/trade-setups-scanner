@@ -1,0 +1,18 @@
+FROM rust:1-slim-bookworm AS build
+WORKDIR /build
+COPY services/setups-platform-rs/Cargo.toml services/setups-platform-rs/Cargo.lock ./
+COPY services/setups-platform-rs/crates/ crates/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --locked --release -p market-data && cp target/release/market-data /market-data
+
+FROM postgres:17
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /market-data /usr/local/bin/market-data
+COPY --chmod=0555 infra/container/service-entrypoint.sh /usr/local/bin/service-entrypoint
+WORKDIR /app/services/market-data
+ENV BACKUP_SCOPE=market-data BACKUP_DIR=/var/lib/trade-setups/backups HOST=0.0.0.0 PORT=8080
+EXPOSE 8080
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/bin/bash", "/usr/local/bin/service-entrypoint"]
+CMD ["market-data"]

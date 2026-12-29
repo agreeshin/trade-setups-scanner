@@ -1,0 +1,9 @@
+**
+!infra/container/service-entrypoint.sh
+!services/setups-platform-rs/Cargo.toml
+!services/setups-platform-rs/Cargo.lock
+!services/setups-platform-rs/crates/*/Cargo.toml
+!services/setups-platform-rs/crates/*/src/lib.rs
+!services/setups-platform-rs/crates/*/src/main.rs
+!services/setups-platform-rs/crates/market-data/src/**
+!services/setups-platform-rs/crates/market-data/migrations/*.sql
