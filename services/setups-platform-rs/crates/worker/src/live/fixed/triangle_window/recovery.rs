@@ -42,12 +42,19 @@ impl<const B: bool> Engine<B> {
 pub(super) async fn request_windows(pool: PgPool, market: Arc<MarketDataClient>, gaps: Vec<Gap>) -> Result<(), sqlx::Error> {
     use futures::{stream, StreamExt};
     let rows = sqlx::query_as::<_, (i64, String, i64, i64, String)>(
-        "with wanted as (select g.id,g.tf,g.lo,g.hi,
+        "with wanted as (select g.id,g.tf,g.lo,g.hi,t.revision,
           concat('live-warmup:window:',g.id,':',g.tf,':',g.lo,':',g.hi,':',t.revision) as key
           from unnest($1::bigint[],$2::text[],$3::bigint[],$4::bigint[]) g(id,tf,lo,hi)
           join aggregation_targets t on t.instrument_id=g.id and t.timeframe=g.tf and t.enabled
           join instrument_watermarks w on w.instrument_id=g.id and w.latest_open_time >= to_timestamp(g.hi-60))
-         select * from wanted where not exists(select 1 from aggregation_jobs j where j.idempotency_key=wanted.key)")
+         select id,tf,lo,hi,key from wanted w
+         where not exists(select 1 from aggregation_jobs j where j.idempotency_key=w.key)
+           and not exists(
+             select 1 from aggregation_jobs j
+             where j.kind='history' and j.status in ('queued','running')
+               and j.instrument_id=w.id and j.timeframes=array[w.tf]
+               and j.from_unix<=w.lo and j.to_unix>=w.hi
+               and j.idempotency_key=concat('live-warmup:window:',w.id,':',w.tf,':',j.from_unix,':',j.to_unix,':',w.revision))")
         .bind(gaps.iter().map(|g| g.0).collect::<Vec<_>>())
         .bind(gaps.iter().map(|g| g.1.as_str()).collect::<Vec<_>>())
         .bind(gaps.iter().map(|g| g.2).collect::<Vec<_>>())

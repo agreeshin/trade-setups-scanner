@@ -1327,7 +1327,8 @@ async fn window_gap_rotation_and_reenable() {
     assert_eq!(cursor, (0, 0));
     sqlx::raw_sql("create table aggregation_targets(instrument_id int,timeframe text,enabled boolean,revision bigint);
         create table instrument_watermarks(instrument_id int,latest_open_time timestamptz);
-        create table aggregation_jobs(idempotency_key text unique,status text);
+        create table aggregation_jobs(idempotency_key text unique,status text,kind text,instrument_id int,
+            timeframes text[],from_unix bigint,to_unix bigint);
         insert into aggregation_targets values(201,'5m',true,7);
         insert into instrument_watermarks values(201,to_timestamp(1799999400));
         insert into aggregation_jobs values('live-warmup:window:201:5m:1799999100:1799999400:7','done'),
@@ -1350,6 +1351,18 @@ async fn window_gap_rotation_and_reenable() {
     send().await.unwrap();
     assert_eq!(rx.len(), 3);
     while let Ok(body) = rx.try_recv() { assert!(body["idempotencyKey"].as_str().unwrap().ends_with(":9")); }
+    sqlx::query("insert into aggregation_jobs values('live-warmup:window:201:5m:1799997900:1799999400:9',
+        'running','history',201,array['5m'],1799997900,1799999400)").execute(pool).await.unwrap();
+    let remaining = || recovery::request_windows(pool.clone(), market.clone(), vec![
+        (201, "5m".into(), 1799998500, 1799999400),
+        (201, "5m".into(), 1799997000, 1799997600),
+    ]);
+    remaining().await.unwrap();
+    assert_eq!(rx.try_recv().unwrap()["fromUnix"], 1799997000);
+    assert!(rx.try_recv().is_err());
+    sqlx::query("update aggregation_jobs set status='failed' where status='running'").execute(pool).await.unwrap();
+    remaining().await.unwrap();
+    assert_eq!(rx.len(), 2);
     server.abort();
     db.close().await;
 }
@@ -1381,7 +1394,8 @@ async fn check_between_closes(late: bool) {
     engine.timed_scan = Some((minute, Instant::now(), tx));
     sqlx::raw_sql("create table aggregation_targets(instrument_id int,timeframe text,enabled boolean,revision bigint);
         create table instrument_watermarks(instrument_id int,latest_open_time timestamptz);
-        create table aggregation_jobs(idempotency_key text unique);
+        create table aggregation_jobs(idempotency_key text unique,status text,kind text,instrument_id int,
+            timeframes text[],from_unix bigint,to_unix bigint);
         insert into aggregation_targets values(201,'5m',true,7)").execute(pool).await.unwrap();
     sqlx::query("insert into instrument_watermarks values(201,to_timestamp($1))").bind(end as f64).execute(pool).await.unwrap();
     let (sent, mut received) = tokio::sync::mpsc::channel(2);
