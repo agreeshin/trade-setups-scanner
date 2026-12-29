@@ -237,22 +237,24 @@ async fn read_page(
     {
         return Err(Error::InvalidArgument("invalid history page".into()).into());
     }
-    let probe = sqlx::query_scalar::<_, i64>(
-        "SELECT extract(epoch FROM open_time)::bigint FROM candles
-        WHERE instrument_id=$1 AND open_time>=to_timestamp($2) AND open_time<to_timestamp($3)
-        ORDER BY open_time OFFSET $4 LIMIT 2",
-    )
-    .bind(id)
-    .bind(cursor as f64)
-    .bind(calendar_end as f64)
-    .bind(limit - 1)
-    .fetch_all(&mut *db)
-    .await?;
-    let end = if probe.len() == 2 {
-        probe[0] + 60
-    } else {
-        calendar_end
-    };
+    // At most one candle per instrument per aligned minute.
+    let mut end = calendar_end;
+    if calendar_end.abs_diff(cursor) > (limit * 60) as u64 {
+        let probe = sqlx::query_scalar::<_, i64>(
+            "SELECT extract(epoch FROM open_time)::bigint FROM candles
+            WHERE instrument_id=$1 AND open_time>=to_timestamp($2) AND open_time<to_timestamp($3)
+            ORDER BY open_time OFFSET $4 LIMIT 2",
+        )
+        .bind(id)
+        .bind(cursor as f64)
+        .bind(calendar_end as f64)
+        .bind(limit - 1)
+        .fetch_all(&mut *db)
+        .await?;
+        if probe.len() == 2 {
+            end = probe[0] + 60;
+        }
+    }
     let fence = HistoryFence::register_kind(db, job, end, kind).await?;
     // Recheck overflow: a late insert may have committed between the probe and registration.
     let rows=sqlx::query("WITH marks AS MATERIALIZED (

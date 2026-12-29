@@ -2191,7 +2191,12 @@ async fn history_page() -> Result<(), Error> {
         sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch)
             SELECT gen_random_uuid(),1,'history','test',ARRAY['15m'],$1,$2,$1,$2,$1,epoch FROM candle_source_identity WHERE id=1").bind(at(1)).bind(at(16)).execute(&mut *db).await?;
         let job=claim_history(db,true,30000).await?.unwrap();
+        let probe_used="SELECT EXISTS(SELECT FROM pg_prepared_statements WHERE statement LIKE 'SELECT extract(epoch FROM open_time)::bigint FROM candles%OFFSET%')";
+        let short=read_history_page(db,&job,at(6),5).await.unwrap();
+        assert_eq!((short.through,short.minutes.len()),(at(6),2));
+        assert!(!sqlx::query_scalar::<_,bool>(probe_used).fetch_one(&mut *db).await?);
         let page=read_history_page(db,&job,at(6),2).await.unwrap();
+        assert!(sqlx::query_scalar::<_,bool>(probe_used).fetch_one(&mut *db).await?);
         assert_eq!(page.through,at(6));
         assert_eq!(page.minutes.len(),2);
         assert_eq!(page.minutes[0].0.close,"100.00000000000000001");
