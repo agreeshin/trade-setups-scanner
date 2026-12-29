@@ -11,8 +11,9 @@ WITH candidate AS (
             (($1 OR j.error IS DISTINCT FROM 'waiting_history_memory') AND (
                 EXISTS(SELECT FROM aggregation_dirty d WHERE d.instrument_id=j.instrument_id
                     AND d.spans && int8multirange(int8range(j.cursor_unix,greatest(j.cursor_unix,$3::bigint))))
-                OR (j.error IS NULL AND j.checkpoint#>>'{live,phase}'='fresh' AND j.cursor_unix<$3
-                    AND w.latest_open_time>=to_timestamp(j.cursor_unix))
+                OR (j.error IS NULL AND j.cursor_unix<$3
+                    AND w.latest_open_time>=to_timestamp(j.cursor_unix)
+                    AND j.checkpoint#>>'{live,phase}'='fresh')
                 OR EXISTS(SELECT FROM aggregation_fences f WHERE f.job_id=j.id AND f.generation IS DISTINCT FROM j.source_generation)
                 OR EXISTS(SELECT FROM aggregation_heads h WHERE h.instrument_id=j.instrument_id
                     AND h.timeframe=ANY(j.timeframes) AND h.end_time_unix<=$4::bigint)
