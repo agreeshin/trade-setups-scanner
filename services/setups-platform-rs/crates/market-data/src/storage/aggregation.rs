@@ -520,6 +520,20 @@ pub async fn catchup_workers(
     })).await;
 }
 
+fn catchup_due(fresh: bool, next_probe: tokio::time::Instant) -> bool {
+    !fresh || tokio::time::Instant::now() >= next_probe
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_catchup_backoff() {
+    let next = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+    tokio::time::advance(std::time::Duration::from_millis(99)).await;
+    assert!(!catchup_due(true, next));
+    assert!(catchup_due(false, next));
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    assert!(catchup_due(true, next));
+}
+
 pub async fn live_worker(
     pool: &sqlx::PgPool,
     limits: Limits,
@@ -539,6 +553,7 @@ pub async fn live_worker(
                 .bind(statement_ms.to_string())
                 .execute(&mut *db)
                 .await?;
+            let mut next_probe = tokio::time::Instant::now();
             while matches!(stop.has_changed(), Ok(false)) {
                 let now = chrono::Utc::now().timestamp();
                 let start = tokio::time::Instant::now();
@@ -548,6 +563,9 @@ pub async fn live_worker(
                 let fresh = fresh?;
                 if !matches!(stop.has_changed(), Ok(false)) {
                     break;
+                }
+                if !catchup_due(fresh, next_probe) {
+                    continue;
                 }
                 let allowed = pressure.allows_history()
                     && capacity.database(history_allowed(&mut db, limits)).await?;
@@ -572,6 +590,9 @@ pub async fn live_worker(
                     {
                         continue;
                     }
+                    // Skip repeated empty probes during a burst, never delay an idle worker.
+                    next_probe =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(100);
                 }
                 if !fresh {
                     tokio::select! {biased; _=stop.changed()=>break, _=tokio::time::sleep(idle)=>{}}

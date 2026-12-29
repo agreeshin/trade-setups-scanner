@@ -2137,7 +2137,7 @@ async fn background_live() -> Result<(), Error> {
     with_connections(async |db,_| {
         let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
         let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
-        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await?;
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(2).connect_with(options).await?;
         let now=Utc::now().timestamp()/60*60;
         sqlx::query("INSERT INTO collection_targets(instrument_id,enabled) VALUES(1,true) ON CONFLICT(instrument_id) DO UPDATE SET enabled=true").execute(&mut *db).await?;
         reconcile_live(&pool,now-60).await?;
@@ -2162,6 +2162,14 @@ async fn background_live() -> Result<(), Error> {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(!fresh.pressure.allows_history());
+            sqlx::query("UPDATE collection_targets SET enabled=true WHERE instrument_id=2").execute(&mut *db).await?;
+            insert_candle_batch(db,&[Observation{open_time:DateTime::from_timestamp(now-60,0).unwrap(),..bar(2,2,"104")}],None).await?;
+            reconcile_live(&pool,now).await?;
+            assert!(market_data::storage::targets::admit_live(&pool,Limits::default(),now).await?);
+            while buffer.try_recv().is_ok() {}
+            while !sqlx::query_scalar::<_,bool>("SELECT status='queued' AND lease_token IS NULL AND cursor_unix=$1 AND checkpoint#>>'{live,phase}'='fresh' FROM aggregation_jobs WHERE instrument_id=2 AND kind='live'").bind(now).fetch_one(&mut *db).await? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             drop(stop);
             Ok::<_,Error>(())
         };
