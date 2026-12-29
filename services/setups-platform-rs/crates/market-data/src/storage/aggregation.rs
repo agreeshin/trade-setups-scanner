@@ -1327,13 +1327,19 @@ impl HistoryFence {
         };
         let mut tx = db.begin().await?;
         page.lock_owner(&mut tx, 716243922).await?;
-        page.check_epoch(&mut tx).await?;
-        let current = sqlx::query_scalar::<_, i64>(
-            "SELECT generation FROM aggregation_fences WHERE job_id=$1::text::uuid FOR UPDATE",
+        // Take the snapshot after lock_owner; a stale epoch must not wait on the fence.
+        let (epoch_ok, current) = sqlx::query_as::<_, (bool, Option<i64>)>(
+            "SELECT epoch::text=$1, CASE WHEN epoch::text=$1 THEN
+                (SELECT generation FROM aggregation_fences WHERE job_id=$2::text::uuid FOR UPDATE)
+             END FROM candle_source_identity WHERE id=1",
         )
+        .bind(&page.epoch)
         .bind(&page.id)
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
+        if !epoch_ok {
+            return Err(PageError::EpochChanged);
+        }
         if expected.is_some() && current != expected {
             return Err(PageError::SourceChanged);
         }
