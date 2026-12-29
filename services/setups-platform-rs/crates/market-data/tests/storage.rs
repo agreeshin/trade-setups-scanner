@@ -1129,6 +1129,59 @@ async fn ws_batch_replay() -> Result<(), Error> {
         0
     );
     assert!(write_batch(&pool, &mut rx, 5000).await?.is_none());
+    let size = json!({"openTime":"2024-07-01T00:00:00.000Z","open":"100","high":"105","low":"98","close":"101","volume":"1.50","quoteTurnover":"150.25"}).to_string().len();
+    for (n, limit, inserted) in [(4, size * 2, 2), (6, size * 2 - 1, 1)] {
+        let (tx, mut rx) = market_data::bybit::websocket::configured_channel(
+            4,
+            market_data::bybit::FreshOptions {
+                batch_max_bytes: limit,
+                ..Default::default()
+            },
+        );
+        tx.enqueue(vec![bar(1, n, "101"), bar(1, n + 1, "101")])
+            .unwrap();
+        assert_eq!(
+            write_batch(&pool, &mut rx, 5000).await?.unwrap().inserted,
+            inserted
+        );
+        if inserted == 1 {
+            tx.enqueue(vec![bar(1, n + 1, "101"), bar(1, n + 1, "102")])
+                .unwrap();
+            assert_eq!(rx.len(), 2);
+            drop(tx);
+            assert_eq!(
+                write_batch(&pool, &mut rx, 5000).await?.unwrap().inserted,
+                1
+            );
+            assert_eq!(
+                write_batch(&pool, &mut rx, 5000)
+                    .await?
+                    .unwrap()
+                    .conflicting,
+                1
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, String>(
+                    "SELECT close::text FROM candles WHERE instrument_id=1 AND open_time=$1"
+                )
+                .bind(minute(n + 1))
+                .fetch_one(&pool)
+                .await?,
+                "101"
+            );
+        }
+        assert!(rx.is_empty());
+    }
+    let (tx, rx) = market_data::bybit::websocket::configured_channel(
+        1,
+        market_data::bybit::FreshOptions {
+            batch_max_bytes: size - 1,
+            ..Default::default()
+        },
+    );
+    assert!(tx.enqueue(vec![bar(1, 8, "101")]).is_err());
+    assert!(rx.is_empty());
+    tx.enqueue(vec![bar(1, 8, "99")]).unwrap();
     sqlx::query("DROP SCHEMA md_ws_batch CASCADE")
         .execute(&pool)
         .await?;

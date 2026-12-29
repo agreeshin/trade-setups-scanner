@@ -49,6 +49,7 @@ impl Pressure {
 #[derive(Clone)]
 pub struct Sender {
     tx: mpsc::Sender<Envelope>,
+    max_bytes: usize,
     pub pressure: Pressure,
 }
 pub struct Envelope {
@@ -59,21 +60,53 @@ pub struct Envelope {
     bytes: usize,
 }
 
-pub fn channel(capacity: usize) -> (Sender, mpsc::Receiver<Envelope>) {
+pub struct Receiver {
+    rx: mpsc::Receiver<Envelope>,
+    front: Option<Envelope>,
+    max_bytes: usize,
+}
+
+impl Receiver {
+    pub fn len(&self) -> usize {
+        self.rx.len() + usize::from(self.front.is_some())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn try_recv(&mut self) -> Result<Envelope, mpsc::error::TryRecvError> {
+        self.front.take().map_or_else(|| self.rx.try_recv(), Ok)
+    }
+    async fn recv(&mut self) -> Option<Envelope> {
+        if self.front.is_some() {
+            return self.front.take();
+        }
+        self.rx.recv().await
+    }
+}
+
+// JSON.stringify(KlineBar): UTC milliseconds and validated ASCII decimals need no escaping.
+fn payload_bytes(r: &Observation) -> usize {
+    r#"{"openTime":"2000-01-01T00:00:00.000Z","open":"","high":"","low":"","close":"","volume":"","quoteTurnover":""}"#.len()
+        + r.open.len() + r.high.len() + r.low.len() + r.close.len() + r.volume.len() + r.quote_turnover.len()
+}
+
+pub fn channel(capacity: usize) -> (Sender, Receiver) {
     configured_channel(capacity, Default::default())
 }
 
-pub fn configured_channel(
-    capacity: usize,
-    options: super::FreshOptions,
-) -> (Sender, mpsc::Receiver<Envelope>) {
+pub fn configured_channel(capacity: usize, options: super::FreshOptions) -> (Sender, Receiver) {
     let (tx, rx) = mpsc::channel(capacity);
     (
         Sender {
             tx,
+            max_bytes: options.batch_max_bytes,
             pressure: Pressure(Default::default(), options.batch_max_rows),
         },
-        rx,
+        Receiver {
+            rx,
+            front: None,
+            max_bytes: options.batch_max_bytes,
+        },
     )
 }
 
@@ -120,6 +153,9 @@ impl Sender {
         let count = rows.len();
         if count == 0 {
             return Ok(());
+        }
+        if rows.iter().any(|r| payload_bytes(r) > self.max_bytes) {
+            return Err(Failure::Backpressure);
         }
         // Include owned strings, shared keys, channel metadata and serialization scratch.
         let sizes = rows
@@ -309,7 +345,7 @@ pub async fn worker(
     url: &str,
     options: super::FreshOptions,
     mut stop: tokio::sync::watch::Receiver<()>,
-    (tx, mut rx): (Sender, mpsc::Receiver<Envelope>),
+    (tx, mut rx): (Sender, Receiver),
 ) -> Result<(), sqlx::Error> {
     let subscriptions = async move {
         let mut groups = Subscriptions::default();
@@ -356,20 +392,26 @@ pub async fn worker(
 /// Drain only ready messages. Each validated envelope contains at most ten minutes.
 pub async fn write_batch(
     pool: &sqlx::PgPool,
-    input: &mut mpsc::Receiver<Envelope>,
+    input: &mut Receiver,
     timeout_ms: u32,
 ) -> Result<Option<crate::storage::InsertResult>, sqlx::Error> {
     let Some(mut first) = input.recv().await else {
         return Ok(None);
     };
     let max_rows = first.pressure.1;
+    let mut bytes = payload_bytes(first.row.as_ref().unwrap());
     let mut rows = Vec::new();
     first.drain_into(&mut rows);
     let mut guards = vec![first];
-    while rows.len() < max_rows {
+    while rows.len() < max_rows && bytes < input.max_bytes {
         let Ok(mut next) = input.try_recv() else {
             break;
         };
+        bytes += payload_bytes(next.row.as_ref().unwrap());
+        if bytes > input.max_bytes {
+            input.front = Some(next);
+            break;
+        }
         next.drain_into(&mut rows);
         guards.push(next);
     }
