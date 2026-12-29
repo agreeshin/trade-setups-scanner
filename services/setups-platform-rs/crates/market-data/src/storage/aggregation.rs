@@ -546,6 +546,8 @@ pub async fn live_worker(
     let idle = std::time::Duration::from_millis(tick_ms as u64);
     let lane = async |index: usize| {
         let mut stop = stop.clone();
+        let mut wake = capacity.subscribe_fresh();
+        let mut next_wake = tokio::time::Instant::now();
         loop {
             let drain = async {
                 let mut db = tokio::select! {biased; _=stop.changed()=>return Ok(()), db=pool.acquire()=>db?};
@@ -572,7 +574,13 @@ pub async fn live_worker(
                     // Only the base owner may admit or claim catch-up work.
                     if index != 0 {
                         if !fresh {
-                            tokio::select! {biased; _=stop.changed()=>break, _=tokio::time::sleep(idle)=>{}}
+                            // Coalesce commits during a drain and allow at most one wake per tick.
+                            tokio::select! {
+                                biased;
+                                _=stop.changed()=>break,
+                                _=async { tokio::time::sleep_until(next_wake).await; wake.changed().await }=>next_wake=tokio::time::Instant::now()+idle,
+                                _=tokio::time::sleep(idle)=>{}
+                            }
                         }
                         continue;
                     }

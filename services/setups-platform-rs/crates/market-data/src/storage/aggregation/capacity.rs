@@ -39,7 +39,7 @@ struct State {
     pressure: Option<&'static str>,
 }
 
-pub struct Capacity(Mutex<State>);
+pub struct Capacity(Mutex<State>, tokio::sync::watch::Sender<()>);
 
 impl Sample {
     /// Sample off the async executor before updating the shared controller.
@@ -210,24 +210,37 @@ impl Capacity {
     pub fn with_fresh(configured: usize, fresh: usize) -> Self {
         assert!(fresh <= 3);
         assert!(configured <= 16);
-        Self(Mutex::new(State {
-            fresh,
-            fresh_limit: 0,
-            view: Snapshot {
-                configured,
-                cpu_ceiling: 0,
-                limit: 0,
-                busy: 0,
-                last_claim_ms: None,
-                limited_by: Some(if configured == 0 {
-                    "disabled"
-                } else {
-                    "unknown"
-                }),
-            },
-            increase_after: Instant::now(),
-            pressure: None,
-        }))
+        Self(
+            Mutex::new(State {
+                fresh,
+                fresh_limit: 0,
+                view: Snapshot {
+                    configured,
+                    cpu_ceiling: 0,
+                    limit: 0,
+                    busy: 0,
+                    last_claim_ms: None,
+                    limited_by: Some(if configured == 0 {
+                        "disabled"
+                    } else {
+                        "unknown"
+                    }),
+                },
+                increase_after: Instant::now(),
+                pressure: None,
+            }),
+            tokio::sync::watch::channel(()).0,
+        )
+    }
+
+    pub fn inserted(&self, result: &crate::storage::InsertResult) {
+        if result.inserted > 0 {
+            self.1.send_replace(());
+        }
+    }
+
+    pub fn subscribe_fresh(&self) -> tokio::sync::watch::Receiver<()> {
+        self.1.subscribe()
     }
 
     pub fn snapshot(&self) -> Snapshot {

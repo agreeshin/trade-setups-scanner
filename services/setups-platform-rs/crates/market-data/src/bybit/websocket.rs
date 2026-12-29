@@ -344,6 +344,7 @@ impl Subscriptions {
 
 pub async fn worker(
     pool: &sqlx::PgPool,
+    capacity: &crate::storage::aggregation::capacity::Capacity,
     url: &str,
     options: super::FreshOptions,
     mut stop: tokio::sync::watch::Receiver<()>,
@@ -376,10 +377,12 @@ pub async fn worker(
         loop {
             match write_batch(pool, &mut rx, options.batch_transaction_timeout_ms as u32).await {
                 Ok(None) => break,
-                Ok(Some(result)) if result.conflicting > 0 => {
-                    eprintln!("market-data WS conflicts={}", result.conflicting)
+                Ok(Some(result)) => {
+                    capacity.inserted(&result);
+                    if result.conflicting > 0 {
+                        eprintln!("market-data WS conflicts={}", result.conflicting)
+                    }
                 }
-                Ok(Some(_)) => {}
                 Err(sqlx::Error::PoolClosed) => return Err(sqlx::Error::PoolClosed),
                 // REST fallback and continuous collection recover missing minutes.
                 Err(e) => eprintln!("market-data WS batch failed after retry: {e}"),

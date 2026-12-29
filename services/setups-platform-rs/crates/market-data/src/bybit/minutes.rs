@@ -53,6 +53,7 @@ pub async fn missing_recent(
 
 pub async fn fallback(
     pool: &sqlx::PgPool,
+    capacity: &crate::storage::aggregation::capacity::Capacity,
     client: &reqwest::Client,
     base: &reqwest::Url,
     gate: &Gate,
@@ -124,6 +125,9 @@ pub async fn fallback(
             .buffer_unordered(options.concurrency);
         let mut failures = 0;
         while let Some((id, result)) = jobs.next().await {
+            if let Ok(insert) = &result {
+                capacity.inserted(insert);
+            }
             let seconds = if let Err(error) = result {
                 failures += 1;
                 if failures == 1 {

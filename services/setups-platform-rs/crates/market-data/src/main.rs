@@ -309,6 +309,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 schedule,
                 market_data::bybit::minutes::fallback(
                     &pool,
+                    &capacity,
                     &listing.0,
                     &listing.1,
                     &listing.2,
@@ -317,6 +318,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ),
                 market_data::bybit::websocket::worker(
                     &pool,
+                    &capacity,
                     "wss://stream.bybit.com/v5/public/linear",
                     fresh,
                     history_stop.clone(),

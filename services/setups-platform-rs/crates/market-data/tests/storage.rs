@@ -619,7 +619,11 @@ async fn fresh_background_retry() -> Result<(), Error> {
         drop(stop);
     };
     let (result, ()) = timeout(Duration::from_secs(22), async {
-        tokio::join!(fallback(&pool, &client, &base, &gate, options, rx), check)
+        let cap = market_data::storage::aggregation::capacity::Capacity::new(0);
+        tokio::join!(
+            fallback(&pool, &cap, &client, &base, &gate, options, rx),
+            check
+        )
     })
     .await
     .unwrap();
@@ -830,7 +834,9 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
         batch_transaction_timeout_ms: 1500,
         ..Default::default()
     };
-    let run = market_data::bybit::websocket::worker(&pool, &url, options, rx, queue);
+    let cap = market_data::storage::aggregation::capacity::Capacity::with_fresh(0, 1);
+    let mut wake = cap.subscribe_fresh();
+    let run = market_data::bybit::websocket::worker(&pool, &cap, &url, options, rx, queue);
     let feed = async {
         assert!(
             timeout(Duration::from_millis(300), listener.accept())
@@ -874,7 +880,9 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
             .unwrap(),
             (2, 0)
         );
+        assert!(!wake.has_changed().unwrap());
         ws.send(frame(start + 60000)).await.unwrap();
+        wake.changed().await.unwrap();
         while !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT FROM candles WHERE instrument_id=1 AND close=101 AND open_time=$1)",
         )
@@ -923,8 +931,21 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
         };
         tokio::select! {
             result = axum::serve(http,app) => panic!("REST fixture stopped: {result:?}"),
-            result = async {tokio::join!(market_data::bybit::minutes::fallback(&pool,&client,&base,&gate,options,done),check)} => result.0.unwrap(),
+            result = async {tokio::join!(market_data::bybit::minutes::fallback(&pool,&cap,&client,&base,&gate,options,done),check)} => result.0.unwrap(),
         }
+        assert!(wake.has_changed().unwrap());
+        wake.borrow_and_update();
+        let duplicate = Observation {
+            open_time: DateTime::<Utc>::from_timestamp_millis(start + 60000).unwrap(),
+            ..bar(1, 1, "101")
+        };
+        let result =
+            insert_candle_batch(&mut pool.acquire().await.unwrap(), &[duplicate], Some(1500))
+                .await
+                .unwrap();
+        assert_eq!((result.inserted, result.conflicting), (0, 0));
+        cap.inserted(&result);
+        assert!(!wake.has_changed().unwrap());
         assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("SELECT count(*), count(*) FILTER (WHERE open_time=$1 AND close=101), (SELECT count(*) FROM candle_conflicts) FROM candles WHERE instrument_id=1")
             .bind(DateTime::<Utc>::from_timestamp_millis(start+60000).unwrap()).fetch_one(&pool).await.unwrap(),(2,1,1));
         drop(stop);
