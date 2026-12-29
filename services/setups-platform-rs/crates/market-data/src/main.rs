@@ -298,6 +298,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 market_data::bybit::websocket::worker(
                     &pool,
                     "wss://stream.bybit.com/v5/public/linear",
+                    fresh,
                     history_stop.clone(),
                     queue
                 ),

@@ -289,12 +289,13 @@ impl Subscriptions {
 pub async fn worker(
     pool: &sqlx::PgPool,
     url: &str,
+    options: super::FreshOptions,
     mut stop: tokio::sync::watch::Receiver<()>,
     (tx, mut rx): (Sender, mpsc::Receiver<Envelope>),
 ) -> Result<(), sqlx::Error> {
     let subscriptions = async move {
         let mut groups = Subscriptions::default();
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut tick = tokio::time::interval(Duration::from_millis(options.tick_ms as u64));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {biased; _=stop.changed()=>break, _=tick.tick()=>{}}
@@ -302,7 +303,7 @@ pub async fn worker(
                 .refresh(
                     pool,
                     url,
-                    4096,
+                    options.max_symbols as u32,
                     200,
                     || chrono::Utc::now().timestamp_millis(),
                     &tx,

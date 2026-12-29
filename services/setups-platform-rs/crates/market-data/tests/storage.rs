@@ -820,12 +820,30 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
     let (stop, rx) = tokio::sync::watch::channel(());
     let queue = market_data::bybit::websocket::channel(4096);
     let pressure = queue.0.pressure.clone();
-    let run = market_data::bybit::websocket::worker(&pool, &url, rx, queue);
+    let options = market_data::bybit::FreshOptions {
+        tick_ms: 100,
+        max_symbols: 1,
+        ..Default::default()
+    };
+    let run = market_data::bybit::websocket::worker(&pool, &url, options, rx, queue);
     let feed = async {
-        let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+        assert!(
+            timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE collection_targets SET enabled=false WHERE instrument_id=2")
+            .execute(&pool)
             .await
             .unwrap();
-        ws.next().await.unwrap().unwrap();
+        let (socket, _) = timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(request["args"], json!(["kline.1.A"]));
         ws.send(Message::text(
             r#"{"op":"subscribe","req_id":"closed-1m","success":true}"#,
         ))
