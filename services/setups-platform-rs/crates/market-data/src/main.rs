@@ -180,6 +180,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [command] if command == "migrate" => true,
         _ => return Err("usage: market-data [migrate]".into()),
     };
+    if !migrate_only {
+        market_data::bybit::FreshOptions::from_env()?;
+    }
     let applied = migrations::run(&mut *pool.acquire().await?).await?;
     eprintln!("market-data migrations applied={applied}");
     if migrate_only {

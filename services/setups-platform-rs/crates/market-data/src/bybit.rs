@@ -6,6 +6,92 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use std::{collections::BTreeSet, time::Duration};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreshOptions {
+    pub tick_ms: usize,
+    pub fallback_delay_ms: usize,
+    pub repair_minutes: usize,
+    pub max_symbols: usize,
+    pub concurrency: usize,
+    pub batch_max_rows: usize,
+    pub batch_max_bytes: usize,
+    pub batch_dwell_ms: usize,
+    pub batch_transaction_timeout_ms: usize,
+}
+
+impl FreshOptions {
+    pub fn from_env() -> Result<Self, String> {
+        Self::parse(|key| std::env::var(key))
+    }
+
+    fn parse(get: impl Fn(&str) -> Result<String, std::env::VarError>) -> Result<Self, String> {
+        let bounded = |key, default, max| match get(key) {
+            Err(std::env::VarError::NotPresent) => Ok(default),
+            value => value
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|n| (1..=max).contains(n))
+                .ok_or_else(|| format!("{key} must be an integer in 1..={max}")),
+        };
+        Ok(Self {
+            tick_ms: bounded("BYBIT_FRESH_TICK_MS", 2000, 10000)?,
+            fallback_delay_ms: bounded("BYBIT_FRESH_FALLBACK_DELAY_MS", 3000, 60000)?,
+            repair_minutes: bounded("BYBIT_FRESH_REPAIR_MINUTES", 5, 30)?,
+            max_symbols: bounded("BYBIT_FRESH_MAX_SYMBOLS", 4096, 10000)?,
+            concurrency: bounded("BYBIT_FRESH_CONCURRENCY", 8, 16)?,
+            batch_max_rows: bounded("BYBIT_FRESH_BATCH_MAX_ROWS", 256, 256)?,
+            batch_max_bytes: bounded("BYBIT_FRESH_BATCH_MAX_BYTES", 65536, 1048576)?,
+            batch_dwell_ms: bounded("BYBIT_FRESH_BATCH_DWELL_MS", 25, 1000)?,
+            batch_transaction_timeout_ms: bounded(
+                "BYBIT_FRESH_BATCH_TRANSACTION_TIMEOUT_MS",
+                5000,
+                30000,
+            )?,
+        })
+    }
+}
+
+#[test]
+fn fresh_options() {
+    use std::env::VarError::NotPresent;
+    let defaults = FreshOptions::parse(|_| Err(NotPresent)).unwrap();
+    assert_eq!(
+        defaults,
+        FreshOptions {
+            tick_ms: 2000,
+            fallback_delay_ms: 3000,
+            repair_minutes: 5,
+            max_symbols: 4096,
+            concurrency: 8,
+            batch_max_rows: 256,
+            batch_max_bytes: 65536,
+            batch_dwell_ms: 25,
+            batch_transaction_timeout_ms: 5000,
+        }
+    );
+    for (suffix, max) in [
+        ("TICK_MS", 10000),
+        ("FALLBACK_DELAY_MS", 60000),
+        ("REPAIR_MINUTES", 30),
+        ("MAX_SYMBOLS", 10000),
+        ("CONCURRENCY", 16),
+        ("BATCH_MAX_ROWS", 256),
+        ("BATCH_MAX_BYTES", 1048576),
+        ("BATCH_DWELL_MS", 1000),
+        ("BATCH_TRANSACTION_TIMEOUT_MS", 30000),
+    ] {
+        let name = format!("BYBIT_FRESH_{suffix}");
+        let load = |raw: &str| {
+            FreshOptions::parse(|k| (k == name).then(|| raw.to_owned()).ok_or(NotPresent))
+        };
+        assert_ne!(load("1").unwrap(), defaults);
+        load(&max.to_string()).unwrap();
+        for bad in ["", "0", "-1", "1.5", "Infinity", &(max + 1).to_string()] {
+            assert!(load(bad).unwrap_err().contains(&name));
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ListingError {
     Decimal { field: &'static str, at_ms: i64 },
