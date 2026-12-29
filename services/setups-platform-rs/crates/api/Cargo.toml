@@ -36,6 +36,7 @@ name = "setups-platform-server"
 path = "src/main.rs"
 
 [dev-dependencies]
+market-data = { path = "../market-data" }
 setups-detector = { workspace = true, features = ["replay-test-support"] }
 setups-optimizer = { workspace = true, features = ["replay-test-support"] }
 tower.workspace = true

@@ -212,6 +212,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .saturating_sub(1)
             .min(3),
     };
+    let dispatch = env::var_os("HISTORY_DISPATCH_DIR")
+        .filter(|dir| !migrate_only && !dir.is_empty())
+        .as_deref()
+        .map(|dir| market_data::history_dispatch::Dispatcher::new(dir.as_ref()))
+        .transpose()?;
     let (pool, aggregation) = pools(&url, workers + extra_live)?;
     let applied = migrations::run(&mut *pool.acquire().await?).await?;
     eprintln!("market-data migrations applied={applied}");
@@ -352,7 +357,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tick,
                 statement,
                 catchup_stop,
-                (&pressure, &capacity),
+                (&pressure, &capacity, dispatch.as_ref()),
             )
             .await;
             Ok(())
@@ -435,7 +440,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tick,
                 statement,
                 aggregate_stop,
-                (&pressure, &capacity),
+                (&pressure, &capacity, dispatch.as_ref()),
             )
             .await;
             Ok(())

@@ -35,6 +35,10 @@ fn epoch(value: Value) -> io::Result<String> {
 }
 
 impl Dispatcher {
+    pub(crate) fn busy(&self) -> bool {
+        self.busy.try_lock().is_err()
+    }
+
     pub fn new(directory: &Path) -> io::Result<Self> {
         if !directory.is_absolute() {
             return Err(io::Error::new(

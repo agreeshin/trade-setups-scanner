@@ -57,16 +57,19 @@ impl Sample {
 }
 
 fn page_slots(free: u64, rows: u64) -> Option<usize> {
-    if rows == 0 {
+    let bytes = page_bytes(rows, super::FRAMES.len())?;
+    usize::try_from(free.saturating_sub(512 << 20) / bytes).ok()
+}
+
+pub(super) fn page_bytes(rows: u64, frames: usize) -> Option<u64> {
+    if rows == 0 || !(1..=super::FRAMES.len()).contains(&frames) {
         return None;
     }
     // Same probe, closed buckets and open heads as TS aggregationPageBudget.
-    let projections = (rows.clamp(128, 1000) + 1) * super::FRAMES.len() as u64;
-    let bytes = rows
-        .checked_add(1)?
+    let projections = (rows.clamp(128, 1000) + 1) * frames as u64;
+    rows.checked_add(1)?
         .checked_mul(4096)?
-        .checked_add(projections * 12288)?;
-    usize::try_from(free.saturating_sub(512 << 20) / bytes).ok()
+        .checked_add(projections * 12288)
 }
 
 fn host_limits(

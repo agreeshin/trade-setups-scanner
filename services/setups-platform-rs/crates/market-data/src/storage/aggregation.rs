@@ -3,6 +3,7 @@ pub mod capacity;
 use sqlx::{Error, Postgres, Transaction};
 
 use super::targets::FRAMES;
+use crate::history_dispatch::Dispatcher;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy)]
@@ -471,7 +472,11 @@ pub async fn catchup_workers(
     tick_ms: i32,
     statement_ms: i32,
     stop: tokio::sync::watch::Receiver<()>,
-    (pressure, capacity): (&crate::bybit::websocket::Pressure, &capacity::Capacity),
+    (pressure, capacity, dispatch): (
+        &crate::bybit::websocket::Pressure,
+        &capacity::Capacity,
+        Option<&Dispatcher>,
+    ),
 ) {
     let idle = std::time::Duration::from_millis(tick_ms as u64);
     let lanes = capacity
@@ -505,8 +510,9 @@ pub async fn catchup_workers(
                             return Ok(true);
                         }
                         if !capacity.database(history_allowed(&mut db,limits)).await? || !pressure.allows_history() || !matches!(stop.has_changed(),Ok(false)) || index>=capacity.snapshot().limit {return Ok(false);}
+                        if dispatch.is_some_and(Dispatcher::busy) {return Ok(false);}
                         let Some(job)=claim_window(&mut db,true,lease_ms).await? else {return Ok(false)};
-                        run_claimed_history(&mut db,&job,limits.page_size,chrono::Utc::now().timestamp()).await
+                        run_claimed_history(&mut db,&job,limits.page_size,chrono::Utc::now().timestamp(),dispatch).await
                     }.await;
                     if let Err(e)=sqlx::query("SELECT set_config('statement_timeout',$1,false)").bind(previous).execute(&mut *db).await {
                         db.close_on_drop();
@@ -684,7 +690,11 @@ pub async fn history_worker(
     tick_ms: i32,
     statement_ms: i32,
     mut stop: tokio::sync::watch::Receiver<()>,
-    (pressure, capacity): (&crate::bybit::websocket::Pressure, &capacity::Capacity),
+    (pressure, capacity, dispatch): (
+        &crate::bybit::websocket::Pressure,
+        &capacity::Capacity,
+        Option<&Dispatcher>,
+    ),
 ) {
     let mut repair_after = 0;
     let mut extrema_cursor = None;
@@ -709,7 +719,10 @@ pub async fn history_worker(
                     let now = chrono::Utc::now().timestamp();
                     // Reserve every fourth turn for repairs even during a long backfill.
                     if history_pages < 3
-                        && run_history_once(&mut db, true, lease_ms, limits.page_size, now).await?
+                        && !dispatch.is_some_and(Dispatcher::busy)
+                        && let Some(job) = claim_history(&mut db, true, lease_ms).await?
+                        && run_claimed_history(&mut db, &job, limits.page_size, now, dispatch)
+                            .await?
                     {
                         history_pages += 1;
                         continue;
@@ -771,7 +784,7 @@ pub async fn run_history_once(
     let Some(job) = claim_history(db, allowed, lease_ms).await? else {
         return Ok(false);
     };
-    run_claimed_history(db, &job, page_size, now).await
+    run_claimed_history(db, &job, page_size, now, None).await
 }
 
 async fn run_claimed_history(
@@ -779,9 +792,36 @@ async fn run_claimed_history(
     job: &sqlx::postgres::PgRow,
     page_size: i64,
     now: i64,
+    dispatch: Option<&Dispatcher>,
 ) -> Result<bool, PageError> {
+    let mut reservation = None;
+    if let Some(client) = dispatch {
+        let frames = job.try_get::<Vec<String>, _>("timeframes")?.len();
+        let bytes = capacity::page_bytes(page_size as u64, frames)
+            .ok_or_else(|| Error::InvalidArgument("invalid history page dimensions".into()))?;
+        match client.reserve(bytes).await {
+            Ok(page) => reservation = page,
+            Err(e) => eprintln!("market-data history reserve failed: {}", e.kind()),
+        }
+        if reservation.is_none() {
+            // Preserve the saved prefix and its fence, even on a lost reservation ACK.
+            sqlx::query("UPDATE aggregation_jobs SET status='queued',error='waiting_history_memory',
+                lease_token=NULL,lease_until=NULL,updated_at=now(),not_before=now()+interval '1 second'
+                WHERE id=$1::text::uuid AND status='running' AND lease_token=$2::text::uuid")
+                .bind(job.try_get::<&str,_>("id")?).bind(job.try_get::<&str,_>("lease_token")?)
+                .execute(db).await?;
+            return Ok(false);
+        }
+    }
     let result = process_history(db, job, page_size, now).await;
-    finish_page(db, job, result, None).await
+    let finished = finish_page(db, job, result, None).await;
+    if let Some(page) = reservation
+        && let Err(e) = page.release().await
+    {
+        // A committed page must not be replayed because the dispatcher lost its ACK.
+        eprintln!("market-data history release failed: {}", e.kind());
+    }
+    finished
 }
 
 pub async fn run_repair_once(

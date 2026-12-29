@@ -2734,6 +2734,7 @@ dependencies = [
  "futures-core",
  "hmac",
  "http-body-util",
+ "market-data",
  "rand 0.9.5",
  "reqwest",
  "serde",

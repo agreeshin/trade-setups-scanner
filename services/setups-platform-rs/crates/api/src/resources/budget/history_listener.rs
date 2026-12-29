@@ -126,6 +126,33 @@ impl Drop for HistoryListener {
 }
 
 #[tokio::test]
+async fn market_data_release_across_restart() -> io::Result<()> {
+    use market_data::history_dispatch::Dispatcher;
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(format!("md-{:x}", rand::random::<u128>()));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let client = Dispatcher::new(&dir)?;
+    let first = ComputeBudget::new(1, 0, u64::MAX);
+    let stop = CancellationToken::new();
+    let server = first.start_history_listener(Some(&dir), true, stop.clone())?.unwrap();
+    let page = client.reserve(4096).await?.unwrap();
+    stop.cancel();
+    server.await.unwrap();
+    let next = ComputeBudget::new(1, 0, u64::MAX);
+    let stop = CancellationToken::new();
+    let server = next.start_history_listener(Some(&dir), true, stop.clone())?.unwrap();
+    assert!(Dispatcher::new(&dir)?.reserve(4096).await?.is_none());
+    page.release().await?;
+    assert_eq!(next.usage.lock().unwrap().history, super::HistoryPage::Idle(1));
+    client.reserve(4096).await?.unwrap().release().await?;
+    assert_eq!(next.history_releases(), 1);
+    stop.cancel();
+    server.await.unwrap();
+    fs::remove_file(dir.join("owner"))?;
+    fs::remove_dir(dir)
+}
+
+#[tokio::test]
 async fn history_listener_recovers_only_a_dead_socket() -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     let dir = std::env::temp_dir().join(format!("dispatch-{:x}", rand::random::<u64>()));

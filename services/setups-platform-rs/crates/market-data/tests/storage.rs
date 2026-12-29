@@ -2100,7 +2100,7 @@ async fn parallel_catchup() -> Result<(), Error> {
                 sqlx::query("LOCK TABLE aggregated_candles IN SHARE MODE").execute(&mut *lock).await?;
                 let (stop,rx)=tokio::sync::watch::channel(());
                 let pressure=Default::default();
-                let workers=catchup_workers(&pool,Limits::default(),30000,25,5000,rx,(&pressure,&c));
+                let workers=catchup_workers(&pool,Limits::default(),30000,25,5000,rx,(&pressure,&c,None));
                 let check=async {
                     while sqlx::query_scalar::<_,i64>("SELECT count(DISTINCT instrument_id) FROM aggregation_jobs WHERE kind='live' AND status='running' AND lease_token IS NOT NULL").fetch_one(&mut *db).await?!=2 {sleep(Duration::from_millis(10)).await;}
                     c.update(Some(Sample{load:Load::Database,..sample}));
@@ -2148,6 +2148,53 @@ async fn parallel_catchup() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn history_dispatch_unavailable() -> Result<(), Error> {
+    use market_data::{
+        history_dispatch::Dispatcher,
+        storage::aggregation::{
+            Limits,
+            capacity::{Capacity, Load, Sample},
+            catchup_workers, history_worker,
+        },
+    };
+    use tokio::time::{Duration, sleep, timeout};
+    with_connections(async |db,_| {
+        let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(4).connect_with(options).await?;
+        let dir=tempfile::tempdir()?;
+        let dispatcher=Dispatcher::new(dir.path())?;
+        let capacity=Capacity::new(1);
+        capacity.update(Some(Sample{cpus:4,memory_slots:4,connection_slots:1,load:Load::Low}));
+        let pressure=Default::default();
+        for window in [true,false] {
+            sqlx::query("INSERT INTO aggregation_jobs(id,instrument_id,kind,request_hash,timeframes,from_unix,to_unix,effective_from_unix,effective_to_unix,cursor_unix,source_epoch,idempotency_key)
+                SELECT gen_random_uuid(),2,'history','test',ARRAY['15m'],0,900,0,900,0,epoch,$1 FROM candle_source_identity WHERE id=1")
+                .bind(if window {"live-warmup:window:dispatch"} else {"ordinary"}).execute(&mut *db).await?;
+            let (stop,rx)=tokio::sync::watch::channel(());
+            let admission=(&pressure,&capacity,Some(&dispatcher));
+            let worker=async {
+                if window {catchup_workers(&pool,Limits::default(),30000,25,5000,rx,admission).await;}
+                else {history_worker(&pool,Limits::default(),30000,25,5000,rx,admission).await;}
+            };
+            let check=async {
+                while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM aggregation_jobs WHERE status='queued' AND error='waiting_history_memory' AND cursor_unix=0 AND lease_token IS NULL AND lease_until IS NULL AND not_before>now()) AND NOT EXISTS(SELECT FROM aggregation_fences)").fetch_one(&mut *db).await? {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                drop(stop);
+                Ok::<_,Error>(())
+            };
+            timeout(Duration::from_secs(5),async {tokio::join!(worker,check)}).await.unwrap().1?;
+            assert_eq!(capacity.snapshot().busy,0);
+            sqlx::query("DELETE FROM aggregation_jobs WHERE kind='history'").execute(&mut *db).await?;
+        }
+        pool.close().await;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn catchup_pool_retry() -> Result<(), Error> {
     use market_data::storage::aggregation::{
         Limits,
@@ -2166,7 +2213,7 @@ async fn catchup_pool_retry() -> Result<(), Error> {
         capacity.update(Some(Sample{cpus:4,memory_slots:4,connection_slots:1,load:Load::Low}));
         let (stop,rx)=tokio::sync::watch::channel(());
         let pressure=Default::default();
-        let worker=catchup_workers(&pool,Limits::default(),30000,30000,5000,rx,(&pressure,&capacity));
+        let worker=catchup_workers(&pool,Limits::default(),30000,30000,5000,rx,(&pressure,&capacity,None));
         let check=async {
             sleep(Duration::from_millis(100)).await;
             assert_eq!(capacity.snapshot().busy,0);
@@ -2223,7 +2270,7 @@ async fn cold_catchup() -> Result<(), Error> {
         let (stop,rx)=tokio::sync::watch::channel(());
         let pressure=Default::default();
         assert_eq!(pool.size(),0);
-        let worker=catchup_workers(&pool,Limits::default(),30000,50,5000,rx,(&pressure,&capacity));
+        let worker=catchup_workers(&pool,Limits::default(),30000,50,5000,rx,(&pressure,&capacity,None));
         let observe=async {
             while !sqlx::query_scalar::<_,bool>("SELECT cursor_unix=$1 AND checkpoint#>>'{live,phase}'='fresh' FROM aggregation_jobs WHERE instrument_id=1 AND kind='live'").bind(now).fetch_one(&mut *db).await? {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2413,7 +2460,7 @@ async fn background_aggregation() -> Result<(), Error> {
         let (fresh,buffer)=market_data::bybit::websocket::channel(64);
         for n in 0..64 {fresh.enqueue(vec![bar(1,n,"101")]).unwrap();}
         let capacity=market_data::storage::aggregation::capacity::Capacity::new(2);
-        let worker=history_worker(&pool,Limits{page_size:1,..Limits::default()},30000,50,5000,rx,(&fresh.pressure,&capacity));
+        let worker=history_worker(&pool,Limits{page_size:1,..Limits::default()},30000,50,5000,rx,(&fresh.pressure,&capacity,None));
         let observe=async {
             tokio::time::sleep(Duration::from_millis(150)).await;
             assert!(sqlx::query_scalar::<_,bool>("SELECT status='queued' AND cursor_unix=$1 FROM aggregation_jobs WHERE kind='history'").bind(minute(1).timestamp()).fetch_one(&mut *db).await?);
