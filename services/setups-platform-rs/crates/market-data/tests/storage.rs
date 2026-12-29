@@ -2023,7 +2023,7 @@ async fn parallel_catchup() -> Result<(), Error> {
         with_connections(async |db,other| {
             let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
             let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
-            let pool=sqlx::postgres::PgPoolOptions::new().min_connections(3).connect_with(options).await?;
+            let pool=sqlx::postgres::PgPoolOptions::new().max_connections(5).min_connections(3).connect_with(options).await?;
             sqlx::query("UPDATE collection_targets SET enabled=true").execute(&mut *db).await?;
             reconcile_live(&pool,minute(1).timestamp()).await?;
             // Resume from identical persisted frame floors rather than bootstrapping at the goal.
@@ -2084,7 +2084,7 @@ async fn cold_catchup() -> Result<(), Error> {
         let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
         let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
         let setup=sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options.clone());
-        let pool=sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options);
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(4).connect_lazy_with(options);
         let now=Utc::now().timestamp()/60*60-60;
         sqlx::query("UPDATE collection_targets SET enabled=instrument_id=1").execute(&mut *db).await?;
         reconcile_live(&setup,now).await?;

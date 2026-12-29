@@ -477,7 +477,7 @@ pub async fn catchup_workers(
     let lanes = capacity
         .snapshot()
         .configured
-        .min((pool.options().get_max_connections() as usize).saturating_sub(6));
+        .min(capacity.connection_slots(pool));
     futures_util::future::join_all((0..lanes).map(|index| {
         let mut stop=stop.clone();
         async move {

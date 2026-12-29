@@ -176,10 +176,9 @@ impl Capacity {
         if pool.is_closed() {
             return 0;
         }
-        let max = pool.options().get_max_connections() as usize;
-        let used = (pool.size() as usize).saturating_sub(pool.num_idle());
-        let other = used.saturating_sub(self.snapshot().busy);
-        max.saturating_sub(other.max(3) + 3)
+        pool.options()
+            .get_max_connections()
+            .saturating_sub(BASE_CONNECTIONS) as usize
     }
 
     /// Never queue ahead of foreground requests, even if the last sample is stale.
@@ -188,15 +187,10 @@ impl Capacity {
         pool: &sqlx::PgPool,
     ) -> Option<(sqlx::pool::PoolConnection<sqlx::Postgres>, Permit<'_>)> {
         let mut state = self.0.lock().unwrap();
-        let max = pool.options().get_max_connections() as usize;
-        if state.view.busy >= state.view.limit.min(max.saturating_sub(6)) {
+        if state.view.busy >= state.view.limit.min(self.connection_slots(pool)) {
             return None;
         }
         let db = pool.try_acquire()?;
-        let used = (pool.size() as usize).saturating_sub(pool.num_idle());
-        if used + 3 > max {
-            return None;
-        }
         state.view.busy += 1;
         Some((db, Permit(self, Instant::now())))
     }
@@ -329,6 +323,9 @@ impl Drop for Permit<'_> {
     }
 }
 
+// Dedicated pool: live, history/repair, sequential reconciliation and ACK.
+pub const BASE_CONNECTIONS: u32 = 3;
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]
@@ -408,13 +405,12 @@ mod tests {
     #[ignore = "requires TEST_DATABASE_URL"]
     async fn pool_reserve() -> Result<(), sqlx::Error> {
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(10)
-            .min_connections(10)
+            .max_connections(4)
+            .min_connections(4)
             .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
             .await?;
         let c = Capacity::new(8);
-        assert_eq!(c.connection_slots(&pool), 4);
-        let owners = tokio::try_join!(pool.acquire(), pool.acquire(), pool.acquire())?;
+        assert_eq!(c.connection_slots(&pool), 1);
         let sample = Sample {
             cpus: 8,
             memory_slots: 8,
@@ -423,10 +419,10 @@ mod tests {
         };
         c.update(Some(sample));
         let page = c.try_connection(&pool).unwrap();
-        assert_eq!(c.connection_slots(&pool), 4);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        c.update(Some(sample));
-        let competing = tokio::try_join!(pool.acquire(), pool.acquire(), pool.acquire())?;
+        c.update(Some(Sample {
+            connection_slots: 8,
+            ..sample
+        }));
         assert_eq!(c.connection_slots(&pool), 1);
         assert!(c.try_connection(&pool).is_none());
         assert_eq!(c.snapshot().last_claim_ms, None);
@@ -436,8 +432,8 @@ mod tests {
         })
         .await
         .unwrap()?;
-        assert_eq!(c.connection_slots(&pool), 0);
-        drop((reserved, competing, page, owners));
+        assert!(pool.try_acquire().is_none());
+        drop((reserved, page));
         assert_eq!(c.snapshot().busy, 0);
         pool.close().await;
         assert_eq!(c.connection_slots(&pool), 0);

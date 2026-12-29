@@ -166,15 +166,22 @@ async fn ready(State(pool): State<PgPool>) -> (StatusCode, Json<Value>) {
     )
 }
 
+fn pools(url: &str, workers: usize) -> Result<(PgPool, PgPool), &'static str> {
+    let htf = market_data::storage::aggregation::capacity::BASE_CONNECTIONS + workers.min(3) as u32;
+    let open = |max| {
+        PgPoolOptions::new()
+            .max_connections(max)
+            .connect_lazy(url)
+            .map_err(|_| "invalid DATABASE_URL")
+    };
+    Ok((open(10 - htf)?, open(htf)?))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = env::var("HOST").unwrap_or_else(|_| Ipv4Addr::LOCALHOST.to_string());
     let port = env::var("PORT").map_or(Ok(8081), |value| value.parse::<u16>())?;
     let url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
-    let pool = PgPoolOptions::new()
-        .max_connections(10)
-        .connect_lazy(&url)
-        .map_err(|_| "invalid DATABASE_URL")?;
     let migrate_only = match env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => false,
         [command] if command == "migrate" => true,
@@ -185,10 +192,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         market_data::bybit::FreshOptions::from_env()?
     };
+    let workers = match env::var_os("AGGREGATION_CATCHUP_WORKERS") {
+        _ if migrate_only => 0,
+        None => 0,
+        Some(raw) => raw
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n <= 16)
+            .ok_or("invalid AGGREGATION_CATCHUP_WORKERS")?,
+    };
+    let (pool, aggregation) = pools(&url, workers)?;
     let applied = migrations::run(&mut *pool.acquire().await?).await?;
     eprintln!("market-data migrations applied={applied}");
     if migrate_only {
-        pool.close().await;
+        tokio::join!(pool.close(), aggregation.close());
         return Ok(());
     }
     let shutdown = shutdown_signal()?;
@@ -225,14 +242,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let execution_stop = stopped.clone();
     let monitor_stop = stopped.clone();
     let catchup_stop = stopped.clone();
-    let workers = match env::var_os("AGGREGATION_CATCHUP_WORKERS") {
-        None => 0,
-        Some(raw) => raw
-            .to_str()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|n| *n <= 16)
-            .ok_or("invalid AGGREGATION_CATCHUP_WORKERS")?,
-    };
     let capacity = std::sync::Arc::new(market_data::storage::aggregation::capacity::Capacity::new(
         workers,
     ));
@@ -324,7 +333,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = tokio::try_join!(
         async {
             market_data::storage::aggregation::catchup_workers(
-                &pool,
+                &aggregation,
                 limits.aggregation,
                 lease,
                 tick,
@@ -337,13 +346,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         async {
             capacity
-                .monitor(&pool, limits.aggregation.page_size, &pressure, monitor_stop)
+                .monitor(
+                    &aggregation,
+                    limits.aggregation.page_size,
+                    &pressure,
+                    monitor_stop,
+                )
                 .await?;
             Ok(())
         },
         async {
             market_data::storage::aggregation::live_worker(
-                &pool,
+                &aggregation,
                 limits.aggregation,
                 lease,
                 tick,
@@ -362,7 +376,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 tokio::select! {biased; _=live_stop.changed()=>break, _=pulse.tick()=>{}}
                 if let Err(e) = market_data::storage::targets::reconcile_page(
-                    &pool,
+                    &aggregation,
                     Utc::now().timestamp(),
                     &mut after,
                 )
@@ -376,7 +390,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let now = Utc::now().timestamp();
                 let cleanup = async {
                     market_data::storage::aggregation::clear_published_minute(
-                        &mut *pool.acquire().await?,
+                        &mut *aggregation.acquire().await?,
                         dirty_after,
                         now - now % 60,
                     )
@@ -402,7 +416,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         async {
             market_data::storage::aggregation::history_worker(
-                &pool,
+                &aggregation,
                 limits.aggregation,
                 lease,
                 tick,
@@ -415,7 +429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         history
     );
-    pool.close().await;
+    tokio::join!(pool.close(), aggregation.close());
     result?;
     Ok(())
 }
@@ -510,6 +524,26 @@ mod tests {
         assert_eq!(response.status(), expected);
         let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn isolated_pools() -> Result<(), sqlx::Error> {
+        for (workers, max) in [(0, 3), (2, 5), (16, 6)] {
+            let (api, htf) = pools(&env::var("TEST_DATABASE_URL").unwrap(), workers).unwrap();
+            assert_eq!(api.options().get_max_connections(), 10 - max);
+            assert_eq!(htf.options().get_max_connections(), max);
+            let mut held = Vec::new();
+            for _ in 0..max {
+                held.push(htf.acquire().await?);
+            }
+            assert!(htf.try_acquire().is_none());
+            probe(api.clone(), "/ready", StatusCode::OK).await;
+            drop(held);
+            tokio::join!(api.close(), htf.close());
+            assert_eq!((api.size(), htf.size()), (0, 0));
+        }
+        Ok(())
     }
 
     #[tokio::test]
