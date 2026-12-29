@@ -21,6 +21,80 @@ fn internal(e: io::Error) -> Failure {
     failure(StatusCode::INTERNAL_SERVER_ERROR, "restore_failed")
 }
 
+struct Upload {
+    _lock: tempfile::TempPath,
+    _owner: std::fs::File,
+}
+
+fn begin_upload(dir: &std::path::Path) -> Result<Upload, Failure> {
+    use std::{fs, os::unix::fs::MetadataExt};
+    let busy = || failure(StatusCode::CONFLICT, "restore_already_pending");
+    let path = dir.join("market-data.restore.owner");
+    let owner = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(internal)?;
+    owner.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => busy(),
+        fs::TryLockError::Error(e) => internal(e),
+    })?;
+    // TS uses exclusive creation, not flock. Only reclaim our own hard link.
+    let lock = dir.join("market-data.restore.lock");
+    if let Err(e) = fs::hard_link(&path, &lock) {
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(internal(e));
+        }
+        let a = owner.metadata().map_err(internal)?;
+        let b = lock.symlink_metadata().map_err(internal)?;
+        if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+            return Err(busy());
+        }
+    }
+    let guard = Upload {
+        _lock: tempfile::TempPath::try_from_path(lock).map_err(internal)?,
+        _owner: owner,
+    };
+    if dir
+        .join("market-data.restore.pending")
+        .try_exists()
+        .map_err(internal)?
+    {
+        return Err(busy());
+    }
+    if let Err(e) = fs::remove_file(dir.join("market-data.restore.partial"))
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(internal(e));
+    }
+    Ok(guard)
+}
+
+#[test]
+fn interrupted_upload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let lock = dir.join("market-data.restore.lock");
+    let dump = dir.join("market-data.restore.pending.dump");
+    let conflict = || assert_eq!(begin_upload(dir).err().unwrap().0, StatusCode::CONFLICT);
+    std::fs::write(&lock, b"").unwrap();
+    conflict();
+    std::fs::remove_file(&lock).unwrap();
+    let active = begin_upload(dir).unwrap();
+    std::fs::write(&dump, b"old").unwrap();
+    conflict();
+    assert!(dump.exists());
+    drop(active);
+    std::fs::hard_link(dir.join("market-data.restore.owner"), &lock).unwrap();
+    drop(begin_upload(dir).unwrap());
+    assert!(dump.exists() && !lock.exists());
+    std::fs::write(&dump, b"ready").unwrap();
+    std::fs::write(dir.join("market-data.restore.pending"), b"{}").unwrap();
+    conflict();
+    assert_eq!(std::fs::read(dump).unwrap(), b"ready");
+}
+
 pub(super) async fn stage(
     State(pool): State<sqlx::PgPool>,
     headers: axum::http::HeaderMap,
@@ -52,7 +126,6 @@ pub(super) async fn stage(
         return Err(failure(StatusCode::BAD_REQUEST, "binary_backup_required"));
     }
     let invalid = || failure(StatusCode::BAD_REQUEST, "invalid_backup");
-    let busy = || failure(StatusCode::CONFLICT, "restore_already_pending");
     let large = || failure(StatusCode::PAYLOAD_TOO_LARGE, "backup_too_large");
     let limit = match std::env::var_os("BACKUP_MAX_UPLOAD_BYTES") {
         None => 120u64 << 30,
@@ -76,20 +149,9 @@ pub(super) async fn stage(
         .create(&dir)
         .await
         .map_err(internal)?;
-    let lock = dir.join("market-data.restore.lock");
-    std::fs::File::create_new(&lock).map_err(|e| {
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            busy()
-        } else {
-            internal(e)
-        }
-    })?;
-    let _guard = tempfile::TempPath::try_from_path(lock).map_err(internal)?;
+    let _guard = begin_upload(&dir)?;
     let marker = dir.join("market-data.restore.pending");
     let dump = dir.join("market-data.restore.pending.dump");
-    if marker.try_exists().map_err(internal)? || dump.try_exists().map_err(internal)? {
-        return Err(busy());
-    }
     let mut reader = StreamReader::new(body.into_data_stream().map_err(io::Error::other));
     let mut header = [0; HEADER];
     reader
@@ -122,9 +184,9 @@ pub(super) async fn stage(
             "insufficient_restore_space",
         ));
     }
-    let (file, path) = tempfile::NamedTempFile::new_in(&dir)
-        .map_err(internal)?
-        .into_parts();
+    let partial = dir.join("market-data.restore.partial");
+    let file = std::fs::File::create_new(&partial).map_err(internal)?;
+    let path = tempfile::TempPath::try_from_path(partial).map_err(internal)?;
     let mut file = tokio::fs::File::from_std(file);
     let mut hash = Sha256::new();
     let mut buf = vec![0; 65536];
@@ -166,8 +228,8 @@ pub(super) async fn stage(
     std::io::Write::write_all(&mut meta, format!("{manifest}\n").as_bytes()).map_err(internal)?;
     meta.as_file().sync_all().map_err(internal)?;
     // No await between publication steps: cancellation must not strand half a pair.
-    path.persist_noclobber(&dump)
-        .map_err(|e| internal(e.error))?;
+    // Replace an unmarked orphan only after validating the entire new archive.
+    path.persist(&dump).map_err(|e| internal(e.error))?;
     if let Err(e) = meta.persist_noclobber(marker) {
         std::fs::remove_file(dump).map_err(internal)?;
         return Err(internal(e.error));
