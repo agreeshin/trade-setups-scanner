@@ -2050,6 +2050,17 @@ async fn live_bootstrap() -> Result<(), Error> {
         assert!(!admit_live(&pool,budget,now+180).await?);
         budget.jobs=2;
         assert!(admit_live(&pool,budget,now+180).await?);
+        // A crashed Fresh owner can fall behind by more than one page while offline.
+        budget.page_size=10;
+        let end=now+204*60;
+        sqlx::query("UPDATE aggregation_jobs SET status='running',lease_token=gen_random_uuid(),lease_until=now()+interval '1 minute',cursor_unix=$1,
+            checkpoint=jsonb_set(jsonb_set(checkpoint,'{live,phase}','\"fresh\"'),'{live,admitted}','false')
+            WHERE instrument_id=1 AND status='queued'").bind(now).execute(&pool).await?;
+        sqlx::query("INSERT INTO instrument_watermarks(instrument_id,latest_open_time) VALUES(1,to_timestamp($1)) ON CONFLICT(instrument_id) DO UPDATE SET latest_open_time=excluded.latest_open_time").bind(end-60).execute(&pool).await?;
+        assert!(!admit_live(&pool,budget,end).await?);
+        assert_eq!(sqlx::query("UPDATE aggregation_jobs SET lease_until=now()-interval '1 second' WHERE status='running' AND lease_token IS NOT NULL").execute(&pool).await?.rows_affected(),1);
+        assert!(admit_live(&pool,budget,end).await?);
+        assert!(sqlx::query_scalar::<_,bool>("SELECT cursor_unix=$1 AND lease_token IS NULL AND lease_until IS NULL AND checkpoint#>>'{live,phase}'='catchup' AND checkpoint#>>'{live,admitted}'='true' FROM aggregation_jobs WHERE status='queued' AND instrument_id=1").bind(now).fetch_one(&pool).await?);
         pool.close().await;
         Ok(())
     }).await

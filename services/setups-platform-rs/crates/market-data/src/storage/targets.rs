@@ -88,7 +88,8 @@ pub(super) async fn admit_live_on(
     let Some(job)=sqlx::query("SELECT j.id::text,j.instrument_id,j.timeframes,j.checkpoint,j.cursor_unix,j.from_unix,j.effective_from_unix
         FROM aggregation_jobs j JOIN collection_targets c USING(instrument_id)
         LEFT JOIN instrument_watermarks w USING(instrument_id)
-        WHERE j.kind='live' AND j.status='queued' AND c.enabled AND NOT coalesce((checkpoint#>>'{live,admitted}')::boolean,false)
+        WHERE j.kind='live' AND (j.status='queued' OR (j.status='running' AND j.lease_until<now()))
+          AND c.enabled AND NOT coalesce((checkpoint#>>'{live,admitted}')::boolean,false)
           AND (coalesce(checkpoint#>>'{live,phase}','fresh')<>'fresh' OR extract(epoch FROM w.latest_open_time)+60-j.cursor_unix>$1)
           AND (j.not_before<=now() OR extract(epoch FROM w.latest_open_time)+60>j.cursor_unix)
         ORDER BY j.updated_at,j.id LIMIT 1 FOR UPDATE OF j").bind((limits.page_size*60).max(120)).fetch_optional(&mut *tx).await? else {tx.commit().await?;return Ok(false)};
@@ -145,7 +146,9 @@ pub(super) async fn admit_live_on(
         progress["admitted"] = true.into();
         cp["live"] = progress;
     }
-    sqlx::query("UPDATE aggregation_jobs SET checkpoint=$2,error=CASE WHEN $3 THEN NULL ELSE 'waiting_live_capacity' END,updated_at=now(),
+    // Revoke the expired Fresh token under the row lock, even if catchup must wait.
+    sqlx::query("UPDATE aggregation_jobs SET status='queued',lease_token=NULL,lease_until=NULL,
+        checkpoint=$2,error=CASE WHEN $3 THEN NULL ELSE 'waiting_live_capacity' END,updated_at=now(),
         cursor_unix=CASE WHEN $4 THEN $5 ELSE cursor_unix END,from_unix=CASE WHEN $4 THEN $5 ELSE from_unix END,
         effective_from_unix=CASE WHEN $4 THEN $5 ELSE effective_from_unix END,to_unix=CASE WHEN $4 THEN $6 ELSE to_unix END,
         effective_to_unix=CASE WHEN $4 THEN $7 ELSE effective_to_unix END WHERE id=$1::text::uuid")
