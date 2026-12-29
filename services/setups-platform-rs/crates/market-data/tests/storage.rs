@@ -2007,6 +2007,41 @@ async fn live_bootstrap() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn bootstrap_boundary_repair() -> Result<(), Error> {
+    use market_data::storage::{
+        aggregation::{
+            Limits, LiveLane, clear_published_minute, plan_repair, run_live_once, run_repair_once,
+        },
+        targets::{admit_live, reconcile_live},
+    };
+    with_connections(async |db,other| {
+        let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await?;
+        let now=minute(31).timestamp(); // 00:30 UTC
+        let limits=Limits::default();
+        sqlx::query("UPDATE collection_targets SET enabled=(instrument_id=1)").execute(&pool).await?;
+        reconcile_live(&pool,now-60).await?;
+        assert_eq!(insert_candle_batch(db,&[bar(1,30,"101")],None).await?.inserted,1);
+        assert!(admit_live(&pool,limits,now).await?);
+        pool.close().await;
+        assert!(run_live_once(db,LiveLane::Catchup{history_allowed:true},30000,limits.page_size,now).await.unwrap());
+        clear_published_minute(db,0,now).await?;
+        let plan=plan_repair(db,0,now).await?.unwrap();
+        assert_eq!((plan.from,plan.to),(now-60,now));
+        // Five shorter frames start at 00:30. Only the six ongoing buckets own 00:29.
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(DISTINCT timeframe) FROM aggregation_heads WHERE instrument_id=1 AND open_time_unix<$1 AND real_minutes=1 AND (provenance->>'sourceThroughUnix')::bigint=$1").bind(now).fetch_one(&mut *other).await?,6);
+        assert!(plan.frames.is_empty());
+        assert!(plan.enqueue(db,limits).await?);
+        assert!(!run_repair_once(db,true,30000,limits.page_size,now).await.unwrap());
+        assert!(plan_repair(other,0,now).await?.is_none());
+        assert!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM aggregation_dirty) OR EXISTS(SELECT FROM aggregation_jobs WHERE kind='repair') OR EXISTS(SELECT FROM aggregation_fences f LEFT JOIN aggregation_jobs j ON j.id=f.job_id WHERE j.kind IS DISTINCT FROM 'live')").fetch_one(other).await?);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn parallel_catchup() -> Result<(), Error> {
     use market_data::storage::{
         aggregation::{
