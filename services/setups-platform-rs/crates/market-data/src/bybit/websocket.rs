@@ -63,6 +63,7 @@ pub struct Envelope {
 pub struct Receiver {
     rx: mpsc::Receiver<Envelope>,
     front: Option<Envelope>,
+    dwell: Duration,
     max_bytes: usize,
 }
 
@@ -105,6 +106,7 @@ pub fn configured_channel(capacity: usize, options: super::FreshOptions) -> (Sen
         Receiver {
             rx,
             front: None,
+            dwell: Duration::from_millis(options.batch_dwell_ms as u64),
             max_bytes: options.batch_max_bytes,
         },
     )
@@ -389,22 +391,17 @@ pub async fn worker(
     Ok(())
 }
 
-/// Drain only ready messages. Each validated envelope contains at most ten minutes.
-pub async fn write_batch(
-    pool: &sqlx::PgPool,
-    input: &mut Receiver,
-    timeout_ms: u32,
-) -> Result<Option<crate::storage::InsertResult>, sqlx::Error> {
-    let Some(mut first) = input.recv().await else {
-        return Ok(None);
-    };
+async fn collect_batch(input: &mut Receiver) -> Option<(Vec<Observation>, Vec<Envelope>)> {
+    let mut first = input.recv().await?;
+    let deadline = first.at + input.dwell;
     let max_rows = first.pressure.1;
     let mut bytes = payload_bytes(first.row.as_ref().unwrap());
     let mut rows = Vec::new();
     first.drain_into(&mut rows);
     let mut guards = vec![first];
     while rows.len() < max_rows && bytes < input.max_bytes {
-        let Ok(mut next) = input.try_recv() else {
+        // Drain ready rows even after a slow write, but never start a fresh dwell period.
+        let Ok(Some(mut next)) = tokio::time::timeout_at(deadline, input.recv()).await else {
             break;
         };
         bytes += payload_bytes(next.row.as_ref().unwrap());
@@ -415,6 +412,17 @@ pub async fn write_batch(
         next.drain_into(&mut rows);
         guards.push(next);
     }
+    Some((rows, guards))
+}
+
+pub async fn write_batch(
+    pool: &sqlx::PgPool,
+    input: &mut Receiver,
+    timeout_ms: u32,
+) -> Result<Option<crate::storage::InsertResult>, sqlx::Error> {
+    let Some((rows, _guards)) = collect_batch(input).await else {
+        return Ok(None);
+    };
     // Keep the same rows and pressure guards across an uncertain commit acknowledgement.
     let write = || async {
         let mut db = pool.acquire().await?;
@@ -529,6 +537,57 @@ async fn receive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn batch_dwell() {
+        let row = |instrument_id| Observation {
+            instrument_id,
+            open_time: chrono::Utc::now(),
+            open: "1".into(),
+            high: "1".into(),
+            low: "1".into(),
+            close: "1".into(),
+            volume: "1".into(),
+            quote_turnover: "1".into(),
+        };
+        let options = crate::bybit::FreshOptions {
+            batch_dwell_ms: 40,
+            batch_max_rows: 3,
+            ..Default::default()
+        };
+        let (tx, mut rx) = configured_channel(4, options);
+        let start = Instant::now();
+        tx.enqueue(vec![row(1)]).unwrap();
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let (batch, ()) = tokio::join!(collect_batch(&mut rx), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.enqueue(vec![row(2)]).unwrap();
+        });
+        assert_eq!(batch.unwrap().0.len(), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(40));
+        for (limit, count, close) in [
+            (usize::MAX, 3, false),
+            (payload_bytes(&row(1)), 1, false),
+            (usize::MAX, 1, true),
+        ] {
+            let (tx, mut rx) = configured_channel(
+                4,
+                crate::bybit::FreshOptions {
+                    batch_max_bytes: limit,
+                    ..options
+                },
+            );
+            tx.enqueue((1..=count).map(row).collect()).unwrap();
+            if close {
+                drop(tx);
+            }
+            let now = Instant::now();
+            assert_eq!(
+                collect_batch(&mut rx).await.unwrap().0.len(),
+                count as usize
+            );
+            assert_eq!(now.elapsed(), Duration::ZERO);
+        }
+    }
     #[tokio::test(start_paused = true)]
     async fn pressure_limits() {
         let mut id = 0;

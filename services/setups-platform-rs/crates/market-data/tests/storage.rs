@@ -1102,6 +1102,9 @@ async fn ws_batch_replay() -> Result<(), Error> {
             .fetch_all(&pool)
             .await?;
     assert_eq!(stored, [price, "101"]);
+    // Keep the shared partition creation lock outside the queue age assertion.
+    sqlx::query("CREATE TABLE IF NOT EXISTS candles_2024_07 PARTITION OF candles FOR VALUES FROM ('2024-07-01') TO ('2024-08-01')")
+        .execute(&pool).await?;
     let options = market_data::bybit::FreshOptions {
         batch_max_rows: 2,
         ..Default::default()
