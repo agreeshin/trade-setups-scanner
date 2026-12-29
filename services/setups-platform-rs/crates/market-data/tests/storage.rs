@@ -699,6 +699,7 @@ async fn fresh_rest_race() -> Result<(), Error> {
             &Gate::new(tokio::time::Instant::now()),
             &pool,
             "A",
+            5000,
         )
         .await;
     server.abort();
@@ -805,8 +806,11 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
         CREATE FUNCTION fail_twice() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE attempt bigint := nextval('attempts');
         BEGIN
-            IF attempt = 2 THEN PERFORM pg_sleep(1.5); END IF;
-            IF attempt <= 2 THEN RAISE EXCEPTION 'temporary failure' USING ERRCODE='40001'; END IF;
+            IF current_setting('statement_timeout')::interval <> interval '1500 milliseconds' THEN
+                RAISE EXCEPTION 'unexpected fresh timeout';
+            END IF;
+            IF attempt = 1 THEN RAISE EXCEPTION 'temporary failure' USING ERRCODE='40001'; END IF;
+            IF attempt = 2 THEN PERFORM pg_sleep(3); END IF;
             RETURN NEW;
         END $$;
         CREATE TRIGGER retry_batch BEFORE INSERT ON candles FOR EACH ROW EXECUTE FUNCTION fail_twice()")
@@ -823,6 +827,7 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
     let options = market_data::bybit::FreshOptions {
         tick_ms: 100,
         max_symbols: 1,
+        batch_transaction_timeout_ms: 1500,
         ..Default::default()
     };
     let run = market_data::bybit::websocket::worker(&pool, &url, options, rx, queue);
@@ -918,7 +923,7 @@ async fn ws_worker_shutdown() -> Result<(), Error> {
         };
         tokio::select! {
             result = axum::serve(http,app) => panic!("REST fixture stopped: {result:?}"),
-            result = async {tokio::join!(market_data::bybit::minutes::fallback(&pool,&client,&base,&gate,Default::default(),done),check)} => result.0.unwrap(),
+            result = async {tokio::join!(market_data::bybit::minutes::fallback(&pool,&client,&base,&gate,options,done),check)} => result.0.unwrap(),
         }
         assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("SELECT count(*), count(*) FILTER (WHERE open_time=$1 AND close=101), (SELECT count(*) FROM candle_conflicts) FROM candles WHERE instrument_id=1")
             .bind(DateTime::<Utc>::from_timestamp_millis(start+60000).unwrap()).fetch_one(&pool).await.unwrap(),(2,1,1));

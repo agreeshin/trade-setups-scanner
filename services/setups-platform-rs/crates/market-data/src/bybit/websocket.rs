@@ -318,7 +318,7 @@ pub async fn worker(
     // Dropping subscriptions closes all senders; finish accepted batches before releasing ownership.
     let writer = async {
         loop {
-            match write_batch(pool, &mut rx, 5000).await {
+            match write_batch(pool, &mut rx, options.batch_transaction_timeout_ms as u32).await {
                 Ok(None) => break,
                 Ok(Some(result)) if result.conflicting > 0 => {
                     eprintln!("market-data WS conflicts={}", result.conflicting)

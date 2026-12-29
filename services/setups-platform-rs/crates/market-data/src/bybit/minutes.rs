@@ -105,7 +105,21 @@ pub async fn fallback(
             .map(|window| {
                 let id = window.instrument_id;
                 let symbol = &targets[&id];
-                async move { (id, window.repair(client, base, gate, pool, symbol).await) }
+                async move {
+                    (
+                        id,
+                        window
+                            .repair(
+                                client,
+                                base,
+                                gate,
+                                pool,
+                                symbol,
+                                options.batch_transaction_timeout_ms as u32,
+                            )
+                            .await,
+                    )
+                }
             })
             .buffer_unordered(options.concurrency);
         let mut failures = 0;
@@ -132,6 +146,7 @@ impl RepairWindow {
         gate: &Gate,
         pool: &sqlx::PgPool,
         symbol: &str,
+        timeout_ms: u32,
     ) -> Result<crate::storage::InsertResult, Error> {
         if self.start_ms > self.end_ms || self.end_ms.saturating_sub(self.start_ms) > 29 * 60000 {
             return Err(Error::InvalidPage);
@@ -156,6 +171,11 @@ impl RepairWindow {
         }
         // Do not hold a connection during HTTP. The target may have changed meanwhile.
         let mut tx = pool.begin().await.map_err(Error::Persistence)?;
+        sqlx::query("SELECT set_config('statement_timeout',$1,true)")
+            .bind(timeout_ms.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(Error::Persistence)?;
         let active=sqlx::query_scalar::<_,i32>("SELECT i.id FROM collection_targets t JOIN instruments i ON i.id=t.instrument_id
             JOIN exchanges e ON e.id=i.exchange_id WHERE t.enabled AND i.status='active' AND i.category='linear'
             AND e.code='bybit' AND i.id=$1 AND i.symbol=$2 FOR SHARE OF t,i")
@@ -163,7 +183,7 @@ impl RepairWindow {
         if active.is_none() {
             return Ok(Default::default());
         }
-        let result = crate::storage::insert_candle_batch(&mut tx, &rows, Some(5000))
+        let result = crate::storage::insert_candle_batch(&mut tx, &rows, Some(timeout_ms))
             .await
             .map_err(Error::Persistence)?;
         tx.commit().await.map_err(Error::Persistence)?;
