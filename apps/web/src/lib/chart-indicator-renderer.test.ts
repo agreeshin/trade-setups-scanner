@@ -87,9 +87,35 @@ describe("bounded indicator Canvas primitives", () => {
     response.instances[0]!.triangles!.push(...[1,2,3].map(i => ({ ...figure, id: `other-${i}` })));
     layer.update([bull], response);
     context.fillText.mockClear(); primitive.draw(target);
-    expect(new Set(context.fillText.mock.calls.map(call => call[2])).size).toBe(3);
+    const labelBaselines = context.fillText.mock.calls.map((call: unknown[]) => call[2]);
+    expect(new Set(labelBaselines).size).toBe(3);
     expect(context.fillText).toHaveBeenCalledTimes(3);
     expect(primitive.describe("bull/other-3")).toContain("качество 88/100");
+    layer.dispose();
+  });
+  it("does not rebuild a triangle primitive for an unchanged response and clears it when hidden", () => {
+    const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
+    const setting = config("triangles", "triangle-1");
+    const response = chartIndicatorResponseFixture(scope, [triangleComputation]);
+    layer.update([setting], response);
+    const primitive = f.actualCandles.primitives.find((item) => item instanceof ChartTrianglePrimitive)!;
+    const setTriangles = vi.spyOn(primitive, "setTriangles");
+    layer.update([setting], response);
+    expect(setTriangles).not.toHaveBeenCalled();
+    layer.update([{ ...setting, visible: false }], response);
+    expect(setTriangles).toHaveBeenCalledWith([]);
+    const { target, context } = canvasTarget(); primitive.draw(target);
+    expect(context.stroke).not.toHaveBeenCalled(); expect(context.fillText).not.toHaveBeenCalled();
+    layer.dispose();
+  });
+  it("keeps triangle data untouched when only the candle domain is realigned", () => {
+    const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
+    const setting = config("triangles", "triangle-1");
+    layer.update([setting], chartIndicatorResponseFixture(scope, [triangleComputation]));
+    const primitive = f.actualCandles.primitives.find((item) => item instanceof ChartTrianglePrimitive)!;
+    const setTriangles = vi.spyOn(primitive, "setTriangles");
+    layer.alignDomain();
+    expect(setTriangles).not.toHaveBeenCalled();
     layer.dispose();
   });
   it("isolates equal figure ids, styles and visibility by directional instance", () => {
@@ -242,7 +268,7 @@ describe("bounded indicator Canvas primitives", () => {
     const f = fixture(); const origin = Date.UTC(2024, 1, 1) / 1000; const at = Date.UTC(2024, 1, 15, 12) / 1000;
     expect(indicatorTimeCoordinate(f.chart, at, origin, "1M")).toBeCloseTo(15); // 14.5 days / 29 days.
     const primitive = new ChartRayPrimitive(f.chart, f.candles, "5m", () => scope);
-    primitive.setRays([{ id: "one/same-id", style: config("pivot-high-ray", "one").presentation, asOf: 60_300, ray: { id: "same-id", anchorAt: 59_700, availableAt: 59_820, price: "115", endedAt: null, endAvailableAt: null, activeAtFrom: true } }]);
+    primitive.setRays([{ id: "one/same-id", style: config("pivot-high-ray", "one").presentation, ray: { id: "same-id", anchorAt: 59_700, availableAt: 59_820, price: "115", endedAt: null, endAvailableAt: null, activeAtFrom: true } }]);
     const { target, context } = canvasTarget(); primitive.draw(target);
     expect(context.moveTo).toHaveBeenCalledWith(0, 70); expect(context.lineTo).toHaveBeenCalledWith(400, 70);
     expect(context.arc).not.toHaveBeenCalled(); expect(context.fillRect).not.toHaveBeenCalled();

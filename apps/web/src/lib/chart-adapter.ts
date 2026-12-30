@@ -5,13 +5,14 @@ import {
 import { ChartCalendarAxis } from "./chart-calendar-axis";
 import {
   CHART_PAGE_BUCKETS, MAX_CACHED_BUCKETS, bucketAt, bucketDistance, getChartBars,
-  mergeChartRanges, missingChartRanges, shiftBucket, describeChartBarQuality, type ChartBar, type ChartCoverage, type ChartRange, type ChartTimeframe,
+  mergeChartRanges, missingChartRanges, shiftBucket, describeChartBarQuality, type ChartBar, type ChartBarsPage, type ChartCoverage, type ChartRange, type ChartTimeframe,
 } from "./chart-api";
 import { effectiveTimezone, formatUnix, subscribeInterfaceSettings } from "./datetime-format";
 import { randomRequestId } from "./utils";
 import { centeredPriceRange, chartRequestRange, logicalToView, screenBuckets, timeAtLogical, viewToLogical, zoomLogicalRange, type ChartPriceRange, type ChartView } from "./chart-navigation";
 import { ChartIndicatorRenderer } from "./chart-indicator-renderer";
-import { MAX_CHART_INDICATORS, MAX_INDICATOR_ITEMS, computationKey, imbalanceSegmentKey, indicatorName, isTriangleId, qualityLabel, requestChartIndicators, type ChartIndicator, type IndicatorResponse, type IndicatorStatus } from "./chart-indicators";
+import { indicatorDue, mergeIndicatorPage } from "./chart-indicator-layers";
+import { MAX_CHART_INDICATORS, MAX_INDICATOR_ITEMS, computationKey, indicatorName, qualityLabel, requestChartIndicators, type ChartIndicator, type IndicatorComputation, type IndicatorResponse, type IndicatorResult, type IndicatorScope, type IndicatorStatus } from "./chart-indicators";
 import { ChartLiveClient, MAX_LIVE_CANDLES, type ChartLiveCandle, type ChartLiveStatus, type ChartLiveTransport } from "./chart-live";
 import { ChartSavedPositionPrimitive, type ChartSavedPosition } from "./chart-saved-position";
 import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-causes";
@@ -21,6 +22,10 @@ import { defaultDrawingStyle, type ChartDrawing, type ChartDrawingDefaults, type
 export type { ChartView } from "./chart-navigation";
 function historyChanged(error: unknown): boolean {
   return error instanceof Error && (error.message === "chart_source_changed" || error.message.endsWith("HTTP 409 · chart_source_changed."));
+}
+/** The server shares its request permits with candles; a busy pool is transient, not a layer error. */
+function indicatorBusy(error: unknown): boolean {
+  return error instanceof Error && error.message.includes("HTTP 429");
 }
 
 function historyBackoff(attempt: number, signal: AbortSignal): Promise<void> {
@@ -86,6 +91,9 @@ export class ChartAdapter {
   private disposed = false;
   private initialized = false;
   private busy = false;
+  /** Only a candle page is a visible loading state; horizon confirmations and indicator
+   * increments run under `busy` without toggling the chart's aria-busy every live close. */
+  private loadingCandles = false;
   private dragging = false;
   private priceGesture = false;
   private applying = false;
@@ -110,6 +118,9 @@ export class ChartAdapter {
   private indicators: readonly ChartIndicator[] = [];
   private indicatorResponse: IndicatorResponse | undefined;
   private indicatorCoverage = new Map<string, ChartRange[]>();
+  /** Ranges merged at the current knowledge horizon; the increment is requested once per asOf. */
+  private indicatorFresh = new Map<string, ChartRange[]>();
+  private indicatorFreshHorizons = new Map<string, number>();
   private indicatorHorizons = new Map<string, number>();
   private indicatorStatus: IndicatorStatus = { kind: "idle" };
   private indicatorController: AbortController | undefined;
@@ -117,6 +128,9 @@ export class ChartAdapter {
   private indicatorResize = false;
   private indicatorRatio: number;
   private latestCloseAt: number | undefined;
+  /** A live close is only a candidate until a saved-history read confirms the horizon. */
+  private horizonCandidate: number | undefined;
+  private horizonPending = false;
   private live: ChartLiveClient | undefined;
   private liveStatus: ChartLiveStatus = { kind: "paused" };
   private liveTail: number | undefined;
@@ -257,7 +271,7 @@ export class ChartAdapter {
   }
   retry(): void { this.failure = undefined; this.schedule(0); }
   get screenCapacity(): number { return screenBuckets(this.chart.timeScale().width() || this.host.clientWidth); }
-  retryIndicators(): void { this.indicatorController?.abort(); this.indicatorCoverage.clear(); this.indicatorStatus = { kind: "idle" }; this.schedule(0); }
+  retryIndicators(): void { this.indicatorController?.abort(); this.indicatorCoverage.clear(); this.indicatorFresh.clear(); this.indicatorFreshHorizons.clear(); this.indicatorHorizons.clear(); this.indicatorStatus = { kind: "idle" }; this.schedule(0); }
   retryLive(): void { this.stopLive(); this.ensureLive(); }
   setIndicators(indicators: readonly ChartIndicator[]): void {
     if (this.disposed) return;
@@ -266,6 +280,8 @@ export class ChartAdapter {
     const changed = key(indicators) !== key(this.indicators);
     this.indicators = [...indicators];
     for (const key of this.indicatorCoverage.keys()) if (!indicators.some((item) => computationKey(item.computation) === key)) this.indicatorCoverage.delete(key);
+    for (const key of this.indicatorFresh.keys()) if (!indicators.some((item) => computationKey(item.computation) === key)) this.indicatorFresh.delete(key);
+    for (const key of this.indicatorFreshHorizons.keys()) if (!indicators.some((item) => computationKey(item.computation) === key)) this.indicatorFreshHorizons.delete(key);
     for (const key of this.indicatorHorizons.keys()) if (!indicators.some((item) => computationKey(item.computation) === key)) this.indicatorHorizons.delete(key);
     this.savedCausesRenderer?.setIndicators(indicators);
     // Deleted/reconfigured instances release their retained output; hidden instances may reuse it.
@@ -290,7 +306,7 @@ export class ChartAdapter {
   private renderIndicators(response: IndicatorResponse | undefined): void {
     if (!this.indicatorRenderer && this.indicators.some((item) => item.visible)) this.indicatorRenderer = new ChartIndicatorRenderer(this.chart, this.candles, this.timeframe, () => this.domain, this.indicatorRatio, (ratio) => { this.indicatorRatio = ratio; this.options.onIndicatorRatioChange?.(ratio); }, this.volumes);
     this.applying = true;
-    try { this.indicatorRenderer?.update(this.indicators, response); this.restoreView(); }
+    try { if (this.indicatorRenderer?.update(this.indicators, response)) this.restoreView(); }
     finally { this.applying = false; }
   }
   resetPriceScale(): void {
@@ -307,13 +323,13 @@ export class ChartAdapter {
     if (this.savedPositionRenderer) { this.candles.detachPrimitive(this.savedPositionRenderer); this.savedPositionRenderer = undefined; }
     if (this.savedCausesRenderer) { this.candles.detachPrimitive(this.savedCausesRenderer); this.savedCausesRenderer = undefined; }
     this.candles.detachPrimitive(this.drawingsRenderer);
-    this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicatorCoverage.clear(); this.indicatorHorizons.clear(); this.indicators = [];
+    this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicatorCoverage.clear(); this.indicatorFresh.clear(); this.indicatorFreshHorizons.clear(); this.indicatorHorizons.clear(); this.indicators = [];
     this.chart.remove(); this.bars.clear(); this.covered = []; this.coverages = []; this.tooltip.textContent = "";
   }
   private canLoad(): boolean { return this.active && !this.disposed && !document.hidden; }
   private emit(): void {
     if (this.disposed) return;
-    const history = this.busy && this.target && missingChartRanges(this.target, this.covered).length
+    const history = this.loadingCandles && this.target && missingChartRanges(this.target, this.covered).length
       ? {
         loadedBuckets: bucketDistance(this.target.from, this.target.to, this.timeframe) - missingChartRanges(this.target, this.covered).reduce((total, range) => total + bucketDistance(range.from, range.to, this.timeframe), 0),
         totalBuckets: bucketDistance(this.target.from, this.target.to, this.timeframe),
@@ -324,7 +340,7 @@ export class ChartAdapter {
       ? "В выбранном окне сохранено подтверждённое отсутствие торговли."
       : coverage?.missingMinutes ? "В выбранном окне отсутствуют сохранённые минуты."
         : coverage?.unknownRanges.length ? "В выбранном окне нет сохранённого подтверждения покрытия." : this.emptyReason;
-    this.report({ kind: this.failure ? "error" : this.busy ? "loading" : "ready", count: this.bars.size + (this.live?.book.values().filter((entry) => !this.bars.has(entry.openAt) && this.domain && entry.openAt >= this.domain.from && entry.openAt < this.domain.to).length ?? 0), error: this.failure, emptyReason, ...(coverage ? { coverage } : {}), ...(history ? { history } : {}), indicators: this.indicatorStatus, live: this.liveStatus });
+    this.report({ kind: this.failure ? "error" : this.loadingCandles ? "loading" : "ready", count: this.bars.size + (this.live?.book.values().filter((entry) => !this.bars.has(entry.openAt) && this.domain && entry.openAt >= this.domain.from && entry.openAt < this.domain.to).length ?? 0), error: this.failure, emptyReason, ...(coverage ? { coverage } : {}), ...(history ? { history } : {}), indicators: this.indicatorStatus, live: this.liveStatus });
   }
   private targetCoverage(): ChartCoverage | undefined {
     const target = this.target;
@@ -344,16 +360,26 @@ export class ChartAdapter {
     coverage.unknownRanges = mergeChartRanges(coverage.unknownRanges);
     return coverage;
   }
-  private stopLive(): void { this.live?.dispose(); this.live = undefined; this.liveTail = undefined; this.liveDeferred = false; this.liveStatus = { kind: "paused" }; }
+  private stopLive(): void { this.live?.dispose(); this.live = undefined; this.liveTail = undefined; this.liveDeferred = false; this.liveStatus = { kind: "paused" }; this.horizonCandidate = undefined; this.horizonPending = false; }
   private flushLive(): void { if (this.liveDeferred && this.live && !this.dragging && !this.wheelPending) { this.liveDeferred = false; this.reconcileLive(this.live.book.values()); } }
   private ensureLive(): void {
     if (!this.options.live || this.live || !this.initialized || !this.canLoad()) return;
     const client = new ChartLiveClient({ instrumentId: this.instrumentId, timeframe: this.timeframe }, {
-      snapshot: (entries) => { if (this.live === client && this.canLoad()) this.reconcileLive(entries); },
+      snapshot: (entries, closedThrough) => { if (this.live === client && this.canLoad()) this.reconcileLive(entries, closedThrough); },
       candle: (entry) => { if (this.live === client && this.canLoad()) this.updateLive(entry); },
       status: (status) => { if (this.live === client && this.canLoad()) { this.liveStatus = status; this.emit(); } },
     }, typeof this.options.live === "function" ? this.options.live : undefined);
     this.live = client; client.start();
+  }
+  /** A newly closed live candle only proposes a horizon. The saved-history read confirms it;
+   * the retained indicator layers are never cleared or rebuilt. */
+  private advanceHorizon(closeAt: number | undefined): void {
+    if (closeAt === undefined || !Number.isFinite(closeAt) || closeAt <= 0 || closeAt <= (this.latestCloseAt ?? -1)) return;
+    this.horizonCandidate = Math.max(this.horizonCandidate ?? 0, closeAt);
+    this.commitRange();
+    if (!this.indicators.some((item) => item.visible)) return;
+    if (this.dragging || this.wheelPending) { this.horizonPending = true; return; }
+    this.schedule(0, false);
   }
   private displayBar(at: number): ChartBar | undefined {
     const live = this.live?.book.get(at);
@@ -374,19 +400,24 @@ export class ChartAdapter {
     }
     this.liveTail = Math.max(this.liveTail ?? entry.openAt, entry.openAt);
   }
-  private reconcileLive(entries: readonly ChartLiveCandle[]): void {
+  private reconcileLive(entries: readonly ChartLiveCandle[], closedThrough?: number): void {
+    if (closedThrough !== undefined) this.advanceHorizon(closedThrough);
     const latest = entries.at(-1); if (!latest) { if (this.domain) this.applyBars([], this.domain, false); return; }
     const range = this.liveRange(latest); this.followLive(latest);
+    this.commitRange();
     if (!range) return;
-    // Rebuild once per bounded snapshot, removing obsolete provisional rows. This never
-    // enters the history/indicator scheduler and never advances the persisted RSI asOf.
+    // Rebuild once per bounded snapshot, removing obsolete provisional rows. A newer
+    // closedThrough only proposes a horizon; the scheduler confirms it from saved history.
     this.applyBars(entries.filter((entry) => entry.confirmed && entry.openAt >= range.from && entry.openAt < range.to), range, !this.view);
   }
   private updateLive(entry: ChartLiveCandle): void {
     if (!entry.confirmed && this.bars.has(entry.openAt)) return;
+    if (entry.openAt > (this.liveTail ?? -1)) this.advanceHorizon(entry.openAt);
+    if (entry.confirmed) this.advanceHorizon(entry.closeAt);
     const range = this.liveRange(entry);
     if (!range || entry.openAt < range.from || entry.openAt >= range.to) { if (this.dragging || this.wheelPending) this.liveDeferred = true; return; }
     this.followLive(entry);
+    this.commitRange();
     if (range.to !== this.domain?.to) { this.applyBars(entry.confirmed ? [entry] : [], range, !this.view); return; }
     if (entry.confirmed) this.bars.set(entry.openAt, entry);
     const visible = this.chart.timeScale().getVisibleLogicalRange(); const colors = chartColors(this.host);
@@ -409,6 +440,7 @@ export class ChartAdapter {
     if (!this.canLoad() || this.dragging || this.failure) return;
     this.timer = setTimeout(() => {
       this.timer = undefined; this.wheelPending = false;
+      if (this.horizonPending) { this.horizonPending = false; this.commitRange(); }
       this.flushLive();
       if (commit) { this.commitRange(); this.notifyView(); }
       if (this.busy) this.loadAgain = true; else void this.load();
@@ -640,6 +672,7 @@ export class ChartAdapter {
     this.dragging = false; this.priceGesture = false; this.priceStart = undefined; this.gestureView = undefined; this.releasePointer();
     if (this.options.exactInitialView) this.exactRangeLocked = true;
     this.restoreView();
+    if (this.horizonPending) this.schedule(0, false);
   }
   private readonly pointerCancel = (event: Event) => {
     // A normal release also emits lostpointercapture, after pointerUp committed its plan.
@@ -693,13 +726,15 @@ export class ChartAdapter {
   }
   private async load(): Promise<void> {
     if (this.busy || !this.canLoad() || this.dragging) return;
-    this.busy = true; this.loadAgain = false; this.emit();
+    this.busy = true; this.loadAgain = false;
+    this.loadingCandles = (!this.initialized && !this.view) || (this.target !== undefined && missingChartRanges(this.target, this.covered).length > 0);
+    this.emit();
     const controller = new AbortController(); this.controller = controller;
     try {
       if (!this.initialized && !this.view) {
         const page = await this.readBars(this.timeframe, undefined, controller.signal, this.screenCapacity);
         if (!page || controller.signal.aborted || !this.canLoad()) return;
-        this.latestCloseAt = page.latestCloseAt;
+        if (page.latestCloseAt !== undefined && page.latestCloseAt > 0 && (this.latestCloseAt === undefined || page.latestCloseAt > this.latestCloseAt)) this.latestCloseAt = page.latestCloseAt;
         this.initialized = true;
         this.emptyReason = page.coverage.status === "no_closed_bucket" ? "Для этого таймфрейма ещё нет закрытой свечи." : page.coverage.status === "no_saved_history" ? "У инструмента нет сохранённой истории." : undefined;
         this.coverages = page.range ? [{ range: page.range, coverage: page.coverage }] : [];
@@ -729,14 +764,38 @@ export class ChartAdapter {
         if (result.range?.from !== page.from || result.range.to !== page.to) throw new Error("Сервер не подтвердил полное запрошенное окно графика.");
         this.covered = mergeChartRanges([...this.covered, result.range]);
         this.coverages.push({ range: result.range, coverage: result.coverage });
+        if (result.latestCloseAt !== undefined && result.latestCloseAt > 0 && result.latestCloseAt > (this.latestCloseAt ?? -1)) this.latestCloseAt = result.latestCloseAt;
         this.applyBars(result.bars, result.range, false); this.emit();
       }
       this.ensureLive();
+      // One metadata-only raw read per load confirms the knowledge horizon: the initial value for
+      // historical views without latestAnchor, and a live-proposed candidate that may arrive before
+      // the saved-history page proving it. Indicators only ever use this confirmed horizon, and the
+      // read belongs to the navigation controller, so a passive range callback cannot abort it.
+      const horizonCandidate = this.horizonCandidate;
+      if (this.indicators.some((item) => item.visible) && this.target
+        && (this.latestCloseAt === undefined || (horizonCandidate !== undefined && horizonCandidate > this.latestCloseAt))) {
+        let latest: ChartBarsPage | undefined;
+        try {
+          latest = await this.readBars("1m", undefined, controller.signal, 1);
+        } catch {
+          // Horizon confirmation is best-effort; the next live close retries it and the
+          // already drawn indicators remain on the last proven saved horizon.
+        }
+        if (controller.signal.aborted || !this.canLoad()) return;
+        if (latest?.latestCloseAt !== undefined && latest.latestCloseAt > 0 && latest.latestCloseAt > (this.latestCloseAt ?? -1)) this.latestCloseAt = latest.latestCloseAt;
+        // A failed read keeps the candidate so that the next load retries the confirmation.
+        if (latest !== undefined && this.horizonCandidate === horizonCandidate) this.horizonCandidate = undefined;
+        if (this.latestCloseAt === undefined) {
+          this.indicatorStatus = latest === undefined ? { kind: "idle" } : { kind: "error", error: "Нет подтверждённого горизонта сохранённых минут для индикаторов." };
+          return;
+        }
+      }
       if (!this.loadAgain && this.target && !missingChartRanges(this.target, this.covered).length && !this.dragging && !this.wheelPending && this.canLoad() && !controller.signal.aborted) void this.loadIndicators(controller.signal);
     } catch (error) {
       if (!controller.signal.aborted) this.failure = error instanceof Error ? error.message : "Не удалось загрузить график.";
     } finally {
-      this.busy = false;
+      this.busy = false; this.loadingCandles = false;
       if (this.controller === controller) this.controller = undefined;
       this.emit();
       if ((this.loadAgain || controller.signal.aborted) && this.canLoad() && !this.dragging && !this.wheelPending && !this.failure) this.schedule(0);
@@ -754,83 +813,73 @@ export class ChartAdapter {
       }
     }
   }
+  /** Incremental layer maintenance. Pages merge by stable ID into the retained result; a page
+   * owns only objects originating in its own [from,to) interval. The old layer stays visible
+   * while a replacement window loads and is never removed by a transient read error. */
   private async loadIndicators(parentSignal: AbortSignal): Promise<void> {
     const requested = this.indicators.filter((item) => item.visible).map((item) => item.computation);
-    if (!requested.length || !this.target) { this.indicatorStatus = { kind: "idle" }; return; }
+    if (!requested.length || !this.target || this.latestCloseAt === undefined) { this.indicatorStatus = { kind: "idle" }; return; }
     const target = { ...this.target };
     const controller = new AbortController(); this.indicatorController?.abort(); this.indicatorController = controller;
     const signal = AbortSignal.any([controller.signal, parentSignal]);
     const current = () => this.indicatorController === controller && !signal.aborted && this.canLoad() && !this.wheelPending;
     try {
-      if (this.latestCloseAt === undefined) {
-        this.indicatorStatus = { kind: "loading" }; this.emit();
-        // Historical views have no latestAnchor. Read one saved raw close as metadata only:
-        // never apply its bars or move the viewport, and never manufacture a wall-clock tail.
-        const latest = await this.readBars("1m", undefined, signal, 1);
-        if (!current()) return;
-        if (!latest) { this.indicatorStatus = { kind: "idle" }; return; }
-        if (latest.latestCloseAt === undefined) throw new Error("Нет подтверждённого горизонта сохранённых минут для индикаторов.");
-        this.latestCloseAt = latest.latestCloseAt;
-      }
       if (!current()) return;
       const scope = { instrumentId: this.instrumentId, timeframe: this.timeframe, ...target, asOf: this.latestCloseAt };
-      const cached = this.indicatorResponse;
-      if (cached && cached.scope.asOf !== scope.asOf) this.indicatorCoverage.clear();
-      const results = cached?.scope.asOf === scope.asOf ? [...cached.instances] : [];
-      const missing = requested.filter((instance) => missingChartRanges(target, this.indicatorCoverage.get(computationKey(instance)) ?? []).length);
+      // Retain every published result. New pages replace only their own interval and update
+      // existing objects by ID, so a reload never blanks the layer.
+      const results: IndicatorResult[] = this.indicatorResponse ? [...this.indicatorResponse.instances] : [];
+      const pending = requested.filter((instance) => !results.some((entry) => computationKey(entry.instance) === computationKey(instance)) || this.indicatorRanges(instance, target, scope).length);
       const errors: string[] = [];
-      if (missing.length) { this.indicatorStatus = { kind: "loading" }; this.emit(); }
+      // A fresh layer announces preparation; an incremental refresh keeps the ready summary
+      // and does not toggle the status line (and the chart layout) on every live horizon.
+      if (pending.some((instance) => !results.some((entry) => computationKey(entry.instance) === computationKey(instance)))) {
+        this.indicatorStatus = { kind: "loading" }; this.emit();
+      }
       const publish = () => {
         this.indicatorResponse = { scope, instances: [...results] };
         this.renderIndicators(this.indicatorResponse);
       };
-      const loadLayer = async (instance: typeof requested[number]): Promise<void> => {
+      const loadLayer = async (instance: IndicatorComputation): Promise<void> => {
         const key = computationKey(instance);
         const local = instance.definitionId === "rsi-wilder" || instance.definitionId === "rsi-divergence";
         // Keep the canonical warmup on the server. Only the right edge is bounded;
         // rays and imbalances still need confirmations beyond the visible window.
         const asOf = local ? Math.min(scope.asOf, target.to) : scope.asOf;
-        // asOf participates in the manifest hash. Keep the old display until the
-        // first new page arrives, but never combine pages across different horizons.
-        const replacing = this.indicatorHorizons.get(key) !== asOf && results.some((value) => computationKey(value.instance) === key && value.sourceManifestId);
-        const previous = replacing ? [] : this.indicatorCoverage.get(key) ?? [];
-        const windows = missingChartRanges(target, previous);
-        for (const window of windows) for (let from = window.from; from < window.to;) {
+        if (!results.some((entry) => computationKey(entry.instance) === key)) {
+          this.indicatorCoverage.delete(key); this.indicatorFresh.delete(key); this.indicatorHorizons.delete(key);
+        }
+        if (this.indicatorFreshHorizons.get(key) !== asOf) {
+          this.indicatorFresh.delete(key); this.indicatorFreshHorizons.set(key, asOf);
+        }
+        const ranges = this.indicatorRanges(instance, target, scope);
+        for (const window of ranges) for (let from = window.from; from < window.to;) {
           const to = Math.min(window.to, shiftBucket(from, this.timeframe, this.timeframe === "1M" ? 50 : 1000));
           const response = await requestChartIndicators({ ...scope, asOf, from, to }, [instance], signal);
           if (!current()) return;
-          const entry = response.instances[0]!;
+          const page = response.instances[0]!;
           const index = results.findIndex((value) => computationKey(value.instance) === key);
-          const old = results[index];
-          if (old && replacing && from === target.from) {
-            this.indicatorCoverage.delete(key);
-          } else if (old && old.sourceManifestId === entry.sourceManifestId) {
-            const domain = this.domain ?? target;
-            if (instance.definitionId === "rsi-wilder") {
-              entry.values = [...old.values.filter((point) => point.openAt < from || point.openAt >= to), ...entry.values].filter((point) => point.openAt >= domain.from && point.openAt < domain.to).sort((a, b) => a.openAt - b.openAt);
-            } else if (instance.definitionId === "rsi-divergence") {
-              entry.zones = [...new Map([...(old.zones ?? []), ...(entry.zones ?? [])].map((zone) => [zone.id, zone])).values()]
-                .filter((zone) => zone.throughAt >= domain.from && zone.startAt < domain.to);
-              if (entry.zones.length > MAX_INDICATOR_ITEMS) throw new Error("Слишком много объектов индикатора для текущего окна.");
-            } else if (instance.definitionId === "imbalance") {
-              entry.imbalanceSegments = [...new Map([...(old.imbalanceSegments ?? []), ...(entry.imbalanceSegments ?? [])].map((segment) => [imbalanceSegmentKey(segment), segment])).values()]
-                .filter((segment) => segment.startAt < domain.to && (segment.endAt === null || segment.endAt > domain.from));
-              if (entry.imbalanceSegments.length > MAX_INDICATOR_ITEMS) throw new Error("Слишком много объектов индикатора для текущего окна.");
-            } else if (isTriangleId(instance.definitionId)) {
-              entry.triangles = [...new Map([...(old.triangles ?? []), ...(entry.triangles ?? [])].map((triangle) => [triangle.id, triangle])).values()]
-                .filter((triangle) => triangle.startAt < domain.to && triangle.endAt > domain.from);
-              const items = entry.triangles.reduce((count, triangle) => count + 1 + triangle.touches.length + (triangle.pole ? 1 : 0), 0);
-              if (items > MAX_INDICATOR_ITEMS) throw new Error("Слишком много объектов индикатора для текущего окна.");
-            } else {
-              entry.objects = [...new Map([...old.objects, ...entry.objects].map((ray) => [ray.id, ray])).values()].filter((ray) => ray.anchorAt < domain.to && (ray.endedAt === null || ray.endedAt > domain.from));
-              if (entry.objects.length > 32768) throw new Error("Слишком много объектов индикатора для текущего окна.");
-            }
-          } else if (old) throw new Error("chart_source_changed");
-          this.indicatorHorizons.set(key, asOf);
-          if (index < 0) results.push(entry); else results[index] = entry;
+          const previous = index >= 0 ? results[index] : undefined;
+          const previousHorizon = this.indicatorHorizons.get(key);
+          // A different manifest at the same knowledge horizon means the source history
+          // changed. Keep the old layer visible and retry the whole affected window; the
+          // emptied coverage lets the retry replace the stale interval without a blank flash.
+          if (previous && previousHorizon === asOf && previous.sourceManifestId && page.sourceManifestId
+            && previous.sourceManifestId !== page.sourceManifestId) throw new Error("chart_source_changed");
           const domain = this.domain ?? target;
+          const { result, changed } = mergeIndicatorPage(previous, page, { from, to }, domain);
+          const items = (result.triangles ?? []).reduce((count, triangle) => count + 1 + triangle.touches.length + (triangle.pole ? 1 : 0), 0);
+          if (items > MAX_INDICATOR_ITEMS || (result.imbalanceSegments?.length ?? 0) > MAX_INDICATOR_ITEMS || (result.zones?.length ?? 0) > MAX_INDICATOR_ITEMS || result.objects.length > 32768 || result.events.length > 32768) throw new Error("Слишком много объектов индикатора для текущего окна.");
+          if (index < 0) results.push(result); else results[index] = result;
+          // The knowledge cursor advances only when this page covers the gap from the cursor,
+          // or when earlier fresh pages at the same asOf already covered that gap.
+          const freshBefore = this.indicatorFresh.get(key) ?? [];
+          const gapCovered = previousHorizon === undefined || from <= previousHorizon || missingChartRanges({ from: previousHorizon, to: from }, freshBefore).length === 0;
+          if (previousHorizon === undefined) this.indicatorHorizons.set(key, asOf);
+          else if (gapCovered) this.indicatorHorizons.set(key, Math.min(Math.max(previousHorizon, to), asOf));
           this.indicatorCoverage.set(key, mergeChartRanges([...(this.indicatorCoverage.get(key) ?? []), { from, to }]).map((range) => ({ from: Math.max(domain.from, range.from), to: Math.min(domain.to, range.to) })).filter((range) => range.from < range.to));
-          publish();
+          this.indicatorFresh.set(key, mergeChartRanges([...(this.indicatorFresh.get(key) ?? []), { from, to }]).map((range) => ({ from: Math.max(domain.from, range.from), to: Math.min(domain.to, range.to) })).filter((range) => range.from < range.to));
+          if (changed || this.indicatorResponse?.scope.asOf !== scope.asOf) publish();
           from = to;
         }
       };
@@ -839,26 +888,37 @@ export class ChartAdapter {
       let waiting = false;
       const worker = async () => {
         while (current()) {
-          const instance = missing.shift(); if (!instance) return;
+          const instance = pending.shift(); if (!instance) return;
           const key = computationKey(instance);
           for (let attempt = 0; current(); attempt++) {
             try { await loadLayer(instance); break; }
             catch (error) {
               if (!current()) return;
-              if (!historyChanged(error)) {
+              const changed = historyChanged(error);
+              // The shared request pool may be busy while candles load; the increment is
+              // idempotent, so retry it with the same backoff instead of surfacing an error.
+              const busy = !changed && indicatorBusy(error);
+              if (!changed && !busy) {
                 errors.push(`${indicatorName(instance.definitionId)}: ${error instanceof Error ? error.message : "Не удалось прочитать индикатор."}`);
                 break;
               }
-              this.indicatorCoverage.delete(key);
-              const index = results.findIndex((value) => computationKey(value.instance) === key);
-              if (index >= 0) { results.splice(index, 1); publish(); }
-              if (attempt >= 3) { waiting = true; break; }
+              if (changed) {
+                // Keep the already drawn result. A changed source retries the affected window.
+                this.indicatorCoverage.delete(key);
+                this.indicatorFresh.delete(key);
+                this.indicatorHorizons.delete(key);
+              }
+              if (attempt >= 3) {
+                if (changed) waiting = true;
+                else errors.push(`${indicatorName(instance.definitionId)}: ${error instanceof Error ? error.message : "Не удалось прочитать индикатор."}`);
+                break;
+              }
               await historyBackoff(attempt, signal);
             }
           }
         }
       };
-      await Promise.all(Array.from({ length: Math.min(3, missing.length) }, worker));
+      await Promise.all(Array.from({ length: Math.min(3, pending.length) }, worker));
       if (!current()) return;
       const summaries = results.filter((entry) => requested.some((instance) => computationKey(entry.instance) === computationKey(instance))).map((entry) => `${indicatorName(entry.instance.definitionId)}: ${qualityLabel(entry.quality)}`);
       this.indicatorStatus = errors.length ? { kind: "error", error: errors.join(" · "), summaries } : { kind: waiting ? "idle" : "ready", summaries };
@@ -867,6 +927,37 @@ export class ChartAdapter {
         this.indicatorStatus = { kind: "error", error: error instanceof Error ? error.message : "Не удалось прочитать индикаторы." };
       }
     } finally { if (this.indicatorController === controller) { this.indicatorController = undefined; this.emit(); } }
+  }
+  /** Missing visible ranges plus the knowledge increment since this layer's last refresh.
+   * A layer whose own calculation period has not closed a new candle is not re-requested, and
+   * the visible but un-closed tail (open candle, right margin) is never requested as coverage. */
+  private indicatorRanges(instance: IndicatorComputation, target: ChartRange, scope: IndicatorScope): ChartRange[] {
+    const key = computationKey(instance);
+    const local = instance.definitionId === "rsi-wilder" || instance.definitionId === "rsi-divergence";
+    const asOf = local ? Math.min(scope.asOf, target.to) : scope.asOf;
+    const previousHorizon = this.indicatorHorizons.get(key);
+    const due = previousHorizon !== undefined && asOf > previousHorizon && indicatorDue(instance, previousHorizon, asOf, this.timeframe);
+    // Right edge of what a coverage page may contain. A fresh layer requests its whole window so
+    // the server owns even an empty result; afterwards coverage stops at the layer's closed
+    // knowledge (until its own period closes: at the previous horizon) and the un-closed tail
+    // is left to the increment.
+    const closedTo = previousHorizon === undefined ? Number.POSITIVE_INFINITY : bucketAt(due ? asOf : previousHorizon, this.timeframe);
+    const ranges = missingChartRanges(target, this.indicatorCoverage.get(key) ?? [])
+      .map((range) => ({ from: range.from, to: Math.min(range.to, closedTo) })).filter((range) => range.from < range.to);
+    if (due) {
+      // The knowledge increment is not clipped to the visible window: objects anchored in
+      // an older retained range can change state (ray closed, imbalance filled, triangle
+      // invalidated) during this interval. The server returns them by their end/active time.
+      // Whole chart buckets only, because the server normalizes scopes to them, and always
+      // including the bucket still open for the chart timeframe: a 1m-due layer advances every
+      // minute on any chart timeframe, and objects born inside the open bucket are returned at
+      // once instead of at the next step.
+      const from = bucketAt(previousHorizon, this.timeframe);
+      const to = shiftBucket(bucketAt(asOf, this.timeframe), this.timeframe, 1);
+      const fresh = this.indicatorFreshHorizons.get(key) === asOf ? this.indicatorFresh.get(key) ?? [] : [];
+      ranges.push(...missingChartRanges({ from, to }, fresh));
+    }
+    return mergeChartRanges(ranges);
   }
   private applyBars(incoming: ChartBar[], page: ChartRange, initial: boolean): void {
     const oldDomain = this.domain;
@@ -891,6 +982,9 @@ export class ChartAdapter {
     for (const [key, ranges] of this.indicatorCoverage) {
       this.indicatorCoverage.set(key, ranges.map((range) => ({ from: Math.max(from, range.from), to: Math.min(to, range.to) })).filter((range) => range.from < range.to));
     }
+    for (const [key, ranges] of this.indicatorFresh) {
+      this.indicatorFresh.set(key, ranges.map((range) => ({ from: Math.max(from, range.from), to: Math.min(to, range.to) })).filter((range) => range.from < range.to));
+    }
     this.covered = this.covered.map((interval) => ({ from: Math.max(from, interval.from), to: Math.min(to, interval.to) })).filter((interval) => interval.from < interval.to);
     this.coverages = this.coverages.filter(({ range }) => range.from >= from && range.to <= to);
     const candleData = []; const volumeData = [];
@@ -911,7 +1005,7 @@ export class ChartAdapter {
       this.precision = precision;
       this.candles.applyOptions({ priceFormat: { type: "price", precision, minMove: 10 ** -precision } });
       this.candles.setData(candleData); this.volumes.setData(volumeData);
-      this.indicatorRenderer?.renderData();
+      this.indicatorRenderer?.alignDomain();
       if (initial) {
         const last = incoming.at(-1);
         const right = last ? bucketDistance(from, last.openAt, this.timeframe) + 4 : candleData.length - 1;

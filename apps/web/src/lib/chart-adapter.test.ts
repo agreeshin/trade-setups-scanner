@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChartAdapter, type ChartAdapterOptions, type ChartStatus } from "./chart-adapter";
-import { MAX_CACHED_BUCKETS, bucketDistance, shiftBucket, type ChartBar, type ChartTimeframe } from "./chart-api";
+import { MAX_CACHED_BUCKETS, bucketAt, bucketDistance, shiftBucket, type ChartBar, type ChartTimeframe } from "./chart-api";
 import { logicalToView, magnifiedView, timeAtLogical, viewToLogical, type ChartView } from "./chart-navigation";
 import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../../test/chart-indicator-fixture";
 import { createChartIndicator, imbalanceSegmentKey, parseIndicatorCatalog, type ChartIndicator, type IndicatorComputation, type IndicatorId, type IndicatorResponse, type IndicatorScope } from "./chart-indicators";
@@ -10,10 +10,11 @@ import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "./datetime-f
 import { ChartDrawingsPrimitive } from "./chart-drawings";
 import { defaultDrawingStyle, type ChartDrawing } from "./chart-workspace";
 
-const layer = vi.hoisted(() => ({ update: vi.fn<(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined) => void>(), dispose: vi.fn(), finishResize: vi.fn(), hasRsi: false }));
+const layer = vi.hoisted(() => ({ update: vi.fn<(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined) => void>(), render: vi.fn(), dispose: vi.fn(), finishResize: vi.fn(), hasRsi: false }));
 vi.mock("./chart-indicator-renderer", () => ({ ChartIndicatorRenderer: class {
   update(settings: ChartIndicator[], response: IndicatorResponse | undefined) { layer.hasRsi = settings.some((item) => item.visible && item.computation.definitionId === "rsi-wilder"); layer.update(settings, response); }
-  renderData() { /* Scheduler mock: geometry has independent primitive/browser tests. */ }
+  renderData() { layer.render(); }
+  alignDomain() { /* Domain-only RSI carrier realignment; no indicator data rebuild. */ }
   setRatio() { /* Scheduler mock. */ } tooltip() { return ""; }
   beginResize() { /* Scheduler mock. */ } cancelResize() { /* Scheduler mock. */ }
   finishResize() { layer.finishResize(); }
@@ -63,20 +64,21 @@ const engine = vi.hoisted(() => {
 });
 
 describe("live display updates are isolated from saved history and indicators", () => {
-  function liveFixture(tf: "1m" | "5m", past = false) {
+  function liveFixture(tf: "1m" | "5m", past = false, latest = 60_000) {
     const sessions: { signal: AbortSignal; receive: (event: ChartLiveEvent) => void }[] = [];
     const transport: ChartLiveTransport = (_context, signal, receive) => new Promise<void>((resolve) => { sessions.push({ signal, receive }); signal.addEventListener("abort", () => resolve(), { once: true }); });
     const from = past ? 6_000 : shiftBucket(60_000, tf, -100); const to = past ? 12_000 : 60_000;
+    let savedCloseAt = latest;
     remount({ live: transport, ...(past ? { initialView: { from, to, priceRange: null } } : {}) }, tf);
     vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
       reads.push({ url, ...(init ? { init } : {}) });
       if (init?.method === "POST") { if (typeof init.body !== "string") throw new Error("Expected JSON body"); const body = JSON.parse(init.body) as { scope: IndicatorScope; instances: IndicatorComputation[] }; return Promise.resolve(new Response(JSON.stringify(chartIndicatorResponseFixture(body.scope, body.instances)))); }
       const query = new URL(url, "http://localhost").searchParams; const start = query.has("from") ? Number(query.get("from")) : from; const end = query.has("to") ? Number(query.get("to")) : to;
-      return Promise.resolve(new Response(JSON.stringify({ bars: [ { ...bar(start), closeAt: shiftBucket(start, tf, 1) } ], from: start, to: end, nextCursor: null, latestAnchor: { closeAt: 60_000 } })));
+      return Promise.resolve(new Response(JSON.stringify({ bars: [ { ...bar(start), closeAt: shiftBucket(start, tf, 1) } ], from: start, to: end, nextCursor: null, latestAnchor: { closeAt: savedCloseAt } })));
     }));
     const candle = (patch: Partial<ChartLiveCandle> = {}): ChartLiveCandle => ({ ...bar(60_000), closeAt: shiftBucket(60_000, tf, 1), confirmed: false, complete: false, ...patch });
-    const send = (value: ChartLiveCandle) => sessions.at(-1)!.receive({ kind: "candle", instrumentId: 7, timeframe: tf, candle: value });
-    const snapshot = () => sessions.at(-1)!.receive({ kind: "snapshot", instrumentId: 7, timeframe: tf, closedThrough: 60_000, candles: [] });
+    const send = (value: ChartLiveCandle) => { if (value.confirmed) savedCloseAt = Math.max(savedCloseAt, value.closeAt); sessions.at(-1)!.receive({ kind: "candle", instrumentId: 7, timeframe: tf, candle: value }); };
+    const snapshot = () => sessions.at(-1)!.receive({ kind: "snapshot", instrumentId: 7, timeframe: tf, closedThrough: savedCloseAt, candles: [] });
     return { sessions, candle, send, snapshot };
   }
   it.each(["1m", "5m"] as const)("mutates exactly one %s candle/volume, confirms once and creates the next period only from a real event", async (tf) => {
@@ -84,13 +86,16 @@ describe("live display updates are isolated from saved history and indicators", 
     const requests = reads.length; const first = f.candle(); f.send(first); f.send(f.candle({ close: "11.501", volume: "11" }));
     expect(engine.candles.data().filter((point) => point.time === 60_000)).toHaveLength(1);
     expect(engine.volumes.data().find((point) => point.time === 60_000)?.value).toBe(11);
-    const confirmed = f.candle({ confirmed: true, complete: true, volume: "12" }); f.send(confirmed);
+    expect(reads).toHaveLength(requests);
+    const confirmed = f.candle({ confirmed: true, complete: true, volume: "12" }); f.send(confirmed); await tick(0);
+    const afterConfirm = reads.length;
+    expect(afterConfirm).toBeGreaterThanOrEqual(requests); expect(afterConfirm).toBeLessThanOrEqual(requests + 2);
     const changes = engine.candles.update.mock.calls.length; f.send(first); f.send(confirmed);
     expect(engine.candles.update).toHaveBeenCalledTimes(changes); expect(engine.volumes.data().find((point) => point.time === 60_000)?.value).toBe(12);
     f.send(f.candle({ openAt: first.closeAt, closeAt: shiftBucket(first.closeAt, tf, 1) }));
     expect(engine.candles.data().filter((point) => point.time === first.closeAt)).toHaveLength(1); await tick(200);
-    expect(reads).toHaveLength(requests);
-    expect(layer.update.mock.calls.filter(([, response]) => response).every(([, response]) => response!.scope.asOf === 60_000)).toBe(true);
+    expect(reads).toHaveLength(afterConfirm);
+    expect(layer.update.mock.calls.filter(([, response]) => response).every(([, response]) => response!.scope.asOf >= 60_000 && response!.scope.asOf <= 60_300)).toBe(true);
   });
   it.each(["1m", "5m"] as const)("does not move a past %s viewport or schedule reads during a live/gesture update", async (tf) => {
     const f = liveFixture(tf, true); await tick(0); f.snapshot(); const before = visible(tf); const requests = reads.length;
@@ -101,6 +106,88 @@ describe("live display updates are isolated from saved history and indicators", 
     adapter.setActive(false); expect(f.sessions[0]!.signal.aborted).toBe(true); const count = reads.length;
     f.send(f.candle({ volume: "999" })); await tick(60_000); expect(reads).toHaveLength(count); expect(f.sessions).toHaveLength(1); expect(vi.getTimerCount()).toBe(0);
     adapter.setActive(true); await tick(0); expect(f.sessions).toHaveLength(2); adapter.dispose(); expect(f.sessions[1]!.signal.aborted).toBe(true); expect(vi.getTimerCount()).toBe(0);
+  });
+  it("does not rebuild indicators for a provisional update inside the current live candle", async () => {
+    const f = liveFixture("5m"); adapter.setIndicators([indicatorSetting("triangles_bullish")]); await tick(0); f.snapshot();
+    const before = reads.length; const updates = layer.update.mock.calls.length; const renders = layer.render.mock.calls.length;
+    f.send(f.candle({ close: "11.5" })); f.send(f.candle({ close: "11.6" })); await tick(0);
+    expect(reads.slice(before).filter((read) => read.init?.method === "POST")).toHaveLength(0);
+    expect(layer.update.mock.calls.length).toBe(updates);
+    expect(layer.render.mock.calls.length).toBe(renders);
+  });
+  it("requests only the fresh knowledge increment when a live candle closes", async () => {
+    const f = liveFixture("5m"); adapter.setIndicators([indicatorSetting("triangles_bullish")]); await tick(0); f.snapshot();
+    const before = reads.length;
+    f.send(f.candle({ confirmed: true, complete: true })); await tick(0);
+    engine.move(viewToLogical({ from: 59_000, to: 60_300 }, engine.candles.data()[0]!.time, "5m")); await tick(300);
+    const posts = reads.slice(before).filter((read) => read.init?.method === "POST");
+    // The close itself produces exactly one increment for the due layer: whole chart buckets
+    // from the previous horizon through the bucket still open at asOf, never a tail page.
+    expect(posts.length).toBeGreaterThanOrEqual(1);
+    const increment = JSON.parse(posts[0]!.init!.body as string) as { scope: IndicatorScope; instances: IndicatorComputation[] };
+    expect(increment.scope).toEqual({ instrumentId: 7, timeframe: "5m", from: 60_000, to: 60_600, asOf: 60_300 });
+    expect(increment.instances.map((instance) => instance.definitionId)).toEqual(["triangles_bullish"]);
+    // The pan into uncovered closed history loads coverage only; no page reaches past the closed edge.
+    for (const read of posts.slice(1)) {
+      const body = JSON.parse(read.init!.body as string) as { scope: IndicatorScope };
+      expect(body.scope.to).toBeLessThanOrEqual(bucketAt(body.scope.asOf, "5m"));
+      expect(body.scope.to - body.scope.from).toBeLessThanOrEqual(3600);
+    }
+  });
+  it("does not request indicators when a new provisional period opens on a live-following chart", async () => {
+    const f = liveFixture("5m"); adapter.setIndicators([indicatorSetting("triangles_bullish"), indicatorSetting("rsi-wilder")]); await tick(0); f.snapshot(); await tick(300);
+    const before = reads.length; const updates = layer.update.mock.calls.length; const renders = layer.render.mock.calls.length;
+    const next = f.candle({ openAt: 60_300, closeAt: 60_600 });
+    f.send(next); f.send({ ...next, close: "11.7" }); await tick(300);
+    expect(reads.slice(before).filter((read) => read.init?.method === "POST")).toHaveLength(0);
+    expect(layer.update.mock.calls.length).toBe(updates);
+    expect(layer.render.mock.calls.length).toBe(renders);
+  });
+  it("keeps the candle status ready while a live close confirms the horizon and requests the increment", async () => {
+    const f = liveFixture("5m"); adapter.setIndicators([indicatorSetting("pivot-high-ray")]); await tick(0); f.snapshot(); await tick(300);
+    const before = reports.mock.calls.length;
+    f.send(f.candle({ confirmed: true, complete: true })); await tick(0); await tick(300);
+    expect(reports.mock.calls.slice(before).map(([status]) => status.kind)).not.toContain("loading");
+    expect(reports.mock.calls.at(-1)![0].indicators?.kind).toBe("ready");
+    expect(reads.filter((read) => read.init?.method === "POST")).toHaveLength(2);
+  });
+  it("advances a 1m-due layer every closed minute on a 1h chart, in whole 1h buckets including the open one", async () => {
+    const sessions: { signal: AbortSignal; receive: (event: ChartLiveEvent) => void }[] = [];
+    const transport: ChartLiveTransport = (_context, signal, receive) => new Promise<void>((resolve) => { sessions.push({ signal, receive }); signal.addEventListener("abort", () => resolve(), { once: true }); });
+    remount({ live: transport, initialView: { from: 3_000_000, to: 3_400_000, priceRange: null } }, "1h");
+    let savedCloseAt = 3_600_000; const posts: { scope: IndicatorScope; instances: IndicatorComputation[] }[] = [];
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      reads.push({ url, ...(init ? { init } : {}) });
+      if (init?.method === "POST") {
+        const body = JSON.parse(init.body as string) as { scope: IndicatorScope; instances: IndicatorComputation[] }; posts.push(body);
+        return Promise.resolve(new Response(JSON.stringify(chartIndicatorResponseFixture(body.scope, body.instances))));
+      }
+      const query = new URL(url, "http://localhost").searchParams;
+      if (query.get("timeframe") === "1m") return Promise.resolve(new Response(JSON.stringify({ bars: [], from: 0, to: 60, nextCursor: null, latestAnchor: { closeAt: savedCloseAt } })));
+      const start = query.has("from") ? Number(query.get("from")) : shiftBucket(3_600_000, "1h", -100); const end = query.has("to") ? Number(query.get("to")) : 3_600_000;
+      return Promise.resolve(new Response(JSON.stringify({ bars: [{ ...bar(start), closeAt: shiftBucket(start, "1h", 1) }], from: start, to: end, nextCursor: null, latestAnchor: query.has("from") ? null : { closeAt: 3_600_000 } })));
+    }));
+    const send = (patch: Partial<ChartLiveCandle>) => { const value = { ...bar(3_600_000), closeAt: shiftBucket(3_600_000, "1h", 1), confirmed: false, complete: false, ...patch }; if (value.confirmed) savedCloseAt = Math.max(savedCloseAt, value.closeAt); sessions.at(-1)!.receive({ kind: "candle", instrumentId: 7, timeframe: "1h", candle: value }); };
+    adapter.setIndicators([indicatorSetting("pivot-high-ray")]); await tick(0);
+    sessions.at(-1)!.receive({ kind: "snapshot", instrumentId: 7, timeframe: "1h", closedThrough: 3_600_000, candles: [] }); await tick(300);
+    expect(posts).toHaveLength(1);
+    // The past viewport does not grow; only the saved horizon moves, by one minute inside the open hour.
+    send({ confirmed: true, complete: true, closeAt: 3_600_060 }); await tick(0); await tick(300);
+    expect(posts).toHaveLength(2);
+    expect(posts[1]!.scope).toEqual({ instrumentId: 7, timeframe: "1h", from: 3_600_000, to: 3_603_600, asOf: 3_600_060 });
+    expect(posts[1]!.instances.map((instance) => instance.definitionId)).toEqual(["pivot-high-ray"]);
+    expect(layer.update.mock.calls.at(-1)![1]?.scope.asOf).toBe(3_600_060);
+  });
+  it("refreshes an older retained range when the knowledge horizon advances", async () => {
+    const f = liveFixture("5m", true); adapter.setIndicators([indicatorSetting("triangles_bullish")]); await tick(0); f.snapshot(); await tick(300);
+    const before = reads.filter((read) => read.init?.method === "POST").length;
+    f.send(f.candle({ confirmed: true, complete: true })); await tick(0);
+    const posts = reads.slice(before).filter((read) => read.init?.method === "POST");
+    expect(posts.length).toBeGreaterThan(0);
+    const body = JSON.parse(posts.at(-1)!.init!.body as string) as { scope: IndicatorScope };
+    expect(body.scope.asOf).toBeGreaterThanOrEqual(60_300);
+    expect(body.scope.from).toBeLessThanOrEqual(60_000);
+    expect(body.scope.to).toBeGreaterThanOrEqual(60_300);
   });
 });
 vi.mock("lightweight-charts", async (importOriginal) => {
@@ -750,7 +837,7 @@ describe("indicators share the committed navigation plan but not candle failures
     expect(layer.update.mock.calls.at(-1)![1]!.instances).toHaveLength(2);
     expect(reports.mock.calls.some(([s]) => s.indicators?.kind === "error")).toBe(false);
   });
-  it("discards mixed manifests even on the first cold fill and retries the whole affected window", async () => {
+  it("keeps the loaded page visible when a later page reports a changed source, then replaces the whole affected window", async () => {
     let calls = 0;
     const requests = indicatorTransport((body) => {
       const response = chartIndicatorResponseFixture(body.scope, body.instances);
@@ -759,10 +846,12 @@ describe("indicators share the committed navigation plan but not candle failures
     });
     remount({ initialView: { from: 60_000, to: 126_000, priceRange: null } });
     adapter.setIndicators([indicatorSetting("imbalance")]); await tick(0);
-    expect(layer.update.mock.calls.at(-1)![1]!.instances).toHaveLength(0);
+    expect(layer.update.mock.calls.at(-1)![1]!.instances).toHaveLength(1);
+    expect(layer.update.mock.calls.at(-1)![1]!.instances[0]!.sourceManifestId).toBe("old");
     await tick(300); expect(requests).toHaveLength(4);
     expect(requests[2]!.scope).toEqual(requests[0]!.scope);
     expect(layer.update.mock.calls.at(-1)![1]!.instances[0]!.sourceManifestId).toBe("new");
+    expect(layer.update.mock.calls.at(-1)![1]!.instances[0]!.imbalanceSegments!.length).toBeGreaterThan(0);
   });
   it("caps history retries and cancels pending backoff on hide", async () => {
     const requests = indicatorTransport(() => Promise.resolve(new Response(JSON.stringify({ error: "chart_source_changed" }), { status: 409 })));
@@ -770,6 +859,26 @@ describe("indicators share the committed navigation plan but not candle failures
     expect(requests).toHaveLength(4); expect(reports.mock.calls.some(([s]) => s.indicators?.kind === "error")).toBe(false);
     adapter.setIndicators([indicatorSetting("pivot-high-ray")]); await tick(0); adapter.setActive(false); await tick(5000);
     expect(requests).toHaveLength(5); expect(vi.getTimerCount()).toBe(0);
+  });
+  it("retries a busy request pool with backoff and keeps the retained layer", async () => {
+    let busy = 0;
+    const requests = indicatorTransport((body) => busy++ < 1
+      ? Promise.resolve(new Response(JSON.stringify({ error: "chart_busy" }), { status: 429 }))
+      : Promise.resolve(new Response(JSON.stringify(chartIndicatorResponseFixture(body.scope, body.instances)))));
+    adapter.setIndicators([indicatorSetting("imbalance")]); await tick(200);
+    expect(requests).toHaveLength(1); expect(reports.mock.calls.some(([s]) => s.indicators?.kind === "error")).toBe(false);
+    await tick(3000);
+    expect(requests).toHaveLength(2); expect(reports.mock.calls.at(-1)![0].indicators?.kind).toBe("ready");
+    expect(layer.update.mock.calls.at(-1)![1]?.instances[0]!.imbalanceSegments!.length).toBeGreaterThan(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("reports a busy request pool as an error only after the bounded retries", async () => {
+    const requests = indicatorTransport(() => Promise.resolve(new Response(JSON.stringify({ error: "chart_busy" }), { status: 429 })));
+    adapter.setIndicators([indicatorSetting("imbalance")]); await tick(10_000);
+    expect(requests).toHaveLength(4);
+    expect(reports.mock.calls.at(-1)![0].indicators?.kind).toBe("error");
+    expect(reports.mock.calls.at(-1)![0].indicators?.error).toContain("HTTP 429");
+    expect(vi.getTimerCount()).toBe(0);
   });
   it("merges imbalance fragments across pages without overwriting shared zone IDs or repeating computation for presentation-only changes", async () => {
     const requests = indicatorTransport((body) => {
@@ -923,5 +1032,17 @@ describe("indicators share the committed navigation plan but not candle failures
     down(); engine.move({ from: -20, to: -1 }); window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
     expect(requests.filter((request) => request.instances[0]?.definitionId === "rsi-divergence").at(-1)?.scope.to).toBeLessThan(60_000 + 1000 * 60);
     expect(layer.update.mock.calls.at(-1)![1]?.instances[0]!.zones!.length).toBeGreaterThanOrEqual(2);
+  });
+  it("does not request or rebuild indicators when panning and zooming inside loaded candles", async () => {
+    const requests = indicatorTransport();
+    remount({ initialView: { from: 60_000, to: 60_600, priceRange: null }, live: false });
+    adapter.setIndicators([indicatorSetting("triangles_bullish")]); await tick(0);
+    expect(requests.length).toBeGreaterThan(0);
+    const count = requests.length; const updates = layer.update.mock.calls.length; const renders = layer.render.mock.calls.length;
+    down(); engine.move({ from: 2, to: 5 }); window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
+    wheel(-20); await tick(300);
+    expect(requests).toHaveLength(count);
+    expect(layer.update.mock.calls.length).toBe(updates);
+    expect(layer.render.mock.calls.length).toBe(renders);
   });
 });
