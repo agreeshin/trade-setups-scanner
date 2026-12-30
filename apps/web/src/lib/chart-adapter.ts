@@ -784,7 +784,8 @@ export class ChartAdapter {
         }
         if (controller.signal.aborted || !this.canLoad()) return;
         if (latest?.latestCloseAt !== undefined && latest.latestCloseAt > 0 && latest.latestCloseAt > (this.latestCloseAt ?? -1)) this.latestCloseAt = latest.latestCloseAt;
-        if (this.horizonCandidate === horizonCandidate) this.horizonCandidate = undefined;
+        // A failed read keeps the candidate so that the next load retries the confirmation.
+        if (latest !== undefined && this.horizonCandidate === horizonCandidate) this.horizonCandidate = undefined;
         if (this.latestCloseAt === undefined) {
           this.indicatorStatus = latest === undefined ? { kind: "idle" } : { kind: "error", error: "Нет подтверждённого горизонта сохранённых минут для индикаторов." };
           return;
