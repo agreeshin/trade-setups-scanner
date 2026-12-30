@@ -1934,8 +1934,17 @@ async fn repair_selection() -> Result<(), Error> {
         let owner_pid: i32=sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *db).await?;
         assert!(!plan.enqueue(db,Limits{bytes:1,..limits}).await?);
         // The worker can pause under WS pressure without another query to flush SQLx's rollback.
-        assert!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE pid=$1 AND locktype='advisory' AND objid=716243921 AND granted)")
-            .bind(owner_pid).fetch_one(&mut *other).await?, "repair refusal retained admission lock");
+        let held="SELECT EXISTS(SELECT FROM pg_locks WHERE pid=$1 AND locktype='advisory' AND objid=716243921 AND granted)";
+        assert!(!sqlx::query_scalar::<_,bool>(held).bind(owner_pid).fetch_one(&mut *other).await?, "repair refusal retained admission lock");
+        sqlx::query("UPDATE aggregation_jobs SET status='queued' WHERE kind='history'").execute(&mut *db).await?;
+        assert!(!plan.enqueue(db,Limits{jobs:1,..limits}).await?);
+        let (fresh, _rx)=market_data::bybit::websocket::configured_channel(64,Default::default());
+        for i in 1..=64 {
+            fresh.enqueue(vec![bar(1,i,"101")]).unwrap();
+        }
+        assert!(!fresh.pressure.allows_history());
+        assert!(!sqlx::query_scalar::<_,bool>(held).bind(owner_pid).fetch_one(&mut *other).await?, "full queue retained admission lock during WS pressure");
+        sqlx::query("UPDATE aggregation_jobs SET status='done' WHERE kind='history'").execute(&mut *db).await?;
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT lower(spans) FROM aggregation_dirty").fetch_one(&mut *db).await?,lo-60);
         assert!(plan.enqueue(db,limits).await?);
         let stale=claim_repair(db,true,30000).await?.unwrap();
