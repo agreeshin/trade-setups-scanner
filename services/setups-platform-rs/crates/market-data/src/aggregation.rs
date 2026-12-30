@@ -595,6 +595,59 @@ impl Accumulator {
     }
 }
 
+impl Accumulator {
+    /// Requires a trusted add-only prefix from bucket start to cursor for the same instrument.
+    pub fn fill_single_gap(&mut self, c: &Observation, cursor: i64) -> Result<bool, Invalid> {
+        let t = c.open_time.timestamp();
+        if cursor <= self.open_time_unix
+            || cursor > self.end_time_unix
+            || cursor % 60 != 0
+            || self.observed_minutes + 1 != (cursor - self.open_time_unix) / 60
+            || self.data_through_unix.unwrap_or(self.open_time_unix) != t
+            || self
+                .last_minute_open_time_unix
+                .is_some_and(|last| last >= cursor)
+        {
+            return Ok(false);
+        }
+        if self.last_minute_open_time_unix.is_none_or(|last| t > last) {
+            self.add(c)?;
+            return Ok(true);
+        }
+        let (Some(high), Some(low), Some(v)) = (
+            self.high_time_unix,
+            self.low_time_unix,
+            self.candle.as_mut(),
+        ) else {
+            return Ok(false);
+        };
+        if c.open_time.timestamp_subsec_nanos() != 0 {
+            return Err(Invalid::Timestamp);
+        }
+        if !valid_decimal(&c.volume) || !valid_decimal(&c.quote_turnover) {
+            return Err(Invalid::Decimal);
+        }
+        validate_prices(&c.open, &c.high, &c.low, &c.close)?;
+        if t == self.open_time_unix {
+            v.open = render(&c.open);
+            self.first_minute_open_time_unix = Some(t);
+        }
+        if less(&v.high, &c.high) || (t < high && !less(&c.high, &v.high)) {
+            v.high = render(&c.high);
+            self.high_time_unix = Some(t);
+        }
+        if less(&c.low, &v.low) || (t < low && !less(&v.low, &c.low)) {
+            v.low = render(&c.low);
+            self.low_time_unix = Some(t);
+        }
+        v.volume = sum(&v.volume, &c.volume);
+        v.quote_turnover = sum(&v.quote_turnover, &c.quote_turnover);
+        self.observed_minutes += 1;
+        self.data_through_unix = Some(cursor);
+        Ok(true)
+    }
+}
+
 fn validate_prices(open: &str, high: &str, low: &str, close: &str) -> Result<(), Invalid> {
     if ![open, high, low, close].into_iter().all(valid_decimal) {
         return Err(Invalid::Decimal);
@@ -650,6 +703,38 @@ fn live_rollover_retains_late_minute() {
     let late = run(60, 120, 130, 120, cp, &[bar(60)]);
     assert_eq!(late.closed[0].0["observedMinutes"], 2);
     assert_eq!(late.checkpoint["accumulators"]["5m"]["observedMinutes"], 2);
+}
+
+#[test]
+fn single_gap_month() {
+    let cursor = 40030 * 60;
+    let bar = |i: i64| Observation {
+        instrument_id: 1,
+        open_time: DateTime::from_timestamp(i * 60, 0).unwrap(),
+        open: if i == 0 { "1.1" } else { "1" }.into(),
+        close: if i == 40029 { "1.2" } else { "1" }.into(),
+        high: if i >= 20000 { "3" } else { "2" }.into(),
+        low: if i >= 20000 { "0.1" } else { "0.2" }.into(),
+        volume: "0.123456789012345678".into(),
+        quote_turnover: "1.000000000000000001".into(),
+    };
+    let mut full = Accumulator::new("1M", 0).unwrap();
+    let mut cases = [0, 20000, 40029].map(|i| (i, Accumulator::new("1M", 0).unwrap()));
+    for i in 0..40030 {
+        let c = bar(i);
+        full.add(&c).unwrap();
+        for (gap, a) in &mut cases {
+            if i != *gap {
+                a.add(&c).unwrap();
+            }
+        }
+    }
+    for (gap, mut a) in cases {
+        assert!(!a.fill_single_gap(&bar(1), cursor).unwrap());
+        assert!(a.fill_single_gap(&bar(gap), cursor).unwrap());
+        assert!(!a.fill_single_gap(&bar(gap), cursor).unwrap());
+        assert_eq!(json!(a), json!(full));
+    }
 }
 
 #[test]
