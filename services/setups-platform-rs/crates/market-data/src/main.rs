@@ -1,3 +1,4 @@
+mod export;
 mod openapi;
 mod v1;
 
@@ -184,14 +185,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::to_writer_pretty(io::stdout().lock(), &openapi::document()?)?;
         return Ok(());
     }
-    let host = env::var("HOST").unwrap_or_else(|_| Ipv4Addr::LOCALHOST.to_string());
-    let port = env::var("PORT").map_or(Ok(8081), |value| value.parse::<u16>())?;
     let url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
     let migrate_only = match env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => false,
         [command] if command == "migrate" => true,
-        _ => return Err("usage: market-data [migrate|openapi]".into()),
+        [command, dir] if command == "export" && !dir.trim().is_empty() => {
+            return export::run(&url, dir).await;
+        }
+        _ => return Err("usage: market-data [migrate|openapi|export <output-directory>]".into()),
     };
+    let host = env::var("HOST").unwrap_or_else(|_| Ipv4Addr::LOCALHOST.to_string());
+    let port = env::var("PORT").map_or(Ok(8081), |value| value.parse::<u16>())?;
     let fresh = if migrate_only {
         Default::default()
     } else {
