@@ -109,6 +109,47 @@ pub struct HistoryOutput {
 }
 
 impl<'a> HistoryCalendar<'a> {
+    /// Stage only a fully dense prefix. The caller still owns source fencing and publication.
+    pub fn fill_live_gap(
+        &self,
+        checkpoint: &Value,
+        minute: &Observation,
+    ) -> Result<Option<Value>, Invalid> {
+        if self.to != i64::MAX
+            || checkpoint["live"]["phase"] != "fresh"
+            || minute.open_time.timestamp() >= self.cursor
+        {
+            return Ok(None);
+        }
+        let mut cp = checkpoint.clone();
+        let mut changed = false;
+        for &(tf, floor, _) in &self.frames {
+            let Some(saved) = checkpoint["accumulators"].get(tf) else {
+                return Ok(None);
+            };
+            let mut acc = Accumulator::restore(saved)?;
+            let start = acc.open_time_unix;
+            if acc.timeframe != tf
+                || start < floor
+                || start > self.cursor
+                || self.cursor > acc.end_time_unix
+                || checkpoint["markedReal"][tf].as_i64() != Some(0)
+            {
+                return Ok(None);
+            }
+            if minute.open_time.timestamp() >= start {
+                if !acc.fill_single_gap(minute, self.cursor)? {
+                    return Ok(None);
+                }
+                cp["accumulators"][tf] = json!(acc);
+                changed = true;
+            } else if acc.observed_minutes != (self.cursor - start) / 60 {
+                return Ok(None);
+            }
+        }
+        Ok(changed.then_some(cp))
+    }
+
     pub fn plan_live(
         frames: &'a [String],
         from: i64,

@@ -2219,6 +2219,11 @@ async fn late_minute_in_open_month() -> Result<(), Error> {
         sqlx::query("UPDATE aggregation_jobs SET not_before=now() WHERE kind='live'").execute(&mut *db).await?;
         let job=claim_live(db,Fresh,30000,1000,now).await?.unwrap();
         let page=read_live_page(db,&job,now,1000).await.unwrap();
+        let before:serde_json::Value=sqlx::query_scalar("SELECT checkpoint FROM aggregation_jobs WHERE kind='live'").fetch_one(&mut *db).await?;
+        let frames:Vec<String>=sqlx::query_scalar("SELECT timeframes FROM aggregation_jobs WHERE kind='live'").fetch_one(&mut *db).await?;
+        let calendar=market_data::aggregation::HistoryCalendar::plan_live(&frames,minute(1).timestamp(),now,now,1000,&before).unwrap();
+        let staged=calendar.fill_live_gap(&before,&bar(1,40029,"103")).unwrap();
+        assert_eq!(staged.is_some(),dense);
         assert_eq!(insert_candle_batch(other,&[bar(1,40029,"103")],None).await?.inserted,1);
         assert!(matches!(page.source.fence.publication(db).await,Err(PageError::SourceChanged)));
         assert_eq!(month.fill_single_gap(&bar(1,40029,"103"),now).unwrap(),dense);
@@ -2229,6 +2234,11 @@ async fn late_minute_in_open_month() -> Result<(), Error> {
         for _ in 0..50 {if !run_live_once(db,Catchup{history_allowed:true},30000,1000,now).await.unwrap(){break}}
         assert_eq!(sqlx::query_scalar::<_,i64>(head).fetch_one(&mut *db).await?,count+1);
         if dense {assert_eq!(json!(month),sqlx::query_scalar::<_,serde_json::Value>(state).fetch_one(&mut *db).await?);}
+        if let Some(staged)=staged {
+            let after:serde_json::Value=sqlx::query_scalar("SELECT checkpoint FROM aggregation_jobs WHERE kind='live'").fetch_one(&mut *db).await?;
+            assert_eq!(staged["accumulators"],after["accumulators"]);
+            assert_eq!(staged["markedReal"],after["markedReal"]);
+        }
         assert!(sqlx::query_scalar::<_,bool>("SELECT cursor_unix=$1 AND checkpoint#>>'{live,phase}'='fresh' FROM aggregation_jobs WHERE kind='live'").bind(now).fetch_one(&mut *db).await?);
         Ok(())
     }).await?;
