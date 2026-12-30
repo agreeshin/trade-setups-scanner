@@ -5,7 +5,7 @@ import {
 import { ChartCalendarAxis } from "./chart-calendar-axis";
 import {
   CHART_PAGE_BUCKETS, MAX_CACHED_BUCKETS, bucketAt, bucketDistance, getChartBars,
-  mergeChartRanges, missingChartRanges, shiftBucket, describeChartBarQuality, type ChartBar, type ChartCoverage, type ChartRange, type ChartTimeframe,
+  mergeChartRanges, missingChartRanges, shiftBucket, describeChartBarQuality, type ChartBar, type ChartBarsPage, type ChartCoverage, type ChartRange, type ChartTimeframe,
 } from "./chart-api";
 import { effectiveTimezone, formatUnix, subscribeInterfaceSettings } from "./datetime-format";
 import { randomRequestId } from "./utils";
@@ -768,19 +768,27 @@ export class ChartAdapter {
         this.applyBars(result.bars, result.range, false); this.emit();
       }
       this.ensureLive();
-      // A live close may arrive before the saved-history page that proves it. Confirm the
-      // horizon with one metadata-only raw read instead of querying indicators beyond saved data.
+      // One metadata-only raw read per load confirms the knowledge horizon: the initial value for
+      // historical views without latestAnchor, and a live-proposed candidate that may arrive before
+      // the saved-history page proving it. Indicators only ever use this confirmed horizon, and the
+      // read belongs to the navigation controller, so a passive range callback cannot abort it.
       const horizonCandidate = this.horizonCandidate;
-      if (horizonCandidate !== undefined && horizonCandidate > (this.latestCloseAt ?? -1)) {
+      if (this.indicators.some((item) => item.visible) && this.target
+        && (this.latestCloseAt === undefined || (horizonCandidate !== undefined && horizonCandidate > this.latestCloseAt))) {
+        let latest: ChartBarsPage | undefined;
         try {
-          const latest = await this.readBars("1m", undefined, controller.signal, 1);
-          if (!latest || controller.signal.aborted || !this.canLoad()) return;
-          if (latest.latestCloseAt !== undefined && latest.latestCloseAt > 0 && latest.latestCloseAt > (this.latestCloseAt ?? -1)) this.latestCloseAt = latest.latestCloseAt;
+          latest = await this.readBars("1m", undefined, controller.signal, 1);
         } catch {
           // Horizon confirmation is best-effort; the next live close retries it and the
           // already drawn indicators remain on the last proven saved horizon.
         }
+        if (controller.signal.aborted || !this.canLoad()) return;
+        if (latest?.latestCloseAt !== undefined && latest.latestCloseAt > 0 && latest.latestCloseAt > (this.latestCloseAt ?? -1)) this.latestCloseAt = latest.latestCloseAt;
         if (this.horizonCandidate === horizonCandidate) this.horizonCandidate = undefined;
+        if (this.latestCloseAt === undefined) {
+          this.indicatorStatus = latest === undefined ? { kind: "idle" } : { kind: "error", error: "Нет подтверждённого горизонта сохранённых минут для индикаторов." };
+          return;
+        }
       }
       if (!this.loadAgain && this.target && !missingChartRanges(this.target, this.covered).length && !this.dragging && !this.wheelPending && this.canLoad() && !controller.signal.aborted) void this.loadIndicators(controller.signal);
     } catch (error) {
@@ -809,22 +817,12 @@ export class ChartAdapter {
    * while a replacement window loads and is never removed by a transient read error. */
   private async loadIndicators(parentSignal: AbortSignal): Promise<void> {
     const requested = this.indicators.filter((item) => item.visible).map((item) => item.computation);
-    if (!requested.length || !this.target) { this.indicatorStatus = { kind: "idle" }; return; }
+    if (!requested.length || !this.target || this.latestCloseAt === undefined) { this.indicatorStatus = { kind: "idle" }; return; }
     const target = { ...this.target };
     const controller = new AbortController(); this.indicatorController?.abort(); this.indicatorController = controller;
     const signal = AbortSignal.any([controller.signal, parentSignal]);
     const current = () => this.indicatorController === controller && !signal.aborted && this.canLoad() && !this.wheelPending;
     try {
-      if (this.latestCloseAt === undefined) {
-        this.indicatorStatus = { kind: "loading" }; this.emit();
-        // Historical views have no latestAnchor. Read one saved raw close as metadata only:
-        // never apply its bars or move the viewport, and never manufacture a wall-clock tail.
-        const latest = await this.readBars("1m", undefined, signal, 1);
-        if (!current()) return;
-        if (!latest) { this.indicatorStatus = { kind: "idle" }; return; }
-        if (latest.latestCloseAt === undefined || latest.latestCloseAt <= 0) throw new Error("Нет подтверждённого горизонта сохранённых минут для индикаторов.");
-        this.latestCloseAt = latest.latestCloseAt;
-      }
       if (!current()) return;
       const scope = { instrumentId: this.instrumentId, timeframe: this.timeframe, ...target, asOf: this.latestCloseAt };
       // Retain every published result. New pages replace only their own interval and update
