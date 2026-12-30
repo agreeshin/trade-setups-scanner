@@ -2190,6 +2190,36 @@ async fn live_bootstrap() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn late_minute_in_open_month() -> Result<(), Error> {
+    use market_data::storage::{
+        aggregation::{LiveLane::*, run_live_once},
+        targets::{admit_live, reconcile_live},
+    };
+    with_connections(async |db,other| {
+        let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
+        let pool=sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await?;
+        let now=minute(40031).timestamp();
+        sqlx::query("UPDATE collection_targets SET enabled=(instrument_id=1)").execute(&pool).await?;
+        reconcile_live(&pool,now-180).await?;
+        insert_candle_batch(db,&[bar(1,1,"101"),bar(1,40028,"101"),bar(1,40030,"102")],None).await?;
+        assert!(admit_live(&pool,Default::default(),now).await?);
+        for _ in 0..50 {if !run_live_once(db,Catchup{history_allowed:true},30000,1000,now).await.unwrap(){break}}
+        let head="SELECT real_minutes::bigint FROM aggregation_heads WHERE instrument_id=1 AND timeframe='1M'";
+        assert_eq!(sqlx::query_scalar::<_,i64>(head).fetch_one(&mut *db).await?,3);
+        assert_eq!(insert_candle_batch(other,&[bar(1,40029,"103")],None).await?.inserted,1);
+        assert!(run_live_once(db,Fresh,30000,1000,now).await.unwrap());
+        admit_live(&pool,Default::default(),now).await?;
+        pool.close().await;
+        for _ in 0..50 {if !run_live_once(db,Catchup{history_allowed:true},30000,1000,now).await.unwrap(){break}}
+        assert_eq!(sqlx::query_scalar::<_,i64>(head).fetch_one(&mut *db).await?,4);
+        assert!(sqlx::query_scalar::<_,bool>("SELECT cursor_unix=$1 AND checkpoint#>>'{live,phase}'='fresh' FROM aggregation_jobs WHERE kind='live'").bind(now).fetch_one(&mut *db).await?);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn bootstrap_boundary_repair() -> Result<(), Error> {
     use market_data::storage::{
         aggregation::{
