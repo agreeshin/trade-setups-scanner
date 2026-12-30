@@ -30,6 +30,8 @@ async function chartFixture(page: Page, initial?: ChartWorkspace, prepareIndicat
   const reads: { query: URLSearchParams; at: number; authenticated: boolean }[] = [];
   const indicatorRequests: { scope: IndicatorScope; instances: IndicatorComputation[]; authenticated: boolean }[] = [];
   let indicatorFailure = false;
+  // The saved 1m horizon only advances when a test explicitly confirms it; live events alone never do.
+  let savedCloseAt = 0;
   const errors: string[] = []; const apiRequests: { path: string; method: string; authenticated: boolean }[] = [];
   page.on("request", (request) => { const url = new URL(request.url()); if (url.pathname.startsWith("/v1/")) apiRequests.push({ path: url.pathname, method: request.method(), authenticated: request.headers()["x-platform-request"] === "1" }); });
   page.on("pageerror", (error) => errors.push(error.message));
@@ -89,17 +91,18 @@ async function chartFixture(page: Page, initial?: ChartWorkspace, prepareIndicat
       const to = query.has("to") ? Number(query.get("to")) : anchor;
       const from = query.has("from") ? Number(query.get("from")) : shift(to, tf, query.has("limit") ? -Number(query.get("limit")) : tf === "1M" ? -50 : -200);
       const bars = [];
-      for (let time = from, index = 0; time < to && index < 1000; time = shift(time, tf, 1), index += 1) {
+      // Saved history holds closed candles only: the open live period and the right margin stay empty.
+      for (let time = from, index = 0; time < Math.min(to, Math.max(anchor, savedCloseAt)) && index < 1000; time = shift(time, tf, 1), index += 1) {
         if (index === 80 || (!completeTail && !query.has("from") && time >= shift(to, tf, -4))) continue;
         const open = 100 + index % 30; const close = open + (index % 2 ? -1 : 1);
         bars.push({ openAt: time, closeAt: shift(time, tf, 1), open: String(open), high: String(open + 2), low: String(open - 2), close: String(close), volume: String(100 + index % 20 * 10), turnover: "20000" });
       }
-      return route.fulfill({ json: { bars, from, to, latestAnchor: query.has("from") ? null : { closeAt: anchor }, nextCursor: null, coverage: { status: "observed_only" } } });
+      return route.fulfill({ json: { bars, from, to, latestAnchor: query.has("from") ? null : { closeAt: Math.max(anchor, savedCloseAt) }, nextCursor: null, coverage: { status: "observed_only" } } });
     }
     return route.fulfill({ json: {} });
   });
   return {
-    reads, errors, writes, indicatorRequests, apiRequests, workspaceReadRevisions, failIndicators: (fail: boolean) => { indicatorFailure = fail; }, workspace: () => workspace, failWrite: () => { failNextWrite = true; },
+    reads, errors, writes, indicatorRequests, apiRequests, workspaceReadRevisions, failIndicators: (fail: boolean) => { indicatorFailure = fail; }, savedClosesTo: (closeAt: number) => { savedCloseAt = Math.max(savedCloseAt, closeAt); }, workspace: () => workspace, failWrite: () => { failNextWrite = true; },
     failWorkspaceReads: (fail: boolean) => { workspaceReadFailure = fail; }, replaceWorkspace: (next: ChartWorkspace) => { workspace = structuredClone(next); },
     conflictWrite: (authoritative?: ChartWorkspace) => { conflictNextWrite = true; conflictWorkspace = authoritative; },
     holdNextWrite: () => { let release!: () => void; nextWriteGate = new Promise<void>((resolve) => { release = resolve; }); return release; },
@@ -977,7 +980,8 @@ for (const tf of ["1m", "5m", "1h", "1w", "1M"] as const) test(`live ${tf}: sour
   const reads = fixture.reads.length; const computations = fixture.indicatorRequests.length;
   const hover = async (openAt: number, volume: string, close: string, preliminary: boolean) => {
     await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-    const origin = fixture.indicatorRequests.at(-1)!.scope.from;
+    // The earliest page owns the RSI path origin; increments and coverage pages start later.
+    const origin = Math.min(...fixture.indicatorRequests.map(({ scope }) => scope.from));
     const x = await plot(page).locator("svg[data-chart-rsi] path").first().evaluate((node, logical) => {
       const matrix = (node as SVGPathElement).transform.baseVal.consolidate()!.matrix; return node.closest("svg")!.getBoundingClientRect().x + matrix.a * logical + matrix.e;
     }, distance(origin, openAt, tf));
@@ -988,15 +992,26 @@ for (const tf of ["1m", "5m", "1h", "1w", "1M"] as const) test(`live ${tf}: sour
   await liveSend(page, "candle", { ...ctx, candle: candle() }); await hover(at, "8", "107", true);
   await liveSend(page, "candle", { ...ctx, candle: candle({ close: "109", volume: "11" }) }); await hover(at, "11", "109", true);
   const closed = candle({ confirmed: true, complete: true, close: "108", volume: "12" });
+  // A live close only proposes the horizon: one saved-history read confirms it, then exactly one
+  // knowledge increment (whole buckets through the open one) extends the due RSI layer.
+  fixture.savedClosesTo(closed.closeAt);
   await liveSend(page, "candle", { ...ctx, candle: closed }); await hover(at, "12", "108", false);
+  await expect.poll(() => fixture.indicatorRequests.length).toBe(computations + 1);
+  expect(fixture.indicatorRequests.at(-1)!.scope).toEqual({ instrumentId: 1, timeframe: tf, from: at, to: shift(at, tf, 2), asOf: closed.closeAt });
+  const closeReads = fixture.reads.slice(reads).map(({ query }) => Object.fromEntries(query));
+  // One saved-history confirmation; candle pages only extend the live-following right margin.
+  expect(closeReads.filter((query) => query.limit === "1")).toEqual([{ instrumentId: "1", timeframe: "1m", limit: "1" }]);
+  for (const query of closeReads.filter((entry) => entry.limit === undefined)) { expect(query.timeframe).toBe(tf); expect(query.from).toBe(String(at)); expect(Number(query.to)).toBeGreaterThan(at); }
+  const afterClose = fixture.reads.length; const afterIncrement = fixture.indicatorRequests.length;
   await liveSend(page, "candle", { ...ctx, candle: candle({ close: "120", volume: "999" }) }); await liveSend(page, "candle", { ...ctx, candle: closed }); await hover(at, "12", "108", false);
   const next = candle({ openAt: shift(at, tf, 1), closeAt: shift(at, tf, 2), close: "110", volume: "2" }); await liveSend(page, "candle", { ...ctx, candle: next }); await hover(next.openAt, "2", "110", true);
-  expect(fixture.reads).toHaveLength(reads); expect(fixture.indicatorRequests).toHaveLength(computations);
+  // Provisional updates and the next open period never read or request anything.
+  expect(fixture.reads).toHaveLength(afterClose); expect(fixture.indicatorRequests).toHaveLength(afterIncrement);
   await page.screenshot({ path: test.info().outputPath(`live-${tf}-sequence.png`) });
   const bounds = (await plot(page).boundingBox())!;
   await page.mouse.move(bounds.x + 200, bounds.y + 180); await page.mouse.down(); await page.mouse.move(bounds.x + 500, bounds.y + 180, { steps: 8 });
   await liveSend(page, "candle", { ...ctx, candle: { ...next, volume: "3" } }); await page.waitForTimeout(100);
-  expect(fixture.reads).toHaveLength(reads); expect(fixture.indicatorRequests).toHaveLength(computations); await page.mouse.up();
+  expect(fixture.reads).toHaveLength(afterClose); expect(fixture.indicatorRequests).toHaveLength(afterIncrement); await page.mouse.up();
   await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false"); await page.waitForTimeout(250);
   const past = structuredClone(fixture.workspace().views[1]); const count = fixture.reads.length; const indicatorCount = fixture.indicatorRequests.length;
   const transform = await plot(page).locator("svg[data-chart-rsi] path").first().getAttribute("transform");
@@ -1006,7 +1021,10 @@ for (const tf of ["1m", "5m", "1h", "1w", "1M"] as const) test(`live ${tf}: sour
   await page.evaluate(() => (window as unknown as { __chartLiveFixture: BrowserLiveFixture }).__chartLiveFixture.sessions.at(-1)!.close());
   await expect(status).toContainText("устарели"); await expect.poll(async () => (await liveSessions(page)).length).toBe(2);
   await liveSend(page, "snapshot", { ...ctx, closedThrough: shift(at, tf, 2), candles: [closed, { ...next, confirmed: true, complete: true, volume: "5" }, candle({ openAt: shift(at, tf, 2), closeAt: shift(at, tf, 3) })] });
-  await expect(status).toHaveText("Live · неполный период"); expect(fixture.workspace().views[1]).toEqual(past); expect(fixture.reads).toHaveLength(count); expect(fixture.indicatorRequests).toHaveLength(indicatorCount);
+  // The reconnect snapshot proposes a horizon the saved history has not reached: one confirmation read, no increment.
+  await expect(status).toHaveText("Live · неполный период"); expect(fixture.workspace().views[1]).toEqual(past);
+  await expect.poll(() => fixture.reads.length).toBe(count + 1);
+  expect(fixture.reads.slice(count).map(({ query }) => Object.fromEntries(query))).toEqual([{ instrumentId: "1", timeframe: "1m", limit: "1" }]); expect(fixture.indicatorRequests).toHaveLength(indicatorCount);
   await page.getByRole("link", { name: "Настройки", exact: true }).click(); await expect.poll(async () => (await liveSessions(page)).filter((session) => !session.closed).length).toBe(0);
   await page.waitForTimeout(1100); expect(await liveSessions(page)).toHaveLength(2);
   await page.getByRole("link", { name: "График", exact: true }).click(); await expect.poll(async () => (await liveSessions(page)).length).toBe(3);
@@ -1265,15 +1283,17 @@ test("same saved history renders the Rust oracle RSI and independent pivot rays"
     const to = query.has("to") ? Number(query.get("to")) : scope.asOf;
     return route.fulfill({ json: { bars: oracle.bars.filter((bar) => bar.openAt >= from && bar.openAt < to), from, to, nextCursor: null, latestAnchor: { closeAt: scope.asOf }, coverage: { status: "observed_only" } } });
   });
-  const requests: unknown[] = [];
+  const requests: { scope: IndicatorScope; instances: { instanceId: string; definitionId: string }[] }[] = [];
   await page.route("**/v1/chart/indicator-requests", (route) => {
-    const body = route.request().postDataJSON() as { instances: { instanceId: string }[] };
+    const body = route.request().postDataJSON() as { scope: IndicatorScope; instances: { instanceId: string; definitionId: string }[] };
     requests.push(body);
     return route.fulfill({ json: { ...oracle.response, instances: instances.filter(({ instance }) => body.instances.some((requested) => requested.instanceId === instance.instanceId)) } });
   });
   await page.goto(`/chart${directChartSearch({ instrumentId: String(scope.instrumentId), tf: scope.timeframe, from: String(scope.from), to: String(scope.to) })}`);
   await expect(page.getByLabel("Состояние индикаторов")).toContainText("RSI: готов");
-  expect(requests).toEqual([{ scope, instances: [rsi!.instance] }, { scope, instances: [pivot!.instance] }]);
+  // Both layers are dispatched by parallel workers; their arrival order is a scheduling artefact.
+  expect(requests.map((request) => request.instances.map((instance) => instance.instanceId)).sort()).toEqual([[pivot!.instance.instanceId], [rsi!.instance.instanceId]].sort());
+  expect(requests.every((request) => JSON.stringify(request.scope) === JSON.stringify(scope))).toBe(true);
   const stroke = plot(page).locator("svg[data-chart-rsi] path");
   const expected = rsi!.values.map((point, index) => `${index === 0 ? "M" : "L"}${(point.openAt - scope.from) / 60} ${Number(point.value)}`).join(" ");
   await expect(stroke).toHaveAttribute("d", expected);
