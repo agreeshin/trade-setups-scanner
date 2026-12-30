@@ -2229,6 +2229,10 @@ async fn late_minute_in_open_month() -> Result<(), Error> {
         assert_eq!(month.fill_single_gap(&bar(1,40029,"103"),now).unwrap(),dense);
         sqlx::query("UPDATE aggregation_jobs SET lease_until=now()-interval '1 second' WHERE kind='live'").execute(&mut *db).await?;
         assert!(run_live_once(db,Fresh,30000,1000,now).await.unwrap());
+        if dense {
+            assert_eq!(sqlx::query_scalar::<_,i64>(head).fetch_one(&mut *db).await?,count+1);
+            assert!(sqlx::query_scalar::<_,bool>("SELECT cursor_unix=$1 AND checkpoint#>>'{live,phase}'='fresh' AND EXISTS(SELECT FROM aggregation_dirty WHERE spans @> ($1::bigint-120)) FROM aggregation_jobs WHERE kind='live'").bind(now).fetch_one(&mut *db).await?);
+        }
         admit_live(&pool,Default::default(),now).await?;
         pool.close().await;
         for _ in 0..50 {if !run_live_once(db,Catchup{history_allowed:true},30000,1000,now).await.unwrap(){break}}

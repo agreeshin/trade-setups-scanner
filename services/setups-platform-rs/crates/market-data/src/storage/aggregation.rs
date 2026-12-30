@@ -152,6 +152,7 @@ impl From<Error> for PageError {
 }
 
 pub struct HistoryFence {
+    repaired: Option<serde_json::Value>,
     kind: &'static str,
     id: String,
     token: String,
@@ -1073,10 +1074,14 @@ pub async fn publish_live_page(
     now: i64,
     limit: i64,
 ) -> Result<(), PageError> {
-    let page = read_live_page(db, job, now, limit).await?;
+    let mut page = read_live_page(db, job, now, limit).await?;
     let frames: Vec<String> = job.try_get("timeframes")?;
     let cursor: i64 = job.try_get("cursor_unix")?;
-    let cp: serde_json::Value = job.try_get("checkpoint")?;
+    let repaired = page.source.fence.repaired.is_some();
+    let cp = match page.source.fence.repaired.take() {
+        Some(cp) => cp,
+        None => job.try_get("checkpoint")?,
+    };
     let calendar = crate::aggregation::HistoryCalendar::plan_live(
         &frames,
         job.try_get("from_unix")?,
@@ -1109,6 +1114,7 @@ pub async fn publish_live_page(
         }
     }
     if through == cursor
+        && !repaired
         && output.closed.is_empty()
         && job
             .try_get::<Option<i64>, _>("source_generation")?
@@ -1375,6 +1381,7 @@ impl HistoryFence {
         };
         let expected: Option<i64> = job.try_get("source_generation")?;
         let mut page = Self {
+            repaired: None,
             kind,
             id: job.try_get("id")?,
             token: job.try_get("lease_token")?,
@@ -1398,7 +1405,52 @@ impl HistoryFence {
             return Err(PageError::EpochChanged);
         }
         if expected.is_some() && current != expected {
-            return Err(PageError::SourceChanged);
+            if kind != "live" || current.is_none() || cp["live"]["phase"] != "fresh" {
+                return Err(PageError::SourceChanged);
+            }
+            // Only a single missing minute in the open month can justify this shortcut.
+            // The raw writer is excluded until registration; publication rechecks generation.
+            let month = &cp["accumulators"]["1M"];
+            let gap = month["dataThroughUnix"].as_i64().unwrap_or(from);
+            if month["openTimeUnix"].as_i64() != Some(from)
+                || gap < from
+                || gap >= cursor
+                || month["observedMinutes"].as_i64() != Some((cursor - from) / 60 - 1)
+            {
+                return Err(PageError::SourceChanged);
+            }
+            let row=sqlx::query("SELECT open_time,open::text,high::text,low::text,close::text,volume::text,quote_turnover::text
+                FROM candles WHERE instrument_id=$1 AND open_time=to_timestamp($2)
+                AND NOT EXISTS(SELECT FROM gap_verifications WHERE instrument_id=$1 AND kind='no_trade'
+                    AND from_ts<to_timestamp($3) AND to_ts>=to_timestamp($4))")
+                .bind(page.instrument).bind(gap as f64).bind(cursor as f64).bind(from as f64)
+                .fetch_optional(&mut *tx).await?.ok_or(PageError::SourceChanged)?;
+            let minute = super::Observation {
+                instrument_id: page.instrument,
+                open_time: row.try_get(0)?,
+                open: row.try_get(1)?,
+                high: row.try_get(2)?,
+                low: row.try_get(3)?,
+                close: row.try_get(4)?,
+                volume: row.try_get(5)?,
+                quote_turnover: row.try_get(6)?,
+            };
+            let frames: Vec<String> = job.try_get("timeframes")?;
+            let calendar = crate::aggregation::HistoryCalendar::plan_live(
+                &frames,
+                job.try_get("from_unix")?,
+                cursor,
+                cursor,
+                1,
+                &cp,
+            )
+            .map_err(PageError::Invalid)?;
+            page.repaired = calendar
+                .fill_live_gap(&cp, &minute)
+                .map_err(PageError::Invalid)?;
+            if page.repaired.is_none() {
+                return Err(PageError::SourceChanged);
+            }
         }
         page.generation=sqlx::query_scalar("INSERT INTO aggregation_fences(job_id,instrument_id,from_unix,to_unix) VALUES($1::text::uuid,$2,$3,$4)
             ON CONFLICT(job_id) DO UPDATE SET from_unix=excluded.from_unix,to_unix=excluded.to_unix RETURNING generation")
