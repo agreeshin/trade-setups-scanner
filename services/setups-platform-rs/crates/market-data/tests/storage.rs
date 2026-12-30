@@ -2193,7 +2193,7 @@ async fn live_bootstrap() -> Result<(), Error> {
 async fn late_minute_in_open_month() -> Result<(), Error> {
     use market_data::aggregation::Accumulator;
     use market_data::storage::aggregation::{PageError, claim_live, read_live_page};
-    for dense in [false, true] {
+    for (dense, marked) in [(false, false), (true, false), (true, true)] {
         use market_data::storage::{
             aggregation::{LiveLane::*, run_live_once},
             targets::{admit_live, reconcile_live},
@@ -2224,12 +2224,18 @@ async fn late_minute_in_open_month() -> Result<(), Error> {
         let calendar=market_data::aggregation::HistoryCalendar::plan_live(&frames,minute(1).timestamp(),now,now,1000,&before).unwrap();
         let staged=calendar.fill_live_gap(&before,&bar(1,40029,"103")).unwrap();
         assert_eq!(staged.is_some(),dense);
+        if marked {
+            sqlx::query("INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,kind,source) VALUES(1,$1,$1,'no_trade','repair')")
+                .bind(minute(40029)).execute(&mut *other).await?;
+        }
         assert_eq!(insert_candle_batch(other,&[bar(1,40029,"103")],None).await?.inserted,1);
         assert!(matches!(page.source.fence.publication(db).await,Err(PageError::SourceChanged)));
         assert_eq!(month.fill_single_gap(&bar(1,40029,"103"),now).unwrap(),dense);
         sqlx::query("UPDATE aggregation_jobs SET lease_until=now()-interval '1 second' WHERE kind='live'").execute(&mut *db).await?;
         assert!(run_live_once(db,Fresh,30000,1000,now).await.unwrap());
-        if dense {
+        if marked {
+            assert!(sqlx::query_scalar::<_,bool>("SELECT checkpoint#>>'{live,phase}'='catchup' AND cursor_unix<$1 FROM aggregation_jobs WHERE kind='live'").bind(now).fetch_one(&mut *db).await?);
+        } else if dense {
             assert_eq!(sqlx::query_scalar::<_,i64>(head).fetch_one(&mut *db).await?,count+1);
             assert!(sqlx::query_scalar::<_,bool>("SELECT cursor_unix=$1 AND checkpoint#>>'{live,phase}'='fresh' AND EXISTS(SELECT FROM aggregation_dirty WHERE spans @> ($1::bigint-120)) FROM aggregation_jobs WHERE kind='live'").bind(now).fetch_one(&mut *db).await?);
         }
@@ -2241,7 +2247,12 @@ async fn late_minute_in_open_month() -> Result<(), Error> {
         if let Some(staged)=staged {
             let after:serde_json::Value=sqlx::query_scalar("SELECT checkpoint FROM aggregation_jobs WHERE kind='live'").fetch_one(&mut *db).await?;
             assert_eq!(staged["accumulators"],after["accumulators"]);
-            assert_eq!(staged["markedReal"],after["markedReal"]);
+            if marked {
+                assert_eq!(after["markedReal"]["1M"],1);
+                assert_eq!(sqlx::query_scalar::<_,i64>("SELECT (quality->>'noTradeMinutes')::bigint FROM aggregation_heads WHERE instrument_id=1 AND timeframe='1M'").fetch_one(&mut *db).await?,0);
+            } else {
+                assert_eq!(staged["markedReal"],after["markedReal"]);
+            }
         }
         assert!(sqlx::query_scalar::<_,bool>("SELECT cursor_unix=$1 AND checkpoint#>>'{live,phase}'='fresh' FROM aggregation_jobs WHERE kind='live'").bind(now).fetch_one(&mut *db).await?);
         Ok(())
