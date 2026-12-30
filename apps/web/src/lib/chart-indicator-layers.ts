@@ -20,8 +20,10 @@ const sameOutputs = (a: readonly { name: string; quality: unknown }[], b: readon
   a.length === b.length && a.every((item, index) => item.name === b[index]!.name && sameQuality(item.quality, b[index]!.quality));
 const sameValue = (a: IndicatorValue, b: IndicatorValue): boolean => a.openAt === b.openAt && a.closeAt === b.closeAt && a.availableAt === b.availableAt
   && a.value === b.value && sameQuality(a.quality, b.quality);
+// activeAtFrom is derived by the server from the request's `from`; it is not rendered and must
+// not make a retained ray look changed when a later page re-admits it with another window.
 const sameRay = (a: IndicatorRay, b: IndicatorRay): boolean => a.id === b.id && a.anchorAt === b.anchorAt && a.availableAt === b.availableAt
-  && a.price === b.price && a.endedAt === b.endedAt && a.endAvailableAt === b.endAvailableAt && a.activeAtFrom === b.activeAtFrom;
+  && a.price === b.price && a.endedAt === b.endedAt && a.endAvailableAt === b.endAvailableAt;
 const sameAnchor = (a: IndicatorDivergence["anchor"], b: IndicatorDivergence["anchor"]): boolean => a.priceAt === b.priceAt && a.rsiAt === b.rsiAt && a.price === b.price && a.rsi === b.rsi;
 const sameZone = (a: IndicatorDivergence, b: IndicatorDivergence): boolean => a.id === b.id && a.direction === b.direction && a.startAt === b.startAt
   && a.endAt === b.endAt && a.throughAt === b.throughAt && a.price === b.price && a.rsi === b.rsi && a.multiplicity === b.multiplicity
@@ -41,6 +43,9 @@ const sameEvent = (a: IndicatorEvent, b: IndicatorEvent): boolean => a.kind === 
   && a.availableAt === b.availableAt;
 const sameArray = <T>(a: readonly T[], b: readonly T[], same: (x: T, y: T) => boolean): boolean =>
   a.length === b.length && a.every((item, index) => same(item, b[index]!));
+/** One display order for a single page and for any merge: start time, then stable server ID. */
+const orderByStart = <T>(items: readonly T[], at: (item: T) => number, id: (item: T) => string): T[] =>
+  [...items].sort((a, b) => at(a) - at(b) || id(a).localeCompare(id(b)));
 const segmentRoot = (segment: IndicatorImbalanceSegment): string =>
   JSON.stringify([segment.timeframe, segment.direction, segment.startAt, segment.originalLower, segment.originalUpper]);
 
@@ -97,14 +102,19 @@ export function mergeIndicatorPage(previous: IndicatorResult | undefined, page: 
   const events = mergeLayerItems(previous?.events, page.events, range, (event) => `${event.kind}:${event.objectId}:${event.availableAt}`,
     (event) => event.availableAt >= range.from && event.availableAt < range.to, sameEvent);
   const mergedValues = values.items.filter((point) => point.openAt >= domain.from && point.openAt < domain.to).sort((a, b) => a.openAt - b.openAt);
-  // Keep the server/object insertion order: triangle labels and overlapping imbalance fills
-  // depend on it. A single page therefore renders in exactly the server's order.
-  const mergedObjects = objects.items.filter((ray) => ray.anchorAt < domain.to && (ray.endedAt === null || ray.endedAt > domain.from))
-    .sort((a, b) => a.anchorAt - b.anchorAt || a.id.localeCompare(b.id));
-  const mergedZones = zones.items.filter((zone) => zone.startAt < domain.to && (zone.endAt === null || zone.endAt > domain.from));
-  const mergedSegments = segments.items.filter((segment) => segment.startAt < domain.to && (segment.endAt === null || segment.endAt > domain.from));
-  const mergedTriangles = triangles.items.filter((triangle) => triangle.startAt < domain.to && triangle.endAt > domain.from);
-  const mergedEvents = events.items.sort((a, b) => a.availableAt - b.availableAt || a.objectId.localeCompare(b.objectId));
+  // Triangle label lanes and hover tie-breaks depend on list order. The server orders rays by
+  // RayId hash and triangles by discovery, which a merge cannot reproduce, so every collection
+  // gets one deterministic client order that is identical for one page and for any merge.
+  const mergedObjects = orderByStart(objects.items.filter((ray) => ray.anchorAt < domain.to && (ray.endedAt === null || ray.endedAt > domain.from)), (ray) => ray.anchorAt, (ray) => ray.id);
+  const mergedZones = orderByStart(zones.items.filter((zone) => zone.startAt < domain.to && (zone.endAt === null || zone.endAt > domain.from)), (zone) => zone.startAt, (zone) => zone.id);
+  // Closed pieces paint before the active remainders, as on the server; each group by start/ID.
+  const retainedSegments = segments.items.filter((segment) => segment.startAt < domain.to && (segment.endAt === null || segment.endAt > domain.from));
+  const mergedSegments = [
+    ...orderByStart(retainedSegments.filter((segment) => segment.endAt !== null), (segment) => segment.startAt, (segment) => segment.id),
+    ...orderByStart(retainedSegments.filter((segment) => segment.endAt === null), (segment) => segment.startAt, (segment) => segment.id),
+  ];
+  const mergedTriangles = orderByStart(triangles.items.filter((triangle) => triangle.startAt < domain.to && triangle.endAt > domain.from), (triangle) => triangle.startAt, (triangle) => triangle.id);
+  const mergedEvents = orderByStart(events.items.filter((event) => event.availableAt >= domain.from && event.availableAt < domain.to), (event) => event.availableAt, (event) => event.objectId);
   let changed = previous === undefined || values.changed || objects.changed || zones.changed || segments.changed || triangles.changed || events.changed;
   if (previous) {
     if (mergedValues.length !== previous.values.length || mergedObjects.length !== previous.objects.length
@@ -128,18 +138,4 @@ export function mergeIndicatorPage(previous: IndicatorResult | undefined, page: 
       ...(mergedTriangles.length || page.triangles !== undefined || previous?.triangles !== undefined ? { triangles: mergedTriangles } : {}),
     },
   };
-}
-
-/** Deep equality for already parsed results; used to avoid rebuilding unchanged primitives. */
-export function sameIndicatorResult(a: IndicatorResult | undefined, b: IndicatorResult | undefined): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return computationKey(a.instance) === computationKey(b.instance) && sameQuality(a.quality, b.quality) && sameOutputs(a.outputs, b.outputs)
-    && a.sourceManifestId === b.sourceManifestId
-    && a.values.length === b.values.length && a.values.every((value, index) => sameValue(value, b.values[index]!))
-    && a.objects.length === b.objects.length && a.objects.every((ray, index) => sameRay(ray, b.objects[index]!))
-    && (a.zones?.length ?? 0) === (b.zones?.length ?? 0) && (a.zones ?? []).every((zone, index) => sameZone(zone, b.zones![index]!))
-    && (a.imbalanceSegments?.length ?? 0) === (b.imbalanceSegments?.length ?? 0) && (a.imbalanceSegments ?? []).every((segment, index) => sameSegment(segment, b.imbalanceSegments![index]!))
-    && (a.triangles?.length ?? 0) === (b.triangles?.length ?? 0) && (a.triangles ?? []).every((triangle, index) => sameTriangle(triangle, b.triangles![index]!))
-    && a.events.length === b.events.length && a.events.every((event, index) => sameEvent(event, b.events[index]!));
 }

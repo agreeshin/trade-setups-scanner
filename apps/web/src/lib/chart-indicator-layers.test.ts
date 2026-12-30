@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { indicatorDue, mergeIndicatorPage, sameIndicatorResult } from "./chart-indicator-layers";
+import { indicatorDue, mergeIndicatorPage } from "./chart-indicator-layers";
 import type { IndicatorComputation, IndicatorRay, IndicatorResult, IndicatorTriangle } from "./chart-indicators";
 
 const pivot = { instanceId: "pivot", definitionId: "pivot-high-ray", version: 1, params: { leftMinutes: 720, rightMinutes: 720 } } as IndicatorComputation;
@@ -77,10 +77,33 @@ describe("incremental indicator layer merge", () => {
     expect(merged.changed).toBe(true);
     expect(merged.result.objects.map((item) => item.id)).toEqual([]);
   });
-  it("compares parsed results deeply for renderer identity checks", () => {
-    const a = result(pivot, [ray("a", 100)]);
-    const b = result(pivot, [ray("a", 100)]);
-    expect(sameIndicatorResult(a, b)).toBe(true);
-    expect(sameIndicatorResult(a, result(pivot, [ray("a", 101)]))).toBe(false);
+  it("does not treat a request-window dependent activeAtFrom as a change of a retained ray", () => {
+    const first = result(pivot, [ray("a", 100)]);
+    const admitted = { ...ray("a", 100), activeAtFrom: false };
+    const merged = mergeIndicatorPage(first, result(pivot, [admitted, ray("b", 700)]), { from: 500, to: 1000 }, domain);
+    expect(merged.changed).toBe(true);
+    // Only the genuinely new ray is reported; the re-admitted one keeps its identity semantics.
+    expect(merged.result.objects.map((item) => item.id)).toEqual(["a", "b"]);
+    const repeated = mergeIndicatorPage(merged.result, result(pivot, [ray("a", 100), ray("b", 700)]), { from: 500, to: 1000 }, domain);
+    expect(repeated.changed).toBe(false);
+    expect(repeated.result).toBe(merged.result);
+  });
+  it("orders every collection by start and ID identically for one page and for a merge", () => {
+    const zone = (id: string, startAt: number) => ({ id, direction: "bullish" as const, startAt, endAt: null, throughAt: startAt + 60, price: "1", rsi: "20", multiplicity: 1, endReason: null, anchor: { priceAt: startAt, rsiAt: startAt, price: "1", rsi: "20" } });
+    const segment = (id: string, startAt: number, endAt: number | null) => ({ id, timeframe: "1h" as const, direction: "bearish" as const, lower: "100", upper: "120", originalLower: "100", originalUpper: "120", startAt, endAt });
+    const event = (objectId: string, availableAt: number) => ({ kind: "confirmed" as const, objectId, anchorAt: availableAt - 60, availableAt });
+    const full: IndicatorResult = { ...result(pivot, [ray("late-id", 100), ray("early-id", 100)]), zones: [zone("z2", 900), zone("z1", 100)], imbalanceSegments: [segment("s-open-late", 900, null), segment("s-closed-late", 800, 850), segment("s-closed-early", 100, 150), segment("s-open-early", 700, null)], triangles: [triangle("t2", 900), triangle("t1", 100)], events: [event("b", 900), event("a", 100)] };
+    const single = mergeIndicatorPage(undefined, full, { from: 0, to: 1000 }, domain).result;
+    const [left, right] = [0, 500].map((from) => ({ ...full, objects: full.objects.filter((item) => item.anchorAt >= from && item.anchorAt < from + 500), zones: full.zones!.filter((item) => item.startAt >= from && item.startAt < from + 500), imbalanceSegments: full.imbalanceSegments!.filter((item) => item.startAt >= from && item.startAt < from + 500 || item.endAt === null), triangles: full.triangles!.filter((item) => item.startAt >= from && item.startAt < from + 500), events: full.events.filter((item) => item.availableAt >= from && item.availableAt < from + 500) })) as [IndicatorResult, IndicatorResult];
+    const merged = mergeIndicatorPage(mergeIndicatorPage(undefined, left, { from: 0, to: 500 }, domain).result, right, { from: 500, to: 1000 }, domain).result;
+    const ids = (value: IndicatorResult) => ({ objects: value.objects.map((item) => item.id), zones: value.zones!.map((item) => item.id), segments: value.imbalanceSegments!.map((item) => item.id), triangles: value.triangles!.map((item) => item.id), events: value.events.map((item) => item.objectId) });
+    expect(ids(single)).toEqual({ objects: ["early-id", "late-id"], zones: ["z1", "z2"], segments: ["s-closed-early", "s-closed-late", "s-open-early", "s-open-late"], triangles: ["t1", "t2"], events: ["a", "b"] });
+    expect(ids(merged)).toEqual(ids(single));
+  });
+  it("clips retained events to the rendered domain like every other collection", () => {
+    const first: IndicatorResult = { ...result(pivot, [ray("a", 100)]), events: [{ kind: "confirmed", objectId: "a", anchorAt: 100, availableAt: 160 }] };
+    const merged = mergeIndicatorPage(first, result(pivot, [ray("a", 100)]), { from: 500, to: 1000 }, { from: 200, to: 9_000 });
+    expect(merged.changed).toBe(true);
+    expect(merged.result.events).toEqual([]);
   });
 });

@@ -36,7 +36,8 @@ const sameList = <T>(a: readonly T[], b: readonly T[], same: (x: T, y: T) => boo
   a === b || (a.length === b.length && a.every((item, index) => same(item, b[index]!)));
 const sameRayItem = (a: RenderRay, b: RenderRay): boolean => a.id === b.id
   && a.ray.anchorAt === b.ray.anchorAt && a.ray.availableAt === b.ray.availableAt && a.ray.price === b.ray.price
-  && a.ray.endedAt === b.ray.endedAt && a.ray.endAvailableAt === b.ray.endAvailableAt && a.ray.activeAtFrom === b.ray.activeAtFrom
+  // activeAtFrom depends on the request window, not on the drawn ray (see chart-indicator-layers).
+  && a.ray.endedAt === b.ray.endedAt && a.ray.endAvailableAt === b.ray.endAvailableAt
   && styleKey(a.style) === styleKey(b.style);
 const sameZoneItem = (a: RenderDivergence, b: RenderDivergence): boolean => a.id === b.id
   && a.zone.startAt === b.zone.startAt && a.zone.endAt === b.zone.endAt && a.zone.throughAt === b.zone.throughAt
