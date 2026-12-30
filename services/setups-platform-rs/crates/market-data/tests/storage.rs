@@ -2191,11 +2191,14 @@ async fn live_bootstrap() -> Result<(), Error> {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn late_minute_in_open_month() -> Result<(), Error> {
-    use market_data::storage::{
-        aggregation::{LiveLane::*, run_live_once},
-        targets::{admit_live, reconcile_live},
-    };
-    with_connections(async |db,other| {
+    use market_data::aggregation::Accumulator;
+    use market_data::storage::aggregation::{PageError, claim_live, read_live_page};
+    for dense in [false, true] {
+        use market_data::storage::{
+            aggregation::{LiveLane::*, run_live_once},
+            targets::{admit_live, reconcile_live},
+        };
+        with_connections(async |db,other| {
         let schema:String=sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
         let options=std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path",schema.as_str())]);
         let pool=sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options).await?;
@@ -2203,19 +2206,34 @@ async fn late_minute_in_open_month() -> Result<(), Error> {
         sqlx::query("UPDATE collection_targets SET enabled=(instrument_id=1)").execute(&pool).await?;
         reconcile_live(&pool,now-180).await?;
         insert_candle_batch(db,&[bar(1,1,"101"),bar(1,40028,"101"),bar(1,40030,"102")],None).await?;
+        if dense {
+            sqlx::query("INSERT INTO candles(instrument_id,open_time,open,high,low,close,volume,quote_turnover) SELECT 1,to_timestamp($1::bigint+i*60),101,101,101,101,1,101 FROM generate_series(1,40026) i").bind(minute(1).timestamp()).execute(&mut *db).await?;
+        }
         assert!(admit_live(&pool,Default::default(),now).await?);
         for _ in 0..50 {if !run_live_once(db,Catchup{history_allowed:true},30000,1000,now).await.unwrap(){break}}
         let head="SELECT real_minutes::bigint FROM aggregation_heads WHERE instrument_id=1 AND timeframe='1M'";
-        assert_eq!(sqlx::query_scalar::<_,i64>(head).fetch_one(&mut *db).await?,3);
+        let count=if dense {40029} else {3};
+        assert_eq!(sqlx::query_scalar::<_,i64>(head).fetch_one(&mut *db).await?,count);
+        let state="SELECT checkpoint#>'{accumulators,1M}' FROM aggregation_jobs WHERE kind='live'";
+        let mut month=Accumulator::restore(&sqlx::query_scalar(state).fetch_one(&mut *db).await?).unwrap();
+        sqlx::query("UPDATE aggregation_jobs SET not_before=now() WHERE kind='live'").execute(&mut *db).await?;
+        let job=claim_live(db,Fresh,30000,1000,now).await?.unwrap();
+        let page=read_live_page(db,&job,now,1000).await.unwrap();
         assert_eq!(insert_candle_batch(other,&[bar(1,40029,"103")],None).await?.inserted,1);
+        assert!(matches!(page.source.fence.publication(db).await,Err(PageError::SourceChanged)));
+        assert_eq!(month.fill_single_gap(&bar(1,40029,"103"),now).unwrap(),dense);
+        sqlx::query("UPDATE aggregation_jobs SET lease_until=now()-interval '1 second' WHERE kind='live'").execute(&mut *db).await?;
         assert!(run_live_once(db,Fresh,30000,1000,now).await.unwrap());
         admit_live(&pool,Default::default(),now).await?;
         pool.close().await;
         for _ in 0..50 {if !run_live_once(db,Catchup{history_allowed:true},30000,1000,now).await.unwrap(){break}}
-        assert_eq!(sqlx::query_scalar::<_,i64>(head).fetch_one(&mut *db).await?,4);
+        assert_eq!(sqlx::query_scalar::<_,i64>(head).fetch_one(&mut *db).await?,count+1);
+        if dense {assert_eq!(json!(month),sqlx::query_scalar::<_,serde_json::Value>(state).fetch_one(&mut *db).await?);}
         assert!(sqlx::query_scalar::<_,bool>("SELECT cursor_unix=$1 AND checkpoint#>>'{live,phase}'='fresh' FROM aggregation_jobs WHERE kind='live'").bind(now).fetch_one(&mut *db).await?);
         Ok(())
-    }).await
+    }).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
