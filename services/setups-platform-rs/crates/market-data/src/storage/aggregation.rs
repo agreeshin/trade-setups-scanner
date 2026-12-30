@@ -333,6 +333,8 @@ impl RepairPlan {
                 .execute(&mut *tx)
                 .await?;
             if !super::targets::has_capacity(&mut tx, limits, (hi - lo) / 60, None).await? {
+                // The worker may pause before its next query would flush a deferred rollback.
+                tx.rollback().await?;
                 return Ok(false);
             }
         }
@@ -344,6 +346,7 @@ impl RepairPlan {
             AND NOT EXISTS(SELECT FROM aggregation_jobs WHERE instrument_id=$1 AND kind='repair' AND status IN ('queued','running')) FOR UPDATE")
             .bind(self.instrument).bind(self.generation).bind(self.dirty_from).bind(self.to).fetch_optional(&mut *tx).await?;
         if current.is_none() {
+            tx.rollback().await?;
             return Ok(false);
         }
         if repair {

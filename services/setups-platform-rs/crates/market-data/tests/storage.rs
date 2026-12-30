@@ -1931,7 +1931,11 @@ async fn repair_selection() -> Result<(), Error> {
         assert_eq!(plan.frames,["2m"]);
         use market_data::storage::aggregation::Limits;
         let limits=Limits::default();
+        let owner_pid: i32=sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *db).await?;
         assert!(!plan.enqueue(db,Limits{bytes:1,..limits}).await?);
+        // The worker can pause under WS pressure without another query to flush SQLx's rollback.
+        assert!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE pid=$1 AND locktype='advisory' AND objid=716243921 AND granted)")
+            .bind(owner_pid).fetch_one(&mut *other).await?, "repair refusal retained admission lock");
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT lower(spans) FROM aggregation_dirty").fetch_one(&mut *db).await?,lo-60);
         assert!(plan.enqueue(db,limits).await?);
         let stale=claim_repair(db,true,30000).await?.unwrap();
