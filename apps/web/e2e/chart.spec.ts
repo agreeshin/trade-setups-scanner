@@ -1432,7 +1432,7 @@ test("server rays, real RSI gap/width 5, native price-RSI resize and style chang
   await expect(pivot.getByLabel("Цвет линии", { exact: true })).toHaveValue("#4caf50");
   await pivot.getByLabel("Цвет линии", { exact: true }).fill("#ff00ff"); await pivot.getByLabel("Толщина, px").fill("5"); await pivot.getByRole("button", { name: "Применить Экстремум 1" }).click();
   await expect.poll(() => fixture.indicatorRequests.length).toBe(2);
-  await dialog.getByRole("button", { name: "Добавить RSI" }).click(); await expect.poll(() => fixture.indicatorRequests.length).toBe(3);
+  await dialog.getByRole("button", { name: "Добавить RSI", exact: true }).click(); await expect.poll(() => fixture.indicatorRequests.length).toBe(3);
   const rsi = dialog.getByRole("region", { name: "RSI 2", exact: true }); await rsi.getByLabel("Цвет линии", { exact: true }).fill("#00ffff"); await rsi.getByLabel("Толщина, px").fill("5"); await rsi.getByRole("button", { name: "Применить RSI 2" }).click();
   for (const checkbox of await rsi.getByRole("checkbox").all()) await expect(checkbox).toBeDisabled();
   await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
