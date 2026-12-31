@@ -1,0 +1,67 @@
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { ProfileSummary } from "../lib/profiles-api";
+import { ProfilesPage } from "./profiles-page";
+
+const summary: ProfileSummary[] = [
+  { id: "adaptive-1", kind: "adaptive", algorithmId: "triangles_bullish", source: { studyId: 17, generationId: 21 }, minSetupsPerDay: 4, direction: "long",
+    selectedCell: { tpPct: 14, slPct: 4, rawR: 0.32 }, meanExpectancy: 0.21, desiredRunning: true, status: "active", activeStatus: "active", pendingStatus: null,
+    liveReadinessSummary: { generationId: 21, totalInstruments: 822, readyInstruments: 815, waitingInstruments: 7, waitingReasons: [{ reason: "insufficient_history", count: 7 }], otherWaitingInstruments: 0 }, updatedAt: "2026-12-31T10:00:00Z" },
+  { id: "manual-9", kind: "manual", algorithmId: "triangles_bearish", source: { studyId: 42, generationId: null }, minSetupsPerDay: 2, direction: "short", selectedCell: null,
+    desiredRunning: true, status: "warming", activeStatus: "inactive", pendingStatus: "warming", pendingGenerationId: 30, liveReadinessSummary: null, blockingReason: null },
+  { id: "fixed-1", kind: "fixed", algorithmId: "triangles_bullish", label: "Профиль 1", algorithmVersion: "1", enabled: true,
+    status: { state: "partial", ready: 812, total: 848, waiting: 36, errors: 0, lastScanAt: "2026-12-31T10:00:00Z" }, fixedAnalytics: { direction: "long", tpPct: 4, slPct: 2, timeShiftMinutes: 0, priceChangePct: null } },
+  { id: "fixed-2", kind: "fixed", algorithmId: "triangles_bullish", label: "Профиль 2", algorithmVersion: "1", enabled: false, status: { state: "stopped", ready: 0, total: 0, waiting: 0, errors: 0 }, fixedAnalytics: null },
+];
+
+beforeEach(() => {
+  vi.stubGlobal("fetch", vi.fn((path: string) => {
+    if (path === "/v1/profiles") return Promise.resolve(Response.json({ profiles: summary }));
+    if (path === "/v1/algorithms?scope=manual") return Promise.resolve(Response.json({ algorithms: [{ id: "triangles_bullish", name: "Бычьи треугольники", externalName: "Бычьи треугольники" }, { id: "triangles_bearish", name: "Медвежьи треугольники" }] }));
+    return Promise.resolve(Response.json({}));
+  }));
+});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+const table = () => screen.getByRole("table", { name: "Сводные профили" });
+const rows = () => within(table()).getAllByRole("row").slice(1);
+/** The status badge is the fifth column; the second column holds the type badge. */
+const statusBadge = (row: HTMLElement) => row.querySelectorAll("td")[4]!.querySelector('[data-slot="badge"]')!;
+
+it("combines adaptive, manual and constant-parameter profiles with short informative statuses", async () => {
+  render(<ProfilesPage />);
+  await screen.findByRole("table", { name: "Сводные профили" });
+  expect(rows()).toHaveLength(4);
+  const [adaptive, manual, fixed, stopped] = rows() as [HTMLElement, HTMLElement, HTMLElement, HTMLElement];
+  expect(within(adaptive).getByText("Адаптивный")).toBeInTheDocument();
+  expect(within(adaptive).getByText("Исследование #17")).toBeInTheDocument();
+  expect(statusBadge(adaptive)).toHaveTextContent("Активны 815 из 822");
+  expect(statusBadge(adaptive)).toHaveClass("text-warning");
+  expect(within(manual).getByText("Ручной")).toBeInTheDocument();
+  expect(statusBadge(manual)).toHaveTextContent("Прогрев");
+  expect(statusBadge(manual)).toHaveClass("text-warning");
+  expect(within(fixed).getByText("Постоянные параметры")).toBeInTheDocument();
+  expect(within(fixed).getByText("Профиль 1 · v1")).toBeInTheDocument();
+  expect(within(fixed).getByText("LONG · TP 4% / SL 2%")).toBeInTheDocument();
+  expect(statusBadge(fixed)).toHaveTextContent("Активны 812 из 848");
+  expect(statusBadge(stopped)).toHaveTextContent("Остановлен");
+  expect(screen.queryByText(/Готовы 815 из 822/)).not.toBeInTheDocument();
+  fireEvent.mouseEnter(statusBadge(adaptive));
+  const tooltip = within(await screen.findByRole("tooltip"));
+  expect(tooltip.getByText("Готовы 815 из 822; ожидают 7.")).toBeVisible();
+  expect(tooltip.getByText("insufficient_history: 7")).toBeVisible();
+  expect(tooltip.getByText("Среднее МО: 0.21 R")).toBeVisible();
+  fireEvent.keyDown(document, { key: "Escape" });
+  fireEvent.mouseEnter(statusBadge(fixed));
+  expect(within(await screen.findByRole("tooltip")).getByText(/Готовы 812 из 848; ожидают 36; ошибок 0\./)).toBeVisible();
+});
+
+it("filters to running profiles only without offering any controls", async () => {
+  render(<ProfilesPage />);
+  await screen.findByRole("table", { name: "Сводные профили" });
+  expect(within(table()).queryByRole("button")).toBeNull();
+  fireEvent.change(screen.getByRole("combobox", { name: "Фильтр профилей" }), { target: { value: "active" } });
+  expect(rows()).toHaveLength(3);
+  expect(within(table()).queryByText("Остановлен")).toBeNull();
+  expect(within(table()).queryByText("Профиль 2")).toBeNull();
+});

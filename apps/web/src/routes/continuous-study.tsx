@@ -171,6 +171,13 @@ function pendingErrorMessage(value: unknown): string | null {
   return "Сервер не передал текстовое описание ошибки.";
 }
 
+const BLOCKING_REASON_TEXT: Record<string, string> = {
+  global_live_disabled: "Общий live выключен",
+  adaptive_permission_disabled: "Адаптивный live не разрешён",
+  native_activation_authority_cut_closed: "Активация native-профиля пока закрыта: профиль сохранён остановленным",
+};
+export const blockingReasonText = (reason: string): string => BLOCKING_REASON_TEXT[reason] ?? reason.slice(0, 120);
+
 function SlotPending({ slot }: { slot: AdaptiveProfile }) {
   const legacy = slot.pendingGenerationId === undefined && slot.pendingStatus === undefined;
   const current = hasCurrentCandidate(slot);
@@ -271,6 +278,7 @@ function ProfileStatusBadge({ profile, available }: { profile: AdaptiveProfile; 
     <span className="font-medium">{status.label}</span>
     {profile.pendingStatus && <span>Кандидат: {profile.pendingStatus}</span>}
     <SlotReadiness slot={profile} invalid={invalid} />
+    {profile.blockingReason && <span>{blockingReasonText(profile.blockingReason)}</span>}
     {problems.map((problem, index) => <span key={index} className="text-danger">{problem}</span>)}
   </div>}><Badge variant={status.variant}>{status.label}</Badge></Tooltip>;
 }
@@ -286,7 +294,7 @@ function ManualProfiles({ algorithm, controller, profiles }: { algorithm: Algori
     const ok = await controller.removeManual(target);
     setDeleting(false);
     setDeleteTarget(null);
-    if (ok) toast.push("success", `Профиль из исследования #${target.studyId ?? "—"} будет удалён после остановки.`);
+    if (ok) toast.push("success", `Профиль из исследования #${target.sourceStudyId ?? target.studyId ?? "—"} будет удалён после остановки.`);
     else toast.push("error", controller.rowErrors[target.id] ?? "Не удалось удалить профиль.");
   }
   return <section className="grid gap-2">
@@ -295,7 +303,7 @@ function ManualProfiles({ algorithm, controller, profiles }: { algorithm: Algori
       <TableHeader><TableRow>{["ID", "Источник", "Направление / TP-SL", "Среднее МО", "Статус", "Действия"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
       <TableBody>{profiles.map((profile) => <TableRow key={profile.id}>
         <TableCell>{profile.id}</TableCell>
-        <TableCell>{profile.studyId === null ? "—" : `Исследование #${profile.studyId}`}</TableCell>
+        <TableCell>{(profile.sourceStudyId ?? profile.studyId) === null ? "—" : `Исследование #${profile.sourceStudyId ?? profile.studyId}`}</TableCell>
         <TableCell>{profile.selectedCell ? <>{`${profile.direction?.toUpperCase() ?? ""} · TP ${profile.selectedCell.tpPct}% / SL ${profile.selectedCell.slPct}% · ${profile.selectedCell.rawR.toFixed(2)} R`}</> : "Нет пригодного результата"}</TableCell>
         <TableCell><SlotMatrixMean slot={profile} /></TableCell>
         <TableCell><ProfileStatusBadge profile={profile} available={controller.available} /></TableCell>
@@ -323,7 +331,7 @@ function ProfileControl({ profile, controller }: { profile: AdaptiveProfile; con
     {profile.desiredRunning && profile.initializationStatus === "exhausted" && <IconButton label={`Повторить запуск адаптивного профиля ${profile.id}`} icon={Play} filled disabled={!controller.available || controller.busy[profile.id] !== undefined || profile.status === "stopping" || profile.blockingReason !== null} onClick={() => { void controller.command(profile, "play"); }} />}
     {profile.status === "stopping" && <span className="text-xs">Останавливается · ожидаем drain</span>}
     {profile.initializationStatus === "exhausted" && <span className="text-xs">Попытки исчерпаны: {profile.pendingAttempts}/{profile.attemptLimit}. Play выдаст ещё 3.</span>}
-    {profile.blockingReason && <span className="text-xs">{profile.blockingReason === "global_live_disabled" ? "Общий live выключен" : profile.blockingReason === "adaptive_permission_disabled" ? "Адаптивный live не разрешён" : profile.blockingReason.slice(0, 120)}</span>}
+    {profile.blockingReason && <span className="text-xs">{blockingReasonText(profile.blockingReason)}</span>}
     {controller.rowErrors[profile.id] && <Alert variant="destructive" role="alert">{controller.rowErrors[profile.id]}</Alert>}
   </div>;
 }

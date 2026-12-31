@@ -169,6 +169,10 @@ async fn load_triangle_profiles<const B: bool>(
 ) -> Result<Vec<super::triangle_window::ProfileSpec<B>>, WorkerError> {
     let algorithm_id =
         setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+    // Engines of the previous plan have exited: drop profiles deleted while running.
+    if let Err(error) = setups_db::fixed_profiles::purge_deleted(pool, "admin").await {
+        eprintln!("triangle profile purge failed: {error}");
+    }
     let rows = sqlx::query(
         "select id,algorithm_version,params,fixed_analytics from fixed_live_profiles
          where owner_id='admin' and algorithm_id=$1 and enabled and not delete_requested

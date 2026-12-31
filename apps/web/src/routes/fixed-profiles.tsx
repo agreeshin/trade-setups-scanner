@@ -3,7 +3,6 @@ import { Play, Plus, Settings, Square, Trash2 } from "lucide-react";
 import { Alert } from "../components/ui/alert";
 import { Badge, type BadgeVariant } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
-import { Checkbox } from "../components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../components/ui/dialog";
 import { Field } from "../components/ui/field";
 import { IconButton } from "../components/ui/icon-button";
@@ -13,45 +12,18 @@ import { Spinner } from "../components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { Tooltip } from "../components/ui/tooltip";
 import { useToast } from "../components/ui/toast";
-import { ParameterInput, TriangleFlag } from "../components/algorithm-parameter-input";
-import { algorithmParameterDisplayLabel, getParameter, groupIndicatorParameters, parameterText, parseParameter, setParameter, type AlgorithmParams } from "../lib/algorithm-parameters";
-import { groupTriangleParameters, triangleSide } from "../lib/triangle-parameter-groups";
+import { algorithmParameterDisplayLabel, getParameter, parameterText, parseParameter, setParameter, type AlgorithmParams } from "../lib/algorithm-parameters";
+import { triangleSide } from "../lib/triangle-parameter-groups";
 import {
   createFixedProfile, deleteFixedProfile, listFixedProfiles, setFixedProfileEnabled, updateFixedProfile,
   type FixedAnalytics, type FixedProfile, type FixedProfileBody,
 } from "../lib/profiles-api";
 import { algorithmDisplayName, errorText, parseFixedAnalytics, type Algorithm } from "./platform-controls";
-
-const groups = [
-  { title: "Цена и объём", keys: ["priceGrowthPct", "priceDropPct", "windowMinutes", "volumeMultiplier"] },
-  { title: "Базовый объём", keys: ["baselineLongDays", "baselineShortDays"] },
-  { title: "Качество данных и повторные сигналы", keys: ["cooldownMinutes", "maxGapPercent", "maxConsecutiveGapMinutes", "requiredRecentMinutes"] },
-];
-
-type AnalyticsDraft = { direction: "long" | "short"; tpPct: string; slPct: string; timeShiftMinutes: string; priceChangePct: string | null };
-
-function defaultAnalytics(algorithm: Algorithm, saved: FixedAnalytics | null | undefined): AnalyticsDraft {
-  const direction = algorithm.studyDirections.length === 1 ? algorithm.studyDirections[0] : saved?.direction ?? algorithm.studyDirections[0];
-  return {
-    direction,
-    tpPct: saved?.tpPct == null ? "" : String(saved.tpPct),
-    slPct: saved?.slPct == null ? "" : String(saved.slPct),
-    timeShiftMinutes: String(saved?.timeShiftMinutes ?? 0),
-    priceChangePct: saved?.priceChangePct == null ? null : String(saved.priceChangePct),
-  };
-}
-
-function versionFields(algorithm: Algorithm, version: string) {
-  return version === "2" ? algorithm.geometryDraft?.fields ?? algorithm.fields : algorithm.fields;
-}
-
-function versionDefaults(algorithm: Algorithm, version: string): AlgorithmParams {
-  return version === "2" ? algorithm.geometryDraft?.params ?? algorithm.params : algorithm.fixedParams ?? algorithm.params;
-}
+import { AlgorithmParamFields, AnalyticsFields, defaultAnalytics, paramsDraft, versionDefaults, versionFields, type AnalyticsDraft } from "./algorithm-settings-fields";
+import { TriangleLatency, type DirectionalLiveStatus } from "./triangle-latency";
 
 function profileParams(profile: FixedProfile | null | undefined, algorithm: Algorithm, version: string): Record<string, string> {
-  const initial = profile?.params ?? versionDefaults(algorithm, version);
-  return Object.fromEntries(versionFields(algorithm, version).map((field) => [field.key, parameterText(getParameter(initial, field))]));
+  return paramsDraft(profile?.params ?? versionDefaults(algorithm, version), versionFields(algorithm, version));
 }
 
 export function FixedProfiles({ algorithm, selected, onSaved }: { algorithm: Algorithm; selected: boolean; onSaved: () => void }) {
@@ -169,17 +141,42 @@ function profileSummary(algorithm: Algorithm, profile: FixedProfile): string {
   return fields.slice(0, 4).map((field) => `${algorithmParameterDisplayLabel(field)}: ${parameterText(getParameter(profile.params, field))}`).join(" · ");
 }
 
+/** The engine's full pass report; only known public fields are rendered. */
+function directionalDetail(detail: unknown): DirectionalLiveStatus | null {
+  if (detail === null || typeof detail !== "object") return null;
+  const value = detail as Partial<DirectionalLiveStatus>;
+  if (typeof value.state !== "string") return null;
+  return value as DirectionalLiveStatus;
+}
+
 function fixedStatus(profile: FixedProfile): { label: string; variant: BadgeVariant; detail: ReactNode } {
   if (!profile.enabled) return { label: "Остановлен", variant: "neutral", detail: <span>Профиль выключен.</span> };
   const status = profile.status;
   if (!status) return { label: "Ожидание", variant: "warning", detail: <span>Статус ещё не получен от исполнителя.</span> };
-  const base = <span>Готовы {status.ready} из {status.total}; ожидают {status.waiting}; ошибок {status.errors}.{status.lastScanAt ? ` Последний проход: ${new Date(status.lastScanAt).toLocaleString()}.` : ""}</span>;
+  const report = directionalDetail(status.detail);
+  const waitingByTimeframe = Object.entries(report?.waitingFrames ?? {}).filter(([, count]) => (count ?? 0) > 0);
+  const base = <div className="grid gap-1">
+    <span>Готовы {status.ready} из {status.total}; ожидают {status.waiting}; ошибок {status.errors}.{status.lastScanAt ? ` Последний проход: ${new Date(status.lastScanAt).toLocaleString()}.` : ""}</span>
+    {report?.waitingReason && <span>Причина ожидания: {reasonLabel(report.waitingReason)}.</span>}
+    {waitingByTimeframe.length > 0 && <span>Ожидают по таймфреймам: {waitingByTimeframe.map(([timeframe, count]) => `${timeframe} — ${count}`).join(", ")}</span>}
+    {report?.deferred != null && report.deferred > 0 && <span>Отложено инструментов: {report.deferred}.</span>}
+    {report?.pendingInstruments != null && report.pendingInstruments > 0 && <span>Восстанавливается из истории: {report.pendingInstruments}.</span>}
+    {report?.evaluationErrors != null && report.evaluationErrors > 0 && <span>Ошибок расчёта: {report.evaluationErrors}.</span>}
+    {report && <TriangleLatency status={report} />}
+  </div>;
   if (status.state === "error") return { label: "Ошибка", variant: "danger", detail: base };
   if (status.state === "warming") return { label: `Прогрев ${status.ready}/${status.total}`, variant: "warning", detail: base };
+  // Warmup finished, but some instruments still wait for data: show the share instead of claiming full readiness.
   if (status.ready < status.total || status.state === "partial") return { label: `Активны ${status.ready} из ${status.total}`, variant: "warning", detail: base };
   if (status.state === "ready") return { label: "Активно", variant: "success", detail: base };
   return { label: "Ожидание", variant: "warning", detail: base };
 }
+
+const reasonLabels: Record<string, string> = {
+  waiting_tail: "Ожидание свежих закрытых минут", insufficient_history: "Недостаточно истории", history_missing: "Отсутствует история",
+  waiting_frames: "Ожидание прогрева окон", resource_wait: "Ожидание ресурсов сервера", no_instruments: "Нет инструментов",
+};
+const reasonLabel = (reason: string) => reasonLabels[reason] ?? reason;
 
 function FixedProfileDialog({ algorithm, state, onClose, onSaved, onBusy }: {
   algorithm: Algorithm; state: { open: boolean; profile?: FixedProfile; copy?: FixedProfile }; onClose: () => void; onSaved: () => void; onBusy: (busy: number | "new" | null) => void;
@@ -202,13 +199,6 @@ function FixedProfileDialog({ algorithm, state, onClose, onSaved, onBusy }: {
     setError(null);
   }, [state.open, source, algorithm]);
   const fields = versionFields(algorithm, version);
-  const triangles = triangleSide(algorithm.id) !== undefined || algorithm.id === "triangles" || algorithm.fields.some((field) => field.key === "signalMode" && field.options?.includes("retest"));
-  const side = triangleSide(algorithm.id);
-  const indicatorParameters = triangles ? groupTriangleParameters(fields, side) : groupIndicatorParameters(fields);
-  const general = triangles ? [] : groups;
-  const ungrouped = indicatorParameters.ungrouped.filter((field) => !general.some((group) => group.keys.includes(field.key)));
-  const fieldGroups = [...general, ...(ungrouped.length ? [{ title: "Другие параметры", keys: ungrouped.map((field) => field.key) }] : [])];
-  const byKey = new Map(fields.map((field) => [field.key, field]));
   function editVersion(next: string) {
     setVersion(next);
     setParams(profileParams(source && source.algorithmVersion === next ? source : null, algorithm, next));
@@ -247,28 +237,8 @@ function FixedProfileDialog({ algorithm, state, onClose, onSaved, onBusy }: {
           <option value="1">V1</option>
           {algorithm.geometryDraft && <option value="2">V2 · Геометрия</option>}
         </Select>}</Field>
-        {fieldGroups.map((group) => <fieldset key={group.title} className="grid gap-3 sm:grid-cols-2">
-          <legend className="px-1 text-sm font-semibold">{group.title}</legend>
-          {group.keys.map((key) => {
-            const field = byKey.get(key);
-            if (!field) return null;
-            const label = algorithmParameterDisplayLabel(field);
-            return <Field key={key} label={label}>{control => triangles && field.type === "boolean"
-              ? <TriangleFlag field={field} label={label} value={params[key] ?? ""} onChange={(value) => setParams((current) => ({ ...current, [key]: value }))} />
-              : <ParameterInput {...control} field={field} label={label} numeric value={params[key] ?? ""} onChange={(value) => setParams((current) => ({ ...current, [key]: value }))} />}</Field>;
-          })}
-        </fieldset>)}
-        <fieldset className="grid gap-3 sm:grid-cols-2">
-          <legend className="px-1 text-sm font-semibold">Аналитика постоянного live</legend>
-          {algorithm.studyDirections.length === 1 ? <p className="text-sm">Направление: <strong>{analytics.direction.toUpperCase()}</strong></p> : <Field label="Направление сделки">{control => <Select {...control} value={analytics.direction} onChange={(event) => {
-            const direction = algorithm.studyDirections.find((side) => side === event.target.value);
-            if (direction) editAnalytics({ direction });
-          }}>{algorithm.studyDirections.map((side) => <option key={side} value={side}>{side.toUpperCase()}</option>)}</Select>}</Field>}
-          <Field label="Сдвиг входа, мин" hint="От 0 до 43 200 минут после сигнала.">{control => <Input {...control} type="number" step="any" value={analytics.timeShiftMinutes} onChange={(event) => editAnalytics({ timeShiftMinutes: event.target.value })} />}</Field>
-          {(["tpPct", "slPct"] as const).map(key => <Field key={key} label={key === "tpPct" ? "TP, %" : "SL, %"} hint="Больше 0 и не более 100%.">{control => <Input {...control} type="number" step="any" value={analytics[key]} onChange={(event) => editAnalytics({ [key]: event.target.value })} />}</Field>)}
-          <label className="flex items-center gap-2 text-sm"><Checkbox disabled={busy} checked={analytics.priceChangePct !== null} onCheckedChange={(checked) => editAnalytics({ priceChangePct: checked === true ? "0" : null })} />Учитывать смещение цены</label>
-          {analytics.priceChangePct !== null && <Field label="Смещение цены, %" hint="От −100 до 1000%.">{control => <Input {...control} type="number" step="any" value={analytics.priceChangePct ?? ""} onChange={(event) => editAnalytics({ priceChangePct: event.target.value })} />}</Field>}
-        </fieldset>
+        <AlgorithmParamFields algorithm={algorithm} fields={fields} params={params} disabled={busy} onChange={(key, value) => setParams((current) => ({ ...current, [key]: value }))} />
+        <AnalyticsFields algorithm={algorithm} analytics={analytics} disabled={busy} onChange={editAnalytics} />
         {error && <Alert variant="destructive" role="alert">{error}</Alert>}
         <div className="flex justify-end gap-2"><Button type="button" variant="outline" disabled={busy} onClick={onClose}>Отмена</Button><Button type="submit" disabled={busy}>{busy ? "Сохранение…" : "Сохранить"}</Button></div>
       </form>

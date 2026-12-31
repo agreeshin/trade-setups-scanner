@@ -39,6 +39,7 @@ const dropAlgorithm = {
 };
 const runFixture = { id: 7, name: "Рост цены и объёма", symbol: "BTCUSDT", status: "done", cacheHit: false, setupCount: 3, error: null, algorithmId: "price_volume_spike", algorithmVersion: "1.1.1", fromUnix: 100, toUnix: 200, createdAt: "2026-01-01T00:00:00.000Z", params: {} };
 let purgeResponses: { status: number; body: unknown }[] = [];
+let uiSettings: Record<string, unknown> = { existing: "keep" };
 let replayRunsResponse: { runs: Record<string, unknown>[] } = { runs: [] };
 let deleteRunResponse: { status: number; body: unknown } | null = null;
 const requests: { path: string; method: string; body: unknown }[] = [];
@@ -47,6 +48,7 @@ beforeEach(() => {
   replayRunsResponse = { runs: [] };
   deleteRunResponse = null;
   purgeResponses = [];
+  uiSettings = { existing: "keep" };
   vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
     requests.push({ path, method, body: typeof init?.body === "string" ? JSON.parse(init.body) as unknown : null });
@@ -62,7 +64,11 @@ beforeEach(() => {
     if (path === "/v1/history/gap-repairs") data = { jobs: [] };
     if (path === "/v1/history/instruments/1/coverage") data = { instrumentId: 1, firstMinuteUnix: null, lastMinuteUnix: null, totalCandles: 0, intervals: [], gaps: [] };
     if (path === "/v1/history/instruments/coverage-summary") data = { instruments: instruments.map((instrument) => ({ instrumentId: instrument.id, exchange: instrument.exchange, category: instrument.category, symbol: instrument.symbol, status: instrument.status, firstMinuteUnix: null, lastMinuteUnix: null, totalCandles: 0, missingMinutes: 0, verifiedMinutes: 0 })) };
-    if (path === "/v1/settings/ui") data = { value: { existing: "keep" } };
+    if (path === "/v1/settings/ui") {
+      // The server keeps the whole ui document; a PUT replaces top-level keys it names.
+      if (method === "PUT") uiSettings = { ...uiSettings, ...(JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { value?: Record<string, unknown> }).value };
+      data = { value: uiSettings };
+    }
     if (path.startsWith("/v1/setups/outcomes/refresh")) data = { snapshotId: 601, observedThroughUnix: 200, processed: 0, computed: 0, updated: 0, nextCursor: null };
     if (path.startsWith("/v1/setups/analytics/studies?")) data = { studies: [] };
     if (path.startsWith("/v1/setups/analytics?")) data = { totals: { selected: 0, gatePassed: 0, closed: 0, meanR: null }, studies: [], setups: [] };
@@ -353,10 +359,12 @@ describe("platform screens", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Запустить проверенный расчёт" }));
     await screen.findByText(/Запрос запуска принят/);
     expect(requests.find((request) => request.path === "/v1/replay-runs" && request.method === "POST")?.body).toEqual({ async: true, algorithmVersion: "snapshot-v2", params: { priceGrowthPct: "17", windowMinutes: 9 }, algorithmId: "price_volume_spike", instruments: [{ exchange: "bybit", category: "linear", symbol: "BTCUSDT" }, { exchange: "bybit", category: "linear", symbol: "ETHUSDT" }], fromUnix: Date.parse("2026-10-09T19:00:00Z") / 1000, toUnix: Date.parse("2026-10-10T19:00:00Z") / 1000 });
-    expect(requests.some((request) => request.method === "PUT")).toBe(false);
+    // Launching persists the values this run used as the algorithm's remembered run settings.
+    expect(requests.filter((request) => request.method === "PUT")).toEqual([expect.objectContaining({ path: "/v1/settings/ui", body: expect.objectContaining({
+      value: expect.objectContaining({ replayAlgorithms: { price_volume_spike: expect.objectContaining({ version: "1", params: expect.objectContaining({ priceGrowthPct: "12" }) }) } }) }) })]);
     await userEvent.click(screen.getByRole("button", { name: "Сохранить форму" }));
-    await screen.findByText("Форма сохранена в базе сигналов.");
-    expect(requests.find((request) => request.path === "/v1/settings/ui" && request.method === "PUT")?.body).toMatchObject({ value: { existing: "keep", replay: { algorithmId: "price_volume_spike" } } });
+    await screen.findByText("Форма и настройки запуска сохранены в базе сигналов.");
+    expect(requests.filter((request) => request.path === "/v1/settings/ui" && request.method === "PUT").at(-1)?.body).toMatchObject({ value: { existing: "keep", replay: { algorithmId: "price_volume_spike" } } });
   });
   it("blocks a reversed date range before POST", async () => {
     render(<MemoryRouter><RunsPage /></MemoryRouter>);
@@ -367,17 +375,23 @@ describe("platform screens", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("конец диапазона должен быть позже начала");
     expect(requests.some((request) => request.method === "POST")).toBe(false);
   });
-  it("keeps percent and minute units distinct when saving an algorithm", async () => {
+  it("keeps percent and minute units distinct when saving a constant live profile", async () => {
     render(<AlgorithmsPage />);
     expect(screen.getByRole("heading", { level: 1, name: "Алгоритмы" })).toHaveClass("sr-only");
-    const growth = await screen.findByLabelText("Рост цены (%)");
+    await userEvent.click(await screen.findByRole("tab", { name: "Live-сканирование с постоянными параметрами" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Добавить профиль" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Добавить профиль постоянного live" }));
+    const growth = dialog.getByLabelText("Рост цены (%)");
     expect(growth).toHaveValue(12);
-    await userEvent.click(screen.getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }));
-    expect(screen.getByLabelText("Окно (мин)")).toHaveValue(5);
+    expect(dialog.getByLabelText("Окно (мин)")).toHaveValue(5);
     fireEvent.change(growth, { target: { value: "15" } });
-    await userEvent.click(screen.getAllByRole("button", { name: "Сохранить алгоритм" })[0]!);
-    await screen.findByText("Настройки алгоритма сохранены.");
-    expect(requests.find((request) => request.path === "/v1/algorithms/price_volume_spike")).toEqual({ path: "/v1/algorithms/price_volume_spike", method: "PUT", body: { params: { priceGrowthPct: "15", windowMinutes: 5, volumeMultiplier: "3" }, enabled: true } });
+    await userEvent.click(dialog.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    // Parameters belong to the new profile; the algorithm's saved snapshot is not rewritten.
+    expect(requests.find((request) => request.path === "/v1/fixed-profiles")).toMatchObject({ method: "POST",
+      body: expect.objectContaining({ algorithmId: "price_volume_spike", algorithmVersion: "1", params: { priceGrowthPct: "15", windowMinutes: 5, volumeMultiplier: "3" },
+        fixedAnalytics: { direction: "short", tpPct: null, slPct: null, timeShiftMinutes: 0, priceChangePct: null } }) });
+    expect(requests.filter((request) => request.path === "/v1/algorithms/price_volume_spike" && request.method === "PUT")).toEqual([]);
   });
 
   it("defaults settings to scanning without algorithm controls and requires cache confirmation", async () => {
@@ -419,22 +433,26 @@ describe("platform screens", () => {
     expect(requests.filter((request) => request.path === "/v1/settings/notifications")).toHaveLength(1);
   });
 
-  it("retains both algorithm forms but shows and saves only the selected one", async () => {
+  it("retains both algorithm panels but creates a profile only for the selected algorithm", async () => {
     const { container } = render(<AlgorithmsPage />);
-    expect(await screen.findByLabelText("Рост цены (%)")).toHaveValue(12);
+    await screen.findByRole("tab", { name: "Live-сканирование с постоянными параметрами" });
     expect(screen.getByText("Рост цены и объёма · 1")).toBeInTheDocument();
     expect(screen.getByText("Падение цены и всплеск оборота · 1.1.1")).toBeInTheDocument();
     expect(screen.getByText("Падение цены и всплеск оборота · 1.1.1")).not.toBeVisible();
     await userEvent.click(screen.getByRole("tab", { name: "Падение цены и всплеск оборота" }));
     expect(screen.getAllByRole("tabpanel")).toHaveLength(2);
     await userEvent.click(screen.getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }));
-    const drop = screen.getByLabelText("Падение цены (%)");
+    await userEvent.click(await screen.findByRole("button", { name: "Добавить профиль" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Добавить профиль постоянного live" }));
+    const drop = dialog.getByLabelText("Падение цены (%)");
     expect(drop).toHaveValue(12);
-    expect(screen.getByLabelText("Окно падения цены и оборота (мин)")).toHaveValue(5);
+    expect(dialog.getByLabelText("Окно падения цены и оборота (мин)")).toHaveValue(5);
     fireEvent.change(drop, { target: { value: "9" } });
-    await userEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
-    await screen.findByText("Настройки алгоритма сохранены.");
-    expect(requests.find((request) => request.path === "/v1/algorithms/price_drop_volume_spike")).toEqual({ path: "/v1/algorithms/price_drop_volume_spike", method: "PUT", body: { params: { priceDropPct: "9", windowMinutes: 5, volumeMultiplier: "3" }, enabled: true } });
+    await userEvent.click(dialog.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(requests.filter((request) => request.path === "/v1/fixed-profiles")).toEqual([expect.objectContaining({ method: "POST",
+      body: expect.objectContaining({ algorithmId: "price_drop_volume_spike", params: { priceDropPct: "9", windowMinutes: 5, volumeMultiplier: "3" } }) })]);
+    expect(requests.filter((request) => request.path === "/v1/algorithms/price_volume_spike" && request.method === "PUT")).toEqual([]);
     for (const wrapper of container.querySelectorAll("section[aria-labelledby], [data-slot='card']")) expect(wrapper.className).not.toMatch(/max-w-/);
   });
 

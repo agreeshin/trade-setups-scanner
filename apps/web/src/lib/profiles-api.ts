@@ -93,9 +93,27 @@ async function request<T>(path: string, signal: AbortSignal, method = "GET", bod
     const detail = await response.json().catch(() => null) as { error?: unknown; limit?: unknown } | null;
     const code = typeof detail?.error === "string" ? detail.error.slice(0, 160) : "";
     const limit = typeof detail?.limit === "number" ? ` Лимит: ${detail.limit}.` : "";
-    throw new ProfileApiError(code || `HTTP ${response.status}`, response.status);
+    throw new ProfileApiError(profileErrorText(code, limit) || `HTTP ${response.status}`, response.status);
   }
   return await response.json() as T;
+}
+
+const PROFILE_ERROR_TEXT: Record<string, string> = {
+  profile_duplicate: "Профиль с такими же параметрами уже существует. Измените параметры копии.",
+  profile_already_exists_for_study: "На основе этого исследования уже запущен профиль.",
+  profile_running_limit: "Достигнут лимит одновременно работающих профилей.",
+  profile_total: "Достигнут лимит общего числа профилей.",
+  study_not_found: "Исследование не найдено или ещё не завершено.",
+  study_generation_missing: "У исследования нет сохранённого результата для профиля.",
+  study_generation_not_accepted: "Исследование не было принято: профиль можно создать только из принятого результата.",
+  study_recommendation_missing: "У исследования нет сохранённой рекомендации TP/SL.",
+  algorithm_live_not_supported: "Для этого алгоритма live-профили недоступны.",
+  profile_not_found: "Профиль не найден или уже удалён.",
+  invalid_profile_label: "Название профиля: от 1 до 120 символов без управляющих символов.",
+};
+
+export function profileErrorText(code: string, limit = ""): string {
+  return PROFILE_ERROR_TEXT[code] ? `${PROFILE_ERROR_TEXT[code]}${limit}` : code ? `${code}${limit}` : "";
 }
 
 export const createManualProfile = (studyId: number, signal: AbortSignal) =>

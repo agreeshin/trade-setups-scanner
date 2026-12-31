@@ -10,6 +10,7 @@ import { fetchPlatform, type PlatformState } from "../lib/platform-api";
 import { fixedSummaryStatus, listProfileSummary, type ProfileSummary } from "../lib/profiles-api";
 import { errorText } from "./platform-controls";
 import { inheritedChannels, useTelegramRegistry } from "./telegram-channels";
+import { blockingReasonText } from "./continuous-study";
 
 export function ProfilesPage() {
   const [state, setState] = useState<PlatformState<{ profiles: ProfileSummary[] }>>({ kind: "loading" });
@@ -91,7 +92,7 @@ function summaryStatus(profile: ProfileSummary): { label: string; variant: Badge
   }
   const summary = profile.liveReadinessSummary;
   const detail = <div className="grid gap-1">
-    {profile.blockingReason && <span>{profile.blockingReason}</span>}
+    {profile.blockingReason && <span>{blockingReasonText(profile.blockingReason)}</span>}
     {summary && <span>Готовы {summary.readyInstruments} из {summary.totalInstruments}; ожидают {summary.waitingInstruments}.</span>}
     {summary?.waitingReasons?.map((entry, index) => <span key={index}>{entry.reason}: {entry.count}</span>)}
     {profile.meanExpectancy != null && <span>Среднее МО: {profile.meanExpectancy.toFixed(2)} R</span>}

@@ -275,6 +275,19 @@ pub async fn purge_deleted(pool: &PgPool, owner: &str) -> Result<u64, DbError> {
         .rows_affected())
 }
 
+/// Safety net for profiles deleted while no runtime was polling them (global live
+/// off, worker down): any in-flight pass has long finished after this horizon.
+pub async fn purge_stale_deleted(pool: &PgPool, owner: &str) -> Result<u64, DbError> {
+    Ok(sqlx::query(
+        "delete from fixed_live_profiles where owner_id=$1 and delete_requested and not enabled
+         and updated_at < now() - interval '2 minutes'",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
 pub async fn set_status(
     pool: &PgPool,
     profile_id: i64,

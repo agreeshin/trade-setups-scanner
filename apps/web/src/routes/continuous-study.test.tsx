@@ -9,6 +9,7 @@ import type { AdaptiveProfilesController } from "./use-adaptive-profiles";
 import type { ContinuousController } from "./use-continuous-study";
 import { summarizeOptimizationStudy, type OptimizationSpec, type OptimizationStudy } from "../lib/optimization-api";
 import { AlgorithmsPage } from "./algorithms-page";
+import { ToastProvider } from "../components/ui/toast";
 import type { Algorithm } from "./platform-controls";
 import { actualContinuousFixture } from "../../test/study-actual-fixture";
 import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
@@ -27,6 +28,7 @@ let drafts: Record<string, unknown>;
 let renameStatus: number;
 let permission: boolean | null;
 let standaloneProfiles: AdaptiveProfile[] | null;
+let manualCreateStatus: number;
 function asProfile(slot: ContinuousSlot): AdaptiveProfile {
   return { ...slot, kind: "adaptive" as const, sourceStudyId: null, algorithmId: "future", controlRevision: 1, acceptedGenerationId: slot.finalizedGenerationId ?? slot.pendingGenerationId ?? slot.activeGenerationId ?? 1,
     desiredRunning: slot.status !== "stopped", activeStatus: slot.activeStatus ?? (slot.activeGenerationId === null ? "inactive" : "active"), pendingGenerationId: slot.pendingGenerationId ?? null,
@@ -43,7 +45,7 @@ function ContinuousResearch({ algorithm, controller }: { algorithm: Algorithm; c
 }
 const requests: { path: string; method: string; body: unknown }[] = [];
 beforeEach(() => {
-  process = null; studies = []; unavailable = false; draftStatus = 200; drafts = {}; renameStatus = 200; requests.length = 0; permission = null; standaloneProfiles = null;
+  process = null; studies = []; unavailable = false; draftStatus = 200; drafts = {}; renameStatus = 200; requests.length = 0; permission = null; standaloneProfiles = null; manualCreateStatus = 201;
   vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
     const body: unknown = typeof init?.body === "string" ? JSON.parse(init.body) : null;
@@ -68,6 +70,10 @@ beforeEach(() => {
       const profiles = standaloneProfiles ?? (process?.slots.filter((slot) => slot.activeGenerationId !== null || slot.pendingGenerationId != null).map(asProfile) ?? []);
       return json({ profiles, total: profiles.length, offset: 0, limit: 50, limits: { totalProfiles: 50, runningProfiles: 30 }, blockedHandoffs: [] });
     }
+    if (path === "/v1/adaptive-profiles/manual" && method === "POST") {
+      return manualCreateStatus === 201 ? json({ id: 91 }, 201) : json({ error: "profile_already_exists_for_study" }, manualCreateStatus);
+    }
+    if (/^\/v1\/adaptive-profiles\/\d+$/.test(path) && method === "DELETE") return json({ profileId: 91, action: "delete", status: "stopping" });
     if (path === "/v1/adaptive-live/future/permission") {
       if (method === "PUT") { permission = (body as { enabled: boolean }).enabled; if (process?.config) process = { ...process, config: { ...process.config, adaptiveEnabled: permission } }; }
       return json({ algorithmId: "future", enabled: permission ?? process?.config?.adaptiveEnabled ?? false });
@@ -1478,4 +1484,44 @@ it("changes only live permission during running research without revision change
   liveDetails();
   expect(screen.getByText("Принятое поколение сохранено")).toBeInTheDocument();
   expect(requests.filter((request) => request.path.startsWith("/v1/fixed-profiles") && request.method !== "GET")).toHaveLength(0);
+});
+
+it("creates a manual profile from a completed study row and reports a duplicate as a top toast", async () => {
+  studies = [{ ...study(17, "manual", "completed"), recommendedPair: { tpPct: 4, slPct: 2, meanR: 0.3, forecastR: 0.4, decisionR: 0.35, adaptiveAccepted: null } },
+    { ...study(18, "manual", "queued"), recommendedPair: null }];
+  standaloneProfiles = [];
+  render(<ToastProvider><AlgorithmsPage /></ToastProvider>);
+  const create = await screen.findByRole("button", { name: "Создать профиль из исследования 17" });
+  expect(screen.getByRole("button", { name: "Создать профиль из исследования 18" })).toBeDisabled();
+  expect(screen.getByText(/Ручных профилей пока нет/)).toBeInTheDocument();
+  await userEvent.click(create);
+  expect(requests.find((request) => request.path === "/v1/adaptive-profiles/manual")).toMatchObject({ method: "POST", body: { studyId: 17 } });
+  expect(await screen.findByText(/Профиль из исследования #17 добавлен\./)).toBeVisible();
+  manualCreateStatus = 409;
+  await userEvent.click(await screen.findByRole("button", { name: "Создать профиль из исследования 17" }));
+  expect(await screen.findByText("Ошибка: На основе этого исследования уже запущен профиль.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Создать профиль из исследования 17" })).toBeEnabled();
+});
+
+it("lists manual profiles separately from adaptive ones and deletes through stop-then-delete confirmation", async () => {
+  const manual = { ...asProfile({ id: 91, minSetupsPerDay: 0, status: "warming", activeGenerationId: null, studyId: null,
+    activeStudyId: 42, pendingStudyId: 42, pendingGenerationId: 50, meanExpectancy: 0.2, selectedCell: { tpPct: 4, slPct: 2, rawR: 0.3, meanR: 0.2, robustScore: 0.1 },
+    updatedAt: "2026-12-31T10:00:00Z" }), kind: "manual" as const, sourceStudyId: 42, pendingStatus: "warming" as const };
+  standaloneProfiles = [{ ...asProfile({ id: 7, minSetupsPerDay: 4, status: "active", activeGenerationId: 7, studyId: 17, meanExpectancy: 0.21,
+    selectedCell: { tpPct: 14, slPct: 4, rawR: 0.32, meanR: 0.21, robustScore: 0.01 }, updatedAt: "2026-11-12T12:00:00Z" }), kind: "adaptive", sourceStudyId: null }, manual];
+  render(<ToastProvider><AlgorithmsPage /></ToastProvider>);
+  const table = await screen.findByRole("table", { name: "Ручные профили · Мой алгоритм" });
+  const row = within(table).getAllByRole("row")[1]!;
+  expect(within(row).getByText("Исследование #42")).toBeInTheDocument();
+  expect(within(row).getByText("SHORT · TP 4% / SL 2% · 0.30 R")).toBeInTheDocument();
+  expect(within(row).getByText("Идёт инициализация")).toBeInTheDocument();
+  expect(within(row).queryByRole("button", { name: /Остановить профиль|Запустить профиль/ })).toBeNull();
+  expect(within(await screen.findByRole("table", { name: "Адаптивные профили · Мой алгоритм" })).queryByText("Исследование #42")).toBeNull();
+  expect(screen.getByRole("heading", { name: "Профили алгоритмов" })).toBeInTheDocument();
+  await userEvent.click(within(row).getByRole("button", { name: "Удалить профиль 91" }));
+  const confirmation = within(await screen.findByRole("dialog", { name: /Удалить профиль/ }));
+  expect(requests.filter((request) => request.method === "DELETE")).toHaveLength(0);
+  await userEvent.click(confirmation.getByRole("button", { name: "Удалить" }));
+  expect(requests.find((request) => request.method === "DELETE")).toMatchObject({ path: "/v1/adaptive-profiles/91" });
+  expect(await screen.findByText(/Профиль из исследования #42 будет удалён после остановки\./)).toBeVisible();
 });

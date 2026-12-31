@@ -211,7 +211,7 @@ it.each(["long", "short"].flatMap((direction) => [
     }
     expect(await screen.findByText("Остановлено")).toBeInTheDocument();
     expect(screen.queryAllByRole("tab", { name: /с постоянными параметрами/ })).toHaveLength(Number(fixed));
-    expect(screen.queryAllByText("Сохранить алгоритм")).toHaveLength(Number(fixed));
+    expect(screen.queryAllByRole("button", { name: "Добавить профиль", hidden: true })).toHaveLength(Number(fixed));
     expect(screen.queryAllByLabelText("Внешнее название алгоритма")).toHaveLength(Number(fixed));
     fireEvent.click(screen.getByRole("button", { name: "Настроить непрерывное исследование" }));
     const select = await screen.findByRole("combobox", { name: /Направление сделки/ });
@@ -268,14 +268,16 @@ it.each(["bullish", "bearish"])("keeps %s geometry v2 edits separate from v1 and
   ]);
 });
 
-it("loads, validates, saves and clears constant live analytics independently of scanning", async () => {
+it("loads, validates, saves and clears constant live analytics in a profile independently of scanning", async () => {
   const fixedAnalytics = { direction: "long" as const, tpPct: 20, slPct: 4, timeShiftMinutes: 15, priceChangePct: -6 };
   listedAlgorithms = [{ ...algorithm, enabled: false, fixedAnalytics }];
   render(<AlgorithmsPage />);
   await userEvent.click(await screen.findByRole("tab", { name: /с постоянными параметрами/ }));
-  const panel = within(screen.getByRole("group", { name: "Аналитика постоянного live" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Добавить профиль" }));
+  let dialog = await screen.findByRole("dialog", { name: "Добавить профиль постоянного live" });
+  const panel = within(within(dialog).getByRole("group", { name: "Аналитика постоянного live" }));
   const change = (label: string, value: string) => fireEvent.change(panel.getByLabelText(label), { target: { value } });
-  const submit = () => fireEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
+  const submit = () => fireEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
   const writes = () => requests.filter(r => r.method !== "GET");
   expect(panel.getByLabelText("Направление сделки")).toHaveValue("long");
   expect(panel.getByLabelText("TP, %")).toHaveValue(20);
@@ -284,71 +286,71 @@ it("loads, validates, saves and clears constant live analytics independently of 
   expect(panel.getByLabelText("Смещение цены, %")).toHaveValue(-6);
   expect(panel.getByText(/не выше цены сигнала/)).toBeVisible();
   change("TP, %", ""); submit();
-  expect(await screen.findByText(/Укажите TP и SL вместе/)).toBeVisible();
+  expect(await within(dialog).findByText(/Укажите TP и SL вместе/)).toBeVisible();
   change("TP, %", "30"); change("Сдвиг входа, мин", "1.5"); submit();
-  expect(await screen.findByText(/Сдвиг времени должен/)).toBeVisible();
+  expect(await within(dialog).findByText(/Сдвиг времени должен/)).toBeVisible();
   change("Сдвиг входа, мин", "90"); change("Смещение цены, %", "-101"); submit();
-  expect(await screen.findByText(/Укажите порог изменения цены/)).toBeVisible();
+  expect(await within(dialog).findByText(/Укажите порог изменения цены/)).toBeVisible();
   expect(writes()).toHaveLength(0);
   change("Направление сделки", "short"); change("Смещение цены, %", "0");
   expect(panel.getByText(/не ниже цены сигнала/)).toBeVisible();
-  submit(); await screen.findByText("Настройки алгоритма сохранены.");
-  expect(writes().at(-1)?.body).toEqual({ params: algorithm.params, enabled: false,
+  submit();
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  // The profile owns its analytics; scanning state is not part of the payload.
+  expect(writes().at(-1)?.body).toMatchObject({ algorithmId: algorithm.id, algorithmVersion: algorithm.version, params: algorithm.params, label: null,
     fixedAnalytics: { direction: "short", tpPct: 30, slPct: 4, timeShiftMinutes: 90, priceChangePct: 0 } });
-  change("TP, %", ""); change("SL, %", "");
-  fireEvent.click(panel.getByRole("checkbox", { name: "Учитывать смещение цены" }));
-  expect(panel.queryByLabelText("Смещение цены, %")).toBeNull();
-  submit(); await screen.findByText("Настройки алгоритма сохранены.");
-  expect(writes().at(-1)?.body).toEqual({ params: algorithm.params, enabled: false,
-    fixedAnalytics: { direction: "short", tpPct: null, slPct: null, timeShiftMinutes: 90, priceChangePct: null } });
+  await userEvent.click(await screen.findByRole("button", { name: "Добавить профиль" }));
+  dialog = await screen.findByRole("dialog", { name: "Добавить профиль постоянного live" });
+  const reopenedPanel = within(within(dialog).getByRole("group", { name: "Аналитика постоянного live" }));
+  fireEvent.change(reopenedPanel.getByLabelText("TP, %"), { target: { value: "" } });
+  fireEvent.change(reopenedPanel.getByLabelText("SL, %"), { target: { value: "" } });
+  fireEvent.click(reopenedPanel.getByRole("checkbox", { name: "Учитывать смещение цены" }));
+  expect(reopenedPanel.queryByLabelText("Смещение цены, %")).toBeNull();
+  submit();
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  // A fresh profile starts from the algorithm's saved analytics defaults, not from the previously saved profile.
+  expect(writes().at(-1)?.body).toMatchObject({ params: algorithm.params,
+    fixedAnalytics: { direction: "long", tpPct: null, slPct: null, timeShiftMinutes: 15, priceChangePct: null } });
 });
 
-it.each(["bullish", "bearish"])("isolates fixed %s versions until save", async side => {
+it.each(["bullish", "bearish"])("edits fixed %s profile versions with their own fields and defaults", async side => {
   const id = `triangles_${side}`;
   const direction = side === "bullish" ? "long" : "short";
-  const fixedAnalytics = { direction, tpPct: 30, slPct: 10, timeShiftMinutes: 90, priceChangePct: 0 } as const;
+  const fixedAnalytics = { direction, tpPct: null, slPct: null, timeShiftMinutes: 0, priceChangePct: 0 } as const;
   listedAlgorithms = [{ ...triangles, id, version: "1", manualOnly: true, manualSupported: true, enabled: false,
     studyDirections: [direction], fixedAnalytics,
     liveSupport: { fixed: true, adaptive: false }, fixedVersion: "2", fixedParams: { minQuality: 73 },
     params: { atrPeriod: 7 }, fields: [{ key: "atrPeriod", type: "integer", label: "ATR", unit: "" }],
     geometryDraft: { version: "2", params: { minQuality: 0 }, fields: [{ key: "minQuality", type: "integer", label: "Качество", unit: "" }] } }];
   render(<AlgorithmsPage />);
-  const version = await screen.findByLabelText("Версия треугольников");
+  fireEvent.mouseDown(await screen.findByRole("tab", { name: /с постоянными параметрами/ }), { button: 0, ctrlKey: false });
+  fireEvent.click(await screen.findByRole("button", { name: "Добавить профиль" }));
+  let dialog = within(await screen.findByRole("dialog", { name: "Добавить профиль постоянного live" }));
+  const version = dialog.getByLabelText("Версия алгоритма");
   expect(version).toHaveValue("2");
-  const panel = within(screen.getByRole("group", { name: "Аналитика постоянного live" }));
+  const panel = within(dialog.getByRole("group", { name: "Аналитика постоянного live" }));
   expect(panel.getByText(direction.toUpperCase())).toBeVisible();
   expect(panel.queryByRole("combobox")).toBeNull();
   expect(panel.getByLabelText("Смещение цены, %")).toHaveValue(0);
-  fireEvent.change(screen.getByDisplayValue("73"), { target: { value: "81" } });
+  fireEvent.change(dialog.getByLabelText("Качество"), { target: { value: "81" } });
   fireEvent.change(version, { target: { value: "1" } });
-  expect(screen.getByDisplayValue("7")).toBeVisible();
+  expect(dialog.getByLabelText("ATR")).toHaveValue(7);
+  expect(dialog.queryByLabelText("Качество")).toBeNull();
+  // Each version has its own field set; switching back starts from that version's defaults.
   fireEvent.change(version, { target: { value: "2" } });
-  expect(screen.getByDisplayValue("81")).toBeVisible();
+  expect(dialog.getByLabelText("Качество")).toHaveValue(0);
   expect(requests.filter(r => r.method !== "GET")).toHaveLength(0);
-  for (const [algorithmVersion, params] of [["2", { minQuality: 81 }], ["1", { atrPeriod: 7 }]] as const) {
-    fireEvent.change(version, { target: { value: algorithmVersion } });
-    fireEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
-    await screen.findByText("Настройки алгоритма сохранены.");
-    expect(requests.filter(r => r.method !== "GET").at(-1)).toMatchObject({ path: `/v1/algorithms/${id}`, method: "PUT" });
-    expect(requests.filter(r => r.method !== "GET").at(-1)?.body).toEqual({ algorithmVersion, params, enabled: false, fixedAnalytics });
+  for (const [algorithmVersion, params] of [["2", { minQuality: 0 }], ["1", { atrPeriod: 7 }]] as const) {
+    if (!screen.queryByRole("dialog")) {
+      fireEvent.click(await screen.findByRole("button", { name: "Добавить профиль" }));
+      dialog = within(await screen.findByRole("dialog", { name: "Добавить профиль постоянного live" }));
+    }
+    fireEvent.change(dialog.getByLabelText("Версия алгоритма"), { target: { value: algorithmVersion } });
+    fireEvent.click(dialog.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(requests.filter(r => r.method !== "GET").at(-1)).toMatchObject({ path: "/v1/fixed-profiles", method: "POST" });
+    expect(requests.filter(r => r.method !== "GET").at(-1)?.body).toMatchObject({ algorithmId: id, algorithmVersion, params, fixedAnalytics });
   }
-});
-
-it("keeps directional readiness tied to the active server version while another draft is selected", async () => {
-  const id = "triangles_bullish";
-  listedAlgorithms = [{ ...triangles, id, version: "1", manualOnly: true, manualSupported: true, enabled: false,
-    liveSupport: { fixed: true, adaptive: false }, fixedVersion: "1", fixedParams: { atrPeriod: 7 },
-    params: { atrPeriod: 7 }, fields: [{ key: "atrPeriod", type: "integer", label: "ATR", unit: "" }],
-    geometryDraft: { version: "2", params: { minQuality: 0 }, fields: [{ key: "minQuality", type: "integer", label: "Качество", unit: "" }] } }];
-  const original = globalThis.fetch;
-  vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => path === "/v1/live/status"
-    ? Promise.resolve(Response.json({ directional: { [id]: { algorithmVersion: "2", state: "ready", ready: 3, total: 3, waiting: 0, errors: 0 } } }))
-    : original(path, init)));
-  render(<AlgorithmsPage />);
-  expect(await screen.findByText("Статус bounded-прогрева · активная версия v2")).toBeVisible();
-  expect(screen.getByText("Статус относится к активной v2; сейчас для редактирования выбрана v1.")).toBeVisible();
-  expect(screen.getByText("Задержка публикации: нет измерений.")).toBeVisible();
-  expect(screen.getByLabelText("Версия треугольников")).toHaveValue("1");
 });
 
 it.each(["bullish", "bearish"])("saves fixed %s without opening adaptive or continuous controls", async (side) => {
@@ -357,10 +359,12 @@ it.each(["bullish", "bearish"])("saves fixed %s without opening adaptive or cont
     fields: [{ key: "signalMode", label: "Режим выдачи сигнала", unit: "", type: "enum" as const, options: ["recognition", "breakout", "retest"] }] };
   listedAlgorithms = [fixed];
   render(<AlgorithmsPage />);
-  fireEvent.click(await screen.findByRole("checkbox", { name: /Включён для live/ }));
-  fireEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
-  await screen.findByText("Настройки алгоритма сохранены.");
-  expect(requests).toContainEqual(expect.objectContaining({ path: `/v1/algorithms/${fixed.id}`, method: "PUT", body: { params: fixed.params, enabled: true } }));
+  fireEvent.click(await screen.findByRole("button", { name: "Добавить профиль" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Добавить профиль постоянного live" }));
+  fireEvent.click(dialog.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(requests.filter(({ method }) => method !== "GET")).toEqual([expect.objectContaining({ path: "/v1/fixed-profiles", method: "POST",
+    body: expect.objectContaining({ algorithmId: fixed.id, algorithmVersion: "1", params: fixed.params }) })]);
   await userEvent.click(screen.getByRole("tab", { name: "Ручные исследования" }));
   await historyButton(`Запустить новое исследование ${fixed.name}`);
   expect(screen.queryByText(/не поддерживает автоматический пересчёт матожидания/)).toBeNull();
@@ -417,8 +421,11 @@ it.each([false, true])("groups triangle flags, explains them and saves independe
   render(<AlgorithmsPage />);
   const form = (await screen.findByText("Треугольники · 1")).closest("form")!;
   if (research) fireEvent.click(await screen.findByRole("button", { name: "Запустить новое исследование Треугольники" }));
-  else fireEvent.mouseDown(within(form).getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }), { button: 0, ctrlKey: false });
-  const root = research ? await screen.findByRole("dialog", { name: "Оптимизация · Треугольники" }) : form;
+  else {
+    fireEvent.mouseDown(within(form).getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }), { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole("button", { name: "Добавить профиль" }));
+  }
+  const root = research ? await screen.findByRole("dialog", { name: "Оптимизация · Треугольники" }) : await screen.findByRole("dialog", { name: "Добавить профиль постоянного live" });
   const controls = within(root);
   const prefix = research ? "Baseline: " : "";
   expect(Object.keys(triangleHints).sort()).toEqual([...triangleFlags].sort());
@@ -453,9 +460,9 @@ it.each([false, true])("groups triangle flags, explains them and saves independe
       algorithmParams: expected, algorithmSearch: { maxPoleBars: [3, 5], requireVolumeSpike: [false, true] },
     }));
   } else {
-    fireEvent.click(controls.getByRole("button", { name: "Сохранить алгоритм" }));
-    await controls.findByText("Настройки алгоритма сохранены.");
-    expect(requests.find((r) => r.path === "/v1/algorithms/triangles" && r.method === "PUT")?.body).toEqual({ params: expected, enabled: false });
+    fireEvent.click(controls.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(requests.find((r) => r.path === "/v1/fixed-profiles" && r.method === "POST")?.body).toMatchObject({ algorithmId: "triangles", algorithmVersion: "1", params: expected });
   }
 }, 15000);
 
@@ -468,31 +475,33 @@ it("explains unsupported automatic refresh for resistance without requesting it"
   expect(requests.some(({ path }) => path.startsWith("/v1/optimization-studies/actual/continuous"))).toBe(false);
 });
 
-it("saves all16 resistance fixed fields through pointers with native false and numeric JSON", async () => {
+it("saves all16 resistance profile fields through pointers with native false and numeric JSON", async () => {
   listedAlgorithms = [resistanceAlgorithm];
   render(<AlgorithmsPage />);
   const settings = within((await screen.findByText("Resistance short · 1.0.0")).closest("form")!);
   fireEvent.mouseDown(settings.getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }), { button: 0, ctrlKey: false });
+  fireEvent.click(await screen.findByRole("button", { name: "Добавить профиль" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Добавить профиль постоянного live" }));
   for (const [title, label] of [["Экстремум", "Слева, минут"], ["Имбаланс", "Исходные периоды зон"], ["RSI-дивергенция", "Период RSI"]] as const) {
-    expect(within(settings.getByRole("group", { name: `Настройки индикатора ${title}` })).getByLabelText(label)).toBeInTheDocument();
+    expect(within(dialog.getByRole("group", { name: `Настройки индикатора ${title}` })).getByLabelText(label)).toBeInTheDocument();
   }
   for (const field of resistanceAlgorithm.fields.filter((item) => item.type === "decimal" || item.type === "integer")) {
-    const input = settings.getByLabelText(algorithmParameterDisplayLabel(field));
+    const input = dialog.getByLabelText(algorithmParameterDisplayLabel(field));
     expect(input).toHaveValue(Number(getParameter(resistanceAlgorithm.params, field)));
     expect(input).toHaveAttribute("step", String(field.step));
     fireEvent.change(input, { target: { value: String(field.optimization!.values[0]) } });
   }
-  fireEvent.change(settings.getByLabelText("Требовать медвежью RSI-дивергенцию"), { target: { value: "false" } });
-  expect(settings.getByLabelText("Период RSI")).toBeEnabled();
-  const imbalance = within(settings.getByRole("group", { name: "Исходные периоды зон" }));
+  fireEvent.change(dialog.getByLabelText("Требовать медвежью RSI-дивергенцию"), { target: { value: "false" } });
+  expect(dialog.getByLabelText("Период RSI")).toBeEnabled();
+  const imbalance = within(dialog.getByRole("group", { name: "Исходные периоды зон" }));
   expect(imbalance.queryByRole("checkbox", { name: "Исходные периоды зон: 1m" })).toBeNull();
   fireEvent.click(imbalance.getByRole("checkbox", { name: "Исходные периоды зон: 15m" }));
-  const divergence = within(settings.getByRole("group", { name: "Периоды RSI-дивергенции (ANY)" }));
+  const divergence = within(dialog.getByRole("group", { name: "Периоды RSI-дивергенции (ANY)" }));
   fireEvent.click(divergence.getByRole("checkbox", { name: "Периоды RSI-дивергенции (ANY): 2m" }));
   fireEvent.click(divergence.getByRole("checkbox", { name: "Периоды RSI-дивергенции (ANY): 1M" }));
-  fireEvent.click(settings.getByRole("button", { name: "Сохранить алгоритм" }));
-  await settings.findByText("Настройки алгоритма сохранены.");
-  const params = (requests.find((request) => request.path === "/v1/algorithms/resistance_short" && request.method === "PUT")!.body as { params: Algorithm["params"] }).params;
+  fireEvent.click(dialog.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  const params = (requests.find((request) => request.path === "/v1/fixed-profiles" && request.method === "POST")!.body as { params: Algorithm["params"] }).params;
   for (const field of resistanceAlgorithm.fields.filter((item) => item.type === "decimal" || item.type === "integer")) expect(getParameter(params, field)).toEqual(parseParameter(field, String(field.optimization!.values[0])));
   expect(params.requireDivergence).toBe(false);
   expect(params.divergenceTimeframes).toEqual(["2m", "1h", "1M"]);
@@ -691,21 +700,14 @@ it("shows retained Radix live panels and keeps fixed controls independent when c
   expect(flexiblePanel).toBeInTheDocument(); expect(flexiblePanel).not.toBeVisible();
   expect(flexiblePanel).toHaveAttribute("hidden");
   const constant = within(first.getByRole("tabpanel", { name: "Live-сканирование с постоянными параметрами" }));
-  const toggle = constant.getByRole("checkbox", { name: "Включён для live-сканирования" });
-  expect(toggle).toBeChecked();
-  await userEvent.click(toggle);
-  expect(toggle).not.toBeChecked();
+  // Constant live is a list of profiles: nothing here toggles the algorithm or writes settings by itself.
+  expect(constant.getByRole("button", { name: "Добавить профиль" })).toBeEnabled();
+  expect(constant.queryByRole("checkbox", { name: /Включён для live/ })).toBeNull();
   expect(requests.every((request) => request.method === "GET")).toBe(true);
-  await userEvent.click(constant.getByRole("button", { name: "Сохранить алгоритм" }));
-  await constant.findByText("Настройки алгоритма сохранены.");
-  expect(requests.filter((request) => request.method !== "GET")).toEqual([
-    expect.objectContaining({ path: `/v1/algorithms/${algorithm.id}`, method: "PUT", body: { params: algorithm.params, enabled: false } }),
-  ]);
   await userEvent.click(screen.getByRole("tab", { name: "Второй алгоритм" }));
   await userEvent.click(screen.getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }));
-  expect(screen.getByRole("checkbox", { name: "Включён для live-сканирования" })).toBeChecked();
-  await userEvent.click(screen.getByRole("tab", { name: "Новый алгоритм" }));
-  expect(toggle).not.toBeChecked();
+  expect(screen.getByRole("button", { name: "Добавить профиль" })).toBeEnabled();
+  expect(requests.every((request) => request.method === "GET")).toBe(true);
 });
 
 it("shows one retained algorithm panel and derives live dots from saved enabled flags only", async () => {
@@ -718,35 +720,22 @@ it("shows one retained algorithm panel and derives live dots from saved enabled 
   expect(firstTab).toHaveAccessibleDescription("Live-сканирование включено");
   expect(secondTab.querySelector('[data-slot="sidebar-status-dot"]')).toBeNull();
   await userEvent.click(screen.getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }));
-  const firstInput = screen.getByRole("spinbutton", { name: "Новый порог (%)" });
-  fireEvent.change(firstInput, { target: { value: "8.5" } });
-  await userEvent.click(screen.getByRole("checkbox", { name: "Включён для live-сканирования" }));
+  const firstAdd = screen.getByRole("button", { name: "Добавить профиль" });
   expect(firstTab.querySelector('[data-slot="sidebar-status-dot"]')).toBeInTheDocument();
   await userEvent.click(secondTab);
   await userEvent.click(screen.getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }));
-  expect(firstInput).toBeInTheDocument(); expect(firstInput).not.toBeVisible();
-  const secondInput = screen.getByRole("spinbutton", { name: "Новый порог (%)" });
-  expect(secondInput).not.toBe(firstInput); expect(secondInput).toHaveValue(2.5);
-  fireEvent.change(secondInput, { target: { value: "9.5" } });
+  expect(firstAdd).toBeInTheDocument(); expect(firstAdd).not.toBeVisible();
+  const secondAdd = screen.getByRole("button", { name: "Добавить профиль" });
+  expect(secondAdd).not.toBe(firstAdd);
   await userEvent.click(firstTab);
-  expect(screen.getByRole("spinbutton", { name: "Новый порог (%)" })).toBe(firstInput);
-  expect(firstInput).toHaveValue(8.5);
-  expect(screen.getByRole("checkbox", { name: "Включён для live-сканирования" })).not.toBeChecked();
+  expect(screen.getByRole("button", { name: "Добавить профиль" })).toBe(firstAdd);
   expect(screen.getAllByRole("tabpanel")).toHaveLength(2);
   expect(container.querySelectorAll('[data-slot="page-sidebar-content"] form')).toHaveLength(2);
-  await userEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
-  await screen.findByText("Настройки алгоритма сохранены.");
-  expect(firstTab).not.toHaveAttribute("aria-describedby");
-  expect(firstTab.querySelector('[data-slot="sidebar-status-dot"]')).toBeNull();
-  await userEvent.click(secondTab);
-  expect(secondInput).toHaveValue(9.5);
-  await userEvent.click(screen.getByRole("checkbox", { name: "Включён для live-сканирования" }));
-  expect(secondTab.querySelector('[data-slot="sidebar-status-dot"]')).toBeNull();
-  await userEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
-  await waitFor(() => expect(secondTab).toHaveAccessibleDescription("Live-сканирование включено"));
-  expect(secondTab.querySelector('[data-slot="sidebar-status-dot"]')).toHaveClass("bg-success");
+  // Dots follow the server's enabled flags only: no local profile draft repaints them.
   expect(requests.filter((request) => request.path === "/v1/algorithms?scope=manual")).toHaveLength(1);
-  expect(requests.filter((request) => request.method !== "GET").map((request) => request.method)).toEqual(["PUT", "PUT"]);
+  expect(requests.filter((request) => request.method !== "GET")).toEqual([]);
+  expect(firstTab).toHaveAccessibleDescription("Live-сканирование включено");
+  expect(secondTab.querySelector('[data-slot="sidebar-status-dot"]')).toBeNull();
 });
 
 it("builds unknown fields from metadata and submits the complete typed scope only explicitly", async () => {
@@ -1188,32 +1177,29 @@ it("shows a draft autosave failure without closing the optimizer", async () => {
   expect(requests.some((request) => request.method === "POST")).toBe(false);
 });
 
-it("renders ungrouped metadata in normal settings and uses its saved values as the optimizer baseline", async () => {
+it("renders ungrouped metadata in the profile dialog without changing the optimizer baseline", async () => {
   render(<AlgorithmsPage />);
   const heading = await screen.findByText("Новый алгоритм · 2.0");
   const settings = within(heading.closest("form")!);
   fireEvent.mouseDown(settings.getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }), { button: 0, ctrlKey: false });
-  const threshold = settings.getByLabelText("Новый порог (%)");
-  const window = settings.getByLabelText("Новое окно (мин)");
+  fireEvent.click(await screen.findByRole("button", { name: "Добавить профиль" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Добавить профиль постоянного live" }));
+  const threshold = dialog.getByLabelText("Новый порог (%)");
+  const window = dialog.getByLabelText("Новое окно (мин)");
   expect(threshold).toHaveValue(2.5);
   expect(window).toHaveAttribute("min", "1");
   expect(window).toHaveAttribute("max", "50");
   expect(window).toHaveAttribute("step", "1");
-  expect(within(settings.getByRole("group", { name: "Другие параметры" })).getByLabelText("Новое окно (мин)")).toBe(window);
+  expect(within(dialog.getByRole("group", { name: "Другие параметры" })).getByLabelText("Новое окно (мин)")).toBe(window);
   fireEvent.change(threshold, { target: { value: "3.75" } });
   fireEvent.change(window, { target: { value: "7" } });
-  fireEvent.click(settings.getByRole("button", { name: "Сохранить алгоритм" }));
-  await settings.findByText("Настройки алгоритма сохранены.");
-  expect(requests.find((request) => request.path === `/v1/algorithms/${algorithm.id}`)?.body).toEqual({ params: { futureThreshold: "3.75", futureWindow: 7 }, enabled: true });
+  fireEvent.click(dialog.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(requests.find((request) => request.path === "/v1/fixed-profiles" && request.method === "POST")?.body).toMatchObject({ params: { futureThreshold: "3.75", futureWindow: 7 } });
+  // Profile parameters are private to the profile; the research baseline stays the algorithm's saved snapshot.
   const optimizer = within(await openOptimizer());
-  expect(await optimizer.findByLabelText("Baseline: Новый порог")).toHaveValue("3.75");
-  expect(optimizer.getByLabelText("Baseline: Новое окно")).toHaveValue("7");
-  expect(optimizer.getByLabelText("Подбирать: Новое окно")).not.toBeChecked();
-  enterDates();
-  const start = optimizer.getByRole("button", { name: "Начать исследование" });
-  await waitFor(() => expect(start).toBeEnabled()); fireEvent.click(start);
-  await screen.findByText("Исследование #17");
-  expect(requests.find((request) => request.path === "/v1/optimization-studies" && request.method === "POST")?.body).toMatchObject({ algorithmParams: { futureThreshold: "3.75", futureWindow: 7 }, algorithmSearch: { futureThreshold: ["1.5", "2.5", "4"] } });
+  expect(await optimizer.findByLabelText("Baseline: Новый порог")).toHaveValue("2.5");
+  expect(optimizer.getByLabelText("Baseline: Новое окно")).toHaveValue("3");
 });
 
 it("restores the same server study after remount without starting or cancelling it", async () => {
@@ -1509,7 +1495,7 @@ it("loads only the selected algorithm's current inline page and keeps same-page 
   expect(requests.some((request) => /^\/v1\/optimization-studies\/\d+$/.test(request.path))).toBe(false);
 });
 
-it("keeps shared discovery fast for a hidden algorithm's running process between children without losing fixed-form state", async () => {
+it("keeps shared discovery fast for a hidden algorithm's running process between children without losing panel state", async () => {
   vi.useFakeTimers();
   const original = globalThis.fetch;
   vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
@@ -1528,17 +1514,17 @@ it("keeps shared discovery fast for a hidden algorithm's running process between
   await act(async () => { await vi.advanceTimersByTimeAsync(0); });
   expect(screen.getByRole("tab", { name: "Новый алгоритм" })).toHaveAttribute("aria-selected", "true");
   fireEvent.mouseDown(screen.getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }), { button: 0, ctrlKey: false });
-  const fixed = screen.getByRole("spinbutton", { name: "Новый порог (%)" });
-  fireEvent.change(fixed, { target: { value: "8.5" } });
+  const addProfile = screen.getByRole("button", { name: "Добавить профиль" });
+  const name = screen.getAllByLabelText("Внешнее название алгоритма")[0]!;
+  fireEvent.change(name, { target: { value: "Черновик названия" } });
   const globalReads = () => requests.filter((request) => request.path === "/v1/optimization-studies?limit=1&offset=0").length;
   const before = globalReads();
   await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
   expect(globalReads()).toBeGreaterThan(before);
-  expect(screen.getByRole("spinbutton", { name: "Новый порог (%)" })).toBe(fixed);
-  expect(fixed).toHaveValue(8.5);
+  expect(screen.getByRole("button", { name: "Добавить профиль" })).toBe(addProfile);
   fireEvent.click(screen.getByRole("tab", { name: "Второй алгоритм" }));
   fireEvent.click(screen.getByRole("tab", { name: "Новый алгоритм" }));
-  expect(screen.getByRole("spinbutton", { name: "Новый порог (%)" })).toHaveValue(8.5);
+  expect(screen.getAllByLabelText("Внешнее название алгоритма")[0]).toHaveValue("Черновик названия");
   expect(requests.every((request) => request.method === "GET")).toBe(true);
 });
 
@@ -1664,13 +1650,13 @@ it("retains the history row and shows a deletion conflict without claiming succe
   expect(await historyButton("Результат исследования 17")).toBeInTheDocument();
 });
 
-it.each(["completed", "cancelled", "failed"] as const)("allows explicit deletion of an archived continuous %s study without touching other rows or fixed drafts", async (status) => {
+it.each(["completed", "cancelled", "failed"] as const)("allows explicit deletion of an archived continuous %s study without touching other rows or panel drafts", async (status) => {
   studies = [{ ...record("completed"), id: 20, origin: "manual" },
     { ...record(status), origin: "continuous", continuousGenerationId: null, continuousSlotId: null }];
   render(<AlgorithmsPage />);
   fireEvent.mouseDown(await screen.findByRole("tab", { name: "Live-сканирование с постоянными параметрами" }), { button: 0, ctrlKey: false });
-  const fixed = await screen.findByRole("spinbutton", { name: "Новый порог (%)" });
-  fireEvent.change(fixed, { target: { value: "8.5" } });
+  const nameDraft = (await screen.findAllByLabelText("Внешнее название алгоритма"))[0]!;
+  fireEvent.change(nameDraft, { target: { value: "Черновик названия" } });
   fireEvent.mouseDown(screen.getByRole("tab", { name: "Live-сканирование с гибкими параметрами" }), { button: 0, ctrlKey: false });
   await userEvent.click(await historyButton("Удалить исследование 17"));
   const confirmation = within(await screen.findByRole("dialog", { name: "Удалить исследование #17?" }));
@@ -1682,7 +1668,7 @@ it.each(["completed", "cancelled", "failed"] as const)("allows explicit deletion
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   await waitFor(() => expect(screen.queryByRole("button", { name: "Результат исследования 17" })).not.toBeInTheDocument());
   expect(screen.getByRole("button", { name: "Результат исследования 20" })).toBeInTheDocument();
-  expect(fixed).toHaveValue(8.5);
+  expect(nameDraft).toHaveValue("Черновик названия");
   expect(requests.filter((request) => request.method !== "GET").map(({ path, method }) => ({ path, method }))).toEqual([
     { path: "/v1/optimization-studies/17", method: "DELETE" },
   ]);
@@ -1718,8 +1704,8 @@ it("previews owner-wide continuous cleanup once, cancels safely, and preserves d
   studies = [{ ...record("completed"), id: 20, origin: "manual" }, { ...record("failed"), origin: "continuous" }];
   render(<AlgorithmsPage />);
   fireEvent.mouseDown(await screen.findByRole("tab", { name: "Live-сканирование с постоянными параметрами" }), { button: 0, ctrlKey: false });
-  const fixed = await screen.findByRole("spinbutton", { name: "Новый порог (%)" });
-  fireEvent.change(fixed, { target: { value: "8.5" } });
+  const nameDraft = (await screen.findAllByLabelText("Внешнее название алгоритма"))[0]!;
+  fireEvent.change(nameDraft, { target: { value: "Черновик названия" } });
   fireEvent.mouseDown(screen.getByRole("tab", { name: "Live-сканирование с гибкими параметрами" }), { button: 0, ctrlKey: false });
   expect(screen.getAllByRole("button", { name: "Удалить историю непрерывных исследований…" })).toHaveLength(1);
   const controls = within(screen.getByRole("region", { name: "Непрерывные исследования оптимальных параметров" })).getByRole("region", { name: "Управление непрерывным исследованием" });
@@ -1743,7 +1729,7 @@ it("previews owner-wide continuous cleanup once, cancels safely, and preserves d
   await screen.findByText(/История непрерывных исследований удалена/);
   await waitFor(() => expect(screen.queryByRole("button", { name: "Результат исследования 17" })).not.toBeInTheDocument());
   expect(screen.getByRole("button", { name: "Результат исследования 20" })).toBeInTheDocument();
-  expect(fixed).toHaveValue(8.5);
+  expect(nameDraft).toHaveValue("Черновик названия");
   expect(requests.filter((request) => request.method !== "GET").map(({ path, method, body }) => ({ path, method, body }))).toEqual([
     { path: "/v1/continuous-studies/cleanup", method: "POST", body: { confirm: true, fingerprint: cleanupFixture.fingerprint } },
   ]);

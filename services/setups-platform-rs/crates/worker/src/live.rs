@@ -56,6 +56,11 @@ fn live_config_hash(version: &str, params_value: &Value) -> String {
 }
 
 async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, WorkerError> {
+    // The previous plan has been dropped by the time the loop re-reads the list:
+    // profiles the user deleted while running are removed here.
+    if let Err(error) = setups_db::fixed_profiles::purge_deleted(pool, "admin").await {
+        eprintln!("fixed profile purge failed: {error}");
+    }
     let mut algorithms = Vec::new();
     let rows = sqlx::query(
         "select id,algorithm_id,algorithm_version,params,fixed_analytics from fixed_live_profiles
