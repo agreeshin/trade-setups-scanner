@@ -57,6 +57,7 @@ async fn channel_routes_reject_missing_auth_cross_site_and_invalid_payloads_befo
         ("PUT", "/v1/telegram/channels/channel-1"), ("DELETE", "/v1/telegram/channels/channel-1"),
         ("POST", "/v1/telegram/channels/channel-1/probe"), ("POST", "/v1/telegram/channels/channel-1/test"),
         ("PUT", "/v1/telegram/routes/price_volume_spike"),
+        ("PUT", "/v1/telegram/profile-routes/fixed/1"), ("DELETE", "/v1/telegram/profile-routes/fixed/1"),
     ];
     for (method, path) in endpoints {
         let response = router.clone().oneshot(Request::builder().method(method).uri(path)
@@ -81,6 +82,12 @@ async fn channel_routes_reject_missing_auth_cross_site_and_invalid_payloads_befo
         ("POST", "/v1/telegram/channels/channel-1/probe", json!({"requestId":id,"chatId":"-12345"})),
         ("POST", "/v1/telegram/channels/channel-1/test", json!({"requestId":id,"channelId":"channel-2"})),
         ("PUT", "/v1/telegram/routes/price_volume_spike", json!({"channelIds":["test"],"mode":"unsupported"})),
+        ("PUT", "/v1/telegram/profile-routes/fixed/1", json!({"channelIds":["test"],"mode":"immediate","enabled":true})),
+        ("PUT", "/v1/telegram/profile-routes/fixed/1", json!({"channelIds":["test"],"mode":"immediate","image":{},"enabled":true,"extra":1})),
+        ("PUT", "/v1/telegram/profile-routes/fixed/1", json!({"channelIds":["test"],"mode":"other","image":{"expectancy":true,"candles":false,"timeframeMode":"fixed","timeframe":"1m","timeframeSource":null,"visibleIndicators":null,"candleCount":260,"deliveryMode":"wait"},"enabled":true})),
+        ("PUT", "/v1/telegram/profile-routes/bogus/1", json!({"channelIds":[],"mode":"immediate","image":{"expectancy":true,"candles":false,"timeframeMode":"fixed","timeframe":"1m","timeframeSource":null,"visibleIndicators":null,"candleCount":260,"deliveryMode":"wait"},"enabled":true})),
+        ("PUT", "/v1/telegram/profile-routes/fixed/0", json!({"channelIds":[],"mode":"immediate","image":{"expectancy":true,"candles":false,"timeframeMode":"fixed","timeframe":"1m","timeframeSource":null,"visibleIndicators":null,"candleCount":260,"deliveryMode":"wait"},"enabled":true})),
+        ("DELETE", "/v1/telegram/profile-routes/fixed/x", Value::Null),
         ("GET", "/v1/telegram/setups/0", Value::Null),
     ] {
         assert_eq!(request(&router,method,path,body).await.0, StatusCode::BAD_REQUEST);
@@ -210,4 +217,41 @@ async fn telegram_http_envelopes_real_pg_cas_probe_separation_single_test_unknow
         let current=request(&router,"GET","/v1/telegram-relay",Value::Null).await.1;assert_eq!(current["settings"]["revision"],2);assert_eq!(current["status"]["state"],"unknown");assert_eq!(current["status"]["checkedAt"],Value::Null);
         let (missing,unused)=state(pool.clone(),false);let missing=telegram_router(missing);assert_eq!(request(&missing,"GET","/v1/telegram-relay",Value::Null).await.1["status"]["state"],"not_configured");assert_eq!(unused.probes.load(Ordering::SeqCst),0);
     }).await;fixture.cleanup().await;result.expect("Telegram HTTP contract failed after fixture cleanup");
+}
+
+/// Decision 77: per-profile Telegram routes are validated before any database
+/// write, bound to an existing profile of the matching kind, and the registry
+/// projection lists them for the UI together with algorithm routes.
+#[tokio::test]
+#[ignore="requires isolated TEST_DATABASE_URL ending in _test"]
+async fn telegram_profile_routes_require_existing_profile_and_return_registry() {
+    let fixture=TestDb::new().await;let pool=fixture.pool.clone();let result=tokio::spawn(async move {
+        let (app,_)=state(pool.clone(),true);let router=telegram_router(app);
+        setups_db::telegram::routes::sync_channels(&pool,"admin",&json!([{"id":"c1","name":"Main","telegramTitle":"Main","maskedChatId":"***001","status":"ready","isDefault":false},{"id":"c2","name":"Alt","telegramTitle":"Alt","maskedChatId":"***002","status":"ready","isDefault":false}])).await.unwrap();
+        setups_db::telegram::routes::set_route(&pool,"admin","price_volume_spike",&["c1".into()],"immediate",&setups_domain::telegram_chart::TelegramImageSettings::default()).await.unwrap();
+        let profile:i64=sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled) values('admin','price_volume_spike','1','{}',true) returning id").fetch_one(&pool).await.unwrap();
+        let (status,initial)=request(&router,"GET","/v1/telegram/channels",Value::Null).await;assert_eq!(status,StatusCode::OK);
+        assert_eq!(initial["profileRoutes"],json!([]));
+        assert_eq!(initial["channels"].as_array().unwrap().iter().find(|c|c["id"]=="c2").unwrap()["algorithmIds"],json!([]));
+        let image=json!({"expectancy":false,"candles":true,"timeframeMode":"fixed","timeframe":"15m","timeframeSource":null,"visibleIndicators":null,"candleCount":300,"deliveryMode":"edit"});
+        let body=json!({"channelIds":["c2","c2"],"mode":"confirmed","image":image,"enabled":true});
+        let (status,saved)=request(&router,"PUT",&format!("/v1/telegram/profile-routes/fixed/{profile}"),body.clone()).await;assert_eq!(status,StatusCode::OK);
+        let route=saved["profileRoutes"].as_array().unwrap().iter().find(|r|r["kind"]=="fixed").expect("override listed");
+        assert_eq!(route["profileId"],profile);assert_eq!(route["algorithmId"],"price_volume_spike");assert_eq!(route["channelIds"],json!(["c2"]));assert_eq!(route["mode"],"confirmed");assert_eq!(route["enabled"],true);assert_eq!(route["image"],image);
+        assert_eq!(saved["routes"].as_array().unwrap().iter().find(|r|r["algorithmId"]=="price_volume_spike").unwrap()["channelIds"],json!(["c1"]),"algorithm route untouched");
+        assert_eq!(saved["channels"].as_array().unwrap().iter().find(|c|c["id"]=="c2").unwrap()["algorithmIds"],json!(["price_volume_spike"]));
+        let (_,again)=request(&router,"GET","/v1/telegram/channels",Value::Null).await;assert_eq!(again,saved);
+        // Unknown profile, wrong kind and unknown channel are rejected without changing the registry.
+        let (status,missing)=request(&router,"PUT","/v1/telegram/profile-routes/fixed/999999",body).await;assert_eq!(status,StatusCode::NOT_FOUND);assert_eq!(missing["error"],"profile_not_found");
+        let (status,_)=request(&router,"PUT",&format!("/v1/telegram/profile-routes/adaptive/{profile}"),json!({"channelIds":["c2"],"mode":"immediate","image":image,"enabled":true})).await;assert_eq!(status,StatusCode::NOT_FOUND);
+        let (status,_)=request(&router,"PUT",&format!("/v1/telegram/profile-routes/fixed/{profile}"),json!({"channelIds":["missing"],"mode":"immediate","image":image,"enabled":true})).await;assert_eq!(status,StatusCode::UNPROCESSABLE_ENTITY);
+        let (status,_)=request(&router,"PUT",&format!("/v1/telegram/profile-routes/fixed/{profile}"),json!({"channelIds":["c2"],"mode":"immediate","image":json!({"expectancy":true,"candles":false,"timeframeMode":"fixed","timeframe":"2d","timeframeSource":null,"visibleIndicators":null,"candleCount":260,"deliveryMode":"wait"}),"enabled":true})).await;assert_eq!(status,StatusCode::UNPROCESSABLE_ENTITY);
+        let (_,unchanged)=request(&router,"GET","/v1/telegram/channels",Value::Null).await;assert_eq!(unchanged,saved);
+        // "Do not send" is persisted as a complete but disabled route.
+        let (status,disabled)=request(&router,"PUT",&format!("/v1/telegram/profile-routes/fixed/{profile}"),json!({"channelIds":["c2"],"mode":"confirmed","image":image,"enabled":false})).await;assert_eq!(status,StatusCode::OK);
+        assert_eq!(disabled["profileRoutes"][0]["enabled"],false);
+        // Reverting removes the override; a second delete of a missing override is a no-op.
+        let (status,reverted)=request(&router,"DELETE",&format!("/v1/telegram/profile-routes/fixed/{profile}"),Value::Null).await;assert_eq!(status,StatusCode::OK);assert_eq!(reverted["profileRoutes"],json!([]));
+        assert_eq!(request(&router,"DELETE","/v1/telegram/profile-routes/manual/999999",Value::Null).await.0,StatusCode::NOT_FOUND);
+    }).await;fixture.cleanup().await;result.expect("Telegram profile route HTTP contract failed after fixture cleanup");
 }

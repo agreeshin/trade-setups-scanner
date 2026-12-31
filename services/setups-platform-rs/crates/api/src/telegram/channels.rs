@@ -6,6 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use setups_domain::telegram_chart::TelegramImageSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use setups_db::{DbError, continuous::ADMIN_OWNER, telegram::routes};
@@ -40,6 +41,18 @@ struct RouteBody {
     mode: String,
     channel_ids: Vec<String>,
     image: setups_domain::telegram_chart::TelegramImageSettings,
+}
+
+/// Decision 77: the complete per-profile route. `enabled=false` is the explicit
+/// "feed only" switch; channels and image settings are still validated so a
+/// later re-enable never restores an invalid route.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProfileRouteBody {
+    mode: String,
+    channel_ids: Vec<String>,
+    image: TelegramImageSettings,
+    enabled: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -409,6 +422,96 @@ async fn route(
     }
 }
 
+fn profile_target(kind: &str, id: &str) -> Option<(&'static str, i64)> {
+    let kind = match kind {
+        "adaptive" => "adaptive",
+        "manual" => "manual",
+        "fixed" => "fixed",
+        _ => return None,
+    };
+    let id = id.parse::<i64>().ok().filter(|id| *id > 0)?;
+    Some((kind, id))
+}
+
+async fn profile_route(
+    State(state): State<Arc<TelegramState>>,
+    Path((kind, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Result<Json<ProfileRouteBody>, JsonRejection>,
+) -> Response {
+    if let Err(response) = guard_auth(&state.auth, &headers, true) {
+        return response;
+    }
+    let Ok(Json(body)) = body else {
+        return error(StatusCode::BAD_REQUEST, "invalid_telegram_route");
+    };
+    let Some((kind, id)) = profile_target(&kind, &id) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_profile_route_target");
+    };
+    if !matches!(body.mode.as_str(), "immediate" | "confirmed")
+        || body.channel_ids.len() > MAX_CHANNELS
+        || body.channel_ids.iter().any(|id| !valid_channel_id(id))
+    {
+        return error(StatusCode::BAD_REQUEST, "invalid_telegram_route");
+    }
+    let Ok(_guard) = state.registry.try_lock() else {
+        return error(StatusCode::CONFLICT, "telegram_registry_busy");
+    };
+    let mut seen = HashSet::new();
+    let ids = body
+        .channel_ids
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect::<Vec<_>>();
+    match routes::set_profile_route(
+        &state.pool,
+        ADMIN_OWNER,
+        kind,
+        id,
+        &ids,
+        &body.mode,
+        &body.image,
+        body.enabled,
+    )
+    .await
+    {
+        Ok(routes::ProfileRouteOutcome::Saved(value)) => json_response(value),
+        Ok(routes::ProfileRouteOutcome::NotFound) => {
+            error(StatusCode::NOT_FOUND, "profile_not_found")
+        }
+        Ok(routes::ProfileRouteOutcome::Invalid(_)) | Err(DbError::Json(_)) => {
+            error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_telegram_route")
+        }
+        Err(value) => internal(value),
+    }
+}
+
+async fn profile_route_delete(
+    State(state): State<Arc<TelegramState>>,
+    Path((kind, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = guard_auth(&state.auth, &headers, true) {
+        return response;
+    }
+    let Some((kind, id)) = profile_target(&kind, &id) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_profile_route_target");
+    };
+    let Ok(_guard) = state.registry.try_lock() else {
+        return error(StatusCode::CONFLICT, "telegram_registry_busy");
+    };
+    match routes::delete_profile_route(&state.pool, ADMIN_OWNER, kind, id).await {
+        Ok(routes::ProfileRouteOutcome::Saved(value)) => json_response(value),
+        Ok(routes::ProfileRouteOutcome::NotFound) => {
+            error(StatusCode::NOT_FOUND, "profile_not_found")
+        }
+        Ok(routes::ProfileRouteOutcome::Invalid(_)) | Err(DbError::Json(_)) => {
+            error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_telegram_route")
+        }
+        Err(value) => internal(value),
+    }
+}
+
 async fn deliveries(
     State(state): State<Arc<TelegramState>>,
     Path(id): Path<String>,
@@ -437,6 +540,10 @@ pub(super) fn router() -> Router<Arc<TelegramState>> {
         .route("/v1/telegram/channels/{id}/probe", post(probe))
         .route("/v1/telegram/channels/{id}/test", post(test))
         .route("/v1/telegram/routes/{algorithm}", put(route))
+        .route(
+            "/v1/telegram/profile-routes/{kind}/{id}",
+            put(profile_route).delete(profile_route_delete),
+        )
         .route("/v1/telegram/setups/{id}", get(deliveries))
 }
 

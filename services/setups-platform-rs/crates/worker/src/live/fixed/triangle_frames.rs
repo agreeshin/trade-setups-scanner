@@ -567,9 +567,11 @@ async fn publish<const B: bool>(
             &mut tx,
             setup_id,
             id.algorithm_id,
+            id.version,
             &params_value,
             setup.close_time_unix,
             serde_json::json!(setup),
+            None,
         )
         .await?;
     }

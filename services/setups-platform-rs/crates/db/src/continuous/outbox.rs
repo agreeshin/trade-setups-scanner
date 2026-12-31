@@ -429,6 +429,12 @@ pub async fn notification_permitted(
         if !current {
             return Ok(false);
         }
+        if let Some(profile_id)=fence["profileId"].as_i64() {
+            // Profile-owned setups are fenced by the profile row, not by the
+            // legacy settings row (decision 77; same rule as Telegram).
+            return Ok(sqlx::query_scalar("select exists(select 1 from fixed_live_profiles p where p.id=$1 and p.owner_id='admin' and p.enabled and not p.delete_requested and p.algorithm_id=$2 and p.algorithm_version=$3 and p.params=$4) and exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb)")
+                .bind(profile_id).bind(&job.algorithm_id).bind(fence["algorithmVersion"].as_str()).bind(&fence["params"]).fetch_one(pool).await?);
+        }
         let row = sqlx::query("select (select value from settings where key='live') global,(select value from settings where key=$1) algorithm")
             .bind(format!("algorithm:{}",job.algorithm_id)).fetch_one(pool).await?;
         let global: Option<Value> = row.try_get("global")?;

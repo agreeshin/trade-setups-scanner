@@ -1032,7 +1032,7 @@ impl<const B: bool> ClaimedTriangles<B> {
                     .ok_or_else(|| super::invalid("invalid triangle close time"))?)
                 .bind(setup.close_price.to_string()).bind(sqlx::types::Json(&setup)).bind(&fixed)
                 .fetch_one(&mut *tx).await?;
-            setups_db::telegram::fixed_triangle(&mut tx,setup_id,id.algorithm_id,&self.params,setup.close_time_unix,serde_json::json!(setup)).await?;
+            setups_db::telegram::fixed_triangle(&mut tx,setup_id,id.algorithm_id,id.version,&self.params,setup.close_time_unix,serde_json::json!(setup),None).await?;
         }
         check_stop(stopped)?;
         tx.commit().await?;

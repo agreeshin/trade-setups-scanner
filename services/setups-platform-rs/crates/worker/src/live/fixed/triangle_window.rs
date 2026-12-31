@@ -1477,9 +1477,11 @@ impl<const B: bool> Engine<B> {
                 &mut tx,
                 id,
                 self.algorithm_id,
+                &detector.version,
                 &params_value,
                 setup.close_time_unix,
                 details,
+                detector.profile_id,
             )
             .await?;
         }

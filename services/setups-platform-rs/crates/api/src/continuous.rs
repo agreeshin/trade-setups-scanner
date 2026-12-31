@@ -350,6 +350,7 @@ async fn profiles_summary(State(state):State<Arc<ContinuousState>>,headers:Heade
             profiles.push(json!({
                 "id":format!("{kind}-{}",item["id"]),
                 "kind":kind,
+                "profileId":item["id"],
                 "algorithmId":item["algorithmId"],
                 "source":{"studyId":item["studyId"],"generationId":item["acceptedGenerationId"]},
                 "minSetupsPerDay":item["minSetupsPerDay"],
@@ -373,6 +374,7 @@ async fn profiles_summary(State(state):State<Arc<ContinuousState>>,headers:Heade
             profiles.push(json!({
                 "id":format!("fixed-{}",item["id"]),
                 "kind":"fixed",
+                "profileId":item["id"],
                 "algorithmId":item["algorithmId"],
                 "label":item["label"],
                 "algorithmVersion":item["algorithmVersion"],

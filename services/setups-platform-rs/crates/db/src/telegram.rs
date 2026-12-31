@@ -77,6 +77,9 @@ pub struct TelegramJob {
     pub owner_id: String,
     pub algorithm_id: String,
     pub slot_id: Option<i64>,
+    /// Fixed profile identity of the setup (decision 77 route resolution);
+    /// adaptive/manual profiles are identified by `slot_id` as before.
+    pub fixed_profile_id: Option<i64>,
     pub generation_id: Option<i64>,
     pub config_revision: Option<i64>,
     pub fixed_config: Option<Value>,
@@ -455,6 +458,7 @@ fn job(row: sqlx::postgres::PgRow) -> Result<TelegramJob, DbError> {
         owner_id: row.try_get("owner_id")?,
         algorithm_id: row.try_get("algorithm_id")?,
         slot_id: row.try_get("slot_id")?,
+        fixed_profile_id: row.try_get("fixed_profile_id")?,
         generation_id: row.try_get("generation_id")?,
         config_revision: row.try_get("config_revision")?,
         fixed_config: row.try_get("fixed_config")?,
@@ -551,6 +555,13 @@ pub async fn permitted(pool: &PgPool, worker: &str, job: &TelegramJob) -> Result
         }
     }
     if let Some(fence) = &job.fixed_config {
+        if let Some(profile_id)=fence["profileId"].as_i64() {
+            // Profile-owned setups are fenced by the profile row (enabled, not
+            // deleted, same version/params), not by the legacy settings row
+            // that no longer describes them (decision 77).
+            return Ok(sqlx::query_scalar("select exists(select 1 from fixed_live_profiles p where p.id=$1 and p.owner_id=$2 and p.enabled and not p.delete_requested and p.algorithm_id=$3 and p.algorithm_version=$4 and p.params=$5) and exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb)")
+                .bind(profile_id).bind(&job.owner_id).bind(&job.algorithm_id).bind(fence["algorithmVersion"].as_str()).bind(&fence["params"]).fetch_one(pool).await?);
+        }
         let row=sqlx::query("select (select value from settings where key='live') global,(select value from settings where key=$1) algorithm")
             .bind(format!("algorithm:{}",job.algorithm_id)).fetch_one(pool).await?;
         let global: Option<Value> = row.try_get("global")?;
@@ -617,7 +628,7 @@ pub fn resistance_fixed_fence(
 }
 pub async fn renew(pool: &PgPool, worker: &str, job: &TelegramJob) -> Result<bool, DbError> {
     valid_worker(worker)?;
-    Ok(sqlx::query("update telegram_delivery_outbox o set sending=true,lease_until=clock_timestamp()+$4::bigint*interval '1 second' where id=$1 and lease_owner=$2 and lease_token=$3 and not cancelled and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp()) and exists(select from telegram_relay_config c where c.id=1 and c.enabled and c.revision=o.settings_revision and c.endpoint_url=o.endpoint_url) and (o.channel_id is null or exists(select from telegram_routes r where r.owner_id=o.owner_id and r.algorithm_id=o.algorithm_id and o.channel_id=any(r.channel_ids)))")
+    Ok(sqlx::query("update telegram_delivery_outbox o set sending=true,lease_until=clock_timestamp()+$4::bigint*interval '1 second' where id=$1 and lease_owner=$2 and lease_token=$3 and not cancelled and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp()) and exists(select from telegram_relay_config c where c.id=1 and c.enabled and c.revision=o.settings_revision and c.endpoint_url=o.endpoint_url) and (o.channel_id is null or telegram_route_allows(o.owner_id,o.algorithm_id,o.slot_id,o.fixed_profile_id,o.channel_id))")
         .bind(job.id).bind(worker).bind(job.lease_token).bind(LEASE_SECONDS).execute(pool).await?.rows_affected()==1)
 }
 pub async fn freeze_message(
@@ -887,9 +898,25 @@ pub(crate) async fn enqueue(
             .bind(source.setup_id).execute(&mut **tx).await?;
         return Ok(());
     }
-    let channels=sqlx::query_as::<_,(String,String,String)>("select c->>'id',c->>'name',r.mode from telegram_routes r join telegram_registry g using(owner_id),lateral jsonb_array_elements(g.channels) c where owner_id=$1 and algorithm_id=$2 and c->>'id'=any(channel_ids) order by c->>'id'")
-        .bind(source.owner_id).bind(source.algorithm_id).fetch_all(&mut **tx).await?;
-    let Some((_,_,mode))=channels.first() else{return Ok(())};
+    // Decision 77: the producing profile's route overrides the algorithm
+    // route. The profile identity is read from the admitted setup row, so every
+    // producer (adaptive, manual, fixed numeric, fixed triangle) resolves the
+    // same way without trusting caller-supplied ids.
+    let (live_profile,fixed_profile):(Option<i64>,Option<i64>)=sqlx::query_as("select adaptive_slot_id,fixed_profile_id from live_setups where id=$1")
+        .bind(source.setup_id).fetch_one(&mut **tx).await?;
+    let effective=sqlx::query("select channel_ids,mode,enabled from telegram_effective_route($1,$2,$3,$4)")
+        .bind(source.owner_id).bind(source.algorithm_id).bind(live_profile).bind(fixed_profile).fetch_optional(&mut **tx).await?;
+    let Some(effective)=effective else{return Ok(())};
+    let route_channels:Vec<String>=effective.try_get("channel_ids")?;
+    let mode:String=effective.try_get("mode")?;
+    if !effective.try_get::<bool,_>("enabled")? {
+        sqlx::query("update live_setups set telegram_delivery_status='disabled',telegram_delivery_updated_at=clock_timestamp() where id=$1")
+            .bind(source.setup_id).execute(&mut **tx).await?;
+        return Ok(());
+    }
+    let channels=sqlx::query_as::<_,(String,String,String)>("select c->>'id',c->>'name',$3 from telegram_registry g,lateral jsonb_array_elements(g.channels) c where owner_id=$1 and c->>'id'=any($2) order by c->>'id'")
+        .bind(source.owner_id).bind(&route_channels).bind(&mode).fetch_all(&mut **tx).await?;
+    let Some((_,_,_))=channels.first() else{return Ok(())};
     if sqlx::query_scalar::<_,bool>("select exists(select from telegram_outcomes where setup_id=$1) or exists(select from telegram_delivery_outbox where setup_id=$1)").bind(source.setup_id).fetch_one(&mut **tx).await? {return Ok(())}
     let mut payload=source.payload.clone();
     let waiting=mode=="confirmed" && !payload["recommendation"].is_null();
@@ -904,10 +931,10 @@ pub(crate) async fn enqueue(
     let mut admitted=false;
     for (channel,name,_) in channels {
     let delivery:String=sqlx::query_scalar("select 'live:'||instance_id::text||':'||$1::integer::text||':'||encode(sha256(convert_to($2,'UTF8')),'hex') from telegram_delivery_budget where id=1").bind(source.setup_id).bind(&channel).fetch_one(&mut **tx).await?;
-    let inserted=sqlx::query("insert into telegram_delivery_outbox(setup_id,delivery_id,endpoint_url,settings_revision,owner_id,algorithm_id,slot_id,generation_id,config_revision,fixed_config,raw_close_unix,expires_at,payload,wire_version,channel_id,not_before) values($1,$13,$2,$3,$4,$5,$6,$7,$8,$9,$10,to_timestamp($11),$12,3,$14,to_timestamp($15))")
+    let inserted=sqlx::query("insert into telegram_delivery_outbox(setup_id,delivery_id,endpoint_url,settings_revision,owner_id,algorithm_id,slot_id,fixed_profile_id,generation_id,config_revision,fixed_config,raw_close_unix,expires_at,payload,wire_version,channel_id,not_before) values($1,$13,$2,$3,$4,$5,$6,$16,$7,$8,$9,$10,to_timestamp($11),$12,3,$14,to_timestamp($15))")
         .bind(source.setup_id).bind(config.try_get::<String,_>("endpoint_url")?).bind(config.try_get::<i64,_>("revision")?).bind(source.owner_id).bind(source.algorithm_id)
         .bind(source.slot_id).bind(source.generation_id).bind(source.config_revision).bind(source.fixed_config).bind(source.raw_close_unix)
-        .bind(expiry as f64).bind(&payload).bind(&delivery).bind(&channel).bind(target as f64).execute(&mut **tx).await?.rows_affected()==1;
+        .bind(expiry as f64).bind(&payload).bind(&delivery).bind(&channel).bind(target as f64).bind(fixed_profile).execute(&mut **tx).await?.rows_affected()==1;
     admitted|=inserted;
     sqlx::query("insert into telegram_outcomes(setup_id,owner_id,channel_id,name,delivery_id,expires_at,status) select id,$2,$3,$4,$5,to_timestamp($6),case when $7 then 'waiting' else telegram_delivery_status end from live_setups where id=$1")
         .bind(source.setup_id).bind(source.owner_id).bind(channel).bind(name).bind(delivery).bind(expiry as f64).bind(inserted && waiting).execute(&mut **tx).await?;
@@ -940,7 +967,7 @@ pub async fn confirm(pool:&PgPool,worker:&str,job:&TelegramJob,passed:Option<boo
     Ok(passed==Some(true))
 }
 
-pub async fn fixed_triangle(tx:&mut Transaction<'_,Postgres>,setup_id:i32,algorithm:&str,params:&Value,close:i64,raw:Value)->Result<(),DbError>{
+pub async fn fixed_triangle(tx:&mut Transaction<'_,Postgres>,setup_id:i32,algorithm:&str,version:&str,params:&Value,close:i64,raw:Value,profile_id:Option<i64>)->Result<(),DbError>{
     let expiry=crate::continuous::outbox::notification_expiry(tx,close).await?;
     let (exchange,category,symbol,fixed_recommendation):(String,String,String,Option<Value>)=sqlx::query_as("select exchange_code,category,symbol,fixed_recommendation from live_setups where id=$1").bind(setup_id).fetch_one(&mut **tx).await?;
     let external_name=sqlx::query_scalar::<_,Option<String>>("select value->>'externalName' from settings where key=$1").bind(format!("algorithm:{algorithm}")).fetch_optional(&mut **tx).await?.flatten().filter(|name| !name.is_empty()).unwrap_or_else(|| crate::algorithm_name(algorithm));
@@ -948,7 +975,10 @@ pub async fn fixed_triangle(tx:&mut Transaction<'_,Postgres>,setup_id:i32,algori
         return Err(DbError::Json("invalid fixed setup external name".into()));
     }
     let payload=json!({"instrument":{"exchange":exchange,"category":category,"symbol":symbol},"raw":raw,"recommendation":null,"fixedRecommendation":fixed_recommendation,"externalName":external_name});
-    enqueue(tx,Enqueue{setup_id,owner_id:"admin",algorithm_id:algorithm,slot_id:None,generation_id:None,config_revision:None,fixed_config:Some(&json!({"params":params})),raw_close_unix:close,expires_at_unix:expiry,payload:&payload}).await
+    // The profile id in the fence doubles as the delivery permission anchor
+    // for profile-owned setups; legacy settings-based scans keep None.
+    let fence=json!({"params":params,"algorithmVersion":version,"profileId":profile_id});
+    enqueue(tx,Enqueue{setup_id,owner_id:"admin",algorithm_id:algorithm,slot_id:None,generation_id:None,config_revision:None,fixed_config:Some(&fence),raw_close_unix:close,expires_at_unix:expiry,payload:&payload}).await
 }
 
 #[derive(Debug, Clone)]
@@ -969,6 +999,7 @@ pub struct TelegramEditJob {
     pub owner_id: String,
     pub endpoint_url: String,
     pub slot_id: Option<i64>,
+    pub fixed_profile_id: Option<i64>,
     pub generation_id: Option<i64>,
     pub config_revision: Option<i64>,
     pub fixed_config: Option<Value>,
@@ -1000,6 +1031,7 @@ pub struct EditEnqueue<'a> {
     pub owner_id: &'a str,
     pub endpoint_url: &'a str,
     pub slot_id: Option<i64>,
+    pub fixed_profile_id: Option<i64>,
     pub generation_id: Option<i64>,
     pub config_revision: Option<i64>,
     pub fixed_config: Option<&'a Value>,
@@ -1021,13 +1053,13 @@ pub async fn enqueue_edit(pool: &PgPool, source: EditEnqueue<'_>) -> Result<bool
         return Err(DbError::Json("invalid Telegram edit enqueue".into()));
     }
     let settings = serde_json::to_value(source.settings).map_err(crate::json_error)?;
-    let inserted = sqlx::query("insert into telegram_edit_outbox(setup_id,delivery_id,original_delivery_id,channel_id,message_id,original_body_hash,text,entities,payload,settings,algorithm_id,owner_id,endpoint_url,slot_id,generation_id,config_revision,fixed_config,raw_close_unix,expires_at,settings_revision) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,to_timestamp($19),$20)")
+    let inserted = sqlx::query("insert into telegram_edit_outbox(setup_id,delivery_id,original_delivery_id,channel_id,message_id,original_body_hash,text,entities,payload,settings,algorithm_id,owner_id,endpoint_url,slot_id,fixed_profile_id,generation_id,config_revision,fixed_config,raw_close_unix,expires_at,settings_revision) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$21,$15,$16,$17,$18,to_timestamp($19),$20)")
         .bind(source.setup_id).bind(source.delivery_id).bind(source.original_delivery_id).bind(source.channel_id)
         .bind(source.message_id).bind(source.original_body_hash).bind(source.text).bind(source.entities)
         .bind(source.payload).bind(&settings).bind(source.algorithm_id).bind(source.owner_id).bind(source.endpoint_url)
         .bind(source.slot_id).bind(source.generation_id).bind(source.config_revision).bind(source.fixed_config)
         .bind(source.raw_close_unix).bind(source.expires_at_unix as f64)
-        .bind(source.settings_revision)
+        .bind(source.settings_revision).bind(source.fixed_profile_id)
         .execute(pool).await?.rows_affected() == 1;
     Ok(inserted)
 }
@@ -1051,6 +1083,7 @@ fn edit_job(row: &sqlx::postgres::PgRow) -> Result<TelegramEditJob, DbError> {
         owner_id: row.try_get("owner_id")?,
         endpoint_url: row.try_get("endpoint_url")?,
         slot_id: row.try_get("slot_id")?,
+        fixed_profile_id: row.try_get("fixed_profile_id")?,
         generation_id: row.try_get("generation_id")?,
         config_revision: row.try_get("config_revision")?,
         fixed_config: row.try_get("fixed_config")?,
@@ -1229,6 +1262,147 @@ mod tests {
             .unwrap();
     }
 
+    /// Decision 77: a profile route replaces the algorithm route completely,
+    /// "do not send" keeps the setup in the feed without any queue row, and
+    /// every later fence (renew, cancel pass, edit view) follows the same
+    /// effective route. Fixed-profile Telegram permission is anchored to the
+    /// profile row rather than the legacy algorithm settings row.
+    #[tokio::test]
+    async fn profile_telegram_route_overrides_inherits_disables_and_fences_fixed_profiles() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL absent; profile Telegram route test skipped");
+            return;
+        };
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        assert!(options.get_database().unwrap_or("").ends_with("_test"));
+        let name = format!("telegram_profile_route_{}_test", std::process::id());
+        let mut admin = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        sqlx::query(&format!("create database {name}")).execute(&mut admin).await.unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(4)
+            .connect_with(options.database(&name)).await.unwrap();
+        profile_route_regression(&pool).await;
+        pool.close().await;
+        sqlx::query(&format!("drop database {name} with (force)")).execute(&mut admin).await.unwrap();
+    }
+
+    /// One admitted fixed/legacy setup of the fixture algorithm, enqueued the
+    /// way the numeric fixed runtime does (profile id in the fence).
+    async fn queue_profile_setup(pool: &PgPool, profile: Option<i64>, symbol: &str, now: i64) -> i32 {
+        let setup: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_profile_id) values('bybit','linear',$1,'price_volume_spike','1','{}',to_timestamp($2::bigint),to_timestamp($3::bigint),'100','{}',$4) returning id")
+            .bind(symbol).bind(now - 60).bind(now).bind(profile).fetch_one(pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let payload = json!({"instrument":{"exchange":"bybit","category":"linear","symbol":"X"},"raw":{},"recommendation":null});
+        // The legacy scan carries the same fence shape without a profile id.
+        let fence = json!({"algorithmVersion":"1","params":{},"profileId":profile});
+        enqueue(&mut tx, Enqueue { setup_id: setup, owner_id: "admin", algorithm_id: "price_volume_spike", slot_id: None, generation_id: None, config_revision: None,
+            fixed_config: Some(&fence), raw_close_unix: now, expires_at_unix: now + 3600, payload: &payload }).await.unwrap();
+        tx.commit().await.unwrap();
+        setup
+    }
+
+    async fn profile_route_regression(pool: &PgPool) {
+        use setups_domain::telegram_chart::{DeliveryMode, TelegramImageSettings, TimeframeMode};
+        crate::migrate::ensure_migrations(pool).await.unwrap();
+        sqlx::query("update telegram_relay_config set enabled=true,endpoint_url='https://relay.example/',revision=1 where id=1").execute(pool).await.unwrap();
+        sqlx::query("insert into settings(key,value) values('live','{\"enabled\":true}') on conflict do nothing").execute(pool).await.unwrap();
+        routes::sync_channels(pool, "admin", &json!([
+            {"id":"a","name":"Alpha","telegramTitle":"Alpha","maskedChatId":"***001","status":"ready","isDefault":false},
+            {"id":"b","name":"Beta","telegramTitle":"Beta","maskedChatId":"***002","status":"ready","isDefault":false},
+        ])).await.unwrap();
+        routes::set_route(pool, "admin", "price_volume_spike", &["a".into()], "immediate", &TelegramImageSettings::default()).await.unwrap();
+
+        // One fixed profile and one manual (adaptive-table) profile of the same algorithm.
+        let fixed_id: i64 = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled) values('admin','price_volume_spike','1','{}',true) returning id")
+            .fetch_one(pool).await.unwrap();
+        sqlx::query("insert into adaptive_live_permissions(owner_id,algorithm_id,enabled) values('admin','price_volume_spike',true) on conflict do nothing").execute(pool).await.unwrap();
+        sqlx::query("insert into continuous_owner_lanes(owner_id) values('admin') on conflict do nothing").execute(pool).await.unwrap();
+        sqlx::query("insert into continuous_processes(owner_id,algorithm_id,config) values('admin','price_volume_spike','{}') on conflict do nothing").execute(pool).await.unwrap();
+        let manual_id: i64 = sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day,kind) values('admin','price_volume_spike',0,'manual_profile') returning id")
+            .fetch_one(pool).await.unwrap();
+        let generation: i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,execution_started_at,observation_cutoff,spec,status) values('admin','price_volume_spike',$1,1,0,now(),0,'{}','completed') returning id")
+            .bind(manual_id).fetch_one(pool).await.unwrap();
+        sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,desired_running,accepted_generation_id,kind) values($1,'admin','price_volume_spike',0,true,$2,'manual')")
+            .bind(manual_id).bind(generation).execute(pool).await.unwrap();
+
+        let now = Utc::now().timestamp();
+        let channels = |setup: i32| sqlx::query_scalar::<_, Vec<Option<String>>>("select coalesce(array_agg(channel_id order by channel_id),'{}') from telegram_delivery_outbox where setup_id=$1")
+            .bind(setup);
+        let status = |setup: i32| sqlx::query_scalar::<_, String>("select telegram_delivery_status from live_setups where id=$1").bind(setup);
+
+        // Without a profile row both the legacy scan and the fixed profile inherit the algorithm route.
+        let legacy = queue_profile_setup(pool, None, "LEGACY", now).await;
+        let inherited_fixed = queue_profile_setup(pool, Some(fixed_id), "FIXED1", now).await;
+        assert_eq!(channels(legacy).fetch_one(pool).await.unwrap(), vec![Some("a".into())]);
+        assert_eq!(channels(inherited_fixed).fetch_one(pool).await.unwrap(), vec![Some("a".into())]);
+        assert_eq!(sqlx::query_scalar::<_, Option<i64>>("select fixed_profile_id from telegram_delivery_outbox where setup_id=$1").bind(inherited_fixed).fetch_one(pool).await.unwrap(), Some(fixed_id));
+        assert_eq!(routes::image_settings_for(pool, "admin", "price_volume_spike", None, Some(fixed_id)).await.unwrap(), TelegramImageSettings::default());
+        assert!(sqlx::query_scalar::<_, bool>("select telegram_route_allows('admin','price_volume_spike',null,$1,'a')").bind(fixed_id).fetch_one(pool).await.unwrap());
+
+        // The registry lists the override with the profile identity only after it is saved.
+        let before = routes::settings(pool, "admin").await.unwrap();
+        assert_eq!(before["profileRoutes"], json!([]));
+        let custom = TelegramImageSettings { expectancy: false, candles: true, timeframe_mode: TimeframeMode::Fixed, timeframe: "5m".into(), timeframe_source: None,
+            visible_indicators: Some(vec![]), candle_count: 400, delivery_mode: DeliveryMode::Edit };
+        assert!(matches!(routes::set_profile_route(pool, "admin", "fixed", fixed_id + 100, &["b".into()], "immediate", &custom, true).await.unwrap(), routes::ProfileRouteOutcome::NotFound));
+        assert!(matches!(routes::set_profile_route(pool, "admin", "adaptive", manual_id, &["b".into()], "immediate", &custom, true).await.unwrap(), routes::ProfileRouteOutcome::NotFound), "kind must match the stored profile");
+        assert!(matches!(routes::set_profile_route(pool, "admin", "fixed", fixed_id, &["missing".into()], "immediate", &custom, true).await.unwrap(), routes::ProfileRouteOutcome::Invalid(_)));
+        let saved = match routes::set_profile_route(pool, "admin", "fixed", fixed_id, &["b".into()], "confirmed", &custom, true).await.unwrap() {
+            routes::ProfileRouteOutcome::Saved(value) => value,
+            other => panic!("unexpected outcome {other:?}"),
+        };
+        let entry = saved["profileRoutes"].as_array().unwrap().iter().find(|route| route["kind"] == "fixed" && route["profileId"].as_i64() == Some(fixed_id)).expect("fixed override listed");
+        assert_eq!(entry["channelIds"], json!(["b"]));
+        assert_eq!(entry["mode"], "confirmed");
+        assert_eq!(entry["enabled"], true);
+        assert_eq!(entry["image"]["candles"], true);
+        assert_eq!(entry["image"]["candleCount"], 400);
+        assert_eq!(saved["channels"].as_array().unwrap().iter().find(|channel| channel["id"] == "b").unwrap()["algorithmIds"], json!(["price_volume_spike"]));
+        assert_eq!(routes::image_settings_for(pool, "admin", "price_volume_spike", None, Some(fixed_id)).await.unwrap(), custom);
+        assert_eq!(routes::image_settings(pool, "admin", "price_volume_spike").await.unwrap(), TelegramImageSettings::default(), "algorithm route untouched");
+        let overridden_fixed = queue_profile_setup(pool, Some(fixed_id), "FIXED2", now).await;
+        assert_eq!(channels(overridden_fixed).fetch_one(pool).await.unwrap(), vec![Some("b".into())]);
+        assert!(!sqlx::query_scalar::<_, bool>("select telegram_route_allows('admin','price_volume_spike',null,$1,'a')").bind(fixed_id).fetch_one(pool).await.unwrap());
+
+        // Manual (adaptive-table) profiles resolve through slot_id the same way.
+        routes::set_profile_route(pool, "admin", "manual", manual_id, &["a".into(), "b".into()], "immediate", &TelegramImageSettings::default(), true).await.unwrap();
+        assert_eq!(routes::image_settings_for(pool, "admin", "price_volume_spike", Some(manual_id), None).await.unwrap(), TelegramImageSettings::default());
+        assert!(sqlx::query_scalar::<_, bool>("select telegram_route_allows('admin','price_volume_spike',$1,null,'b')").bind(manual_id).fetch_one(pool).await.unwrap());
+        assert!(!sqlx::query_scalar::<_, bool>("select telegram_route_allows('admin','price_volume_spike',$1,null,'c')").bind(manual_id).fetch_one(pool).await.unwrap());
+
+        // Permission of a fixed-profile job follows the profile row, not the legacy settings row.
+        let jobs = claim(pool, "route-worker", 10).await.unwrap();
+        let job = jobs.iter().find(|job| job.setup_id == i64::from(overridden_fixed)).expect("claimed override job");
+        assert_eq!(job.fixed_profile_id, Some(fixed_id));
+        assert!(permitted(pool, "route-worker", job).await.unwrap());
+        sqlx::query("update fixed_live_profiles set enabled=false where id=$1").bind(fixed_id).execute(pool).await.unwrap();
+        assert!(!permitted(pool, "route-worker", job).await.unwrap(), "stopped profile fences its pending delivery");
+        sqlx::query("update fixed_live_profiles set enabled=true where id=$1").bind(fixed_id).execute(pool).await.unwrap();
+
+        // "Do not send": new setups stay in the feed with no queue row; pending rows are cancelled by the same pass.
+        routes::set_profile_route(pool, "admin", "fixed", fixed_id, &["b".into()], "immediate", &custom, false).await.unwrap();
+        // The cancel pass retires the pending row; the outcome records why.
+        assert_eq!(status(overridden_fixed).fetch_one(pool).await.unwrap(), "disabled");
+        assert_eq!(sqlx::query_scalar::<_, String>("select status from telegram_outcomes where setup_id=$1").bind(overridden_fixed).fetch_one(pool).await.unwrap(), "cancelled");
+        let muted = queue_profile_setup(pool, Some(fixed_id), "FIXED3", now).await;
+        assert_eq!(channels(muted).fetch_one(pool).await.unwrap(), Vec::<Option<String>>::new());
+        assert_eq!(status(muted).fetch_one(pool).await.unwrap(), "disabled");
+        assert!(!renew(pool, "route-worker", job).await.unwrap());
+
+        // Reverting deletes the override; inheritance resumes immediately.
+        routes::delete_profile_route(pool, "admin", "fixed", fixed_id).await.unwrap();
+        assert_eq!(status(legacy).fetch_one(pool).await.unwrap(), "pending");
+        let reverted = queue_profile_setup(pool, Some(fixed_id), "FIXED4", now).await;
+        assert_eq!(channels(reverted).fetch_one(pool).await.unwrap(), vec![Some("a".into())]);
+        let after = routes::settings(pool, "admin").await.unwrap();
+        assert_eq!(after["profileRoutes"].as_array().unwrap().len(), 1, "only the manual override remains");
+        assert_eq!(after["profileRoutes"][0]["kind"], "manual");
+
+        // Removing a channel from the registry prunes profile routes like algorithm routes.
+        routes::sync_channels(pool, "admin", &json!([{"id":"a","name":"Alpha","telegramTitle":"Alpha","maskedChatId":"***001","status":"ready","isDefault":false}])).await.unwrap();
+        let pruned: Vec<String> = sqlx::query_scalar("select unnest(channel_ids) from profile_telegram_routes where live_profile_id=$1").bind(manual_id).fetch_all(pool).await.unwrap();
+        assert_eq!(pruned, vec!["a".to_owned()]);
+    }
+
     #[tokio::test]
     async fn telegram_edit_queue_round_trip_and_budget() {
         use setups_domain::telegram_chart::TelegramImageSettings;
@@ -1272,6 +1446,7 @@ mod tests {
             owner_id: "admin",
             endpoint_url: "https://relay.example/",
             slot_id: None,
+            fixed_profile_id: None,
             generation_id: None,
             config_revision: None,
             fixed_config: None,
@@ -1389,7 +1564,7 @@ mod tests {
                 .bind(setup).bind(format!("legacy:{index}")).bind(now).bind((now+3600)as f64).bind(body).bind(hash).execute(pool).await.unwrap();
         }
         let before: Vec<Value> =
-            sqlx::query_scalar("select to_jsonb(o) from telegram_delivery_outbox o order by id")
+            sqlx::query_scalar("select to_jsonb(o)-'fixed_profile_id' from telegram_delivery_outbox o order by id")
                 .fetch_all(pool)
                 .await
                 .unwrap();
@@ -1405,6 +1580,25 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+        // The queue reader expects the current identity column. This fixture
+        // deliberately models a partial pre-triangle schema, so the nullable
+        // column 0062 adds is created directly instead of the full migration.
+        sqlx::raw_sql(include_str!("../migrations/0058_telegram_image_settings.sql"))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql("alter table telegram_delivery_outbox add column fixed_profile_id bigint;
+            alter table live_setups add column fixed_profile_id bigint;
+            create table profile_telegram_routes(owner_id text not null,live_profile_id bigint,fixed_profile_id bigint,channel_ids text[] not null default '{}',mode text not null default 'immediate',image_expectancy boolean not null default true,image_candles boolean not null default false,timeframe_mode text not null default 'fixed',timeframe text not null default '1m',timeframe_source text,visible_indicators text[],candle_count integer not null default 260,delivery_mode text not null default 'wait',enabled boolean not null default true)")
+            .execute(pool)
+            .await
+            .unwrap();
+        // ...and the real effective-route functions (the route table above is a
+        // stand-in without the profile foreign keys of later migrations).
+        let routes_migration = crate::migrate::migration_source(crate::migrate::PROFILE_TELEGRAM_ROUTES);
+        let functions_start = routes_migration.find("CREATE FUNCTION telegram_effective_route").unwrap();
+        let functions_end = routes_migration.find("DROP VIEW telegram_allowed_edits").unwrap();
+        sqlx::raw_sql(&routes_migration[functions_start..functions_end]).execute(pool).await.unwrap();
         sqlx::query("update telegram_registry set channels=jsonb_build_array(jsonb_build_object('id','fixture','name','Fixture')) where owner_id='admin'")
             .execute(pool)
             .await
@@ -1429,8 +1623,8 @@ mod tests {
                 .unwrap(),
             quota
         );
-        assert_eq!(sqlx::query_scalar::<_,Value>("select to_jsonb(o)-'wire_version'-'render_diagnostic'-'channel_id'-'cancelled'-'sending' from telegram_delivery_outbox o order by id limit 1").fetch_one(pool).await.unwrap(),before[0]);
-        let after:Vec<Value>=sqlx::query_scalar("select to_jsonb(o)-'wire_version'-'render_diagnostic'-'channel_id'-'cancelled'-'sending' from telegram_delivery_outbox o order by id").fetch_all(pool).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,Value>("select to_jsonb(o)-'wire_version'-'render_diagnostic'-'channel_id'-'cancelled'-'sending'-'fixed_profile_id' from telegram_delivery_outbox o order by id limit 1").fetch_one(pool).await.unwrap(),before[0]);
+        let after:Vec<Value>=sqlx::query_scalar("select to_jsonb(o)-'wire_version'-'render_diagnostic'-'channel_id'-'cancelled'-'sending'-'fixed_profile_id' from telegram_delivery_outbox o order by id").fetch_all(pool).await.unwrap();
         assert_eq!(
             after, before,
             "upgrade must preserve every legacy row field and raw bytea/hash"

@@ -360,6 +360,7 @@ fn fixed_job(now: i64) -> TelegramJob {
         owner_id: "admin".into(),
         algorithm_id: raw.algorithm_id.clone(),
         slot_id: None,
+        fixed_profile_id: None,
         generation_id: None,
         config_revision: None,
         fixed_config: Some(
@@ -413,6 +414,7 @@ fn triangle_job(
         owner_id: "admin".into(),
         algorithm_id: algorithm.into(),
         slot_id,
+        fixed_profile_id: None,
         generation_id,
         config_revision: None,
         fixed_config,

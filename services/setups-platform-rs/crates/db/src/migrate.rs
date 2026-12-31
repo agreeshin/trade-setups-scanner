@@ -54,6 +54,7 @@ const TELEGRAM_IMAGE_SETTINGS: &str = "0058_telegram_image_settings.sql";
 const TELEGRAM_EDIT_QUEUE: &str = "0059_telegram_edit_queue.sql";
 const TELEGRAM_EDIT_FENCE: &str = "0060_telegram_edit_fence.sql";
 const PROFILES_FIXED_LIVE: &str = "0061_profiles_fixed_live.sql";
+pub(crate) const PROFILE_TELEGRAM_ROUTES: &str = "0062_profile_telegram_routes.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -111,9 +112,10 @@ const MIGRATIONS: &[&str] = &[
     TELEGRAM_EDIT_QUEUE,
     TELEGRAM_EDIT_FENCE,
     PROFILES_FIXED_LIVE,
+    PROFILE_TELEGRAM_ROUTES,
 ];
 
-fn migration_source(name: &str) -> &'static str {
+pub(crate) fn migration_source(name: &str) -> &'static str {
     match name {
         BASELINE => include_str!("../migrations/0010_baseline.sql"),
         RUN_NAMES => include_str!("../migrations/0011_run_names.sql"),
@@ -173,6 +175,7 @@ fn migration_source(name: &str) -> &'static str {
         TELEGRAM_EDIT_QUEUE => include_str!("../migrations/0059_telegram_edit_queue.sql"),
         TELEGRAM_EDIT_FENCE => include_str!("../migrations/0060_telegram_edit_fence.sql"),
         PROFILES_FIXED_LIVE => include_str!("../migrations/0061_profiles_fixed_live.sql"),
+        PROFILE_TELEGRAM_ROUTES => include_str!("../migrations/0062_profile_telegram_routes.sql"),
         TRIANGLE_BOUNDED_FRAME_CHECKPOINTS => include_str!(
             "../migrations/0056_triangle_bounded_frame_checkpoints.sql"
         ),
@@ -382,6 +385,86 @@ mod profiles_fixed_live_upgrade {
 }
 
 #[cfg(test)]
+mod profile_telegram_routes_upgrade {
+    use super::*;
+
+    /// Queue rows admitted before 0062 learn their fixed profile from the
+    /// admitted setup, so lease renewal, edits and image settings resolve the
+    /// same effective route after the restart. The view is replaced in place.
+    #[tokio::test]
+    #[ignore = "requires explicit local TEST_DATABASE_URL ending _test with CREATEDB"]
+    async fn profile_telegram_routes_upgrade_backfills_fixed_profile_queue_identity() {
+        use sqlx::Connection as _;
+        let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
+            .expect("explicit isolated TEST_DATABASE_URL")
+            .parse()
+            .unwrap();
+        assert!(options.get_database().unwrap().ends_with("_test"));
+        assert!(matches!(options.get_host(), "localhost" | "127.0.0.1" | "::1"));
+        let name = format!("profile_telegram_upgrade_{}_test", std::process::id());
+        let mut admin = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        sqlx::query(&format!("create database {name}")).execute(&mut admin).await.unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2)
+            .connect_with(options.database(&name)).await.unwrap();
+        {
+            let baseline = migration_source(BASELINE).lines()
+                .filter(|line| !line.starts_with('\\') && !line.starts_with("SET transaction_timeout"))
+                .collect::<Vec<_>>().join("\n");
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);"))
+                .execute(&mut *tx).await.unwrap();
+            for migration in MIGRATIONS.iter().take_while(|m| **m != PROFILE_TELEGRAM_ROUTES) {
+                if *migration != BASELINE {
+                    sqlx::raw_sql(migration_source(migration)).execute(&mut *tx).await.unwrap();
+                }
+                sqlx::query("insert into kysely_migration values($1,'prefix-fixture')").bind(migration).execute(&mut *tx).await.unwrap();
+            }
+            sqlx::query("update telegram_relay_config set enabled=true,endpoint_url='https://relay.example/',revision=1 where id=1").execute(&mut *tx).await.unwrap();
+            sqlx::query("update telegram_registry set channels='[{\"id\":\"c\",\"name\":\"C\"}]' where owner_id='admin'").execute(&mut *tx).await.unwrap();
+            let profile: i64 = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled) values('admin','price_volume_spike','1','{}',true) returning id")
+                .fetch_one(&mut *tx).await.unwrap();
+            let setup: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_profile_id) values('bybit','linear','BTCUSDT','price_volume_spike','1','{}',to_timestamp(0),to_timestamp(60),'1','{}',$1) returning id")
+                .bind(profile).fetch_one(&mut *tx).await.unwrap();
+            let legacy: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details) values('bybit','linear','ETHUSDT','price_volume_spike','1','{}',to_timestamp(0),to_timestamp(60),'1','{}') returning id")
+                .fetch_one(&mut *tx).await.unwrap();
+            for (id, delivery) in [(setup, "live:1:1"), (legacy, "live:1:2")] {
+                sqlx::query("insert into telegram_delivery_outbox(setup_id,delivery_id,endpoint_url,settings_revision,owner_id,algorithm_id,fixed_config,raw_close_unix,expires_at,payload,wire_version,channel_id) values($1,$2,'https://relay.example/',1,'admin','price_volume_spike','{}',60,clock_timestamp()+interval '1 hour','{}',3,'c')")
+                    .bind(id).bind(delivery).execute(&mut *tx).await.unwrap();
+                sqlx::query("insert into telegram_edit_outbox(setup_id,delivery_id,original_delivery_id,channel_id,message_id,original_body_hash,text,entities,payload,settings,algorithm_id,owner_id,endpoint_url,raw_close_unix,expires_at,settings_revision) values($1,$2,$3,'c',1,$4,'t','[]','{}','{}','price_volume_spike','admin','https://relay.example/',60,clock_timestamp()+interval '1 hour',1)")
+                    .bind(id).bind(format!("edit:{delivery}")).bind(delivery).bind("0".repeat(64)).execute(&mut *tx).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+
+            let history = sqlx::query_scalar::<_, i64>("select count(*) from kysely_migration").fetch_one(&pool).await.unwrap();
+            assert_eq!(ensure_migrations(&pool).await.unwrap(), format!("{} applied, {} up to date", MIGRATIONS.len() as i64 - history, history));
+            let rows: Vec<(i32, Option<i64>)> = sqlx::query_as("select setup_id,fixed_profile_id from telegram_delivery_outbox order by setup_id").fetch_all(&pool).await.unwrap();
+            assert_eq!(rows, vec![(setup, Some(profile)), (legacy, None)]);
+            let edits: Vec<(i32, Option<i64>)> = sqlx::query_as("select setup_id,fixed_profile_id from telegram_edit_outbox order by setup_id").fetch_all(&pool).await.unwrap();
+            assert_eq!(edits, vec![(setup, Some(profile)), (legacy, None)]);
+            // Without any route the inherited route is empty; a profile override is honoured by the view.
+            let allowed: i64 = sqlx::query_scalar("select count(*) from telegram_allowed_edits").fetch_one(&pool).await.unwrap();
+            assert_eq!(allowed, 0);
+            sqlx::query("insert into profile_telegram_routes(owner_id,fixed_profile_id,channel_ids,mode,enabled) values('admin',$1,array['c'],'immediate',true)").bind(profile).execute(&pool).await.unwrap();
+            let allowed: i64 = sqlx::query_scalar("select count(*) from telegram_allowed_edits e join telegram_edit_outbox o on o.id=e.id where o.fixed_profile_id=$1").bind(profile).fetch_one(&pool).await.unwrap();
+            assert_eq!(allowed, 1);
+        }
+        pool.close().await;
+        sqlx::query(&format!("drop database {name} with (force)")).execute(&mut admin).await.unwrap();
+    }
+
+    #[test]
+    fn profile_telegram_routes_migration_is_registered() {
+        assert_eq!(MIGRATIONS.last().copied(), Some(PROFILE_TELEGRAM_ROUTES));
+        let source = migration_source(PROFILE_TELEGRAM_ROUTES);
+        assert!(source.contains("CREATE TABLE profile_telegram_routes"));
+        assert!(source.contains("CREATE FUNCTION telegram_effective_route"));
+        assert!(source.contains("CREATE FUNCTION telegram_route_allows"));
+        assert!(source.contains("DROP VIEW telegram_allowed_edits"));
+        assert!(source.contains("ADD COLUMN fixed_profile_id bigint"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -477,6 +560,7 @@ mod tests {
                 TELEGRAM_EDIT_QUEUE,
                 TELEGRAM_EDIT_FENCE,
                 PROFILES_FIXED_LIVE,
+                PROFILE_TELEGRAM_ROUTES,
             ]
         );
         let source = migration_source(RUN_NAMES);

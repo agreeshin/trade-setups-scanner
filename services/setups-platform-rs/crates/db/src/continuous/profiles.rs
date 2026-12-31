@@ -105,6 +105,7 @@ pub async fn acknowledge_stops(pool: &PgPool, owner: &str) -> Result<(), DbError
             .bind(&ids).execute(&mut *tx).await?;
         sqlx::query("delete from adaptive_profile_stopped_checkpoints where profile_id=any($1) and exists(select 1 from adaptive_profiles p where p.id=adaptive_profile_stopped_checkpoints.profile_id and p.deleted_at is not null)")
             .bind(&ids).execute(&mut *tx).await?;
+        crate::telegram::routes::purge_profile_routes(&mut tx,owner,&ids).await?;
     }
     tx.commit().await?;
     Ok(())
