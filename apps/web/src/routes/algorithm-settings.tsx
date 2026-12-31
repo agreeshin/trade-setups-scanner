@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
 import { StatusDot } from "../components/ui/badge";
-import { Checkbox } from "../components/ui/checkbox";
 import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
@@ -14,7 +13,7 @@ import { fetchPlatform, type PlatformState } from "../lib/platform-api";
 import { formatIsoDateTime } from "../lib/datetime-format";
 import type { OptimizationStudyAction, OptimizationStudySummary } from "../lib/optimization-api";
 import { isContinuousWorkActive } from "../lib/continuous-api";
-import { algorithmDisplayName, errorText, parseFixedAnalytics, writePlatform, type Algorithm } from "./platform-controls";
+import { algorithmDisplayName, errorText, writePlatform, type Algorithm } from "./platform-controls";
 import { AlgorithmOptimizer, OptimizationDraftButton, OptimizationStudyDialog } from "./algorithm-optimizer";
 import { OptimizationDeleteDialog, OptimizationHistory } from "./optimization-history";
 import { useOptimizationStudies, type OptimizationController } from "./use-optimization-studies";
@@ -25,9 +24,6 @@ import { useToast } from "../components/ui/toast";
 import { AlgorithmTelegram, inheritedChannels, useTelegramRegistry } from "./telegram-channels";
 import { AdaptiveLive, AdaptiveProfiles, ContinuousControls, ContinuousResearch } from "./continuous-study";
 import { ContinuousHistoryCleanup } from "./continuous-history-cleanup";
-import { algorithmParameterDisplayLabel, getParameter, groupIndicatorParameters, parameterText, parseParameter, setParameter } from "../lib/algorithm-parameters";
-import { ParameterInput, TriangleCheckbox, TriangleFlag } from "../components/algorithm-parameter-input";
-import { groupTriangleParameters, triangleSide } from "../lib/triangle-parameter-groups";
 
 const groups = [
   { title: "Цена и объём", keys: ["priceGrowthPct", "priceDropPct", "windowMinutes", "volumeMultiplier"] },
@@ -40,7 +36,6 @@ function AlgorithmHeading({ algorithm }: { algorithm: Algorithm }) {
 }
 
 type SavedAlgorithm = Partial<Pick<Algorithm, "enabled" | "externalName">> & { adaptiveEnabled?: boolean };
-import { TriangleLatency, type DirectionalLiveStatus } from "./triangle-latency";
 function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuousRevision, cleanupRevision, selected, onCleanup, refreshStates }: { algorithm: Algorithm; optimization: OptimizationController; onSaved: (id: string, patch: SavedAlgorithm) => void; onActivity: (id: string, active: boolean) => void; continuousRevision: number; cleanupRevision: number; selected: boolean; onCleanup: () => void; refreshStates: () => void }) {
   const adaptive = supportsAdaptive(algorithm);
   const fixedOnly = !supportsContinuous(algorithm);
@@ -64,84 +59,17 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const [nameBusy, setNameBusy] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const [nameSaved, setNameSaved] = useState(false);
-  const [frameStatus, setFrameStatus] = useState<PlatformState<{ directional?: Record<string, DirectionalLiveStatus> }>>({ kind: "loading" });
   const nameRequest = useRef(false);
   const { refresh: refreshOptimization } = optimization;
   const adaptiveSaved = adaptive && profiles.available ? profiles.permission ?? undefined : undefined;
   const continuousActive = isContinuousWorkActive(continuous.process);
   useEffect(() => { onActivity(algorithm.id, continuousActive); }, [algorithm.id, continuousActive, onActivity]);
   useEffect(() => { if (adaptiveSaved !== undefined) onSaved(algorithm.id, { adaptiveEnabled: adaptiveSaved }); }, [adaptiveSaved, algorithm.id, onSaved]);
-  useEffect(() => { if (continuous.revision > 0) refreshOptimization(); }, [continuous.revision, refreshOptimization]);
-  const geometry = algorithm.fixedVersion && algorithm.geometryDraft;
-  const [version, setVersion] = useState(algorithm.fixedVersion ?? "1");
-  const schema = version === "2" && geometry ? geometry : algorithm;
-  const { fields } = schema;
-  const initial = version === algorithm.fixedVersion && algorithm.fixedParams ? algorithm.fixedParams : schema.params;
-  const [drafts, setDrafts] = useState<Partial<Record<"1" | "2", Record<string, string>>>>({});
-  const params = drafts[version] ?? Object.fromEntries(fields.map(field => [field.key, parameterText(getParameter(initial, field))]));
-  useEffect(() => {
-    if (algorithm.id !== "triangles_bullish" && algorithm.id !== "triangles_bearish") return;
-    if (!selected || liveMode !== "constant") return;
-    let cancelled = false;
-    const load = () => { void fetchPlatform<{ directional?: Record<string, DirectionalLiveStatus> }>("/v1/live/status").then((result) => { if (!cancelled) setFrameStatus(result); }); };
-    load();
-    const timer = window.setInterval(load, 5000);
-    return () => { cancelled = true; window.clearInterval(timer); };
-  }, [algorithm.id, liveMode, selected]);
-  const [baseline, setBaseline] = useState(algorithm.params);
-  const optimizerAlgorithm = useMemo(() => ({ ...algorithm, params: baseline }), [algorithm, baseline]);
+  // Research/optimizer baseline stays the algorithm's saved parameter snapshot;
+  // constant live parameters now belong to individual fixed profiles.
+  const optimizerAlgorithm = algorithm;
   const { history, dialogs, optimizerTriggerId } = useResearchPanel(algorithm, optimization, selected && liveMode === "flexible", cleanupRevision, optimizerAlgorithm, createProfile, profiles.creatingManual);
-  const [enabled, setEnabled] = useState(algorithm.enabled);
-  const [analytics, setAnalytics] = useState(() => {
-    const saved = algorithm.fixedAnalytics;
-    if (!saved) return;
-    return {
-      direction: algorithm.studyDirections.length === 1 ? algorithm.studyDirections[0] : saved.direction,
-      tpPct: String(saved.tpPct ?? ""), slPct: String(saved.slPct ?? ""),
-      timeShiftMinutes: String(saved.timeShiftMinutes), priceChangePct: saved.priceChangePct?.toString() ?? null,
-    };
-  });
-  function editAnalytics(patch: Partial<NonNullable<typeof analytics>>) {
-    setAnalytics(previous => previous && { ...previous, ...patch });
-    setSaved(false);
-    setError(null);
-  }
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
-  const side = triangleSide(algorithm.id);
-  const triangles = side !== undefined || algorithm.id === "triangles" || algorithm.fields.some((field) => field.key === "signalMode" && field.options?.includes("retest"));
-  const indicatorParameters = triangles ? groupTriangleParameters(fields, side) : groupIndicatorParameters(fields);
-  const directionalStatus = frameStatus.kind === "ready" ? frameStatus.data.directional?.[algorithm.id] : undefined;
-  const indicatorKeys = new Set(indicatorParameters.groups.flatMap((group) => group.fields.map((field) => field.key)));
-  const general = triangles ? [] : groups;
-  const ungrouped = indicatorParameters.ungrouped.filter((field) => !general.some((group) => group.keys.includes(field.key)));
-  const fieldGroups = [...general, ...(ungrouped.length ? [{ title: "Другие параметры", keys: ungrouped.map((field) => field.key) }] : [])];
-  const renderParameter = (field: Algorithm["fields"][number]) => {
-    const props = { field, label: algorithmParameterDisplayLabel(field), value: params[field.key] ?? "",
-      onChange: (value: string) => { setDrafts({ ...drafts, [version]: { ...params, [field.key]: value } }); setSaved(false); } };
-    if (triangles && field.type === "boolean") return <TriangleFlag key={field.key} {...props} />;
-    return <Field key={field.key} label={props.label}>{(control) => <ParameterInput {...control} {...props} numeric />}</Field>;
-  };
-  async function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!fixed || liveMode !== "constant") return;
-    setError(null);
-    setSaved(false);
-    let values = initial;
-    try { for (const field of fields) values = setParameter(values, field, parseParameter(field, params[field.key] ?? "")); }
-    catch (cause) { setError(errorText(cause)); return; }
-    setBusy(true);
-    try {
-      if (analytics && !analytics.timeShiftMinutes.trim()) throw new Error("Укажите сдвиг входа в минутах.");
-      const fixedAnalytics = analytics && parseFixedAnalytics(analytics);
-      await writePlatform(`/v1/algorithms/${encodeURIComponent(algorithm.id)}`, { params: values, enabled, algorithmVersion: geometry ? version : undefined, fixedAnalytics });
-      if (version === "1") setBaseline(values);
-      onSaved(algorithm.id, { enabled });
-      setSaved(true);
-    } catch (cause) { setError(errorText(cause)); }
-    finally { setBusy(false); }
-  }
+  useEffect(() => { if (continuous.revision > 0) refreshOptimization(); }, [continuous.revision, refreshOptimization]);
   async function saveName() {
     if (!fixed || nameRequest.current) return;
     const name = externalName.trim();
@@ -161,8 +89,8 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     { id: "flexible", label: fixedOnly ? "Ручные исследования" : adaptive ? "Live-сканирование с гибкими параметрами" : "Исследования с гибкими параметрами", enabled: adaptiveSaved === true },
     ...(fixed ? [{ id: "constant", label: "Live-сканирование с постоянными параметрами", enabled: algorithm.enabled }] : []),
   ];
-  return <><form onSubmit={(event) => { void save(event); }} className="grid min-w-0 gap-4">
-    <AlgorithmHeading algorithm={geometry && liveMode === "constant" ? { ...algorithm, version } : algorithm} />
+  return <><form onSubmit={(event) => { event.preventDefault(); }} className="grid min-w-0 gap-4">
+    <AlgorithmHeading algorithm={algorithm} />
     {fixed && <>
     <Field label="Внешнее название алгоритма" hint="До 120 символов. Сохраняется при потере фокуса. Отдельная пользовательская подпись; служебное имя, ID, версия и старые сетапы не меняются.">{(control) => <Input {...control} maxLength={240} disabled={nameBusy} value={externalName} onChange={(event) => { setExternalName(event.target.value); setNameSaved(false); setNameError(null); }} onBlur={() => { void saveName(); }} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur(); } }} />}</Field>
     {nameBusy && <p role="status" className="text-sm">Сохранение названия…</p>}
@@ -179,10 +107,10 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
       </TabsTrigger>)}
     </TabsList>
     {fixed && <TabsContent value="constant" forceMount hidden={liveMode !== "constant"} className="mt-0 min-w-0">
-    <FixedProfiles algorithm={algorithm} selected={selected && liveMode === "constant"} onSaved={() => { onSaved(algorithm.id, { enabled: true }); refreshStates(); }} />
-    </TabsContent>}}
+    <FixedProfiles algorithm={algorithm} selected={selected && liveMode === "constant"} onSaved={refreshStates} />
+    </TabsContent>}
     <TabsContent value="flexible" forceMount hidden={liveMode !== "flexible"} className="mt-0 grid min-w-0 gap-4">
-    {triangles && algorithm.version === "1" && algorithm.geometryDraft?.version === "2" &&
+    {algorithm.version === "1" && algorithm.geometryDraft?.version === "2" &&
       <OptimizationDraftButton algorithm={{ ...algorithm, ...algorithm.geometryDraft }} controller={optimization} label="Настроить геометрию v2 · ручное исследование" />}
     {!fixedOnly && <><section aria-labelledby={`${optimizerTriggerId}-flexible`} className="grid min-w-0 gap-3">
       <div className="flex items-center justify-center gap-2 text-center"><h4 id={`${optimizerTriggerId}-flexible`} className="min-w-0 font-semibold">{liveTabs[0]!.label}</h4>
@@ -231,7 +159,7 @@ function useResearchPanel(algorithm: Algorithm, optimization: OptimizationContro
   const history = <section aria-labelledby={`${optimizerTriggerId}-optimizations`} className="grid min-w-0 gap-4">
     <h4 id={`${optimizerTriggerId}-optimizations`} className="text-center font-semibold">Список проведённых исследований</h4>
     {optimization.error && <Alert variant="destructive" role="alert">{optimization.error}<Button type="button" variant="outline" onClick={optimization.refresh}>Обновить статус оптимизации</Button></Alert>}
-    <OptimizationHistory id={historyRegionId} algorithmId={algorithm.id} algorithmName={displayName} actualRefreshSupported={algorithm.manualOnly ? null : algorithm.actualRefreshSupported ?? true} controller={optimization} active={active && selectedHistory?.open !== true && selectedDeleteTarget === null} onSelect={selectHistory} onDelete={requestDelete} onCreateProfile={onCreateProfile} creatingProfile={creatingProfile} actions={<div className="flex flex-wrap gap-2">
+    <OptimizationHistory id={historyRegionId} algorithmId={algorithm.id} algorithmName={displayName} actualRefreshSupported={algorithm.manualOnly ? null : algorithm.actualRefreshSupported ?? true} controller={optimization} active={active && selectedHistory?.open !== true && selectedDeleteTarget === null} onSelect={selectHistory} onDelete={requestDelete} {...(onCreateProfile ? { onCreateProfile } : {})} creatingProfile={creatingProfile ?? false} actions={<div className="flex flex-wrap gap-2">
       <Button id={optimizerTriggerId} type="button" variant="outline" aria-label={`Запустить новое исследование ${displayName}`} onClick={() => { setHistorySelection((previous) => previous ? { ...previous, open: false } : null); setOptimizationIntent((value) => value + 1); setOptimizationOpen(true); }}>Запустить новое исследование</Button>
     </div>} />
     </section>;

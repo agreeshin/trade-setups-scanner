@@ -47,12 +47,14 @@ fn algorithms() -> Vec<LiveAlgorithm> {
             &serde_json::to_value(&params).unwrap(),
         ),
         checkpoint_suffix: if matches!(params, AlgorithmParams::Spike(_)) {
-            ""
+            "".to_string()
         } else {
-            ":price_drop_volume_spike"
+            ":price_drop_volume_spike".to_string()
         },
         stored: Some(Arc::new(json!({"params":params}))),
         params,
+        profile_id: None,
+        fixed_analytics: None,
     })
     .collect()
 }
@@ -171,7 +173,7 @@ async fn two_profiles_match_reference_replay_through_eviction_gaps_and_retries()
         .unwrap();
         expected.extend(run.setups);
     }
-    actual.sort_by_key(|s| (s.algorithm_id.clone(), s.open_time_unix));
+    actual.sort_by_key(|s| (s.1.algorithm_id.clone(), s.1.open_time_unix));
     expected.sort_by_key(|s| (s.algorithm_id.clone(), s.open_time_unix));
     assert!(!expected.is_empty());
     assert_eq!(
@@ -440,7 +442,7 @@ async fn real_btc_spike_fixed_worker_timing() {
     assert_eq!(format!("{:x}",Sha256::digest(&input)),"64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
     let rows:Vec<(i64,String,String,String,String)>=serde_json::from_slice(&input).unwrap();
     let params=AlgorithmParams::Spike(SpikeParams{price_growth_pct:"12".into(),window_minutes:5,baseline_long_days:1,baseline_short_days:1,volume_multiplier:"3".into(),cooldown_minutes:5,max_gap_percent:"1".into(),max_consecutive_gap_minutes:5,required_recent_minutes:10});
-    let algorithms=vec![LiveAlgorithm{config_hash:live_config_hash(params.algorithm_version(),&serde_json::to_value(&params).unwrap()),checkpoint_suffix:"",stored:Some(Arc::new(json!({"params":params}))),params}];
+    let algorithms=vec![LiveAlgorithm{config_hash:live_config_hash(params.algorithm_version(),&serde_json::to_value(&params).unwrap()),checkpoint_suffix:"".to_string(),stored:Some(Arc::new(json!({"params":params}))),params,profile_id:None,fixed_analytics:None}];
     settings_set(&db.pool,"live",&json!({"enabled":true})).await.unwrap();
     settings_set(&db.pool,"algorithm:price_volume_spike",algorithms[0].stored.as_ref().unwrap()).await.unwrap();
     let mut item=item(41);item.symbol="BTCUSDT".into();
@@ -601,7 +603,7 @@ async fn postgres_fixed_batch_rolls_back_errors_stop_config_and_checkpoint_confl
     .unwrap();
     assert!(pending.setups.len() > 1);
     let reject = &pending.setups[1];
-    sqlx::raw_sql(&format!("create function fixed_test_partial() returns trigger language plpgsql as $$begin if new.open_time=to_timestamp({}) and new.algorithm_id='{}' then raise exception 'fixed test partial failure';end if;return new;end$$;create trigger fixed_test_partial before insert on live_setups for each row execute function fixed_test_partial();",reject.open_time_unix,reject.algorithm_id))
+    sqlx::raw_sql(&format!("create function fixed_test_partial() returns trigger language plpgsql as $$begin if new.open_time=to_timestamp({}) and new.algorithm_id='{}' then raise exception 'fixed test partial failure';end if;return new;end$$;create trigger fixed_test_partial before insert on live_setups for each row execute function fixed_test_partial();",reject.1.open_time_unix,reject.1.algorithm_id))
         .execute(&db.pool).await.unwrap();
     assert!(
         persist(&db.pool, &item, &mut pending, &stopped)

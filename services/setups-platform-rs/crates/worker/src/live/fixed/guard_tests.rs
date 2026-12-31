@@ -190,7 +190,11 @@ async fn step(fixture: &Fixture, state: &mut Symbol, now: i64) -> Option<Vec<Spi
         .prepare(&page.page, page.observed_to, &stopped)
         .unwrap();
     batch.read_token = Some(page.token);
-    let setups = batch.setups.clone();
+    let setups: Vec<SpikeSetup> = batch
+        .setups
+        .iter()
+        .map(|(_, setup)| setup.clone())
+        .collect();
     state.accept(batch);
     Some(setups)
 }

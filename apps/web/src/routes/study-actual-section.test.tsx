@@ -238,7 +238,7 @@ it("retains a paused exact-ID manual detail at 15s and observes a cross-client P
   expect(dialog.getByRole("button", { name: "Удалить исследование 49" })).toBeDisabled();
   await settle(14999); expect(detailReads()).toBe(1);
   selectedStudy = { ...selectedStudy, status: "queued", manualControl: { revision: 4, supportsPause: true } }; await settle(1);
-  expect(detailReads()).toBe(2); expect(dialog.getByText("Ожидает очередь")).toBeInTheDocument();
+  expect(detailReads()).toBe(2); expect(dialog.getByText("Ждёт очереди")).toBeInTheDocument();
   expect(dialog.getByText("Прошло, секунд").nextElementSibling).toHaveTextContent(/^37$/);
   expect(dialog.getByRole("button", { name: "Удалить исследование 49" })).toBeEnabled();
   await settle(3000); expect(detailReads()).toBe(3);

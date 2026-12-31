@@ -47,7 +47,7 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         json!({"tpPct":12.0,"slPct":4.0,"timeShiftMinutes":15,"priceChangePct":-2.0});
     setups_db::settings_set(pool, &key, &stored).await.unwrap();
     sqlx::query("insert into telegram_routes(owner_id,algorithm_id,channel_ids,mode) values('admin',$1,array['fixture'],'immediate')").bind(id).execute(pool).await.unwrap();
-    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "1".into());
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "1".into(), None, serde_json::Value::Null);
     let selected = ["ONE", "TWO"].map(|symbol| CatalogInstrument {
         id: if symbol == "ONE" { 1 } else { 2 },
         exchange: "fixture".into(),
@@ -519,9 +519,9 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
         let (long, short) = (long.clone(), short.clone());
         tokio::spawn(ROUTE_TIME.scope(clock.clone(), async move {
             if bullish {
-                Engine::new(pool.clone(), pool, long, ids[i], version.into()).run(client, stop, wake, &reserve).await
+                Engine::new(pool.clone(), pool, long, ids[i], version.into(), None, serde_json::Value::Null).run(client, stop, wake, &reserve).await
             } else {
-                Engine::new(pool.clone(), pool, short, ids[i], version.into()).run(client, stop, wake, &reserve).await
+                Engine::new(pool.clone(), pool, short, ids[i], version.into(), None, serde_json::Value::Null).run(client, stop, wake, &reserve).await
             }
         }))
     });
@@ -633,7 +633,7 @@ async fn batch_side<const B: bool>(pool: &PgPool, input: &Market848, client: Arc
     let bytes = window_bytes(&params, floor, input.items.len()).unwrap();
     eprintln!("{id} window_bytes={bytes}");
     let reserve = setups_api::resources::ComputeBudget::new(1, 0, bytes * 2).fixed_reserve();
-    let mut engine = Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into());
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into(), None, serde_json::Value::Null);
     let run = ROUTE_TIME.scope(clock.clone(), engine.run(client, stop.clone(), wake.clone(), &reserve));
     let mut groups = input.groups.clone();
     let mut times = Vec::with_capacity(steps);
@@ -775,7 +775,7 @@ async fn shared_market_848_batch_replay() {
     market.load(&db.pool).await;
     let params = super::super::triangle_frames::decode_params::<true>(&market.stored).unwrap().unwrap();
     let id = params.identity().algorithm_id;
-    let mut engine = Engine::new(db.pool.clone(), db.pool.clone(), params, id, "2".into());
+    let mut engine = Engine::new(db.pool.clone(), db.pool.clone(), params, id, "2".into(), None, serde_json::Value::Null);
     let frames = engine.frames(market.end).unwrap();
     engine.admit(&market.items, market.end - 60);
     engine.load_states(&market.items, &frames).await.unwrap();
@@ -826,7 +826,7 @@ async fn recognition<const B: bool>(pool: &PgPool) {
         .unwrap()
         .unwrap();
     let id = params.identity().algorithm_id;
-    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into(), None, serde_json::Value::Null);
     let catalog = [1, 2].map(|id| CatalogInstrument {
         id,
         exchange: "fixture".into(),
@@ -983,7 +983,7 @@ async fn restart_pair<const B: bool>(
     let id = params.identity().algorithm_id;
     let stop = AtomicBool::new(false);
     let make = || {
-        let mut engine = Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into());
+        let mut engine = Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into(), None, serde_json::Value::Null);
         let slots = Arc::new(tokio::sync::Semaphore::new(2));
         engine.lease = Some((Box::new(move || Some(Box::new(slots.clone().try_acquire_owned().ok()?))), 1));
         engine
@@ -1311,7 +1311,7 @@ async fn window_gap_rotation_and_reenable() {
     let pool = &db.pool;
     let params = super::super::triangle_frames::decode_params::<true>(&figure_settings("2", "recognition")).unwrap().unwrap();
     let id = params.identity().algorithm_id;
-    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into(), None, serde_json::Value::Null);
     let items = [CatalogInstrument { id:201, exchange:"fixture".into(), category:"linear".into(), symbol:"T201".into(), status:"active".into() }];
     let end = 1_800_000_000;
     let frames = engine.frames(end).unwrap();
@@ -1379,7 +1379,7 @@ async fn check_between_closes(late: bool) {
     setups_db::settings_set(pool, &format!("algorithm:{id}"), &stored).await.unwrap();
     let end = chrono::Utc::now().timestamp().div_euclid(300) * 300;
     let minute = end + 120;
-    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into(), None, serde_json::Value::Null);
     let events = figure_window::<true>(end, 12, engine.frames(minute).unwrap()[0].bars.into());
     let delayed = &events[events.len() - 2];
     for event in &events {
@@ -1457,7 +1457,7 @@ async fn detector_failure_across_restart(recovery: bool) {
     let items: Vec<_> = (201..=202).map(|id| CatalogInstrument {
         id, exchange:"fixture".into(), category:"linear".into(), symbol:format!("T{id}"), status:"active".into()
     }).collect();
-    let fresh = || Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into());
+    let fresh = || Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into(), None, serde_json::Value::Null);
     let mut engine = fresh();
     for event in figure_window::<true>(end, 12, engine.frames(end).unwrap()[0].bars.into()) {
         insert_event(pool, &event).await;
@@ -1539,7 +1539,7 @@ async fn physical_polling_then_recovery() {
     let id = params.identity().algorithm_id;
     setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
     setups_db::settings_set(pool, &format!("algorithm:{id}"), &stored).await.unwrap();
-    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into(), None, serde_json::Value::Null);
     let end = chrono::Utc::now().timestamp().div_euclid(300) * 300;
     let mut window = figure_window::<true>(end, 12, engine.frames(end).unwrap()[0].bars.into());
     let expected = evaluate_instrument(&engine.params, std::slice::from_ref(&window), &HashSet::from([end]), end-60).unwrap();
@@ -1684,6 +1684,8 @@ async fn partial_boundary_retries_each_frame() {
         params,
         "triangles_bullish",
         "1".into(),
+        None,
+        serde_json::Value::Null,
     );
     let items: Vec<_> = (1..=10)
         .map(|id| CatalogInstrument {
@@ -1750,6 +1752,8 @@ async fn partial_boundary_retries_each_frame() {
                 engine.params.clone(),
                 engine.algorithm_id,
                 "1".into(),
+                None,
+                serde_json::Value::Null,
             );
             other.admit(one, end + 600);
             other

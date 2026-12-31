@@ -37,7 +37,7 @@ const analyticsLabels: Record<string, string> = {
 };
 
 export function StudyStatusBadge({ study }: { study: Pick<OptimizationStudy, "status" | "origin"> }) {
-  return <Badge variant={study.status === "failed" ? "danger" : study.status === "completed" ? "success" : "info"}>{study.status === "queued" && !isContinuousStudy(study) ? "Ожидает очередь" : statusLabels[study.status]}</Badge>;
+  return <Badge variant={study.status === "failed" ? "danger" : study.status === "completed" ? "success" : "info"}>{study.status === "queued" && !isContinuousStudy(study) ? "Ждёт очереди" : statusLabels[study.status]}</Badge>;
 }
 
 export function StudyStatusBadges({ study }: { study: Pick<OptimizationStudy, "status" | "origin"> }) {

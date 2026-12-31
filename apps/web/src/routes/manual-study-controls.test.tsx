@@ -13,7 +13,7 @@ const study = (status: OptimizationStudyAction["status"]): OptimizationStudyActi
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 it.each([
-  ["queued", "Ожидает очередь"], ["pausing", "Постановка на паузу"], ["paused", "На паузе"],
+  ["queued", "Ждёт очереди"], ["pausing", "Постановка на паузу"], ["paused", "На паузе"],
 ] as const)("renders the exact %s server badge", (status, label) => {
   render(<StudyStatusBadge study={study(status)} />);
   expect(screen.getByText(label)).toBeInTheDocument();

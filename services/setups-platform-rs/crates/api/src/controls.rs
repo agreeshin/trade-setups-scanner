@@ -389,15 +389,32 @@ fn directional_identity(id: &str) -> Option<AlgorithmIdentity> {
 }
 
 async fn get_algorithm(pool: &PgPool, id: &str) -> Result<Option<Value>, DbError> {
+    let mut stored = settings_get(pool, &format!("algorithm:{id}")).await?;
+    // Constant live is a list of profiles now. The catalog's legacy `enabled`
+    // flag means "some fixed profile of this algorithm is running".
+    if stored.as_ref().and_then(|value| value.get("enabled")) != Some(&Value::Bool(true))
+        && fixed_profile_running(pool, id).await?
+    {
+        stored.get_or_insert_with(|| json!({}))["enabled"] = Value::Bool(true);
+    }
     if algorithm_registration(id).is_some() {
-        let stored = settings_get(pool, &format!("algorithm:{id}")).await?;
         return Ok(Some(algorithm_dto(id, stored)));
     }
     let Some(identity) = directional_identity(id) else {
         return Ok(None);
     };
-    let stored = settings_get(pool, &format!("algorithm:{id}")).await?;
     Ok(directional_card(identity, stored))
+}
+
+async fn fixed_profile_running(pool: &PgPool, id: &str) -> Result<bool, DbError> {
+    sqlx::query_scalar(
+        "select exists(select 1 from fixed_live_profiles
+         where owner_id='admin' and algorithm_id=$1 and enabled and not delete_requested)",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .map_err(Into::into)
 }
 
 fn catalog_live_support(id: &str) -> Value {

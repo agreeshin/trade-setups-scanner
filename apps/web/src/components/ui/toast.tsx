@@ -70,6 +70,9 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: () => void
 
 export function useToast(): ToastContextValue {
   const value = useContext(ToastContext);
-  if (value === null) throw new Error("useToast requires ToastProvider");
-  return value;
+  // Pages rendered without the application shell (tests, stories) keep working;
+  // notifications are simply not shown there.
+  return value ?? NOOP_TOAST;
 }
+
+const NOOP_TOAST: ToastContextValue = { push: () => undefined };

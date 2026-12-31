@@ -158,7 +158,7 @@ export function FixedProfiles({ algorithm, selected, onSaved }: { algorithm: Alg
     <Dialog open={deleteTarget !== null} onOpenChange={(open) => { if (!open && !deleting) setDeleteTarget(null); }}>
       <DialogContent>
         <DialogHeader><DialogTitle>Удалить профиль?</DialogTitle><DialogDescription>Профиль сначала будет остановлен, затем удалён вместе с checkpoint'ами. Опубликованные сетапы и история сохранятся.</DialogDescription></DialogHeader>
-        <div className="flex justify-end gap-2"><Button type="button" variant="outline" disabled={deleting} onClick={() => setDeleteTarget(null)}>Отмена</Button><Button type="button" variant="destructive" disabled={deleting} onClick={() => { void confirmDelete(); }}>{deleting ? "Удаление…" : "Удалить"}</Button></div>
+        <div className="flex justify-end gap-2"><Button type="button" variant="outline" disabled={deleting} onClick={() => setDeleteTarget(null)}>Отмена</Button><Button type="button" disabled={deleting} onClick={() => { void confirmDelete(); }}>{deleting ? "Удаление…" : "Удалить"}</Button></div>
       </DialogContent>
     </Dialog>
   </section>;
@@ -242,7 +242,7 @@ function FixedProfileDialog({ algorithm, state, onClose, onSaved, onBusy }: {
     <DialogContent className="max-w-3xl">
       <DialogHeader><DialogTitle>{state.profile ? "Настройки профиля постоянного live" : state.copy ? "Создать копию профиля" : "Добавить профиль постоянного live"}</DialogTitle><DialogDescription>Параметры алгоритма, версия и аналитика. Профиль перезапускается после сохранения. Копия не создаётся, если профиль с такими же параметрами уже существует.</DialogDescription></DialogHeader>
       <form onSubmit={(event) => { void submit(event); }} className="grid max-h-[70dvh] gap-4 overflow-y-auto pr-1">
-        <Field label="Название профиля" hint="Необязательно; по умолчанию «Профиль N».">{control => <Input {...control} maxLength={120} value={label} onChange={(event) => setLabel(event.target.value)} />}</Field>
+        <Field label="Название профиля" hint="Необязательно; по умолчанию «Профиль N».">{control => <Input {...control} maxLength={120} value={label ?? ""} onChange={(event) => setLabel(event.target.value)} />}</Field>
         <Field label="Версия алгоритма" hint="Для треугольников доступны V1 и V2.">{control => <Select {...control} value={version} disabled={busy} onChange={(event) => editVersion(event.target.value)}>
           <option value="1">V1</option>
           {algorithm.geometryDraft && <option value="2">V2 · Геометрия</option>}
@@ -267,7 +267,7 @@ function FixedProfileDialog({ algorithm, state, onClose, onSaved, onBusy }: {
           <Field label="Сдвиг входа, мин" hint="От 0 до 43 200 минут после сигнала.">{control => <Input {...control} type="number" step="any" value={analytics.timeShiftMinutes} onChange={(event) => editAnalytics({ timeShiftMinutes: event.target.value })} />}</Field>
           {(["tpPct", "slPct"] as const).map(key => <Field key={key} label={key === "tpPct" ? "TP, %" : "SL, %"} hint="Больше 0 и не более 100%.">{control => <Input {...control} type="number" step="any" value={analytics[key]} onChange={(event) => editAnalytics({ [key]: event.target.value })} />}</Field>)}
           <label className="flex items-center gap-2 text-sm"><Checkbox disabled={busy} checked={analytics.priceChangePct !== null} onCheckedChange={(checked) => editAnalytics({ priceChangePct: checked === true ? "0" : null })} />Учитывать смещение цены</label>
-          {analytics.priceChangePct !== null && <Field label="Смещение цены, %" hint="От −100 до 1000%.">{control => <Input {...control} type="number" step="any" value={analytics.priceChangePct} onChange={(event) => editAnalytics({ priceChangePct: event.target.value })} />}</Field>}
+          {analytics.priceChangePct !== null && <Field label="Смещение цены, %" hint="От −100 до 1000%.">{control => <Input {...control} type="number" step="any" value={analytics.priceChangePct ?? ""} onChange={(event) => editAnalytics({ priceChangePct: event.target.value })} />}</Field>}
         </fieldset>
         {error && <Alert variant="destructive" role="alert">{error}</Alert>}
         <div className="flex justify-end gap-2"><Button type="button" variant="outline" disabled={busy} onClick={onClose}>Отмена</Button><Button type="submit" disabled={busy}>{busy ? "Сохранение…" : "Сохранить"}</Button></div>

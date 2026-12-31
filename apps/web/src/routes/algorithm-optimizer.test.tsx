@@ -578,7 +578,7 @@ beforeEach(() => {
       if (path === `/v1/continuous-studies/${algorithmId}` && method === "PUT") return json({ ...process, config: body, configRevision: 1 });
       if (path === `/v1/adaptive-live/${algorithmId}/permission`) return json({ algorithmId, enabled: true });
       if (path === `/v1/adaptive-profiles?algorithmId=${algorithmId}&offset=0&limit=50`) return json({
-        profiles: [{ algorithmId, id: 7, direction: card.studyDirections[0], minSetupsPerDay: 4, desiredRunning: true, controlRevision: 1,
+        profiles: [{ algorithmId, id: 7, kind: "adaptive", sourceStudyId: null, direction: card.studyDirections[0], minSetupsPerDay: 4, desiredRunning: true, controlRevision: 1,
           acceptedGenerationId: 20, activeGenerationId: 20, pendingGenerationId: null, studyId: 17, status: "active", activeStatus: "active",
           adaptiveEnabled: true, inResearchQueue: true, blockingReason: null, pendingAttempts: 0, attemptLimit: 3, initializationStatus: "active",
           meanExpectancy: 0.21, selectedCell: { tpPct: 14, slPct: 4, rawR: 0.32, meanR: 0.21, robustScore: 0.29 }, updatedAt: "2026-11-12T12:00:00Z" }],

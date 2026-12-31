@@ -7,7 +7,7 @@ import type { Algorithm } from "./platform-controls";
 
 const algorithm: Algorithm = { id: "test", name: "Test", externalName: "Тест", version: "1", description: "Metadata", enabled: false, fields: [], params: {}, studyDirections: ["short", "long"] };
 function profile(id = 1): AdaptiveProfile {
-  return { id, algorithmId: "test", status: "active", minSetupsPerDay: id, desiredRunning: true, controlRevision: 7, acceptedGenerationId: 22,
+  return { id, kind: "adaptive", sourceStudyId: null, algorithmId: "test", status: "active", minSetupsPerDay: id, desiredRunning: true, controlRevision: 7, acceptedGenerationId: 22,
     activeGenerationId: 21, activeStatus: "active", pendingGenerationId: 22, pendingStatus: "warming", pendingError: null,
     readinessFrontier: null, liveWatermark: 1794484800, activeStudyId: 41, pendingStudyId: 42, studyId: 42,
     meanExpectancy: 0.21, selectedCell: { tpPct: 14, slPct: 4, rawR: 0.32, meanR: 0.21, robustScore: 0.29 }, trendMode: "forecast", direction: "long",

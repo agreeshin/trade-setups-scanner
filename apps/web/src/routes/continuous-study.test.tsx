@@ -28,14 +28,14 @@ let renameStatus: number;
 let permission: boolean | null;
 let standaloneProfiles: AdaptiveProfile[] | null;
 function asProfile(slot: ContinuousSlot): AdaptiveProfile {
-  return { ...slot, algorithmId: "future", controlRevision: 1, acceptedGenerationId: slot.finalizedGenerationId ?? slot.pendingGenerationId ?? slot.activeGenerationId ?? 1,
+  return { ...slot, kind: "adaptive" as const, sourceStudyId: null, algorithmId: "future", controlRevision: 1, acceptedGenerationId: slot.finalizedGenerationId ?? slot.pendingGenerationId ?? slot.activeGenerationId ?? 1,
     desiredRunning: slot.status !== "stopped", activeStatus: slot.activeStatus ?? (slot.activeGenerationId === null ? "inactive" : "active"), pendingGenerationId: slot.pendingGenerationId ?? null,
     direction: "short", adaptiveEnabled: true, blockingReason: null, error: null, pendingAttempts: 0, attemptLimit: 3, initializationStatus: "active", inResearchQueue: true };
 }
 function profileFixture(controller: ContinuousController): AdaptiveProfilesController {
   return { page: { profiles: controller.process?.slots.filter((slot) => slot.studyId !== null || slot.activeGenerationId !== null || slot.pendingGenerationId != null).map((slot) => ({ ...asProfile(slot), activeStatus: slot.activeStatus, pendingGenerationId: slot.pendingGenerationId })) ?? [], total: controller.process?.slots.length ?? 0, offset: 0, limit: 50,
     limits: { totalProfiles: 50, runningProfiles: 30 }, blockedHandoffs: [] }, permission: true, available: controller.available, loading: false, error: null, rowErrors: {}, busy: {}, permissionBusy: false,
-    offset: 0, setOffset: vi.fn(), refresh: vi.fn(), command: vi.fn(), savePermission: vi.fn() } as AdaptiveProfilesController;
+    offset: 0, setOffset: vi.fn(), refresh: vi.fn(), command: vi.fn(), savePermission: vi.fn(), creatingManual: false, deletingManual: {}, createManual: vi.fn(), removeManual: vi.fn(() => Promise.resolve(true)) } as AdaptiveProfilesController;
 }
 // Compose the same independent surfaces for the retained badge/popup regression matrix.
 function ContinuousResearch({ algorithm, controller }: { algorithm: Algorithm; controller: ContinuousController }) {
@@ -635,7 +635,7 @@ it("clears a failed first-initialization badge on confirmed ready without claimi
 });
 
 it.each([
-  { status: "running", phase: "queued", label: "Ожидание очереди", color: "muted-foreground" },
+  { status: "running", phase: "queued", label: "Ждёт очереди", color: "muted-foreground" },
   { status: "running", phase: "acquiring", label: "Подготовка снимка", color: "info" },
   { status: "running", phase: "replay", label: "Служебный replay", color: "info" },
   { status: "running", phase: "analytics", label: "Аналитика сохранённого набора", color: "info" },
@@ -651,14 +651,17 @@ it.each([
   if (status === "stopped") expect(research.getByRole("button", { name: "Запустить непрерывное исследование" }).querySelector("svg")).toHaveAttribute("fill", "currentColor");
 });
 
-it.each([100, 95, 94, 50, 49, 0])("keeps only the active status green at readiness %s/100 and reveals counts only on hover", (ready) => {
+it.each([100, 95, 94, 50, 49, 0])("distinguishes full readiness from partial readiness at %s/100 and keeps the detailed breakdown on hover", (ready) => {
   render(profileView({ activeStatus: "active", liveReadinessSummary: { ...readinessSummary, totalInstruments: 100, readyInstruments: ready, waitingInstruments: 100 - ready, waitingReasons: [], otherWaitingInstruments: 100 - ready } }));
   const button = screen.getByRole("button", { name: /Действующее поколение #7/ });
   const badge = button.querySelector('[data-slot="badge"]');
   expect(button).toHaveClass("cursor-help", "focus-visible:ring-2");
   expect(button).not.toHaveClass("underline", "decoration-dotted", "underline-offset-4");
-  expect(badge).toHaveClass("text-success");
-  expect(badge).toHaveTextContent(/^Активно$/);
+  // Warmup finished but some instruments are not scanned yet: the label itself
+  // shows how many instruments are active instead of claiming full readiness.
+  const partial = ready < 100;
+  expect(badge).toHaveClass(partial ? "text-warning" : "text-success");
+  expect(badge).toHaveTextContent(partial ? `Активны ${ready} из 100` : /^Активно$/);
   expect(badge).not.toHaveTextContent("поколение");
   expect(within(button).getByText("Действующее поколение #7").closest('[data-slot="badge"]')).toBeNull();
   const summary = `Готовы ${ready} из 100 · ожидают ${100 - ready}`;
@@ -705,7 +708,8 @@ it.each(liveStatusCases)("renders only $label in a $color badge for $patch", ({ 
 it("explains an unconfirmed snapshot without recoloring the saved live status and retains icon-only actions", async () => {
   const controller = profileController({ activeStatus: "active", liveReadinessSummary: readinessSummary }, {}, { available: false });
   const view = render(<ContinuousResearch algorithm={algorithm} controller={controller} />);
-  expect(screen.getByRole("button", { name: /Действующее поколение #7/ }).querySelector('[data-slot="badge"]')).toHaveClass("text-success");
+  expect(screen.getByRole("button", { name: /Действующее поколение #7/ }).querySelector('[data-slot="badge"]')).toHaveClass("text-warning");
+  expect(screen.getByRole("button", { name: /Действующее поколение #7/ }).querySelector('[data-slot="badge"]')).toHaveTextContent("Активны 815 из 822");
   expect(liveDetails().getByRole("alert")).toHaveTextContent("Актуальность снимка не подтверждена");
   const labels = ["Обновить статус непрерывного процесса", "Настроить непрерывное исследование", "Остановить непрерывное исследование"] as const;
   for (const label of labels) {
@@ -735,7 +739,7 @@ it("puts research commands and history cleanup only in Continuous Research, outs
   for (const name of ["Обновить статус непрерывного процесса", "Настроить непрерывное исследование", "Запустить непрерывное исследование", "Удалить историю непрерывных исследований…"]) {
     expect(within(controls).getByRole("button", { name })).toBeInTheDocument();
   }
-  const profiles = screen.getByRole("heading", { name: "Адаптивные профили" }).parentElement!.parentElement!;
+  const profiles = (await screen.findByRole("heading", { name: "Адаптивные профили" })).parentElement!.parentElement!;
   expect(profiles).not.toContainElement(controls);
   expect(within(profiles).queryByRole("button", { name: "Настроить непрерывное исследование" })).not.toBeInTheDocument();
   expect(within(controls).getByRole("button", { name: "Запустить непрерывное исследование" })).toHaveClass("size-9");
@@ -802,7 +806,8 @@ it("serializes research Stop confirmation and keeps a failed command visible wit
 it("keeps process errors in research without repainting or contaminating active live profiles", () => {
   const controller = profileController({ activeStatus: "active", liveReadinessSummary: readinessSummary }, { status: "error", error: { code: "source_unavailable", message: "Связь с источником потеряна." } });
   const view = render(<ContinuousResearch algorithm={algorithm} controller={controller} />);
-  expect(screen.getByRole("button", { name: /Действующее поколение #7/ }).querySelector('[data-slot="badge"]')).toHaveClass("text-success");
+  expect(screen.getByRole("button", { name: /Действующее поколение #7/ }).querySelector('[data-slot="badge"]')).toHaveClass("text-warning");
+  expect(screen.getByRole("button", { name: /Действующее поколение #7/ }).querySelector('[data-slot="badge"]')).toHaveTextContent("Активны 815 из 822");
   expect(liveDetails().queryByRole("alert")).not.toBeInTheDocument();
   const research = within(screen.getByRole("region", { name: "Непрерывные исследования оптимальных параметров" }));
   expect(research.getByRole("alert")).toHaveTextContent("source_unavailable: Связь с источником потеряна.");
@@ -998,7 +1003,7 @@ it("does not turn a configured empty research slot into a standalone live profil
   expect(screen.getByText(/Принятых адаптивных профилей пока нет/)).toBeInTheDocument();
   expect(table.getByRole("columnheader", { name: "Изменение состояния профиля" })).toBeInTheDocument();
   expect(screen.queryByText(/не дата исследования/)).not.toBeInTheDocument();
-  fireEvent.mouseEnter(screen.getByRole("button", { name: "О настроенных адаптивных профилях" }));
+  fireEvent.mouseEnter(screen.getByRole("button", { name: "О профилях алгоритма" }));
   expect(screen.getByRole("tooltip")).toHaveTextContent("не дата исследования");
   expect(requests).toHaveLength(0);
 });
@@ -1050,7 +1055,7 @@ it("separates successful research, incumbent live and the warming candidate with
   expect(candidate).toHaveTextContent("Инициализация live по текущим данным");
   expect(candidate.querySelector('[data-slot="badge"]')).toHaveClass("text-info");
   expect(candidate).not.toHaveTextContent("Готов к переключению");
-  fireEvent.mouseEnter(screen.getByRole("button", { name: "О настроенных адаптивных профилях" }));
+  fireEvent.mouseEnter(screen.getByRole("button", { name: "О профилях алгоритма" }));
   expect(screen.getByRole("tooltip")).toHaveTextContent("без повторной проверки исторического результата");
   expect(screen.queryByText("Адаптивные сигналы этого профиля не формируются.")).not.toBeInTheDocument();
   expect(table.getByText("SHORT · TP 14% / SL 4% · 0.32 R")).toBeInTheDocument();
@@ -1170,7 +1175,7 @@ it("saves actual metadata controls, date-free list/gate config and locked maturi
   for (const key of ["fromUnix", "toUnix", "minSetupsPerDay", "setupMaturity"]) expect(config.study).not.toHaveProperty(key);
   expect(requests.filter((request) => request.method !== "GET" && !request.path.startsWith("/v1/optimization-drafts/"))).toHaveLength(1);
   expect(screen.getByRole("switch", { name: "Разрешить адаптивное live-сканирование" })).not.toBeChecked();
-  expect(screen.getByLabelText("Включён для live-сканирования")).not.toBeChecked();
+  expect(requests.filter((request) => request.path.startsWith("/v1/fixed-profiles") && request.method !== "GET")).toHaveLength(0);
 });
 
 it("shares common draft fields in both directions while preserving mode-specific values", async () => {
@@ -1230,23 +1235,28 @@ it("keeps adaptive permission independent and drains only through the common alg
   expect(screen.getByRole("button", { name: "Остановка запрошена · ожидаем drain" })).toBeDisabled();
   expect(requests.filter((request) => request.path.endsWith("/stop"))).toHaveLength(1);
   expect(requests.some((request) => request.path.includes("/cancel") || request.method === "DELETE")).toBe(false);
-  expect(screen.getByLabelText("Включён для live-сканирования")).not.toBeChecked();
+  expect(requests.filter((request) => request.path.startsWith("/v1/fixed-profiles") && request.method !== "GET")).toHaveLength(0);
 });
 
-it("renames with an isolated partial PUT and never overwrites unsaved fixed parameters", async () => {
+it("renames with an isolated partial PUT and never touches fixed profile parameters", async () => {
   render(<AlgorithmsPage />);
   await userEvent.click(await screen.findByRole("tab", { name: "Live-сканирование с постоянными параметрами" }));
-  const input = await screen.findByRole("spinbutton", { name: "Новый порог (%)" });
+  await userEvent.click(await screen.findByRole("button", { name: "Добавить профиль" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Добавить профиль постоянного live" }));
+  const input = await dialog.findByRole("spinbutton", { name: "Новый порог (%)" });
   fireEvent.change(input, { target: { value: "8.5" } });
+  await userEvent.click(dialog.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  // Constant live parameters belong to the profile, not to the algorithm settings.
+  expect(requests.find((request) => request.path === "/v1/fixed-profiles" && request.method === "POST")?.body)
+    .toMatchObject({ algorithmId: "future", algorithmVersion: "1", label: null, params: { futureThreshold: "8.5", opaqueFixed: "kept" } });
   fireEvent.change(screen.getByLabelText("Внешнее название алгоритма"), { target: { value: "  <b>Мой профиль</b>  " } });
   fireEvent.blur(screen.getByLabelText("Внешнее название алгоритма"));
   await screen.findByText("Название алгоритма сохранено.");
-  expect(requests.find((request) => request.method === "PUT")?.body).toEqual({ externalName: "<b>Мой профиль</b>" });
+  // A rename is its own partial update: no params, enabled or profile payload is resent with it.
+  expect(requests.find((request) => request.path === "/v1/algorithms/future" && request.method === "PUT")?.body).toEqual({ externalName: "<b>Мой профиль</b>" });
+  expect(requests.filter((request) => request.path === "/v1/algorithms/future" && request.method === "PUT")).toHaveLength(1);
   expect(screen.getByRole("tab", { name: "<b>Мой профиль</b>" })).toBeInTheDocument();
-  expect(input).toHaveValue(8.5);
-  await userEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
-  await screen.findByText("Настройки алгоритма сохранены.");
-  expect(requests.filter((request) => request.method === "PUT")[1]?.body).toEqual({ params: { futureThreshold: "8.5", opaqueFixed: "kept" }, enabled: false });
 });
 
 it("keeps heading/name above line Tabs and retains drafts, panels and local scroll across keyboard changes", async () => {
@@ -1261,7 +1271,7 @@ it("keeps heading/name above line Tabs and retains drafts, panels and local scro
   expect(tabs).not.toHaveClass("bg-muted/40", "rounded-md");
   expect(tabs.parentElement).toHaveClass("grid", "min-w-0");
   expect(screen.getByRole("heading", { name: "Мой алгоритм · 1" }).parentElement).toHaveClass("justify-center", "text-center");
-  const profiles = screen.getByRole("heading", { name: "Адаптивные профили" });
+  const profiles = await screen.findByRole("heading", { name: "Профили алгоритмов" });
   expect(profiles.parentElement).toHaveClass("justify-center", "text-center");
   expect(profiles.parentElement!.parentElement!.previousElementSibling).toHaveAttribute("data-slot", "separator");
   expect(name.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
@@ -1294,30 +1304,27 @@ it("keeps heading/name above line Tabs and retains drafts, panels and local scro
   expect(flexiblePanel).toContainElement(permissionSwitch);
   expect(permissionSwitch).not.toBeVisible();
   expect(fixed).toHaveAttribute("tabindex", "0");
-  const input = screen.getByRole("spinbutton", { name: "Новый порог (%)" });
-  fireEvent.change(input, { target: { value: "8.5" } });
-  fireEvent.click(screen.getByRole("checkbox", { name: "Включён для live-сканирования" }));
+  // Constant live is a retained list of profiles; its controls stay mounted in the hidden panel.
+  const addProfile = screen.getByRole("button", { name: "Добавить профиль" });
+  expect(fixedPanel).toContainElement(addProfile);
   expect(fixed.querySelector('[data-slot="tabs-status-dot"]')).toBeNull();
   await user.keyboard("{Home}");
-  await waitFor(() => expect(flexible).toHaveFocus()); expect(input).not.toBeVisible();
-  expect(fixedPanel).toContainElement(input);
+  await waitFor(() => expect(flexible).toHaveFocus()); expect(addProfile).not.toBeVisible();
+  expect(fixedPanel).toContainElement(addProfile);
   expect(fixedPanel).toHaveAttribute("hidden");
   expect(screen.getByRole("switch", { name: "Разрешить адаптивное live-сканирование" })).toBe(permissionSwitch);
   expect(flexiblePanel.scrollTop).toBe(120); expect(tabs.scrollLeft).toBe(80);
   expect(document.getElementById(flexible.getAttribute("aria-controls")!)).toHaveAttribute("aria-labelledby", flexible.id);
   await user.keyboard("{End}");
   await waitFor(() => expect(fixed).toHaveFocus());
-  expect(screen.getByRole("spinbutton", { name: "Новый порог (%)" })).toBe(input);
-  expect(input).toHaveValue(8.5);
+  expect(screen.getByRole("button", { name: "Добавить профиль" })).toBe(addProfile);
   await user.keyboard("{ArrowRight}");
   await waitFor(() => expect(flexible).toHaveFocus());
   await user.keyboard("{ArrowLeft}");
   await waitFor(() => expect(fixed).toHaveFocus());
   expect(requests.every((request) => request.method === "GET")).toBe(true);
-  await userEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
-  await screen.findByText("Настройки алгоритма сохранены.");
-  expect(fixed.querySelector('[data-slot="tabs-status-dot"]')).toHaveClass("bg-success");
-  expect(fixed).toHaveAccessibleDescription("Live-сканирование включено");
+  // The status dot follows the saved server state (a running fixed profile), never a local draft.
+  expect(fixed.querySelector('[data-slot="tabs-status-dot"]')).toBeNull();
 });
 
 it("maps the adaptive dot to saved permission, never research state, draft or readiness", async () => {
@@ -1363,7 +1370,7 @@ it("shows unavailable rather than pretending the endpoint works and preserves fi
   await screen.findByText(/Непрерывные исследования пока недоступны на сервере/);
   expect(screen.getByRole("button", { name: "Настроить непрерывное исследование" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "Запустить непрерывное исследование" })).toBeDisabled();
-  expect(screen.getByText("Сохранить алгоритм")).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Добавить профиль", hidden: true })).toBeEnabled();
   expect(screen.getByRole("button", { name: "Запустить новое исследование Мой алгоритм" })).toBeEnabled();
   expect(requests.every((request) => request.method === "GET")).toBe(true);
 });
@@ -1470,5 +1477,5 @@ it("changes only live permission during running research without revision change
   expect(screen.getByText("Непрерывное исследование включено")).toBeInTheDocument();
   liveDetails();
   expect(screen.getByText("Принятое поколение сохранено")).toBeInTheDocument();
-  expect(screen.getByLabelText("Включён для live-сканирования")).not.toBeChecked();
+  expect(requests.filter((request) => request.path.startsWith("/v1/fixed-profiles") && request.method !== "GET")).toHaveLength(0);
 });

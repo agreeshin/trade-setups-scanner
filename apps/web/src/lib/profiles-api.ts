@@ -56,19 +56,31 @@ export interface ProfileSummary {
   selectedCell?: { tpPct: number; slPct: number; rawR: number; meanR?: number; robustScore?: number } | null;
   meanExpectancy?: number | null;
   desiredRunning?: boolean;
-  status?: string | null;
+  /** Adaptive/manual: slot status string. Fixed: the profile status object. */
+  status?: string | FixedProfileStatus | null;
   activeStatus?: "active" | "inactive" | "error" | null;
   pendingStatus?: string | null;
   pendingGenerationId?: number | null;
   activeGenerationId?: number | null;
   blockingReason?: string | null;
-  liveReadinessSummary?: { waitingReasons?: { reason: string; count: number }[] } | null;
+  liveReadinessSummary?: {
+    generationId: number;
+    totalInstruments: number;
+    readyInstruments: number;
+    waitingInstruments: number;
+    waitingReasons: { reason: string; count: number }[];
+    otherWaitingInstruments: number;
+  } | null;
   updatedAt?: string;
   label?: string | null;
   algorithmVersion?: string;
   params?: AlgorithmParams;
   fixedAnalytics?: FixedAnalytics | null;
   enabled?: boolean;
+}
+
+export function fixedSummaryStatus(status: ProfileSummary["status"]): FixedProfileStatus | null {
+  return status !== null && typeof status === "object" ? status : null;
 }
 
 async function request<T>(path: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<T> {
@@ -92,8 +104,10 @@ export const createManualProfile = (studyId: number, signal: AbortSignal) =>
 export const deleteManualProfile = (profileId: number, signal: AbortSignal) =>
   request<Record<string, unknown>>(`/v1/adaptive-profiles/${profileId}`, signal, "DELETE");
 
-export const listFixedProfiles = (algorithmId: string | null, signal: AbortSignal) =>
-  request<{ profiles: FixedProfile[] }>(`/v1/fixed-profiles${algorithmId ? `?algorithmId=${encodeURIComponent(algorithmId)}` : ""}`, signal);
+export async function listFixedProfiles(algorithmId: string | null, signal: AbortSignal): Promise<{ profiles: FixedProfile[] }> {
+  const result = await request<{ profiles?: FixedProfile[] }>(`/v1/fixed-profiles${algorithmId ? `?algorithmId=${encodeURIComponent(algorithmId)}` : ""}`, signal);
+  return { profiles: Array.isArray(result.profiles) ? result.profiles : [] };
+}
 
 export const createFixedProfile = (body: FixedProfileBody, signal: AbortSignal) =>
   request<FixedProfile>("/v1/fixed-profiles", signal, "POST", body);
@@ -107,5 +121,7 @@ export const setFixedProfileEnabled = (id: number, enabled: boolean, signal: Abo
 export const deleteFixedProfile = (id: number, signal: AbortSignal) =>
   request<{ id: number; status: string }>(`/v1/fixed-profiles/${id}`, signal, "DELETE");
 
-export const listProfileSummary = (signal: AbortSignal) =>
-  request<{ profiles: ProfileSummary[] }>("/v1/profiles", signal);
+export async function listProfileSummary(signal: AbortSignal): Promise<{ profiles: ProfileSummary[] }> {
+  const result = await request<{ profiles?: ProfileSummary[] }>("/v1/profiles", signal);
+  return { profiles: Array.isArray(result.profiles) ? result.profiles : [] };
+}

@@ -550,7 +550,7 @@ async fn publish<const B: bool>(
         let setup_id: Option<i32> = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version, \
             params,open_time,close_time,close_price,details,fixed_recommendation) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
             on conflict (exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,coalesce(details#>>'{figure,id}','')) \
-            where adaptive_slot_id is null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id")
+            where adaptive_slot_id is null and fixed_profile_id is null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id")
             .bind(&instrument.exchange).bind(&instrument.category).bind(&instrument.symbol)
             .bind(id.algorithm_id).bind(id.version).bind(&params_value)
             .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix,0).ok_or_else(|| invalid("invalid triangle open time"))?)

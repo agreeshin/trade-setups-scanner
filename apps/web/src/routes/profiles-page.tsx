@@ -7,7 +7,7 @@ import { Spinner } from "../components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { Tooltip } from "../components/ui/tooltip";
 import { fetchPlatform, type PlatformState } from "../lib/platform-api";
-import { listProfileSummary, type ProfileSummary } from "../lib/profiles-api";
+import { fixedSummaryStatus, listProfileSummary, type ProfileSummary } from "../lib/profiles-api";
 import { errorText } from "./platform-controls";
 import { inheritedChannels, useTelegramRegistry } from "./telegram-channels";
 
@@ -79,7 +79,7 @@ export function ProfilesPage() {
 
 function summaryStatus(profile: ProfileSummary): { label: string; variant: BadgeVariant; detail: React.ReactNode } {
   if (profile.kind === "fixed") {
-    const status = profile.status as unknown as { state?: string; ready?: number; total?: number; waiting?: number; errors?: number; lastScanAt?: string | null } | null;
+    const status = fixedSummaryStatus(profile.status);
     if (!profile.enabled) return { label: "Остановлен", variant: "neutral", detail: <span>Профиль выключен.</span> };
     if (!status) return { label: "Ожидание", variant: "warning", detail: <span>Статус ещё не получен.</span> };
     const detail = <span>Готовы {status.ready ?? 0} из {status.total ?? 0}; ожидают {status.waiting ?? 0}; ошибок {status.errors ?? 0}.{status.lastScanAt ? ` Последний проход: ${new Date(status.lastScanAt).toLocaleString()}.` : ""}</span>;

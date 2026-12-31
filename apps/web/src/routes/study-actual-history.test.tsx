@@ -179,7 +179,7 @@ it.each(["queued", "running", "pausing", "paused", "cancel_requested"] as const)
   const manual = within(tableRow(48));
   const manualTrash = manual.getByRole("button", { name: "Удалить исследование 48" });
   if (status === "queued") {
-    expect(manual.getByText("Ожидает очередь")).toBeInTheDocument();
+    expect(manual.getByText("Ждёт очереди")).toBeInTheDocument();
     expect(manualTrash).toBeEnabled(); fireEvent.click(manualTrash);
     expect(onDelete).toHaveBeenCalledExactlyOnceWith(rows[1]);
     expect(manual.queryByRole("button", { name: /Остановить исследование/ })).not.toBeInTheDocument();
@@ -221,7 +221,7 @@ it("observes a paused manual on a later bounded page at 15s, switches queued to 
   expect(within(tableRow(48)).getByText("На паузе")).toBeInTheDocument();
   const count = requests.length; await settle(14999); expect(requests).toHaveLength(count);
   rows[1] = { ...rows[1]!, status: "queued", manualControl: { revision: 4, supportsPause: true } }; await settle(1);
-  expect(within(tableRow(48)).getByText("Ожидает очередь")).toBeInTheDocument();
+  expect(within(tableRow(48)).getByText("Ждёт очереди")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Результат исследования 48" })).toBe(trigger); expect(trigger).toHaveFocus();
   await settle(3000); expect(requests).toHaveLength(count + 2);
   expect(requests.every((request) => request.method === "GET")).toBe(true);

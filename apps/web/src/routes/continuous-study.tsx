@@ -29,7 +29,7 @@ import type { ContinuousController } from "./use-continuous-study";
 import { applyOptimizationDraftScope, createOptimizationDraft, restoreOptimizationDraft, useOptimizationDraftSave, type OptimizationFormDraft } from "./optimization-draft";
 
 const statuses = { stopped: "Остановлено", running: "Непрерывное исследование включено", stopping: "Останавливается", error: "Ошибка непрерывного исследования" };
-const phases: Record<string, string> = { queued: "Ожидание очереди", idle: "Ожидание следующего исследования", research: "Исследование", searching: "Поиск параметров", acquiring: "Подготовка снимка", replay: "Служебный replay", analytics: "Аналитика сохранённого набора", cleanup: "Очистка незавершённых данных" };
+const phases: Record<string, string> = { queued: "Ждёт очереди", idle: "Ожидание следующего исследования", research: "Исследование", searching: "Поиск параметров", acquiring: "Подготовка снимка", replay: "Служебный replay", analytics: "Аналитика сохранённого набора", cleanup: "Очистка незавершённых данных" };
 const phaseVariants: Record<string, BadgeVariant> = { queued: "neutral", idle: "neutral", research: "info", searching: "info", acquiring: "info", replay: "info", analytics: "info", cleanup: "warning" };
 function phaseVariant(process: ContinuousProcess): BadgeVariant {
   if (process.status === "error") return "danger";
@@ -87,10 +87,17 @@ function currentCandidateError(slot: ContinuousSlot): string | null {
   return pendingErrorMessage(slot.pendingError) ?? (slot.pendingStatus === "error" ? "Описание ошибки не передано." : null);
 }
 
+/** Only a consistent summary of the incumbent generation may drive the short label. */
+function trustedReadiness(slot: ContinuousSlot): LiveReadinessSummary | null {
+  const summary = slot.liveReadinessSummary;
+  if (!summary || invalidReadinessCounts(summary) || slot.activeGenerationId === null || summary.generationId !== slot.activeGenerationId) return null;
+  return summary;
+}
+
 function liveStatus(slot: ContinuousSlot): { label: string; variant: BadgeVariant } {
   if (slot.activeStatus === "error") return { label: "Ошибка", variant: "danger" };
   if (slot.activeGenerationId !== null && slot.activeStatus === "active") {
-    const summary = slot.liveReadinessSummary;
+    const summary = trustedReadiness(slot);
     if (summary && summary.totalInstruments > 0 && summary.readyInstruments < summary.totalInstruments) {
       return { label: `Активны ${summary.readyInstruments} из ${summary.totalInstruments}`, variant: "warning" };
     }
@@ -101,7 +108,7 @@ function liveStatus(slot: ContinuousSlot): { label: string; variant: BadgeVarian
   if (slot.status === "stopping") return { label: "Останавливается", variant: "warning" };
   if (slot.status === "stopped") return { label: "Остановлен", variant: "warning" };
   if (slot.pendingStatus === "warming" || slot.status === "warming") {
-    const summary = slot.liveReadinessSummary;
+    const summary = trustedReadiness(slot);
     if (summary && summary.totalInstruments > 0) return { label: `Прогрев ${summary.readyInstruments}/${summary.totalInstruments}`, variant: "warning" };
     return { label: "Идёт инициализация", variant: "warning" };
   }
@@ -225,7 +232,7 @@ export function AdaptiveProfiles({ algorithm, controller, telegramChannels }: { 
   const manualProfiles = allProfiles.filter((profile) => profile.kind === "manual");
   const adaptive = algorithm.liveSupport?.adaptive ?? true;
   return <div className="grid min-w-0 gap-4">
-    <div className="flex items-center justify-center gap-2 text-center"><h5 className="font-semibold">Профили алгоритмов</h5><InfoNote label="О профилях алгоритма">Адаптивные профили обновляются исследованиями по порогу «Минимум сетапов в день»; профили, добавленные вручную, закреплены за выбранным исследованием и не заменяются новыми. Stop исследования не удаляет профили.</InfoNote></div>
+    <div className="flex items-center justify-center gap-2 text-center"><h5 className="font-semibold">Профили алгоритмов</h5><InfoNote label="О профилях алгоритма">Адаптивные профили обновляются исследованиями по порогу «Минимум сетапов в день»; профили, добавленные вручную, закреплены за выбранным исследованием и не заменяются новыми. Кандидат инициализируется независимо, без повторной проверки исторического результата. Дата профиля — изменение состояния, не дата исследования. Stop исследования и удаление порога из очереди сохраняют профили.</InfoNote></div>
     {controller.loading && <Spinner label="Проверка самостоятельных профилей" />}
     {controller.error && <Alert variant="destructive" role="alert">{controller.error}</Alert>}
     {!controller.available && controller.page && <p className="text-sm">Показан последний подтверждённый снимок профилей; актуальность не подтверждена.</p>}
@@ -302,7 +309,7 @@ function ManualProfiles({ algorithm, controller, profiles }: { algorithm: Algori
     <Dialog open={deleteTarget !== null} onOpenChange={(open) => { if (!open && !deleting) setDeleteTarget(null); }}>
       <DialogContent>
         <DialogHeader><DialogTitle>Удалить профиль?</DialogTitle><DialogDescription>Профиль сначала будет остановлен и дренирован, затем удалён из списка вместе с checkpoint'ами инициализации. Опубликованные сетапы и история сохранятся.</DialogDescription></DialogHeader>
-        <div className="flex justify-end gap-2"><Button type="button" variant="outline" disabled={deleting} onClick={() => setDeleteTarget(null)}>Отмена</Button><Button type="button" variant="destructive" disabled={deleting} onClick={() => { void confirmDelete(); }}>{deleting ? "Удаление…" : "Удалить"}</Button></div>
+        <div className="flex justify-end gap-2"><Button type="button" variant="outline" disabled={deleting} onClick={() => setDeleteTarget(null)}>Отмена</Button><Button type="button" disabled={deleting} onClick={() => { void confirmDelete(); }}>{deleting ? "Удаление…" : "Удалить"}</Button></div>
       </DialogContent>
     </Dialog>
   </section>;

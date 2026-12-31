@@ -5,6 +5,7 @@ import { ChartPage } from "./chart-page";
 import { AnalyticsPage } from "./analytics-page";
 import { HistoryPage } from "./history-page";
 import { OverviewPage } from "./overview-page";
+import { ProfilesPage } from "./profiles-page";
 import { RunsPage } from "./runs-page";
 import { RouteActiveContext } from "./route-active";
 import { SettingsPage } from "./settings-page";
@@ -18,6 +19,7 @@ const PAGES: readonly { path: string; element: ReactNode }[] = [
   { path: "/analytics", element: <AnalyticsPage /> },
   { path: "/runs", element: <RunsPage /> },
   { path: "/algorithms", element: <AlgorithmsPage /> },
+  { path: "/profiles", element: <ProfilesPage /> },
   { path: "/settings", element: <SettingsPage /> },
   { path: "/history", element: <HistoryPage /> },
 ];

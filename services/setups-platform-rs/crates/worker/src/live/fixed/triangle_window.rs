@@ -2214,7 +2214,7 @@ mod tests {
             serde_json::json!({"timeframes":["5m"]})
         ).unwrap());
         let pool = PgPool::connect_lazy("postgres:///unused").unwrap();
-        let engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into());
+        let engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into(), None, serde_json::Value::Null);
         let stop = AtomicBool::new(false);
         let wake = Notify::new();
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(300));
@@ -2239,7 +2239,7 @@ mod tests {
             serde_json::json!({"timeframes":["5m"]})
         ).unwrap());
         let pool = PgPool::connect_lazy("postgres:///unused").unwrap();
-        let mut engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into());
+        let mut engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into(), None, serde_json::Value::Null);
         for (grant, stopping) in [(true, false), (false, false), (true, true)] {
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let attempts = calls.clone();
@@ -2275,7 +2275,7 @@ mod tests {
         assert!(bytes(201) - bytes(200) < bytes(200) - bytes(199));
         eprintln!("window budget 1/200/1000: {}/{}/{} bytes", bytes(1), bytes(200), bytes(1000));
         let pool = PgPool::connect_lazy("postgres:///unused").unwrap();
-        let mut engine = Engine::new(pool.clone(), pool, p.clone(), p.identity().algorithm_id, "1".into());
+        let mut engine = Engine::new(pool.clone(), pool, p.clone(), p.identity().algorithm_id, "1".into(), None, serde_json::Value::Null);
         let guard = Arc::new(());
         let held = guard.clone();
         let reserve: crate::live::FixedReserve = Arc::new(move |_| {
