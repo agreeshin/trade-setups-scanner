@@ -228,11 +228,6 @@ export function RunsPage() {
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const currentRunSettings = selectedAlgorithm ? runSettings[selectedAlgorithm.id] ?? defaultRunSettings(selectedAlgorithm) : null;
-  /** Any edit of the run settings invalidates a preview computed for other values. */
-  function changeRunSettings(algorithmId: string, next: RunAlgorithmSettings) {
-    checkRequest.current?.abort(); setChecking(false); setPreview(null); setError(null); setMessage(null);
-    setRunSettings((current) => ({ ...current, [algorithmId]: next }));
-  }
   async function persistRunSettings(algorithmId: string, settings: RunAlgorithmSettings) {
     parseFixedAnalytics(settings.analytics);
     const next = { ...runSettings, [algorithmId]: settings };
@@ -275,6 +270,11 @@ export function RunsPage() {
   useEffect(() => () => { checkRequest.current?.abort(); }, []);
   function changeForm(next: ReplayForm) {
     checkRequest.current?.abort(); setChecking(false); setPreview(null); setError(null); setMessage(null); setSettingsOpen(false); setForm(next);
+  }
+  /** Any edit of the run settings invalidates a preview computed for other values. */
+  function changeRunSettings(algorithmId: string, next: RunAlgorithmSettings) {
+    checkRequest.current?.abort(); setChecking(false); setPreview(null); setError(null); setMessage(null);
+    setRunSettings((current) => ({ ...current, [algorithmId]: next }));
   }
   useEffect(() => {
     let cancelled = false;

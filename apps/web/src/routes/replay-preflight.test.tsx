@@ -100,7 +100,7 @@ it.each(["triangles_bullish", "triangles_bearish"])("launches %s v2 only from it
   const input = { algorithmId, algorithmVersion: "2", instruments: [identity], params: { minQuality: 67, useWicks: true },
     ...replayRange("2026-11-01T12:00", "2026-11-01T13:00") };
   const request = { ...input, async: true };
-  const { writes } = mockApi({ check: async () => Response.json({ ...preview, algorithmVersion: "2", request }) });
+  const { writes } = mockApi({ check: () => Promise.resolve(Response.json({ ...preview, algorithmVersion: "2", request })) });
   await openForm();
   await userEvent.selectOptions(screen.getByLabelText("Алгоритм"), algorithmId);
   const edit = async (version: "1" | "2", quality?: string) => {
@@ -131,7 +131,7 @@ it("confirms a partial triangle replay without dropping instruments", async () =
   const instruments = Array.from({ length: 848 }, (_, i) => ({ ...identity, symbol: `S${i}` }));
   const request = { ...preview.request, algorithmId: "triangles_bullish", instruments };
   const results = instruments.map((item, i) => ({ ...item, cacheHit: false, status: i < 102 ? "no_usable_data" : "ready", coverage: i < 102 ? null : nativePreview.results[0]!.coverage }));
-  const { writes } = mockApi({ check: async () => Response.json({ ...preview, request, results }) });
+  const { writes } = mockApi({ check: () => Promise.resolve(Response.json({ ...preview, request, results })) });
   await openForm();
   await userEvent.click(screen.getByRole("button", { name: "Проверить данные" }));
   expect(await screen.findByText(/Нет пригодных данных: 102 из 848/)).toHaveTextContent("746");
