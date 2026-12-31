@@ -53,8 +53,8 @@ export function describeRunSettings(algorithm: Algorithm, settings: RunAlgorithm
   return [`V${settings.version}`, summary].filter(Boolean).join(" · ");
 }
 
-export function RunAlgorithmSettingsDialog({ algorithm, open, settings, saving, error, onChange, onClose, onSave }: {
-  algorithm: Algorithm; open: boolean; settings: RunAlgorithmSettings; saving: boolean; error: string | null;
+export function RunAlgorithmSettingsDialog({ algorithm, settings, saving, error, onChange, onClose, onSave }: {
+  algorithm: Algorithm; settings: RunAlgorithmSettings; saving: boolean; error: string | null;
   onChange: (next: RunAlgorithmSettings) => void; onClose: () => void; onSave: () => void;
 }) {
   // The profile picker is a one-shot value source: it is never persisted and resets on every open.
@@ -62,13 +62,13 @@ export function RunAlgorithmSettingsDialog({ algorithm, open, settings, saving, 
   const [pick, setPick] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
   useEffect(() => {
-    if (!open) { setPick(""); setProfiles(null); setLoadError(null); return; }
+    // Mounted per opening: `pick` starts empty and nothing about it is persisted.
     const controller = new AbortController();
     void listFixedProfiles(algorithm.id, controller.signal).then((result) => {
       if (!controller.signal.aborted) setProfiles(result.profiles);
     }, (cause) => { if (!controller.signal.aborted) setLoadError(errorText(cause)); });
     return () => controller.abort();
-  }, [open, algorithm.id]);
+  }, [algorithm.id]);
   function applyProfile(id: string) {
     setPick(id);
     const profile = profiles?.find((item) => String(item.id) === id);
@@ -83,7 +83,7 @@ export function RunAlgorithmSettingsDialog({ algorithm, open, settings, saving, 
     onChange({ ...settings, version: next, params: paramsDraft(versionDefaults(algorithm, next), versionFields(algorithm, next)) });
   }
   function submit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); event.stopPropagation(); onSave(); }
-  return <Dialog open={open} onOpenChange={(next) => { if (!next && !saving) onClose(); }}>
+  return <Dialog open onOpenChange={(next) => { if (!next && !saving) onClose(); }}>
     <DialogContent className="max-w-3xl">
       <DialogHeader>
         <DialogTitle>Настройки запуска · {algorithmDisplayName(algorithm)}</DialogTitle>
@@ -103,7 +103,7 @@ export function RunAlgorithmSettingsDialog({ algorithm, open, settings, saving, 
             <option value="2">V2 · Геометрия</option>
           </Select>}</Field>
           : <p className="text-sm">Версия алгоритма: <strong>{settings.version}</strong></p>}
-        <AlgorithmParamFields algorithm={algorithm} fields={versionFields(algorithm, settings.version)} params={settings.params} disabled={saving}
+        <AlgorithmParamFields algorithm={algorithm} fields={versionFields(algorithm, settings.version)} params={settings.params}
           onChange={(key, value) => onChange({ ...settings, params: { ...settings.params, [key]: value } })} />
         <AnalyticsFields legend="Аналитика запуска" algorithm={algorithm} analytics={settings.analytics} disabled={saving}
           onChange={(patch) => onChange({ ...settings, analytics: { ...settings.analytics, ...patch } })} />

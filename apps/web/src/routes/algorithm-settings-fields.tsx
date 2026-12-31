@@ -8,7 +8,7 @@ import { groupTriangleParameters, triangleSide } from "../lib/triangle-parameter
 import type { Algorithm, FixedAnalytics } from "./platform-controls";
 
 /** Editable analytics contract shared by constant live profiles and historical run settings. */
-export type AnalyticsDraft = { direction: "long" | "short"; tpPct: string; slPct: string; timeShiftMinutes: string; priceChangePct: string | null };
+export interface AnalyticsDraft { direction: "long" | "short"; tpPct: string; slPct: string; timeShiftMinutes: string; priceChangePct: string | null }
 
 const numericGroups = [
   { title: "Цена и объём", keys: ["priceGrowthPct", "priceDropPct", "windowMinutes", "volumeMultiplier"] },
@@ -18,11 +18,12 @@ const numericGroups = [
 
 export function isTriangleAlgorithm(algorithm: Pick<Algorithm, "id" | "fields">): boolean {
   return triangleSide(algorithm.id) !== undefined || algorithm.id === "triangles"
-    || algorithm.fields.some((field) => field.key === "signalMode" && field.options?.includes("retest"));
+    || (algorithm.fields ?? []).some((field) => field.key === "signalMode" && field.options?.includes("retest"));
 }
 
 export function defaultAnalytics(algorithm: Algorithm, saved: FixedAnalytics | null | undefined): AnalyticsDraft {
-  const direction = algorithm.studyDirections.length === 1 ? algorithm.studyDirections[0] : saved?.direction ?? algorithm.studyDirections[0];
+  const directions = algorithm.studyDirections ?? [];
+  const direction = directions.length === 1 ? directions[0] : saved?.direction ?? directions[0] ?? "long";
   return {
     direction,
     tpPct: saved?.tpPct == null ? "" : String(saved.tpPct),
@@ -33,13 +34,14 @@ export function defaultAnalytics(algorithm: Algorithm, saved: FixedAnalytics | n
 }
 
 export function versionFields(algorithm: Algorithm, version: string): ParameterField[] {
-  return version === "2" ? algorithm.geometryDraft?.fields ?? algorithm.fields : algorithm.fields;
+  // Catalog cards without metadata expose no editable fields; defaults still apply.
+  return (version === "2" ? algorithm.geometryDraft?.fields ?? algorithm.fields : algorithm.fields) ?? [];
 }
 
 export function versionDefaults(algorithm: Algorithm, version: string): AlgorithmParams {
-  if (version === "2") return algorithm.geometryDraft?.params ?? algorithm.params;
+  if (version === "2") return algorithm.geometryDraft?.params ?? algorithm.params ?? {};
   // `fixedParams` is the legacy constant-live snapshot; it is a v1 baseline only when that snapshot was v1.
-  return algorithm.fixedVersion === "1" ? algorithm.fixedParams ?? algorithm.params : algorithm.params;
+  return (algorithm.fixedVersion === "1" ? algorithm.fixedParams ?? algorithm.params : algorithm.params) ?? {};
 }
 
 /** Field-keyed text draft of a typed parameter snapshot (profile or version defaults). */
@@ -62,8 +64,8 @@ export function indicatorGroups(algorithm: Algorithm, fields: ParameterField[]):
   return parameters.groups;
 }
 
-export function AlgorithmParamFields({ algorithm, fields, params, disabled, onChange }: {
-  algorithm: Algorithm; fields: ParameterField[]; params: Record<string, string>; disabled: boolean; onChange: (key: string, value: string) => void;
+export function AlgorithmParamFields({ algorithm, fields, params, onChange }: {
+  algorithm: Algorithm; fields: ParameterField[]; params: Record<string, string>; onChange: (key: string, value: string) => void;
 }) {
   const triangles = isTriangleAlgorithm(algorithm);
   const byKey = new Map(fields.map((field) => [field.key, field]));
@@ -91,10 +93,10 @@ export function AnalyticsFields({ algorithm, analytics, disabled, onChange, lege
   return <fieldset className="grid gap-3 sm:grid-cols-2" aria-label={legend}>
     <legend className="px-1 text-sm font-semibold">{legend}</legend>
     <p className="text-sm text-muted-foreground sm:col-span-2">Для новых сетапов. Заполните TP и SL вместе или оставьте оба поля пустыми для публикации без расчётного плана. Исследования и прошлые сетапы не изменятся.</p>
-    {algorithm.studyDirections.length === 1 ? <p className="text-sm">Направление: <strong>{analytics.direction.toUpperCase()}</strong></p> : <Field label="Направление сделки">{control => <Select {...control} value={analytics.direction} onChange={(event) => {
-      const direction = algorithm.studyDirections.find((side) => side === event.target.value);
+    {(algorithm.studyDirections?.length ?? 0) === 1 ? <p className="text-sm">Направление: <strong>{analytics.direction.toUpperCase()}</strong></p> : <Field label="Направление сделки">{control => <Select {...control} value={analytics.direction} onChange={(event) => {
+      const direction = (algorithm.studyDirections ?? []).find((side) => side === event.target.value);
       if (direction) onChange({ direction });
-    }}>{algorithm.studyDirections.map((side) => <option key={side} value={side}>{side.toUpperCase()}</option>)}</Select>}</Field>}
+    }}>{(algorithm.studyDirections ?? ["short", "long"] as const).map((side) => <option key={side} value={side}>{side.toUpperCase()}</option>)}</Select>}</Field>}
     <Field label="Сдвиг входа, мин" hint="От 0 до 43 200 минут после сигнала.">{control => <Input {...control} type="number" step="any" value={analytics.timeShiftMinutes} onChange={(event) => onChange({ timeShiftMinutes: event.target.value })} />}</Field>
     {(["tpPct", "slPct"] as const).map(key => <Field key={key} label={key === "tpPct" ? "TP, %" : "SL, %"} hint="Больше 0 и не более 100%.">{control => <Input {...control} type="number" step="any" value={analytics[key]} onChange={(event) => onChange({ [key]: event.target.value })} />}</Field>)}
     <label className="flex items-center gap-2 text-sm sm:col-span-2"><Checkbox disabled={disabled} checked={analytics.priceChangePct !== null} onCheckedChange={(checked) => onChange({ priceChangePct: checked === true ? "0" : null })} />Учитывать смещение цены</label>

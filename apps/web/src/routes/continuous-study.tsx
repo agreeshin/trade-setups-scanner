@@ -309,7 +309,7 @@ function ManualProfiles({ algorithm, controller, profiles }: { algorithm: Algori
         <TableCell><ProfileStatusBadge profile={profile} available={controller.available} /></TableCell>
         <TableCell><div className="grid gap-1">
           <IconButton label={`Удалить профиль ${profile.id}`} icon={Trash2} disabled={!controller.available || controller.deletingManual[profile.id] === true || profile.deletePending === true || profile.deleteRequested === true} onClick={() => setDeleteTarget(profile)} />
-          {(profile.deletePending || profile.deleteRequested) && <span className="text-xs">Удаление…</span>}
+          {(profile.deletePending === true || profile.deleteRequested === true) && <span className="text-xs">Удаление…</span>}
           {controller.rowErrors[profile.id] && <Alert variant="destructive" role="alert">{controller.rowErrors[profile.id]}</Alert>}
         </div></TableCell>
       </TableRow>)}</TableBody>

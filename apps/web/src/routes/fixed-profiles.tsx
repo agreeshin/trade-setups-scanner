@@ -12,11 +12,10 @@ import { Spinner } from "../components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { Tooltip } from "../components/ui/tooltip";
 import { useToast } from "../components/ui/toast";
-import { algorithmParameterDisplayLabel, getParameter, parameterText, parseParameter, setParameter, type AlgorithmParams } from "../lib/algorithm-parameters";
-import { triangleSide } from "../lib/triangle-parameter-groups";
+import { algorithmParameterDisplayLabel, getParameter, parameterText, parseParameter, setParameter } from "../lib/algorithm-parameters";
 import {
   createFixedProfile, deleteFixedProfile, listFixedProfiles, setFixedProfileEnabled, updateFixedProfile,
-  type FixedAnalytics, type FixedProfile, type FixedProfileBody,
+  type FixedProfile, type FixedProfileBody,
 } from "../lib/profiles-api";
 import { algorithmDisplayName, errorText, parseFixedAnalytics, type Algorithm } from "./platform-controls";
 import { AlgorithmParamFields, AnalyticsFields, defaultAnalytics, paramsDraft, versionDefaults, versionFields, type AnalyticsDraft } from "./algorithm-settings-fields";
@@ -97,7 +96,6 @@ export function FixedProfiles({ algorithm, selected, onSaved }: { algorithm: Alg
     }
   }
 
-  const triangles = triangleSide(algorithm.id) !== undefined || algorithm.id === "triangles" || algorithm.fields.some((field) => field.key === "signalMode" && field.options?.includes("retest"));
   return <section className="grid min-w-0 gap-4">
     <div className="flex items-center justify-between gap-2">
       <div className="flex items-center gap-2 text-center"><h4 className="font-semibold">Live-сканирование с постоянными параметрами</h4></div>
@@ -126,7 +124,7 @@ export function FixedProfiles({ algorithm, selected, onSaved }: { algorithm: Alg
       })}</TableBody>
     </Table></div>}
     <p className="text-xs text-muted-foreground">Профили постоянного live используют общие Telegram-настройки алгоритма. Статус показывает готовность инструментов после прогрева; при наведении — подробности.</p>
-    <FixedProfileDialog algorithm={algorithm} state={dialog} onClose={() => setDialog({ open: false })} onSaved={() => { onSaved(); refresh(); }} onBusy={setBusyId} />
+    {dialog.open && <FixedProfileDialog key={dialog.profile?.id ?? dialog.copy?.id ?? "new"} algorithm={algorithm} state={dialog} onClose={() => setDialog({ open: false })} onSaved={() => { onSaved(); refresh(); }} onBusy={setBusyId} />}
     <Dialog open={deleteTarget !== null} onOpenChange={(open) => { if (!open && !deleting) setDeleteTarget(null); }}>
       <DialogContent>
         <DialogHeader><DialogTitle>Удалить профиль?</DialogTitle><DialogDescription>Профиль сначала будет остановлен, затем удалён вместе с checkpoint'ами. Опубликованные сетапы и история сохранятся.</DialogDescription></DialogHeader>
@@ -189,19 +187,12 @@ function FixedProfileDialog({ algorithm, state, onClose, onSaved, onBusy }: {
   const [analytics, setAnalytics] = useState<AnalyticsDraft>(() => defaultAnalytics(algorithm, source?.fixedAnalytics ?? algorithm.fixedAnalytics));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    if (!state.open) return;
-    const nextVersion = source?.algorithmVersion ?? algorithm.fixedVersion ?? algorithm.version;
-    setVersion(nextVersion);
-    setParams(profileParams(source, algorithm, nextVersion));
-    setLabel(source?.label ?? "");
-    setAnalytics(defaultAnalytics(algorithm, source?.fixedAnalytics ?? algorithm.fixedAnalytics));
-    setError(null);
-  }, [state.open, source, algorithm]);
+  // The dialog is mounted per opening (keyed by its source), so the initial
+  // state above is the reset; no synchronous setState in an effect is needed.
   const fields = versionFields(algorithm, version);
   function editVersion(next: string) {
     setVersion(next);
-    setParams(profileParams(source && source.algorithmVersion === next ? source : null, algorithm, next));
+    setParams(profileParams(source?.algorithmVersion === next ? source : null, algorithm, next));
   }
   function editAnalytics(patch: Partial<AnalyticsDraft>) { setAnalytics((current) => ({ ...current, ...patch })); setError(null); }
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -237,7 +228,7 @@ function FixedProfileDialog({ algorithm, state, onClose, onSaved, onBusy }: {
           <option value="1">V1</option>
           {algorithm.geometryDraft && <option value="2">V2 · Геометрия</option>}
         </Select>}</Field>
-        <AlgorithmParamFields algorithm={algorithm} fields={fields} params={params} disabled={busy} onChange={(key, value) => setParams((current) => ({ ...current, [key]: value }))} />
+        <AlgorithmParamFields algorithm={algorithm} fields={fields} params={params} onChange={(key, value) => setParams((current) => ({ ...current, [key]: value }))} />
         <AnalyticsFields algorithm={algorithm} analytics={analytics} disabled={busy} onChange={editAnalytics} />
         {error && <Alert variant="destructive" role="alert">{error}</Alert>}
         <div className="flex justify-end gap-2"><Button type="button" variant="outline" disabled={busy} onClick={onClose}>Отмена</Button><Button type="submit" disabled={busy}>{busy ? "Сохранение…" : "Сохранить"}</Button></div>

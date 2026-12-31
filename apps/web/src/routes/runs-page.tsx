@@ -228,6 +228,11 @@ export function RunsPage() {
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const currentRunSettings = selectedAlgorithm ? runSettings[selectedAlgorithm.id] ?? defaultRunSettings(selectedAlgorithm) : null;
+  /** Any edit of the run settings invalidates a preview computed for other values. */
+  function changeRunSettings(algorithmId: string, next: RunAlgorithmSettings) {
+    checkRequest.current?.abort(); setChecking(false); setPreview(null); setError(null); setMessage(null);
+    setRunSettings((current) => ({ ...current, [algorithmId]: next }));
+  }
   async function persistRunSettings(algorithmId: string, settings: RunAlgorithmSettings) {
     parseFixedAnalytics(settings.analytics);
     const next = { ...runSettings, [algorithmId]: settings };
@@ -317,7 +322,7 @@ export function RunsPage() {
       if (!currentRunSettings) throw new Error("Настройки алгоритма недоступны. Выберите алгоритм заново.");
       let params: AlgorithmParams;
       try { params = materializeRunParams(selectedAlgorithm, currentRunSettings); parseFixedAnalytics(currentRunSettings.analytics); }
-      catch (cause) { throw new Error(`Параметры запуска: ${errorText(cause)}`); }
+      catch (cause) { throw new Error(`Параметры запуска: ${errorText(cause)}`, { cause }); }
       setChecking(true);
       const response = await apiFetch("/v1/replay-preflight", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ algorithmId: form.algorithmId, algorithmVersion: currentRunSettings.version, params, instruments: instruments.map((item) => ({ exchange: item!.exchange, category: item!.category, symbol: item!.symbol })), ...range }), signal: controller.signal });
       if (!response.ok) throw new Error(`Проверка данных недоступна: HTTP ${response.status}`);
@@ -433,9 +438,9 @@ export function RunsPage() {
             : "Параметры запуска выбираются для каждого алгоритма отдельно и запоминаются."}</p>
           <Button type="button" variant="outline" size="sm" disabled={!selectedAlgorithm || busy} onClick={() => { setSettingsError(null); setSettingsOpen(true); }}><SettingsIcon />Настроить алгоритм</Button>
         </div>
-        {selectedAlgorithm && currentRunSettings && <RunAlgorithmSettingsDialog key={selectedAlgorithm.id} algorithm={selectedAlgorithm} open={settingsOpen} settings={currentRunSettings}
+        {settingsOpen && selectedAlgorithm && currentRunSettings && <RunAlgorithmSettingsDialog key={selectedAlgorithm.id} algorithm={selectedAlgorithm} settings={currentRunSettings}
           saving={settingsSaving} error={settingsError}
-          onChange={(next) => setRunSettings((current) => ({ ...current, [selectedAlgorithm.id]: next }))}
+          onChange={(next) => changeRunSettings(selectedAlgorithm.id, next)}
           onClose={() => setSettingsOpen(false)} onSave={() => { void saveRunSettings(); }} />}
         {catalog.kind === "loading" && <p className="text-sm text-muted-foreground">Загрузка инструментов из БД…</p>}
         {catalog.kind === "unreachable" && <Alert variant="warning" role="status">Каталог БД недоступен ({catalog.detail}). Проверка кеша возможна только для ранее сохранённых полных идентификаторов: {knownInstruments.map((item) => `${item.exchange}/${item.category}/${item.symbol}`).join(", ") || "не сохранены"}. Выбор: {form.symbols || "пусто"}.</Alert>}

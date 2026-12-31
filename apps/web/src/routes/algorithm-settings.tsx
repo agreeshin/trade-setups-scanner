@@ -4,13 +4,11 @@ import { Button } from "../components/ui/button";
 import { StatusDot } from "../components/ui/badge";
 import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
-import { Select } from "../components/ui/select";
 import { PageSidebar, PageSidebarPanel } from "../components/ui/page-sidebar";
 import { InfoNote } from "../components/ui/info-note";
 import { Separator } from "../components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { fetchPlatform, type PlatformState } from "../lib/platform-api";
-import { formatIsoDateTime } from "../lib/datetime-format";
 import type { OptimizationStudyAction, OptimizationStudySummary } from "../lib/optimization-api";
 import { isContinuousWorkActive } from "../lib/continuous-api";
 import { algorithmDisplayName, errorText, writePlatform, type Algorithm } from "./platform-controls";
@@ -25,11 +23,6 @@ import { AlgorithmTelegram, inheritedChannels, useTelegramRegistry } from "./tel
 import { AdaptiveLive, AdaptiveProfiles, ContinuousControls, ContinuousResearch } from "./continuous-study";
 import { ContinuousHistoryCleanup } from "./continuous-history-cleanup";
 
-const groups = [
-  { title: "Цена и объём", keys: ["priceGrowthPct", "priceDropPct", "windowMinutes", "volumeMultiplier"] },
-  { title: "Базовый объём", keys: ["baselineLongDays", "baselineShortDays"] },
-  { title: "Качество данных и повторные сигналы", keys: ["cooldownMinutes", "maxGapPercent", "maxConsecutiveGapMinutes", "requiredRecentMinutes"] },
-];
 
 function AlgorithmHeading({ algorithm }: { algorithm: Algorithm }) {
   return <div className="flex min-w-0 items-center justify-center gap-2 text-center"><h3 className="min-w-0 text-lg font-semibold">{algorithmDisplayName(algorithm)} · {algorithm.version}</h3><InfoNote label="Описание алгоритма">{algorithm.description}</InfoNote></div>;
@@ -68,7 +61,8 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   // Research/optimizer baseline stays the algorithm's saved parameter snapshot;
   // constant live parameters now belong to individual fixed profiles.
   const optimizerAlgorithm = algorithm;
-  const { history, dialogs, optimizerTriggerId } = useResearchPanel(algorithm, optimization, selected && liveMode === "flexible", cleanupRevision, optimizerAlgorithm, createProfile, profiles.creatingManual);
+  const { history, dialogs, optimizerTriggerId } = useResearchPanel(algorithm, optimization, selected && liveMode === "flexible", cleanupRevision, optimizerAlgorithm,
+    (study) => { void createProfile(study); }, profiles.creatingManual);
   useEffect(() => { if (continuous.revision > 0) refreshOptimization(); }, [continuous.revision, refreshOptimization]);
   async function saveName() {
     if (!fixed || nameRequest.current) return;

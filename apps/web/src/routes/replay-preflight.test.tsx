@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
@@ -58,7 +58,8 @@ async function openForm() {
 it.each(["bullish", "bearish"])("confirms only the exact allowed triangles_%s replay snapshot", async (side) => {
   const algorithmId = `triangles_${side}`;
   const range = replayRange("2026-11-01T12:00", "2026-11-01T13:00");
-  const input = { algorithmId, instruments: [identity], ...range };
+  // The page sends the remembered v1 settings explicitly (no editable fields in this catalog fixture).
+  const input = { algorithmId, algorithmVersion: "1", params: {}, instruments: [identity], ...range };
   const params = { timeframes: ["1m", "5m"], signalMode: "recognition", [`${side}Ascending`]: false };
   const request = { ...input, algorithmVersion: "1", params, async: true };
   const canonicalStart = range.fromUnix - 3600;
@@ -102,19 +103,24 @@ it.each(["triangles_bullish", "triangles_bearish"])("launches %s v2 only from it
   const { writes } = mockApi({ check: async () => Response.json({ ...preview, algorithmVersion: "2", request }) });
   await openForm();
   await userEvent.selectOptions(screen.getByLabelText("Алгоритм"), algorithmId);
-  const version = screen.getByLabelText("Версия треугольников");
-  expect(version).toHaveValue("1");
-  await userEvent.selectOptions(version, "2");
-  await userEvent.click(screen.getByText("Параметры геометрии v2 для этого запуска"));
-  fireEvent.change(screen.getByLabelText("Качество"), { target: { value: "67" } });
+  const edit = async (version: "1" | "2", quality?: string) => {
+    await userEvent.click(screen.getByRole("button", { name: "Настроить алгоритм" }));
+    const dialog = within(await screen.findByRole("dialog", { name: `Настройки запуска · ${algorithmId === "triangles_bullish" ? "Бычьи треугольники" : "Медвежьи треугольники"}` }));
+    // Both v2 edits start from the remembered v1 state; the modal never remembers the picker.
+    if (quality !== undefined) expect(dialog.getByLabelText("Версия алгоритма")).toHaveValue("1");
+    await userEvent.selectOptions(dialog.getByLabelText("Версия алгоритма"), version);
+    if (quality !== undefined) fireEvent.change(dialog.getByLabelText("Качество"), { target: { value: quality } });
+    await userEvent.click(dialog.getByRole("button", { name: "Закрыть без сохранения" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  };
+  await edit("2", "67");
   const check = screen.getByRole("button", { name: "Проверить данные" });
   await userEvent.click(check);
   await screen.findByText("Запустить проверенный расчёт");
-  await userEvent.selectOptions(version, "1");
+  // Editing the run settings invalidates a preview computed for other values.
+  await edit("1");
   expect(screen.queryByText("Запустить проверенный расчёт")).toBeNull();
-  await userEvent.selectOptions(version, "2");
-  await userEvent.click(screen.getByText("Параметры геометрии v2 для этого запуска"));
-  fireEvent.change(screen.getByLabelText("Качество"), { target: { value: "67" } });
+  await edit("2", "67");
   await userEvent.click(check);
   await userEvent.click(await screen.findByText("Запустить проверенный расчёт"));
   const preflight = { path: "/v1/replay-preflight", body: input };
@@ -183,7 +189,7 @@ it("saves lowercase symbols with full identities and reopens them for offline ca
   const first = render(<MemoryRouter><RunsPage /></MemoryRouter>);
   await waitFor(() => expect(screen.getByRole("button", { name: "Сохранить форму" })).toBeEnabled());
   await userEvent.click(screen.getByRole("button", { name: "Сохранить форму" }));
-  await screen.findByText("Форма сохранена в базе сигналов.");
+  await screen.findByText("Форма и настройки запуска сохранены в базе сигналов.");
   expect(saved).toMatchObject({ symbols: "BTCUSDT", instruments: [identity] });
   first.unmount(); offline = true;
   await openForm();

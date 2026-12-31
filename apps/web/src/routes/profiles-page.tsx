@@ -14,7 +14,6 @@ import { blockingReasonText } from "./continuous-study";
 
 export function ProfilesPage() {
   const [state, setState] = useState<PlatformState<{ profiles: ProfileSummary[] }>>({ kind: "loading" });
-  const [revision, setRevision] = useState(0);
   const [filter, setFilter] = useState<"all" | "active">("all");
   const telegram = useTelegramRegistry(true);
   const [algorithms, setAlgorithms] = useState<PlatformState<{ algorithms: { id: string; name: string; externalName?: string }[] }>>({ kind: "loading" });
@@ -45,7 +44,7 @@ export function ProfilesPage() {
     void load();
     document.addEventListener("visibilitychange", visibility);
     return () => { disposed = true; request?.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", visibility); };
-  }, [revision]);
+  }, []);
   const names = useMemo(() => new Map(algorithms.kind === "ready" ? algorithms.data.algorithms.map((algorithm) => [algorithm.id, algorithm.externalName ?? algorithm.name] as const) : []), [algorithms]);
   const profiles = state.kind === "ready" ? state.data.profiles.filter((profile) => filter === "all" || (profile.kind === "fixed" ? profile.enabled : profile.desiredRunning)) : [];
   return <section aria-labelledby="profiles-heading" className="grid gap-4">
