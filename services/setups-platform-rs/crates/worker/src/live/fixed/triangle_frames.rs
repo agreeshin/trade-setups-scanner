@@ -164,6 +164,46 @@ pub(super) fn decode_params<const B: bool>(
         .map_err(|error| WorkerError::Json(error.to_string()))
 }
 
+async fn load_triangle_profiles<const B: bool>(
+    pool: &PgPool,
+) -> Result<Vec<super::triangle_window::ProfileSpec<B>>, WorkerError> {
+    let algorithm_id =
+        setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+    let rows = sqlx::query(
+        "select id,algorithm_version,params,fixed_analytics from fixed_live_profiles
+         where owner_id='admin' and algorithm_id=$1 and enabled and not delete_requested
+         order by id",
+    )
+    .bind(algorithm_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| WorkerError::Source(error.to_string()))?;
+    let mut profiles = Vec::with_capacity(rows.len());
+    for row in rows {
+        let profile_id: i64 = row.try_get("id").map_err(|error| WorkerError::Source(error.to_string()))?;
+        let version: String = row
+            .try_get("algorithm_version")
+            .map_err(|error| WorkerError::Source(error.to_string()))?;
+        let params: Value = row
+            .try_get("params")
+            .map_err(|error| WorkerError::Source(error.to_string()))?;
+        let fixed_analytics: Option<Value> = row
+            .try_get("fixed_analytics")
+            .map_err(|error| WorkerError::Source(error.to_string()))?;
+        let stored = json!({"enabled": true, "params": params, "algorithmVersion": version});
+        let Some(params) = decode_params::<B>(&stored)? else {
+            continue;
+        };
+        profiles.push(super::triangle_window::ProfileSpec {
+            profile_id: Some(profile_id),
+            params,
+            version,
+            fixed_analytics: fixed_analytics.unwrap_or(Value::Null),
+        });
+    }
+    Ok(profiles)
+}
+
 async fn lock_settings<const B: bool>(
     tx: &mut Transaction<'_, Postgres>,
     instrument: &CatalogInstrument,
@@ -777,15 +817,64 @@ async fn run_side<const B: bool>(
             .ok()
             .flatten()
             .flatten();
-        let next_plan = json!([enabled, stored]).to_string();
+        let profiles = if enabled {
+            load_triangle_profiles::<B>(&pool)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let next_plan = json!([
+            enabled,
+            profiles
+                .iter()
+                .map(|profile| json!([profile.profile_id, profile.version]))
+                .collect::<Vec<_>>(),
+            stored
+        ])
+        .to_string();
         // One owner per direction: never poll HTTP while its window engine runs.
-        if let (Some(md), Some(current)) = (&market_data, &params)
-            && enabled && batch_retry.as_ref().is_none_or(|(key, until)| key != &next_plan || Instant::now() >= *until)
+        if let Some(md) = &market_data
+            && enabled && !profiles.is_empty()
+            && batch_retry.as_ref().is_none_or(|(key, until)| key != &next_plan || Instant::now() >= *until)
             && stored.as_ref().is_some_and(super::triangle_window::stored_timeframes_supported)
         {
             match super::triangle_window::run_side_batched(
                 pool.clone(), md.clone(), market.clone(), stopped.clone(), notify.clone(),
-                current.clone(), &reserve,
+                profiles.clone(), &reserve,
+            ).await {
+                Ok(true) => {
+                    batch_retry = Some((next_plan, Instant::now() + CATALOG_TTL));
+                    catalog = None;
+                    continue;
+                }
+                Ok(false) => {
+                    batch_retry = None;
+                    plan.clear();
+                    catalog = None;
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("triangle batched live {algorithm_id} failed: {error}");
+                    tokio::time::sleep(STATUS_POLL).await;
+                    continue;
+                }
+            }
+        }
+        if let (Some(md), Some(current)) = (&market_data, &params)
+            && profiles.is_empty()
+            && enabled && batch_retry.as_ref().is_none_or(|(key, until)| key != &next_plan || Instant::now() >= *until)
+            && stored.as_ref().is_some_and(super::triangle_window::stored_timeframes_supported)
+        {
+            let legacy = super::triangle_window::ProfileSpec {
+                profile_id: None,
+                params: current.clone(),
+                version: current.identity().version.into(),
+                fixed_analytics: Value::Null,
+            };
+            match super::triangle_window::run_side_batched(
+                pool.clone(), md.clone(), market.clone(), stopped.clone(), notify.clone(),
+                vec![legacy], &reserve,
             ).await {
                 Ok(true) => {
                     batch_retry = Some((next_plan, Instant::now() + CATALOG_TTL));

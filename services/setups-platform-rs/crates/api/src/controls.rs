@@ -1,6 +1,6 @@
 use crate::auth::SessionAuth;
 use crate::replay::{guard_auth, merge_objects, validate_algorithm_params};
-use axum::extract::{DefaultBodyLimit, OriginalUri, Path, State};
+use axum::extract::{DefaultBodyLimit, OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use setups_db::controls::{
     instrument_list_by_kind, list_instrument_lists, replace_instrument_list,
 };
+use setups_db::fixed_profiles;
 use setups_db::push::{
     count_push_subscriptions, delete_push_subscription, get_or_create_vapid_keys,
     save_push_subscription, valid_push_endpoint, valid_push_subscription,
@@ -1491,10 +1492,233 @@ async fn remove_push_subscription(
     StatusCode::NO_CONTENT.into_response()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FixedProfilesQuery {
+    algorithm_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FixedProfileBody {
+    algorithm_id: String,
+    label: Option<String>,
+    algorithm_version: String,
+    params: Value,
+    fixed_analytics: Option<Value>,
+}
+
+fn validate_fixed_profile(
+    algorithm_id: &str,
+    version: &str,
+    params: &Value,
+    analytics: Option<&Value>,
+) -> Result<(Value, Value), String> {
+    let supported = parameter_metadata::algorithm_direction(algorithm_id).is_some()
+        || parameter_metadata::algorithm_registration(algorithm_id).is_some_and(|entry| {
+            matches!(
+                entry.fixed,
+                FixedLivePath::Numeric { .. } | FixedLivePath::Native
+            )
+        });
+    if !supported {
+        return Err("unknown_algorithm".into());
+    }
+    if parameter_metadata::algorithm_direction(algorithm_id).is_some() {
+        let schema = parameter_metadata::algorithm_description(algorithm_id, version)
+            .ok_or_else(|| "invalid_algorithm_version".to_owned())?;
+        let decoded = schema
+            .decode(params.clone())
+            .map_err(|_| "invalid_params".to_owned())?;
+        let normalized = serde_json::to_value(decoded).map_err(|_| "invalid_params".to_owned())?;
+        let analytics = parameter_metadata::fixed_analytics(algorithm_id, analytics)
+            .map_err(|_| "invalid_analytics".to_owned())?;
+        return Ok((normalized, analytics));
+    } else {
+        let registration = numeric_parameters(algorithm_id).ok_or_else(|| "unknown_algorithm".to_owned())?;
+        if registration.version != version {
+            return Err("invalid_algorithm_version".into());
+        }
+        let decoded = (registration.decode)(params.clone())
+            .map_err(|_| "invalid_params".to_owned())?;
+        if let Some(error) = validate_algorithm_params(&decoded) {
+            return Err(error.to_string());
+        }
+        let normalized = serde_json::to_value(decoded).map_err(|_| "invalid_params".to_owned())?;
+        let analytics = parameter_metadata::fixed_analytics(algorithm_id, analytics)
+            .map_err(|_| "invalid_analytics".to_owned())?;
+        return Ok((normalized, analytics));
+    }
+}
+
+async fn list_fixed_profiles(
+    State(state): State<Arc<ControlsState>>,
+    headers: HeaderMap,
+    query: Result<Query<FixedProfilesQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    if let Err(response) = guard(&state, &headers, false) {
+        return response;
+    }
+    let Ok(Query(query)) = query else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    if query.algorithm_id.as_deref().is_some_and(|id| {
+        parameter_metadata::algorithm_direction(id).is_none() && algorithm_registration(id).is_none()
+    }) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_algorithm_id");
+    }
+    match fixed_profiles::list(&state.pool, "admin", query.algorithm_id.as_deref()).await {
+        Ok(value) => Json(value).into_response(),
+        Err(_) => internal_error(),
+    }
+}
+
+async fn create_fixed_profile(
+    State(state): State<Arc<ControlsState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if let Err(response) = guard(&state, &headers, true) {
+        return response;
+    }
+    let Ok(body) = serde_json::from_str::<FixedProfileBody>(&body) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_body");
+    };
+    let (params, analytics) = match validate_fixed_profile(
+        &body.algorithm_id,
+        &body.algorithm_version,
+        &body.params,
+        body.fixed_analytics.as_ref(),
+    ) {
+        Ok(value) => value,
+        Err(code) => return error_response(StatusCode::BAD_REQUEST, &code),
+    };
+    match fixed_profiles::create(
+        &state.pool,
+        "admin",
+        &body.algorithm_id,
+        body.label.as_deref(),
+        &body.algorithm_version,
+        &params,
+        Some(&analytics),
+    )
+    .await
+    {
+        Ok(fixed_profiles::FixedProfileOutcome::Applied(value)) => {
+            (StatusCode::CREATED, Json(value)).into_response()
+        }
+        Ok(fixed_profiles::FixedProfileOutcome::NotFound) => {
+            error_response(StatusCode::NOT_FOUND, "profile_not_found")
+        }
+        Ok(fixed_profiles::FixedProfileOutcome::Conflict(code)) => {
+            error_response(StatusCode::CONFLICT, code)
+        }
+        Ok(fixed_profiles::FixedProfileOutcome::Invalid(code)) => {
+            error_response(StatusCode::BAD_REQUEST, code)
+        }
+        Err(_) => internal_error(),
+    }
+}
+
+async fn update_fixed_profile(
+    State(state): State<Arc<ControlsState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    body: String,
+) -> Response {
+    if let Err(response) = guard(&state, &headers, true) {
+        return response;
+    }
+    let Ok(body) = serde_json::from_str::<FixedProfileBody>(&body) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_body");
+    };
+    let (params, analytics) = match validate_fixed_profile(
+        &body.algorithm_id,
+        &body.algorithm_version,
+        &body.params,
+        body.fixed_analytics.as_ref(),
+    ) {
+        Ok(value) => value,
+        Err(code) => return error_response(StatusCode::BAD_REQUEST, &code),
+    };
+    match fixed_profiles::update(
+        &state.pool,
+        "admin",
+        id,
+        body.label.as_deref(),
+        &body.algorithm_version,
+        &params,
+        Some(&analytics),
+    )
+    .await
+    {
+        Ok(fixed_profiles::FixedProfileOutcome::Applied(value)) => Json(value).into_response(),
+        Ok(fixed_profiles::FixedProfileOutcome::NotFound) => {
+            error_response(StatusCode::NOT_FOUND, "profile_not_found")
+        }
+        Ok(fixed_profiles::FixedProfileOutcome::Conflict(code)) => {
+            error_response(StatusCode::CONFLICT, code)
+        }
+        Ok(fixed_profiles::FixedProfileOutcome::Invalid(code)) => {
+            error_response(StatusCode::BAD_REQUEST, code)
+        }
+        Err(_) => internal_error(),
+    }
+}
+
+async fn start_fixed_profile(
+    State(state): State<Arc<ControlsState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(response) = guard(&state, &headers, true) {
+        return response;
+    }
+    match fixed_profiles::set_enabled(&state.pool, "admin", id, true).await {
+        Ok(fixed_profiles::FixedProfileOutcome::Applied(value)) => Json(value).into_response(),
+        Ok(_) => error_response(StatusCode::NOT_FOUND, "profile_not_found"),
+        Err(_) => internal_error(),
+    }
+}
+
+async fn stop_fixed_profile(
+    State(state): State<Arc<ControlsState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(response) = guard(&state, &headers, true) {
+        return response;
+    }
+    match fixed_profiles::set_enabled(&state.pool, "admin", id, false).await {
+        Ok(fixed_profiles::FixedProfileOutcome::Applied(value)) => Json(value).into_response(),
+        Ok(_) => error_response(StatusCode::NOT_FOUND, "profile_not_found"),
+        Err(_) => internal_error(),
+    }
+}
+
+async fn delete_fixed_profile(
+    State(state): State<Arc<ControlsState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(response) = guard(&state, &headers, true) {
+        return response;
+    }
+    match fixed_profiles::delete(&state.pool, "admin", id).await {
+        Ok(fixed_profiles::FixedProfileOutcome::Applied(value)) => Json(value).into_response(),
+        Ok(_) => error_response(StatusCode::NOT_FOUND, "profile_not_found"),
+        Err(_) => internal_error(),
+    }
+}
+
 pub fn controls_router(state: Arc<ControlsState>) -> Router {
     Router::new()
         .route("/v1/algorithms", get(list_algorithms))
         .route("/v1/algorithms/{id}", put(update_algorithm))
+        .route("/v1/fixed-profiles", get(list_fixed_profiles).post(create_fixed_profile))
+        .route("/v1/fixed-profiles/{id}", put(update_fixed_profile).delete(delete_fixed_profile))
+        .route("/v1/fixed-profiles/{id}/start", post(start_fixed_profile))
+        .route("/v1/fixed-profiles/{id}/stop", post(stop_fixed_profile))
         .route("/v1/export/config.json", get(export_config))
         .route("/v1/settings/ui", get(get_ui_settings))
         .route(

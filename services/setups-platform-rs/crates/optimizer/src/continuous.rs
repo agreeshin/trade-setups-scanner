@@ -1683,3 +1683,25 @@ pub(crate) fn recommendation_snapshot(
         },
     }
 }
+
+/// Build the same immutable recommendation envelope for an already selected
+/// study pair (manual profile creation). This does not re-run the research gate.
+pub fn recommendation_snapshot_for_selected(
+    spec: &StudyRequest,
+    analytics: &AnalyticsParams,
+    cell: RobustCell,
+    provenance: &Provenance,
+    context: ContinuousContext,
+) -> Result<AdaptiveRecommendationSnapshot, StudyError> {
+    validate_continuous_request(spec, context)?;
+    validate_analytics(analytics)?;
+    if !cell.tp_pct.is_finite()
+        || !cell.sl_pct.is_finite()
+        || !cell.raw_r.is_finite()
+        || !cell.mean_r.is_finite()
+        || !cell.robust_score.is_finite()
+    {
+        return Err(invalid("selected recommendation cell is not finite"));
+    }
+    Ok(recommendation_snapshot(spec, analytics, cell, provenance, context))
+}

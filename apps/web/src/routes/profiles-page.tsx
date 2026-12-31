@@ -1,0 +1,108 @@
+import { useEffect, useMemo, useState } from "react";
+import { Alert } from "../components/ui/alert";
+import { Badge, type BadgeVariant } from "../components/ui/badge";
+import { PageHeader } from "../components/ui/page-header";
+import { Select } from "../components/ui/select";
+import { Spinner } from "../components/ui/spinner";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
+import { Tooltip } from "../components/ui/tooltip";
+import { fetchPlatform, type PlatformState } from "../lib/platform-api";
+import { listProfileSummary, type ProfileSummary } from "../lib/profiles-api";
+import { errorText } from "./platform-controls";
+import { inheritedChannels, useTelegramRegistry } from "./telegram-channels";
+
+export function ProfilesPage() {
+  const [state, setState] = useState<PlatformState<{ profiles: ProfileSummary[] }>>({ kind: "loading" });
+  const [revision, setRevision] = useState(0);
+  const [filter, setFilter] = useState<"all" | "active">("all");
+  const telegram = useTelegramRegistry(true);
+  const [algorithms, setAlgorithms] = useState<PlatformState<{ algorithms: { id: string; name: string; externalName?: string }[] }>>({ kind: "loading" });
+  useEffect(() => {
+    let cancelled = false;
+    void fetchPlatform<{ algorithms: { id: string; name: string; externalName?: string }[] }>("/v1/algorithms?scope=manual").then((result) => { if (!cancelled) setAlgorithms(result); });
+    return () => { cancelled = true; };
+  }, []);
+  useEffect(() => {
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let request: AbortController | undefined;
+    async function load() {
+      if (disposed || document.visibilityState === "hidden") return;
+      const current = new AbortController();
+      request = current;
+      try {
+        const next = await listProfileSummary(current.signal);
+        if (disposed || current.signal.aborted) return;
+        setState({ kind: "ready", data: next });
+        const active = next.profiles.some((profile) => profile.kind === "fixed" ? profile.enabled : profile.desiredRunning);
+        timer = setTimeout(() => { void load(); }, active ? 3000 : 15000);
+      } catch (cause) {
+        if (!disposed && !current.signal.aborted) setState({ kind: "unreachable", detail: errorText(cause) });
+      }
+    }
+    const visibility = () => { request?.abort(); clearTimeout(timer); if (document.visibilityState !== "hidden") void load(); };
+    void load();
+    document.addEventListener("visibilitychange", visibility);
+    return () => { disposed = true; request?.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", visibility); };
+  }, [revision]);
+  const names = useMemo(() => new Map(algorithms.kind === "ready" ? algorithms.data.algorithms.map((algorithm) => [algorithm.id, algorithm.externalName ?? algorithm.name] as const) : []), [algorithms]);
+  const profiles = state.kind === "ready" ? state.data.profiles.filter((profile) => filter === "all" || (profile.kind === "fixed" ? profile.enabled : profile.desiredRunning)) : [];
+  return <section aria-labelledby="profiles-heading" className="grid gap-4">
+    <PageHeader id="profiles-heading" title="Профили" description="Сводная картина всех профилей, которые выпускают сетапы и передают их в Telegram. Страница только отображает статусы; управление остаётся на странице «Алгоритмы»." />
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <Select aria-label="Фильтр профилей" value={filter} onChange={(event) => setFilter(event.target.value === "active" ? "active" : "all")}>
+        <option value="all">Все профили</option>
+        <option value="active">Активные</option>
+      </Select>
+      <p className="text-sm text-muted-foreground">Обновление: 3 с при активной работе, 15 с в покое.</p>
+    </div>
+    {state.kind === "loading" && <Spinner label="Загрузка профилей" />}
+    {state.kind === "unreachable" && <Alert variant="destructive" role="alert">Профили недоступны ({state.detail})</Alert>}
+    {state.kind === "ready" && <>
+      {profiles.length === 0 ? <p className="text-sm text-muted-foreground">Профилей по выбранному фильтру нет.</p> : <div className="overflow-x-auto"><Table aria-label="Сводные профили">
+        <TableHeader><TableRow>{["Алгоритм", "Тип", "Источник", "Направление / TP-SL", "Статус", "Telegram"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
+        <TableBody>{profiles.map((profile) => {
+          const status = summaryStatus(profile);
+          return <TableRow key={profile.id}>
+            <TableCell>{names.get(profile.algorithmId) ?? profile.algorithmId}</TableCell>
+            <TableCell><Badge variant={profile.kind === "fixed" ? "info" : profile.kind === "manual" ? "warning" : "success"}>{profile.kind === "fixed" ? "Постоянные параметры" : profile.kind === "manual" ? "Ручной" : "Адаптивный"}</Badge></TableCell>
+            <TableCell>{profile.kind === "fixed" ? `${profile.label ?? "Профиль"} · v${profile.algorithmVersion ?? "1"}` : profile.source?.studyId != null ? `Исследование #${profile.source.studyId}` : `Поколение #${profile.source?.generationId ?? "—"}`}</TableCell>
+            <TableCell>{profile.kind === "fixed" ? `${profile.fixedAnalytics?.direction.toUpperCase() ?? "—"} · TP ${profile.fixedAnalytics?.tpPct ?? "—"}% / SL ${profile.fixedAnalytics?.slPct ?? "—"}%` : profile.selectedCell ? `${profile.direction?.toUpperCase() ?? ""} · TP ${profile.selectedCell.tpPct}% / SL ${profile.selectedCell.slPct}% · ${profile.selectedCell.rawR.toFixed(2)} R` : "—"}</TableCell>
+            <TableCell><Tooltip content={<div className="grid gap-1"><span className="font-medium">{status.label}</span>{status.detail}</div>}><Badge variant={status.variant}>{status.label}</Badge></Tooltip></TableCell>
+            <TableCell>{inheritedChannels(telegram.data, profile.algorithmId)}</TableCell>
+          </TableRow>;
+        })}</TableBody>
+      </Table></div>}
+    </>}
+  </section>;
+}
+
+function summaryStatus(profile: ProfileSummary): { label: string; variant: BadgeVariant; detail: React.ReactNode } {
+  if (profile.kind === "fixed") {
+    const status = profile.status as unknown as { state?: string; ready?: number; total?: number; waiting?: number; errors?: number; lastScanAt?: string | null } | null;
+    if (!profile.enabled) return { label: "Остановлен", variant: "neutral", detail: <span>Профиль выключен.</span> };
+    if (!status) return { label: "Ожидание", variant: "warning", detail: <span>Статус ещё не получен.</span> };
+    const detail = <span>Готовы {status.ready ?? 0} из {status.total ?? 0}; ожидают {status.waiting ?? 0}; ошибок {status.errors ?? 0}.{status.lastScanAt ? ` Последний проход: ${new Date(status.lastScanAt).toLocaleString()}.` : ""}</span>;
+    if (status.state === "error") return { label: "Ошибка", variant: "danger", detail };
+    if (status.state === "warming") return { label: `Прогрев ${status.ready ?? 0}/${status.total ?? 0}`, variant: "warning", detail };
+    if ((status.ready ?? 0) < (status.total ?? 0) || status.state === "partial") return { label: `Активны ${status.ready ?? 0} из ${status.total ?? 0}`, variant: "warning", detail };
+    if (status.state === "ready") return { label: "Активно", variant: "success", detail };
+    return { label: "Ожидание", variant: "warning", detail };
+  }
+  const summary = profile.liveReadinessSummary;
+  const detail = <div className="grid gap-1">
+    {profile.blockingReason && <span>{profile.blockingReason}</span>}
+    {summary && <span>Готовы {summary.readyInstruments} из {summary.totalInstruments}; ожидают {summary.waitingInstruments}.</span>}
+    {summary?.waitingReasons?.map((entry, index) => <span key={index}>{entry.reason}: {entry.count}</span>)}
+    {profile.meanExpectancy != null && <span>Среднее МО: {profile.meanExpectancy.toFixed(2)} R</span>}
+    {profile.updatedAt && <span>Обновлено: {new Date(profile.updatedAt).toLocaleString()}</span>}
+  </div>;
+  if (profile.activeStatus === "error") return { label: "Ошибка", variant: "danger", detail };
+  if (profile.pendingStatus === "warming") return { label: "Прогрев", variant: "warning", detail };
+  if (profile.activeStatus === "active") {
+    if (summary && summary.totalInstruments > 0 && summary.readyInstruments < summary.totalInstruments) return { label: `Активны ${summary.readyInstruments} из ${summary.totalInstruments}`, variant: "warning", detail };
+    return { label: "Активно", variant: "success", detail };
+  }
+  if (!profile.desiredRunning) return { label: "Остановлен", variant: "neutral", detail };
+  return { label: "Ожидание", variant: "warning", detail };
+}

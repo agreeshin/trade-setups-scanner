@@ -12,7 +12,7 @@ import { Separator } from "../components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { fetchPlatform, type PlatformState } from "../lib/platform-api";
 import { formatIsoDateTime } from "../lib/datetime-format";
-import type { OptimizationStudyAction } from "../lib/optimization-api";
+import type { OptimizationStudyAction, OptimizationStudySummary } from "../lib/optimization-api";
 import { isContinuousWorkActive } from "../lib/continuous-api";
 import { algorithmDisplayName, errorText, parseFixedAnalytics, writePlatform, type Algorithm } from "./platform-controls";
 import { AlgorithmOptimizer, OptimizationDraftButton, OptimizationStudyDialog } from "./algorithm-optimizer";
@@ -20,6 +20,8 @@ import { OptimizationDeleteDialog, OptimizationHistory } from "./optimization-hi
 import { useOptimizationStudies, type OptimizationController } from "./use-optimization-studies";
 import { useContinuousStudy } from "./use-continuous-study";
 import { useAdaptiveProfiles } from "./use-adaptive-profiles";
+import { FixedProfiles } from "./fixed-profiles";
+import { useToast } from "../components/ui/toast";
 import { AlgorithmTelegram, inheritedChannels, useTelegramRegistry } from "./telegram-channels";
 import { AdaptiveLive, AdaptiveProfiles, ContinuousControls, ContinuousResearch } from "./continuous-study";
 import { ContinuousHistoryCleanup } from "./continuous-history-cleanup";
@@ -47,6 +49,15 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const researchActive = !fixedOnly && selected && liveMode === "flexible";
   const continuous = useContinuousStudy(algorithm.id, continuousRevision, researchActive);
   const profiles = useAdaptiveProfiles(algorithm.id, researchActive, continuousRevision, adaptive);
+  const toast = useToast();
+  const createProfile = useCallback(async (study: OptimizationStudySummary) => {
+    try {
+      await profiles.createManual(study.id);
+      toast.push("success", `Профиль из исследования #${study.id} добавлен.`);
+    } catch (cause) {
+      toast.push("error", errorText(cause));
+    }
+  }, [profiles, toast]);
   const telegram = useTelegramRegistry(selected);
   const displayName = algorithmDisplayName(algorithm);
   const [externalName, setExternalName] = useState(displayName);
@@ -79,7 +90,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   }, [algorithm.id, liveMode, selected]);
   const [baseline, setBaseline] = useState(algorithm.params);
   const optimizerAlgorithm = useMemo(() => ({ ...algorithm, params: baseline }), [algorithm, baseline]);
-  const { history, dialogs, optimizerTriggerId } = useResearchPanel(algorithm, optimization, selected && liveMode === "flexible", cleanupRevision, optimizerAlgorithm);
+  const { history, dialogs, optimizerTriggerId } = useResearchPanel(algorithm, optimization, selected && liveMode === "flexible", cleanupRevision, optimizerAlgorithm, createProfile, profiles.creatingManual);
   const [enabled, setEnabled] = useState(algorithm.enabled);
   const [analytics, setAnalytics] = useState(() => {
     const saved = algorithm.fixedAnalytics;
@@ -168,53 +179,8 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
       </TabsTrigger>)}
     </TabsList>
     {fixed && <TabsContent value="constant" forceMount hidden={liveMode !== "constant"} className="mt-0 min-w-0">
-    <section className="grid min-w-0 gap-4">
-    <div className="flex items-center justify-center gap-2 text-center"><h4 className="font-semibold">Live-сканирование с постоянными параметрами</h4>
-    <InfoNote>{triangles ? "Выберите формы и условия отбора фигур. Параметры можно сохранить и при выключенном сканировании. " : algorithm.id === "resistance_short" ? "Сопротивления и медвежья дивергенция рассчитываются сервером. Направление алгоритма фиксировано: SHORT. " : "Порог цены задаётся в процентах — рост или падение, зависит от алгоритма; окно в минутах. Множитель объёма 3 означает 3× (300% базового объёма). "}{geometry && version === "2" ? "Для истории v2 параметры задаются отдельно." : "Изменения общие для live и новых исторических запусков; завершённые запуски сохраняют свой снимок параметров."}</InfoNote></div>
-    {geometry && <Field label="Версия треугольников" hint="При сохранении выбранная версия и её параметры заменят текущие настройки постоянного сканирования.">
-      {control => <Select {...control} value={version} disabled={busy} onChange={event => {
-        setVersion(event.target.value === "2" ? "2" : "1"); setSaved(false); setError(null);
-      }}><option value="1">v1</option><option value="2">v2 · Геометрия</option></Select>}
-    </Field>}
-    {triangles ? <TriangleCheckbox label="Включён для live-сканирования" hint="После сохранения искать фигуры на новых закрытых свечах." checked={enabled} onChange={(next) => { setEnabled(next); setSaved(false); }} />
-      : <label className="flex items-center gap-2 text-sm"><Checkbox checked={enabled} onCheckedChange={(checked) => { setEnabled(checked === true); setSaved(false); }} />Включён для live-сканирования</label>}
-    {directionalStatus && <div className="grid gap-1 rounded-lg border border-input p-3 text-sm">
-      <p className="font-medium">Статус bounded-прогрева · активная версия v{directionalStatus.algorithmVersion}</p>
-      <p>{directionalStatus.state === "warming" ? "Прогревается" : directionalStatus.state === "ready" ? "Готов" : directionalStatus.state === "lagging" ? "Отстаёт" : directionalStatus.state === "error" ? "Ошибка" : "Ожидает включения"} · готовы {directionalStatus.ready ?? 0} из {directionalStatus.total ?? 0} · ожидают {directionalStatus.waiting ?? 0} · ошибок {directionalStatus.errors ?? 0}</p>
-      {directionalStatus.algorithmVersion !== version && <p className="text-muted-foreground">Статус относится к активной v{directionalStatus.algorithmVersion}; сейчас для редактирования выбрана v{version}.</p>}
-      {directionalStatus.warmupFrames?.length ? <p className="text-muted-foreground">Требуется: {directionalStatus.warmupFrames.map((frame) => `${frame.timeframe} — ${frame.requiredBars} свечей`).join("; ")}.</p> : null}
-      {directionalStatus.waitingFrames && Object.keys(directionalStatus.waitingFrames).length ? <p className="text-muted-foreground">Ожидают по ТФ: {Object.entries(directionalStatus.waitingFrames).map(([timeframe, count]) => `${timeframe} — ${count}`).join(", ")}.</p> : null}
-      {directionalStatus.readyFrames && Object.keys(directionalStatus.readyFrames).length ? <p className="text-muted-foreground">Готовы по ТФ: {Object.entries(directionalStatus.readyFrames).map(([timeframe, count]) => `${timeframe} — ${count}`).join(", ")}.</p> : null}
-      <TriangleLatency status={directionalStatus} />
-      {directionalStatus.lastScanAt ? <p className="text-muted-foreground">Последний проход: {formatIsoDateTime(directionalStatus.lastScanAt)}</p> : null}
-    </div>}
-    {fieldGroups.filter((group) => fields.some((field) => group.keys.includes(field.key))).map((group) => <fieldset key={group.title} className="grid gap-3 sm:grid-cols-2">
-      <legend className="mb-2 font-medium">{group.title}</legend>
-      {fields.filter((field) => !indicatorKeys.has(field.key) && group.keys.includes(field.key)).map(renderParameter)}
-    </fieldset>)}
-    {indicatorParameters.groups.map((group) => <section key={group.id} role="group" aria-label={`Настройки индикатора ${group.title}`} className="grid min-w-0 gap-3 rounded-lg border border-input p-3">
-      <h4 className="font-semibold">{group.title}</h4>
-      <div className="grid gap-3 sm:grid-cols-2">{group.fields.map(renderParameter)}</div>
-    </section>)}
-    {analytics && <fieldset disabled={busy} className="grid min-w-0 gap-3 rounded-lg border border-input p-3">
-      <legend className="px-1 font-semibold">Аналитика постоянного live</legend>
-      <p className="text-sm text-muted-foreground">Для новых сетапов. Заполните TP и SL вместе или оставьте оба поля пустыми для публикации без расчётного плана. Исследования и прошлые сетапы не изменятся.</p>
-      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-        {algorithm.studyDirections.length === 1 ? <p className="text-sm">Направление сделки: <strong>{analytics.direction.toUpperCase()}</strong></p> :
-          <Field label="Направление сделки">{control => <Select {...control} value={analytics.direction} onChange={event => {
-            const direction = algorithm.studyDirections.find(side => side === event.target.value);
-            if (direction) editAnalytics({ direction });
-          }}>{algorithm.studyDirections.map(side => <option key={side} value={side}>{side.toUpperCase()}</option>)}</Select>}</Field>}
-        <Field label="Сдвиг входа, мин" hint="От 0 до 43 200 минут после сигнала.">{control => <Input {...control} type="number" step="any" value={analytics.timeShiftMinutes} onChange={event => editAnalytics({ timeShiftMinutes: event.target.value })} />}</Field>
-        {(["tpPct", "slPct"] as const).map(key => <Field key={key} label={key === "tpPct" ? "TP, %" : "SL, %"} hint="Больше 0 и не более 100%.">{control => <Input {...control} type="number" step="any" value={analytics[key]} onChange={event => editAnalytics({ [key]: event.target.value })} />}</Field>)}
-      </div>
-      <label className="flex items-center gap-2 text-sm"><Checkbox disabled={busy} checked={analytics.priceChangePct !== null} onCheckedChange={checked => editAnalytics({ priceChangePct: checked === true ? "0" : null })} />Учитывать смещение цены</label>
-      {analytics.priceChangePct !== null && <Field label="Смещение цены, %" hint={`От −100 до 1000%. В момент входа цена должна быть ${analytics.direction === "short" ? "не ниже цены сигнала плюс указанный процент (SHORT)" : "не выше цены сигнала минус указанный процент (LONG)"}. Отрицательное значение допускает движение в обратную сторону. При 0% сравнение с ценой сигнала включено.`}>{control => <Input {...control} type="number" step="any" value={analytics.priceChangePct ?? ""} onChange={event => editAnalytics({ priceChangePct: event.target.value })} />}</Field>}
-    </fieldset>}
-    {error && <Alert variant="destructive" role="alert">{error}</Alert>}
-    {saved && <Alert variant="success" role="status">Настройки алгоритма сохранены.</Alert>}
-    <div><Button disabled={busy} type="submit">{busy ? "Сохранение…" : "Сохранить алгоритм"}</Button></div>
-    </section></TabsContent>}
+    <FixedProfiles algorithm={algorithm} selected={selected && liveMode === "constant"} onSaved={() => { onSaved(algorithm.id, { enabled: true }); refreshStates(); }} />
+    </TabsContent>}}
     <TabsContent value="flexible" forceMount hidden={liveMode !== "flexible"} className="mt-0 grid min-w-0 gap-4">
     {triangles && algorithm.version === "1" && algorithm.geometryDraft?.version === "2" &&
       <OptimizationDraftButton algorithm={{ ...algorithm, ...algorithm.geometryDraft }} controller={optimization} label="Настроить геометрию v2 · ручное исследование" />}
@@ -246,7 +212,7 @@ function ManualResearch({ algorithm, optimization, selected }: { algorithm: Algo
 }
 
 // Keep dialog submissions outside the live settings form, with focus targets inside its history.
-function useResearchPanel(algorithm: Algorithm, optimization: OptimizationController, active: boolean, cleanupRevision = 0, optimizerAlgorithm = algorithm) {
+function useResearchPanel(algorithm: Algorithm, optimization: OptimizationController, active: boolean, cleanupRevision = 0, optimizerAlgorithm = algorithm, onCreateProfile?: (study: OptimizationStudySummary) => void, creatingProfile?: boolean) {
   const displayName = algorithmDisplayName(algorithm);
   const [optimizationOpen, setOptimizationOpen] = useState(false);
   const [optimizationIntent, setOptimizationIntent] = useState(0);
@@ -265,7 +231,7 @@ function useResearchPanel(algorithm: Algorithm, optimization: OptimizationContro
   const history = <section aria-labelledby={`${optimizerTriggerId}-optimizations`} className="grid min-w-0 gap-4">
     <h4 id={`${optimizerTriggerId}-optimizations`} className="text-center font-semibold">Список проведённых исследований</h4>
     {optimization.error && <Alert variant="destructive" role="alert">{optimization.error}<Button type="button" variant="outline" onClick={optimization.refresh}>Обновить статус оптимизации</Button></Alert>}
-    <OptimizationHistory id={historyRegionId} algorithmId={algorithm.id} algorithmName={displayName} actualRefreshSupported={algorithm.manualOnly ? null : algorithm.actualRefreshSupported ?? true} controller={optimization} active={active && selectedHistory?.open !== true && selectedDeleteTarget === null} onSelect={selectHistory} onDelete={requestDelete} actions={<div className="flex flex-wrap gap-2">
+    <OptimizationHistory id={historyRegionId} algorithmId={algorithm.id} algorithmName={displayName} actualRefreshSupported={algorithm.manualOnly ? null : algorithm.actualRefreshSupported ?? true} controller={optimization} active={active && selectedHistory?.open !== true && selectedDeleteTarget === null} onSelect={selectHistory} onDelete={requestDelete} onCreateProfile={onCreateProfile} creatingProfile={creatingProfile} actions={<div className="flex flex-wrap gap-2">
       <Button id={optimizerTriggerId} type="button" variant="outline" aria-label={`Запустить новое исследование ${displayName}`} onClick={() => { setHistorySelection((previous) => previous ? { ...previous, open: false } : null); setOptimizationIntent((value) => value + 1); setOptimizationOpen(true); }}>Запустить новое исследование</Button>
     </div>} />
     </section>;

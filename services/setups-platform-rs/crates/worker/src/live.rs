@@ -5,8 +5,7 @@ use setups_db::push::{
     delete_push_subscription, get_or_create_vapid_keys, list_push_subscriptions,
     valid_push_endpoint,
 };
-use setups_db::runs::{get_algorithm_params, insert_live_setup, last_live_setup_open_time};
-use setups_db::{settings_get, settings_set};
+use setups_db::runs::{insert_live_setup, last_live_setup_open_time};
 use setups_domain::{
     AlgorithmParams, PushStatus, SpikeSetup,
     parameter_metadata::{ALGORITHMS, FixedLivePath},
@@ -15,6 +14,7 @@ use setups_mdclient::{CatalogInstrument, MarketDataClient};
 use setups_replay::{CandleSource, ReplayRunOptions, replay_run};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPool;
+use sqlx::Row;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,8 +35,10 @@ pub(crate) use fixed::triangles::VerifiedHistory;
 struct LiveAlgorithm {
     params: AlgorithmParams,
     config_hash: String,
-    checkpoint_suffix: &'static str,
+    checkpoint_suffix: String,
     stored: Option<Arc<Value>>,
+    profile_id: Option<i64>,
+    fixed_analytics: Option<Value>,
 }
 
 fn detector_settings(mut value: Value) -> Value {
@@ -55,30 +57,54 @@ fn live_config_hash(version: &str, params_value: &Value) -> String {
 
 async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, WorkerError> {
     let mut algorithms = Vec::new();
-    for live in ALGORITHMS {
+    let rows = sqlx::query(
+        "select id,algorithm_id,algorithm_version,params,fixed_analytics from fixed_live_profiles
+         where owner_id='admin' and enabled and not delete_requested
+           and algorithm_id not in ('triangles_bullish','triangles_bearish')
+         order by id",
+    )
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let profile_id: i64 = row.try_get("id")?;
+        let algorithm_id: String = row.try_get("algorithm_id")?;
+        let algorithm_version: String = row.try_get("algorithm_version")?;
+        let params_value: Value = row.try_get("params")?;
+        let fixed_analytics: Option<Value> = row.try_get("fixed_analytics")?;
+        let Some(live) = ALGORITHMS
+            .iter()
+            .find(|entry| entry.identity.algorithm_id == algorithm_id)
+        else {
+            return Err(WorkerError::Source(format!(
+                "fixed live algorithm is not registered: {algorithm_id}"
+            )));
+        };
         let FixedLivePath::Numeric { checkpoint_suffix } = live.fixed else {
             continue;
         };
-        let algorithm_id = live.identity.algorithm_id;
         let registration = live.numeric.ok_or_else(|| {
             WorkerError::Source(format!("fixed live algorithm is not registered: {algorithm_id}"))
         })?;
-        let stored = settings_get(pool, &format!("algorithm:{algorithm_id}")).await?.map(detector_settings);
-        if stored.as_ref().and_then(|value| value.get("enabled")) == Some(&Value::Bool(false)) {
-            continue;
+        if registration.version != algorithm_version {
+            return Err(WorkerError::Source(format!(
+                "fixed live algorithm version mismatch: {algorithm_id}"
+            )));
         }
-        let params = get_algorithm_params(pool, algorithm_id).await?;
-        if settings_get(pool, &format!("algorithm:{algorithm_id}")).await?.map(detector_settings).unwrap_or_else(|| serde_json::json!({}))
-            != *stored.as_ref().unwrap_or(&serde_json::json!({})) {
-            return Err(WorkerError::Source("fixed live configuration changed during read".into()));
-        }
-        let params_value = serde_json::to_value(&params).unwrap_or(Value::Null);
-        let config_hash = live_config_hash(registration.version, &params_value);
+        let params = (registration.decode)(params_value.clone())
+            .map_err(|error| WorkerError::Source(format!("invalid fixed live params: {error}")))?;
+        let config_hash = live_config_hash(&algorithm_version, &params_value);
+        let stored = json!({
+            "params": params_value,
+            "algorithmVersion": algorithm_version,
+            "fixedAnalytics": fixed_analytics,
+        });
         algorithms.push(LiveAlgorithm {
             params,
             config_hash,
-            checkpoint_suffix,
-            stored: stored.map(Arc::new),
+            checkpoint_suffix: format!("{checkpoint_suffix}:profile:{profile_id}"),
+            stored: Some(Arc::new(stored)),
+            profile_id: Some(profile_id),
+            fixed_analytics,
         });
     }
     Ok(algorithms)

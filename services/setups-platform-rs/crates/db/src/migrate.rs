@@ -53,6 +53,7 @@ const FIXED_RECOMMENDATION: &str = "0057_fixed_recommendation.sql";
 const TELEGRAM_IMAGE_SETTINGS: &str = "0058_telegram_image_settings.sql";
 const TELEGRAM_EDIT_QUEUE: &str = "0059_telegram_edit_queue.sql";
 const TELEGRAM_EDIT_FENCE: &str = "0060_telegram_edit_fence.sql";
+const PROFILES_FIXED_LIVE: &str = "0061_profiles_fixed_live.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -109,6 +110,7 @@ const MIGRATIONS: &[&str] = &[
     TELEGRAM_IMAGE_SETTINGS,
     TELEGRAM_EDIT_QUEUE,
     TELEGRAM_EDIT_FENCE,
+    PROFILES_FIXED_LIVE,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -170,6 +172,7 @@ fn migration_source(name: &str) -> &'static str {
         TELEGRAM_IMAGE_SETTINGS => include_str!("../migrations/0058_telegram_image_settings.sql"),
         TELEGRAM_EDIT_QUEUE => include_str!("../migrations/0059_telegram_edit_queue.sql"),
         TELEGRAM_EDIT_FENCE => include_str!("../migrations/0060_telegram_edit_fence.sql"),
+        PROFILES_FIXED_LIVE => include_str!("../migrations/0061_profiles_fixed_live.sql"),
         TRIANGLE_BOUNDED_FRAME_CHECKPOINTS => include_str!(
             "../migrations/0056_triangle_bounded_frame_checkpoints.sql"
         ),
@@ -324,6 +327,7 @@ mod tests {
                 TELEGRAM_IMAGE_SETTINGS,
                 TELEGRAM_EDIT_QUEUE,
                 TELEGRAM_EDIT_FENCE,
+                PROFILES_FIXED_LIVE,
             ]
         );
         let source = migration_source(RUN_NAMES);

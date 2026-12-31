@@ -226,7 +226,7 @@ pub async fn pending_adaptive_slots(
     pool: &PgPool,
     owner: &str,
 ) -> Result<Vec<PendingAdaptiveSlot>, DbError> {
-    let rows = sqlx::query("select s.id slot_id,s.owner_id,s.algorithm_id,s.min_setups_per_day::double precision frequency,s.active_generation_id,s.pending_status,s.readiness_frontier,g.id generation_id,g.study_id,p.config_revision,g.spec,g.result,g.live_initialization,g.live_readiness,g.result#>'{best,params}' params,g.result#>'{best,analytics}' analytics,g.result->'selectedCell' selected_cell,(g.result->>'meanExpectancy')::double precision mean_expectancy,g.spec->>'direction' direction,n.value->>'externalName' external_name from continuous_slots s join continuous_generations g on g.id=s.pending_generation_id join adaptive_live_controls p on p.id=s.id left join settings n on n.key='algorithm:'||s.algorithm_id where s.owner_id=$1 and s.algorithm_id <> all($2::text[]) and p.desired_running and p.config->'adaptiveEnabled'='true'::jsonb and g.accepted=true and g.status='completed' and g.live_init_status is distinct from 'exhausted' and g.live_init_status is distinct from 'superseded' order by s.id limit 257")
+    let rows = sqlx::query("select s.id slot_id,s.owner_id,s.algorithm_id,s.min_setups_per_day::double precision frequency,s.active_generation_id,s.pending_status,s.readiness_frontier,g.id generation_id,coalesce(g.study_id,p.source_study_id) study_id,p.config_revision,g.spec,g.result,g.live_initialization,g.live_readiness,g.result#>'{best,params}' params,g.result#>'{best,analytics}' analytics,g.result->'selectedCell' selected_cell,(g.result->>'meanExpectancy')::double precision mean_expectancy,g.spec->>'direction' direction,n.value->>'externalName' external_name from continuous_slots s join continuous_generations g on g.id=s.pending_generation_id join adaptive_live_controls p on p.id=s.id left join settings n on n.key='algorithm:'||s.algorithm_id where s.owner_id=$1 and s.algorithm_id <> all($2::text[]) and p.desired_running and p.config->'adaptiveEnabled'='true'::jsonb and g.accepted=true and g.status='completed' and g.live_init_status is distinct from 'exhausted' and g.live_init_status is distinct from 'superseded' order by s.id limit 257")
         .bind(owner).bind(native_adaptive_ids()).fetch_all(pool).await?;
     if rows.len() > 256 {
         return Err(DbError::Json(
@@ -679,7 +679,7 @@ async fn claim_directional_checked(pool: &PgPool, pending: &PendingAdaptiveSlot,
         return Ok(None);
     };
     let matches: bool = sqlx::query_scalar("select exists(select 1 from continuous_generations
-        where id=$1 and slot_id=$2 and study_id=$3 and owner_id=$4 and algorithm_id=$5 and accepted
+        where id=$1 and slot_id=$2 and coalesce(study_id,(select source_study_id from adaptive_profiles where id=$2))=$3 and owner_id=$4 and algorithm_id=$5 and accepted
         and spec=$6 and result=$7)")
         .bind(p.generation_id).bind(p.slot_id).bind(p.study_id).bind(&p.owner_id)
         .bind(&p.algorithm_id).bind(&p.spec).bind(&p.result).fetch_one(pool).await?;
@@ -1277,7 +1277,7 @@ async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, 
         where s.id=$1 and s.pending_status='ready' and s.readiness_frontier=$2
           and s.active_generation_id is not distinct from $7::bigint and p.control_revision=$3
           and ($7 is not null or s.live_watermark is null)
-          and g.status='completed' and g.accepted and g.study_id=$4 and g.result=$5 and g.live_initialization=$6
+          and g.status='completed' and g.accepted and coalesce(g.study_id,(select source_study_id from adaptive_profiles where id=g.slot_id))=$4 and g.result=$5 and g.live_initialization=$6
           and g.slot_id=s.id and g.owner_id=s.owner_id and g.algorithm_id=s.algorithm_id
           and g.live_init_deadline>clock_timestamp() and g.live_readiness='[]'::jsonb
           for update of g")
@@ -1387,7 +1387,7 @@ async fn read_triangle_position(tx: &mut Transaction<'_,Postgres>, profile: &Act
             where s.id=$1 and g.id=$2 and d.instrument_id=$3 and g.result=$9
               and s.status='active' and g.live_init_status='active' and g.live_init_deadline is null
               and g.slot_id=s.id and g.owner_id=s.owner_id and g.algorithm_id=s.algorithm_id and g.accepted
-              and s.owner_id=$4 and s.algorithm_id=$5 and p.config_revision=$6 and g.study_id=$7 and g.spec=$8
+              and s.owner_id=$4 and s.algorithm_id=$5 and p.config_revision=$6 and coalesce(g.study_id,(select source_study_id from adaptive_profiles where id=g.slot_id))=$7 and g.spec=$8
               and exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb)")
         .bind(profile.slot_id).bind(profile.generation_id).bind(instrument).bind(&profile.owner_id)
         .bind(&profile.algorithm_id).bind(profile.config_revision).bind(profile.study_id).bind(&profile.spec)

@@ -2,6 +2,7 @@
 //! rolling profiles. Source and DB work are page-sized; cold symbols and current
 //! symbols have separate round-robin queues and independently reserved workers.
 use super::*;
+use setups_db::{settings_get, settings_set};
 use setups_detector::shared::{HistoryIdentity, HistoryLimits, SharedHistory, SharedProfile};
 use setups_domain::DetectorBar;
 use setups_mdclient::{
@@ -136,7 +137,7 @@ struct Symbol {
 
 struct Prepared {
     profiles: Vec<Profile>,
-    setups: Vec<SpikeSetup>,
+    setups: Vec<(usize, SpikeSetup)>,
     after: Option<i64>,
     caught_up: bool,
     observed_to: i64,
@@ -306,7 +307,7 @@ impl Symbol {
                 self.history.push(&bar, now)
             }
             .map_err(detector)?;
-            for profile in &mut profiles {
+            for (profile_index, profile) in profiles.iter_mut().enumerate() {
                 if bar.open_time_unix < profile.warmup_from {
                     continue;
                 }
@@ -331,7 +332,7 @@ impl Symbol {
                 if let Some(setup) = result.setup
                     && bar.open_time_unix >= profile.emit_from
                 {
-                    setups.push(setup);
+                    setups.push((profile_index, setup));
                 }
             }
             after = Some(bar.open_time_unix);
@@ -448,20 +449,39 @@ async fn persist(
     let mut tx = pool.begin().await?;
     fence(&mut tx, item, batch).await?;
     tx.commit().await?;
-    for setup in &batch.setups {
+    for (profile_index, setup) in &batch.setups {
         if stopped.load(Ordering::SeqCst) {
             return Err(invalid("fixed live stopped before persistence"));
         }
+        let profile = batch
+            .profiles
+            .get(*profile_index)
+            .ok_or_else(|| invalid("fixed live setup profile index missing"))?;
         // None is deliberately NOT treated as proof of current permission: the
         // post-write settings/checkpoint fence below still has to succeed.
-        setups_db::continuous::outbox::commit_fixed_setup(
-            pool,
-            &item.exchange,
-            &item.category,
-            &item.symbol,
-            setup,
-        )
-        .await?;
+        if let (Some(profile_id), Some(fixed_analytics)) =
+            (profile.algorithm.profile_id, profile.algorithm.fixed_analytics.as_ref())
+        {
+            setups_db::continuous::outbox::commit_fixed_profile_setup(
+                pool,
+                &item.exchange,
+                &item.category,
+                &item.symbol,
+                setup,
+                profile_id,
+                fixed_analytics,
+            )
+            .await?;
+        } else {
+            setups_db::continuous::outbox::commit_fixed_setup(
+                pool,
+                &item.exchange,
+                &item.category,
+                &item.symbol,
+                setup,
+            )
+            .await?;
+        }
     }
     let mut tx = pool.begin().await?;
     fence(&mut tx, item, batch).await?;
@@ -528,16 +548,29 @@ async fn fence(
         return Err(invalid(reason));
     }
     for profile in &batch.profiles {
-        let key = format!("algorithm:{}", profile.algorithm.params.algorithm_id());
-        let current: Option<Value> =
-            sqlx::query_scalar("select value from settings where key=$1 for share")
-                .bind(key)
-                .fetch_optional(&mut **tx)
-                .await?;
-        if current.map(super::detector_settings).as_ref().unwrap_or(&json!({}))
-            != profile.algorithm.stored.as_deref().unwrap_or(&json!({}))
-        {
-            return Err(invalid("fixed live configuration changed before commit"));
+        if let Some(profile_id) = profile.algorithm.profile_id {
+            let current: Option<Value> = sqlx::query_scalar(
+                "select jsonb_build_object('params',params,'algorithmVersion',algorithm_version,'fixedAnalytics',fixed_analytics)
+                 from fixed_live_profiles where id=$1 and owner_id='admin' and enabled and not delete_requested for share",
+            )
+            .bind(profile_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if current.as_ref() != profile.algorithm.stored.as_deref() {
+                return Err(invalid("fixed live profile changed before commit"));
+            }
+        } else {
+            let key = format!("algorithm:{}", profile.algorithm.params.algorithm_id());
+            let current: Option<Value> =
+                sqlx::query_scalar("select value from settings where key=$1 for share")
+                    .bind(key)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+            if current.map(super::detector_settings).as_ref().unwrap_or(&json!({}))
+                != profile.algorithm.stored.as_deref().unwrap_or(&json!({}))
+            {
+                return Err(invalid("fixed live configuration changed before commit"));
+            }
         }
         let current: Option<Value> =
             sqlx::query_scalar("select value from settings where key=$1 for update")

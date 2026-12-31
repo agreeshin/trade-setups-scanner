@@ -1,9 +1,10 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { CircleCheck, Pause, Play, RefreshCw, Settings, Square } from "lucide-react";
+import { CircleCheck, Pause, Play, RefreshCw, Settings, Square, Trash2 } from "lucide-react";
 import type { AdaptiveProfilesController } from "./use-adaptive-profiles";
 import type { AdaptiveProfile } from "../lib/adaptive-profiles-api";
 import { Alert } from "../components/ui/alert";
 import { Badge, type BadgeVariant } from "../components/ui/badge";
+import { useToast } from "../components/ui/toast";
 import { Button } from "../components/ui/button";
 import { Switch } from "../components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../components/ui/dialog";
@@ -88,12 +89,22 @@ function currentCandidateError(slot: ContinuousSlot): string | null {
 
 function liveStatus(slot: ContinuousSlot): { label: string; variant: BadgeVariant } {
   if (slot.activeStatus === "error") return { label: "Ошибка", variant: "danger" };
-  if (slot.activeGenerationId !== null && slot.activeStatus === "active") return { label: "Активно", variant: "success" };
+  if (slot.activeGenerationId !== null && slot.activeStatus === "active") {
+    const summary = slot.liveReadinessSummary;
+    if (summary && summary.totalInstruments > 0 && summary.readyInstruments < summary.totalInstruments) {
+      return { label: `Активны ${summary.readyInstruments} из ${summary.totalInstruments}`, variant: "warning" };
+    }
+    return { label: "Активно", variant: "success" };
+  }
   if (hasCurrentCandidate(slot) && slot.pendingStatus === "ready") return { label: "Ожидает", variant: "warning" };
   if (["error", "failed"].includes(slot.status) || currentCandidateError(slot) !== null) return { label: "Ошибка", variant: "danger" };
   if (slot.status === "stopping") return { label: "Останавливается", variant: "warning" };
   if (slot.status === "stopped") return { label: "Остановлен", variant: "warning" };
-  if (slot.pendingStatus === "warming" || slot.status === "warming") return { label: "Идёт инициализация", variant: "warning" };
+  if (slot.pendingStatus === "warming" || slot.status === "warming") {
+    const summary = slot.liveReadinessSummary;
+    if (summary && summary.totalInstruments > 0) return { label: `Прогрев ${summary.readyInstruments}/${summary.totalInstruments}`, variant: "warning" };
+    return { label: "Идёт инициализация", variant: "warning" };
+  }
   if (hasCurrentCandidate(slot)) return { label: "Ожидает", variant: "warning" };
   if ((slot.activeGenerationId !== null && slot.activeStatus === "inactive") || ["inactive", "nonpass", "rejected", "no_winner"].includes(slot.status)) return { label: "Неактивно", variant: "warning" };
   if (slot.activeGenerationId !== null) return { label: "Состояние live неизвестно (старый API)", variant: "warning" };
@@ -209,15 +220,18 @@ export function AdaptiveLive({ controller }: { controller: AdaptiveProfilesContr
 }
 
 export function AdaptiveProfiles({ algorithm, controller, telegramChannels }: { algorithm: Algorithm; controller: AdaptiveProfilesController; telegramChannels?: string }) {
-  const profiles = controller.page?.profiles ?? [];
+  const allProfiles = controller.page?.profiles ?? [];
+  const profiles = allProfiles.filter((profile) => profile.kind === "adaptive");
+  const manualProfiles = allProfiles.filter((profile) => profile.kind === "manual");
   const adaptive = algorithm.liveSupport?.adaptive ?? true;
-  return <div className="grid min-w-0 gap-3">
-    <div className="flex items-center justify-center gap-2 text-center"><h5 className="font-semibold">Адаптивные профили</h5><InfoNote label="О настроенных адаптивных профилях">Исследование принято — это готовность рекомендаций, а не live. Кандидат инициализируется независимо, без повторной проверки исторического результата. Сохранённое исследование относится к последнему полностью завершённому поколению после replay, аналитики и gate. Дата ниже — изменение состояния профиля, не дата исследования. Stop исследования и удаление порога из очереди сохраняют самостоятельный профиль.</InfoNote></div>
+  return <div className="grid min-w-0 gap-4">
+    <div className="flex items-center justify-center gap-2 text-center"><h5 className="font-semibold">Профили алгоритмов</h5><InfoNote label="О профилях алгоритма">Адаптивные профили обновляются исследованиями по порогу «Минимум сетапов в день»; профили, добавленные вручную, закреплены за выбранным исследованием и не заменяются новыми. Stop исследования не удаляет профили.</InfoNote></div>
     {controller.loading && <Spinner label="Проверка самостоятельных профилей" />}
     {controller.error && <Alert variant="destructive" role="alert">{controller.error}</Alert>}
     {!controller.available && controller.page && <p className="text-sm">Показан последний подтверждённый снимок профилей; актуальность не подтверждена.</p>}
     <div><IconButton label="Обновить статус адаптивных профилей" icon={RefreshCw} onClick={controller.refresh} /></div>
     {controller.page && <>
+      <section className="grid gap-2"><h6 className="font-semibold">Адаптивные профили</h6>
       <div className="overflow-x-auto"><Table aria-label={`Адаптивные профили · ${algorithmDisplayName(algorithm)}`}>
         <TableHeader><TableRow>{["Минимум сетапов в день", "Принятый результат", "Принятое поколение / live", "Кандидат / инициализация live", "Среднее матрицы", "Рекомендация", "Изменение состояния профиля", "Telegram-каналы"].map((title) => <TableHead key={title}>{title}</TableHead>)}{adaptive && <TableHead>Управление профилем</TableHead>}</TableRow></TableHeader>
         <TableBody>{profiles.map((profile) => <TableRow key={profile.id}>
@@ -233,11 +247,65 @@ export function AdaptiveProfiles({ algorithm, controller, telegramChannels }: { 
         </TableRow>)}</TableBody>
       </Table></div>
       {profiles.length === 0 && <p className="text-sm text-muted-foreground">Принятых адаптивных профилей пока нет. Настройка исследования сама по себе профиль не создаёт.</p>}
+      </section>
+      <ManualProfiles algorithm={algorithm} controller={controller} profiles={manualProfiles} />
       <p className="text-xs text-muted-foreground">Всего профилей: {controller.page.total} · квоты: всего {controller.page.limits.totalProfiles}, active/warming {controller.page.limits.runningProfiles}.</p>
       {(controller.page.total > 50 || controller.offset > 0) && <div className="flex gap-2"><Button type="button" variant="outline" disabled={controller.offset === 0 || !controller.available} onClick={() => controller.setOffset(Math.max(0, controller.offset - 50))}>Предыдущие профили</Button><Button type="button" variant="outline" disabled={controller.offset + 50 >= controller.page.total || !controller.available} onClick={() => controller.setOffset(controller.offset + 50)}>Следующие профили</Button></div>}
       {controller.page.blockedHandoffs.map((handoff) => <Alert key={handoff.generationId} variant="destructive" role="alert">Результат поколения #{handoff.generationId} сохранён, профиль не допущен: {pendingErrorMessage(handoff.error)}</Alert>)}
     </>}
   </div>;
+}
+
+function ProfileStatusBadge({ profile, available }: { profile: AdaptiveProfile; available: boolean }) {
+  const status = liveStatus(profile);
+  const invalid = invalidReadinessCounts(profile.liveReadinessSummary);
+  const problems = liveProblems(profile, available, invalid);
+  return <Tooltip content={<div className="grid gap-1">
+    <span className="font-medium">{status.label}</span>
+    {profile.pendingStatus && <span>Кандидат: {profile.pendingStatus}</span>}
+    <SlotReadiness slot={profile} invalid={invalid} />
+    {problems.map((problem, index) => <span key={index} className="text-danger">{problem}</span>)}
+  </div>}><Badge variant={status.variant}>{status.label}</Badge></Tooltip>;
+}
+
+function ManualProfiles({ algorithm, controller, profiles }: { algorithm: Algorithm; controller: AdaptiveProfilesController; profiles: AdaptiveProfile[] }) {
+  const toast = useToast();
+  const [deleteTarget, setDeleteTarget] = useState<AdaptiveProfile | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  async function confirmDelete() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    const target = deleteTarget;
+    const ok = await controller.removeManual(target);
+    setDeleting(false);
+    setDeleteTarget(null);
+    if (ok) toast.push("success", `Профиль из исследования #${target.studyId ?? "—"} будет удалён после остановки.`);
+    else toast.push("error", controller.rowErrors[target.id] ?? "Не удалось удалить профиль.");
+  }
+  return <section className="grid gap-2">
+    <div className="flex items-center gap-2"><h6 className="font-semibold">Профили, добавленные вручную</h6><InfoNote label="О ручных профилях">Профиль закрепляется за выбранным завершённым исследованием и сразу активируется. Новые исследования его не заменяют. Удаление сначала останавливает профиль, затем убирает его из списка; опубликованные сетапы сохраняются.</InfoNote></div>
+    {profiles.length === 0 ? <p className="text-sm text-muted-foreground">Ручных профилей пока нет. Добавьте профиль кнопкой в строке завершённого исследования.</p> : <div className="overflow-x-auto"><Table aria-label={`Ручные профили · ${algorithmDisplayName(algorithm)}`}>
+      <TableHeader><TableRow>{["ID", "Источник", "Направление / TP-SL", "Среднее МО", "Статус", "Действия"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
+      <TableBody>{profiles.map((profile) => <TableRow key={profile.id}>
+        <TableCell>{profile.id}</TableCell>
+        <TableCell>{profile.studyId === null ? "—" : `Исследование #${profile.studyId}`}</TableCell>
+        <TableCell>{profile.selectedCell ? <>{`${profile.direction?.toUpperCase() ?? ""} · TP ${profile.selectedCell.tpPct}% / SL ${profile.selectedCell.slPct}% · ${profile.selectedCell.rawR.toFixed(2)} R`}</> : "Нет пригодного результата"}</TableCell>
+        <TableCell><SlotMatrixMean slot={profile} /></TableCell>
+        <TableCell><ProfileStatusBadge profile={profile} available={controller.available} /></TableCell>
+        <TableCell><div className="grid gap-1">
+          <IconButton label={`Удалить профиль ${profile.id}`} icon={Trash2} disabled={!controller.available || controller.deletingManual[profile.id] === true || profile.deletePending === true || profile.deleteRequested === true} onClick={() => setDeleteTarget(profile)} />
+          {(profile.deletePending || profile.deleteRequested) && <span className="text-xs">Удаление…</span>}
+          {controller.rowErrors[profile.id] && <Alert variant="destructive" role="alert">{controller.rowErrors[profile.id]}</Alert>}
+        </div></TableCell>
+      </TableRow>)}</TableBody>
+    </Table></div>}
+    <Dialog open={deleteTarget !== null} onOpenChange={(open) => { if (!open && !deleting) setDeleteTarget(null); }}>
+      <DialogContent>
+        <DialogHeader><DialogTitle>Удалить профиль?</DialogTitle><DialogDescription>Профиль сначала будет остановлен и дренирован, затем удалён из списка вместе с checkpoint'ами инициализации. Опубликованные сетапы и история сохранятся.</DialogDescription></DialogHeader>
+        <div className="flex justify-end gap-2"><Button type="button" variant="outline" disabled={deleting} onClick={() => setDeleteTarget(null)}>Отмена</Button><Button type="button" variant="destructive" disabled={deleting} onClick={() => { void confirmDelete(); }}>{deleting ? "Удаление…" : "Удалить"}</Button></div>
+      </DialogContent>
+    </Dialog>
+  </section>;
 }
 function ProfileControl({ profile, controller }: { profile: AdaptiveProfile; controller: AdaptiveProfilesController }) {
   const action = profile.desiredRunning ? "stop" : "play";

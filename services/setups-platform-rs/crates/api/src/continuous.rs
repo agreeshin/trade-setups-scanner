@@ -7,11 +7,12 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use setups_db::continuous::{self as db, ADMIN_OWNER};
+use setups_db::fixed_profiles;
 use setups_domain::parameter_metadata::{AdaptiveLivePath, algorithm_registration, numeric_parameters};
 use setups_optimizer::{ContinuousContext, StudyRequest};
 use std::{
@@ -312,7 +313,10 @@ pub fn continuous_router(state: Arc<ContinuousState>) -> Router {
         .route("/v1/continuous-studies/{algorithm}/recovery/retry",post(retry_recovery))
         .route("/v1/continuous-studies/{algorithm}/slots/{slot}/live-readmission",post(live_readmission))
         .route("/v1/adaptive-profiles",get(profiles))
+        .route("/v1/profiles",get(profiles_summary))
+        .route("/v1/adaptive-profiles/manual",post(manual_profile_create))
         .route("/v1/adaptive-profiles/{profile}",get(profile_detail))
+        .route("/v1/adaptive-profiles/{profile}",delete(manual_profile_delete))
         .route("/v1/adaptive-profiles/{profile}/stop",post(profile_stop))
         .route("/v1/adaptive-profiles/{profile}/play",post(profile_play))
         .route("/v1/adaptive-live/{algorithm}/permission",get(live_permission).put(save_live_permission))
@@ -326,6 +330,91 @@ struct ProfilesQuery {algorithm_id:Option<String>,offset:Option<i64>,limit:Optio
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LivePermissionRequest {enabled:bool}
+
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+struct ManualProfileRequest {study_id:i64}
+
+async fn profiles_summary(State(state):State<Arc<ContinuousState>>,headers:HeaderMap)->Response {
+    if let Err(error)=guard_auth(&state.auth,&headers,false) {return error;}
+    let adaptive=match db::profiles::list(&state.pool,ADMIN_OWNER,None,0,100).await {
+        Ok(value)=>value,Err(error)=>return failure("profile summary",error),
+    };
+    let fixed=match fixed_profiles::list(&state.pool,ADMIN_OWNER,None).await {
+        Ok(value)=>value,Err(error)=>return failure("profile summary",error),
+    };
+    let mut profiles:Vec<Value>=Vec::new();
+    if let Some(items)=adaptive.get("profiles").and_then(Value::as_array) {
+        for item in items {
+            let kind=match item.get("kind").and_then(Value::as_str) {Some("manual")=>"manual",_=>"adaptive"};
+            profiles.push(json!({
+                "id":format!("{kind}-{}",item["id"]),
+                "kind":kind,
+                "algorithmId":item["algorithmId"],
+                "source":{"studyId":item["studyId"],"generationId":item["acceptedGenerationId"]},
+                "minSetupsPerDay":item["minSetupsPerDay"],
+                "direction":item["direction"],
+                "selectedCell":item["selectedCell"],
+                "meanExpectancy":item["meanExpectancy"],
+                "desiredRunning":item["desiredRunning"],
+                "status":item["status"],
+                "activeStatus":item["activeStatus"],
+                "pendingStatus":item["pendingStatus"],
+                "pendingGenerationId":item["pendingGenerationId"],
+                "activeGenerationId":item["activeGenerationId"],
+                "blockingReason":item["blockingReason"],
+                "liveReadinessSummary":item["liveReadinessSummary"],
+                "updatedAt":item["updatedAt"],
+            }));
+        }
+    }
+    if let Some(items)=fixed.get("profiles").and_then(Value::as_array) {
+        for item in items {
+            profiles.push(json!({
+                "id":format!("fixed-{}",item["id"]),
+                "kind":"fixed",
+                "algorithmId":item["algorithmId"],
+                "label":item["label"],
+                "algorithmVersion":item["algorithmVersion"],
+                "params":item["params"],
+                "fixedAnalytics":item["fixedAnalytics"],
+                "enabled":item["enabled"],
+                "status":item["status"],
+                "updatedAt":item["updatedAt"],
+            }));
+        }
+    }
+    response(StatusCode::OK,json!({"profiles":profiles}))
+}
+
+async fn manual_profile_create(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,body:String)->Response {
+    if let Err(error)=guard_auth(&state.auth,&headers,true) {return error;}
+    let Ok(request)=serde_json::from_str::<ManualProfileRequest>(&body) else {
+        return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_manual_profile_request"}));
+    };
+    if request.study_id<=0 {
+        return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_study_id"}));
+    }
+    match db::manual_profiles::create(&state.pool,ADMIN_OWNER,request.study_id).await {
+        Ok(db::manual_profiles::ManualProfileOutcome::Created(value))=>response(StatusCode::CREATED,value),
+        Ok(db::manual_profiles::ManualProfileOutcome::NotFound)=>response(StatusCode::NOT_FOUND,json!({"error":"study_not_found"})),
+        Ok(db::manual_profiles::ManualProfileOutcome::Invalid(code))=>response(StatusCode::UNPROCESSABLE_ENTITY,json!({"error":code})),
+        Ok(db::manual_profiles::ManualProfileOutcome::Conflict(code))=>response(StatusCode::CONFLICT,json!({"error":code})),
+        Ok(db::manual_profiles::ManualProfileOutcome::Limited{resource,limit})=>response(StatusCode::TOO_MANY_REQUESTS,json!({"error":resource,"resource":resource,"limit":limit})),
+        Err(error)=>failure("manual profile create",error),
+    }
+}
+
+async fn manual_profile_delete(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,Path(id):Path<i64>)->Response {
+    if let Err(error)=guard_auth(&state.auth,&headers,true) {return error;}
+    match db::manual_profiles::delete(&state.pool,ADMIN_OWNER,id).await {
+        Ok(db::profiles::CommandOutcome::Applied(value))=>response(StatusCode::OK,value),
+        Ok(db::profiles::CommandOutcome::NotFound)=>response(StatusCode::NOT_FOUND,json!({"error":"profile_not_found"})),
+        Ok(db::profiles::CommandOutcome::Conflict(code))=>response(StatusCode::CONFLICT,json!({"error":code})),
+        Ok(db::profiles::CommandOutcome::Limited{resource,limit})=>response(StatusCode::TOO_MANY_REQUESTS,json!({"error":resource,"resource":resource,"limit":limit})),
+        Err(error)=>failure("manual profile delete",error),
+    }
+}
 async fn live_permission(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,Path(id):Path<String>)->Response {
     if let Err(error)=guard_auth(&state.auth,&headers,false) {return error;}
     if !research_control_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_algorithm_id"}));}

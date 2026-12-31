@@ -54,10 +54,10 @@ async fn snapshot(tx: &mut Transaction<'_, Postgres>, owner: &str) -> Result<Pre
     let state: Value = sqlx::query_scalar(&format!(r#"
       select jsonb_build_object(
         'counts',jsonb_build_object(
-          'studies',(select count(*) from optimization_studies where owner_id=$1 and origin='continuous'),
-          'generations',(select count(*) from continuous_generations where owner_id=$1),
-          'profiles',(select count(*) from continuous_slots where owner_id=$1 and {DIRTY_PROFILE}),
-          'checkpoints',(select count(*) from adaptive_live_checkpoints c join continuous_slots s on s.id=c.slot_id where s.owner_id=$1),
+          'studies',(select count(*) from optimization_studies where owner_id=$1 and origin='continuous' and not exists(select 1 from adaptive_profiles p where p.source_study_id=optimization_studies.id and p.deleted_at is null)),
+          'generations',(select count(*) from continuous_generations where owner_id=$1 and kind='research'),
+          'profiles',(select count(*) from continuous_slots where owner_id=$1 and kind='research' and {DIRTY_PROFILE}),
+          'checkpoints',(select count(*) from adaptive_live_checkpoints c join continuous_slots s on s.id=c.slot_id where s.owner_id=$1 and s.kind='research'),
           'notificationJobs',((select count(*) from adaptive_notification_outbox where owner_id=$1 and slot_id is not null)+(select count(*) from telegram_delivery_outbox where owner_id=$1 and slot_id is not null)),
           'processesReset',(select count(*) from continuous_processes where owner_id=$1 and {DIRTY_PROCESS})),
         'retained',jsonb_build_object(
@@ -72,7 +72,7 @@ async fn snapshot(tx: &mut Transaction<'_, Postgres>, owner: &str) -> Result<Pre
           or exists(select 1 from continuous_generations where owner_id=$1 and status='running')
           or exists(select 1 from optimization_studies where owner_id=$1 and origin='continuous' and status in ('queued','running','cancel_requested'))
           or exists(select 1 from replay_runs where owner_id=$1 and origin='continuous' and status in ('queued','running','cancel_requested'))
-          or exists(select 1 from continuous_slots where owner_id=$1 and (active_generation_id is not null or pending_generation_id is not null))
+          or exists(select 1 from continuous_slots where owner_id=$1 and kind='research' and (active_generation_id is not null or pending_generation_id is not null))
           or exists(select 1 from adaptive_notification_outbox where owner_id=$1 and slot_id is not null and lease_owner is not null and lease_until>clock_timestamp())
           or exists(select 1 from telegram_delivery_outbox where owner_id=$1 and slot_id is not null and lease_owner is not null and lease_until>clock_timestamp())),
         'ownershipConflict',(
@@ -173,24 +173,24 @@ pub async fn purge(pool: &PgPool, owner: &str, fingerprint: &str) -> Result<Outc
     // Monotone fences survive purge; do not delete/recreate identities or reset sequences.
     sqlx::query("update continuous_owner_lanes set lease_token=lease_token+1,lease_owner=null,lease_until=null where owner_id=$1").bind(owner).execute(&mut *tx).await?;
     sqlx::query("update continuous_processes set config_revision=config_revision+1,active_generation_id=null,active_study_id=null,phase=null,error=null,retry_count=0,next_slot=0,cleanup_targets='{\"studies\":[],\"runs\":[],\"batches\":[]}',updated_at=now() where owner_id=$1").bind(owner).execute(&mut *tx).await?;
-    sqlx::query("update continuous_slots set active_generation_id=null,pending_generation_id=null,pending_status=null,pending_error=null,readiness_frontier=null,live_watermark=null,study_id=null,mean_expectancy=null,selected_cell=null,status='stopped',updated_at=now() where owner_id=$1").bind(owner).execute(&mut *tx).await?;
-    sqlx::query("update adaptive_live_warmup_lane set slot_id=null,generation_id=null,lease_owner=null,lease_until=null,lease_token=lease_token+1 where slot_id in(select id from continuous_slots where owner_id=$1) or generation_id in(select id from continuous_generations where owner_id=$1)").bind(owner).execute(&mut *tx).await?;
-    sqlx::query("delete from adaptive_live_checkpoints where slot_id in(select id from continuous_slots where owner_id=$1)").bind(owner).execute(&mut *tx).await?;
-    sqlx::query("with removed as(delete from adaptive_notification_outbox where owner_id=$1 and slot_id is not null returning setup_id) update live_setups l set notification_delivery_status='skipped',notification_delivery_error='continuous_history_purged',notification_delivery_updated_at=clock_timestamp() from removed r where l.id=r.setup_id and l.notification_delivery_status='pending'").bind(owner).execute(&mut *tx).await?;
-    sqlx::query("with removed as(delete from telegram_delivery_outbox where owner_id=$1 and slot_id is not null returning setup_id) update live_setups l set telegram_delivery_status='disabled',telegram_delivery_error='{\"code\":\"continuous_history_purged\",\"message\":\"Continuous delivery was cancelled by confirmed history cleanup.\"}'::jsonb,telegram_delivery_updated_at=clock_timestamp() from removed r where l.id=r.setup_id and l.telegram_delivery_status='pending'").bind(owner).execute(&mut *tx).await?;
+    sqlx::query("update continuous_slots set active_generation_id=null,pending_generation_id=null,pending_status=null,pending_error=null,readiness_frontier=null,live_watermark=null,study_id=null,mean_expectancy=null,selected_cell=null,status='stopped',updated_at=now() where owner_id=$1 and kind='research'").bind(owner).execute(&mut *tx).await?;
+    sqlx::query("update adaptive_live_warmup_lane set slot_id=null,generation_id=null,lease_owner=null,lease_until=null,lease_token=lease_token+1 where slot_id in(select id from continuous_slots where owner_id=$1 and kind='research') or generation_id in(select id from continuous_generations where owner_id=$1 and kind='research')").bind(owner).execute(&mut *tx).await?;
+    sqlx::query("delete from adaptive_live_checkpoints where slot_id in(select id from continuous_slots where owner_id=$1 and kind='research')").bind(owner).execute(&mut *tx).await?;
+    sqlx::query("with removed as(delete from adaptive_notification_outbox where owner_id=$1 and slot_id in(select id from continuous_slots where owner_id=$1 and kind='research') returning setup_id) update live_setups l set notification_delivery_status='skipped',notification_delivery_error='continuous_history_purged',notification_delivery_updated_at=clock_timestamp() from removed r where l.id=r.setup_id and l.notification_delivery_status='pending'").bind(owner).execute(&mut *tx).await?;
+    sqlx::query("with removed as(delete from telegram_delivery_outbox where owner_id=$1 and slot_id in(select id from continuous_slots where owner_id=$1 and kind='research') returning setup_id) update live_setups l set telegram_delivery_status='disabled',telegram_delivery_error='{\"code\":\"continuous_history_purged\",\"message\":\"Continuous delivery was cancelled by confirmed history cleanup.\"}'::jsonb,telegram_delivery_updated_at=clock_timestamp() from removed r where l.id=r.setup_id and l.telegram_delivery_status='pending'").bind(owner).execute(&mut *tx).await?;
     // Snapshot only protected output metadata. No research spec/best/bootstrap copy.
     let metadata = "jsonb_build_object('generationId',g.id,'studyId',g.study_id,'slotId',g.slot_id,'ownerId',g.owner_id,'algorithmId',g.algorithm_id,'minSetupsPerDay',s.min_setups_per_day,'configRevision',g.config_revision,'executionStartedAt',g.execution_started_at,'observationCutoff',g.observation_cutoff)";
     sqlx::query(&format!("update replay_batches b set continuous_archive={metadata},continuous_analytics_archive=case when b.id=g.replay_batch_id then g.result->'analytics' end,continuous_analytics_context_archive=case when b.id=g.replay_batch_id then jsonb_build_object('effectiveAnalytics',g.result#>'{{best,analytics}}','direction',g.spec->'direction') end,continuous_replay_archive=case when b.id=g.replay_batch_id then g.replay_manifest end,continuous_generation_id=null from continuous_generations g join continuous_slots s on s.id=g.slot_id where b.continuous_generation_id=g.id and g.owner_id=$1 and b.owner_id=$1 and b.origin='continuous'"))
         .bind(owner).execute(&mut *tx).await?;
     sqlx::query(&format!("update replay_runs r set continuous_archive={metadata},continuous_generation_id=null from continuous_generations g join continuous_slots s on s.id=g.slot_id where r.continuous_generation_id=g.id and g.owner_id=$1 and r.owner_id=$1 and r.origin='continuous'"))
         .bind(owner).execute(&mut *tx).await?;
-    sqlx::query(&format!("update live_setups l set adaptive_generation_archive={metadata},adaptive_generation_id=null from continuous_generations g join continuous_slots s on s.id=g.slot_id where l.adaptive_generation_id=g.id and g.owner_id=$1 and l.adaptive_slot_id in(select id from continuous_slots where owner_id=$1)"))
+    sqlx::query(&format!("update live_setups l set adaptive_generation_archive={metadata},adaptive_generation_id=null from continuous_generations g join continuous_slots s on s.id=g.slot_id where l.adaptive_generation_id=g.id and g.owner_id=$1 and g.kind='research' and l.adaptive_slot_id in(select id from continuous_slots where owner_id=$1 and kind='research')"))
         .bind(owner).execute(&mut *tx).await?;
-    sqlx::query("delete from optimization_studies where owner_id=$1 and origin='continuous'")
+    sqlx::query("delete from optimization_studies where owner_id=$1 and origin='continuous' and not exists(select 1 from adaptive_profiles p where p.source_study_id=optimization_studies.id and p.deleted_at is null)")
         .bind(owner)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("delete from continuous_generations where owner_id=$1")
+    sqlx::query("delete from continuous_generations where owner_id=$1 and kind='research'")
         .bind(owner)
         .execute(&mut *tx)
         .await?;

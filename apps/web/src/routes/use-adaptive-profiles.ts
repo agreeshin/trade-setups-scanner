@@ -1,5 +1,6 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { adaptivePermission, commandAdaptiveProfile, listAdaptiveProfiles, type AdaptiveProfile, type ProfileCommand, type ProfilePage } from "../lib/adaptive-profiles-api";
+import { createManualProfile, deleteManualProfile } from "../lib/profiles-api";
 import { RouteActiveContext } from "./route-active";
 import { errorText } from "./platform-controls";
 import { randomRequestId as profileRequestId } from "../lib/utils";
@@ -17,9 +18,12 @@ export function useAdaptiveProfiles(algorithmId: string, active = true, refreshR
   const [rowErrors, setRowErrors] = useState<Record<number, string>>({});
   const [busy, setBusy] = useState<Record<number, Action>>({});
   const [permissionBusy, setPermissionBusy] = useState(false);
+  const [creatingManual, setCreatingManual] = useState(false);
+  const [deletingManual, setDeletingManual] = useState<Record<number, boolean>>({});
   const [offset, setOffset] = useState(0);
   const [revision, setRevision] = useState(0);
   const requests = useRef(new Map<number | "permission", AbortController>());
+  const manualRequest = useRef<AbortController | null>(null);
   const retries = useRef(new Map<number, { action: Action; command: ProfileCommand }>());
   const version = useRef(0);
   const mounted = useRef(false);
@@ -96,6 +100,35 @@ export function useAdaptiveProfiles(algorithmId: string, active = true, refreshR
       if (mounted.current && !current.signal.aborted) { setPermissionBusy(false); refresh(); }
     }
   }
-  return { page, permission, available, loading, error: error ?? permissionError, rowErrors, busy, permissionBusy, offset, setOffset, refresh, command, savePermission };
+  async function createManual(studyId: number): Promise<void> {
+    if (manualRequest.current) return;
+    const current = new AbortController();
+    manualRequest.current = current;
+    setCreatingManual(true);
+    try {
+      await createManualProfile(studyId, current.signal);
+      if (mounted.current && !current.signal.aborted) refresh();
+    } finally {
+      if (manualRequest.current === current) manualRequest.current = null;
+      if (mounted.current) setCreatingManual(false);
+    }
+  }
+  async function removeManual(profile: AdaptiveProfile): Promise<boolean> {
+    if (deletingManual[profile.id]) return false;
+    const current = new AbortController();
+    setDeletingManual((rows) => ({ ...rows, [profile.id]: true }));
+    setRowErrors((rows) => { const next = { ...rows }; delete next[profile.id]; return next; });
+    try {
+      await deleteManualProfile(profile.id, current.signal);
+      if (mounted.current && !current.signal.aborted) refresh();
+      return true;
+    } catch (cause) {
+      if (mounted.current && !current.signal.aborted) setRowErrors((rows) => ({ ...rows, [profile.id]: errorText(cause) }));
+      return false;
+    } finally {
+      if (mounted.current) setDeletingManual((rows) => { const next = { ...rows }; delete next[profile.id]; return next; });
+    }
+  }
+  return { page, permission, available, loading, error: error ?? permissionError, rowErrors, busy, permissionBusy, creatingManual, deletingManual, offset, setOffset, refresh, command, savePermission, createManual, removeManual };
 }
 export type AdaptiveProfilesController = ReturnType<typeof useAdaptiveProfiles>;

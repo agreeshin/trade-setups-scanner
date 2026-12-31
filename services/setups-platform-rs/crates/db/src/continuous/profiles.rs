@@ -90,7 +90,7 @@ pub async fn set_permission(
 /// warmup and reconciling RAM. A GET never acknowledges a drain.
 pub async fn acknowledge_stops(pool: &PgPool, owner: &str) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
-    let ids:Vec<i64>=sqlx::query_scalar("update adaptive_profiles p set stop_pending=false,updated_at=now() where p.id in(select id from adaptive_profiles where owner_id=$1 and not desired_running and stop_pending order by id limit 100 for update skip locked) returning id")
+    let ids:Vec<i64>=sqlx::query_scalar("update adaptive_profiles p set stop_pending=false,deleted_at=case when delete_requested then now() else deleted_at end,updated_at=now() where p.id in(select id from adaptive_profiles where owner_id=$1 and not desired_running and stop_pending order by id limit 100 for update skip locked) returning id")
         .bind(owner).fetch_all(&mut *tx).await?;
     if !ids.is_empty() {
         sqlx::query(
@@ -100,6 +100,10 @@ pub async fn acknowledge_stops(pool: &PgPool, owner: &str) -> Result<(), DbError
         .execute(&mut *tx)
         .await?;
         sqlx::query("update adaptive_live_warmup_lane set slot_id=null,generation_id=null,lease_owner=null,lease_until=null,lease_token=lease_token+1 where slot_id=any($1)")
+            .bind(&ids).execute(&mut *tx).await?;
+        sqlx::query("delete from adaptive_live_checkpoints where slot_id=any($1) and exists(select 1 from adaptive_profiles p where p.id=adaptive_live_checkpoints.slot_id and p.deleted_at is not null)")
+            .bind(&ids).execute(&mut *tx).await?;
+        sqlx::query("delete from adaptive_profile_stopped_checkpoints where profile_id=any($1) and exists(select 1 from adaptive_profiles p where p.id=adaptive_profile_stopped_checkpoints.profile_id and p.deleted_at is not null)")
             .bind(&ids).execute(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -181,7 +185,7 @@ pub async fn accept_handoffs(pool: &PgPool, owner: &str) -> Result<usize, DbErro
     result
 }
 
-fn is_native_adaptive(algorithm: &str) -> bool {
+pub(crate) fn is_native_adaptive(algorithm: &str) -> bool {
     matches!(
         algorithm_registration(algorithm).map(|entry| entry.adaptive),
         Some(AdaptiveLivePath::Native)
@@ -259,7 +263,7 @@ async fn accept_handoffs_inner(
         let mut error = None;
         if current.is_none() {
             let total: i64 =
-                sqlx::query_scalar("select count(*) from adaptive_profiles where owner_id=$1")
+                sqlx::query_scalar("select count(*) from adaptive_profiles where owner_id=$1 and deleted_at is null")
                     .bind(owner)
                     .fetch_one(&mut *tx)
                     .await?;
@@ -272,7 +276,7 @@ async fn accept_handoffs_inner(
                 continue;
             }
             let active: i64 = sqlx::query_scalar(
-                "select count(*) from adaptive_profiles where owner_id=$1 and desired_running",
+                "select count(*) from adaptive_profiles where owner_id=$1 and desired_running and deleted_at is null",
             )
             .bind(owner)
             .fetch_one(&mut *tx)
@@ -333,6 +337,7 @@ pub async fn list(
         .await?;
     let mut rows:Vec<Value>=sqlx::query_scalar(r#"select jsonb_build_object(
       'id',p.id,'algorithmId',p.algorithm_id,'minSetupsPerDay',p.min_setups_per_day,
+      'kind',p.kind,'sourceStudyId',p.source_study_id,'deletePending',p.stop_pending and p.delete_requested,'deleteRequested',p.delete_requested,
       'desiredRunning',p.desired_running,'controlRevision',p.control_revision,
       'acceptedGenerationId',p.accepted_generation_id,'activeGenerationId',s.active_generation_id,
       'activeStatus',case when p.desired_running and a.enabled and s.active_generation_id is not null and exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb) then 'active' else 'inactive' end,
@@ -342,8 +347,8 @@ pub async fn list(
       'liveInitialization',g.live_initialization,'readiness',coalesce(g.live_readiness,'[]'::jsonb),
       '_spec',jsonb_build_object('instruments',g.spec->'instruments'),'readinessFrontier',s.readiness_frontier,
       'direction',coalesce(g.spec->'direction',c.spec->'direction'),
-      'blockingReason',case when not a.enabled then 'adaptive_permission_disabled' when not exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb) then 'global_live_disabled' else null end,
-      'studyId',c.study_id,'activeStudyId',g.study_id,'pendingStudyId',n.study_id,
+      'blockingReason',case when not a.enabled then 'adaptive_permission_disabled' when not exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb) then 'global_live_disabled' when p.algorithm_id=any($5::text[]) and not $6::boolean then 'native_activation_authority_cut_closed' else null end,
+      'studyId',coalesce(c.study_id,p.source_study_id),'activeStudyId',coalesce(g.study_id,p.source_study_id),'pendingStudyId',coalesce(n.study_id,p.source_study_id),
       'meanExpectancy',case when c.algorithm_id = any($5::text[]) then (case when g.id is not null then g.result else c.result end#>>'{analytics,winner,mean_score}')::double precision else case when g.id is not null then coalesce((g.result->>'meanExpectancy')::double precision,s.mean_expectancy) else (c.result->>'meanExpectancy')::double precision end end,
       'selectedCell',case when c.algorithm_id = any($5::text[]) then case when g.id is not null then g.result else c.result end#>'{analytics,winner,recommendation}' else case when g.id is not null then g.result->'selectedCell' else c.result->'selectedCell' end end,
       'trendMode',case when g.id is not null then coalesce(g.spec->'trendMode','"mean"'::jsonb) else coalesce(c.spec->'trendMode','"mean"'::jsonb) end,
@@ -356,9 +361,9 @@ pub async fn list(
       join continuous_slots s on s.id=p.id join continuous_generations c on c.id=p.accepted_generation_id
       left join continuous_generations g on g.id=s.active_generation_id
       left join continuous_generations n on n.id=s.pending_generation_id
-      where p.owner_id=$1 and ($2::text is null or p.algorithm_id=$2) order by p.id offset $3 limit $4"#)
+      where p.owner_id=$1 and p.deleted_at is null and ($2::text is null or p.algorithm_id=$2) order by p.id offset $3 limit $4"#)
         .bind(owner).bind(algorithm).bind(offset).bind(limit)
-        .bind(live::native_adaptive_ids()).fetch_all(&mut *tx).await?;
+        .bind(live::native_adaptive_ids()).bind(native_activation::AUTHORITY_CUT_READY).fetch_all(&mut *tx).await?;
     for value in &mut rows {
         let spec = value
             .as_object_mut()
@@ -378,7 +383,7 @@ pub async fn list(
             None => Value::Null,
         };
     }
-    let total:i64=sqlx::query_scalar("select count(*) from adaptive_profiles where owner_id=$1 and ($2::text is null or algorithm_id=$2)")
+    let total:i64=sqlx::query_scalar("select count(*) from adaptive_profiles where owner_id=$1 and deleted_at is null and ($2::text is null or algorithm_id=$2)")
         .bind(owner).bind(algorithm).fetch_one(&mut *tx).await?;
     let blocked:Vec<Value>=sqlx::query_scalar("select jsonb_build_object('generationId',h.generation_id,'slotId',h.slot_id,'error',h.error) from adaptive_profile_handoffs h join continuous_generations g on g.id=h.generation_id where h.owner_id=$1 and h.status='blocked' and ($2::text is null or g.algorithm_id=$2) order by h.generation_id desc limit 50")
         .bind(owner).bind(algorithm).fetch_all(&mut *tx).await?;
@@ -389,7 +394,7 @@ pub async fn list(
     )
 }
 pub async fn detail(pool: &PgPool, owner: &str, id: i64) -> Result<Option<Value>, DbError> {
-    let mut result:Option<Value>=sqlx::query_scalar("select jsonb_build_object('id',p.id,'ownerId',p.owner_id,'algorithmId',p.algorithm_id,'minSetupsPerDay',p.min_setups_per_day,'desiredRunning',p.desired_running,'controlRevision',p.control_revision,'acceptedGenerationId',p.accepted_generation_id,'activeGenerationId',s.active_generation_id,'pendingGenerationId',s.pending_generation_id,'status',case when p.stop_pending then 'stopping' when p.desired_running then s.status else 'stopped' end,'error',p.error,'liveWatermark',s.live_watermark,'spec',g.spec,'result',g.result,'readiness',g.live_readiness,'initialization',g.live_initialization,'attempts',g.live_init_attempts,'attemptLimit',g.live_init_attempt_limit,'initializationStatus',g.live_init_status,'updatedAt',p.updated_at) from adaptive_profiles p join continuous_slots s on s.id=p.id join continuous_generations g on g.id=p.accepted_generation_id where p.owner_id=$1 and p.id=$2")
+    let mut result:Option<Value>=sqlx::query_scalar("select jsonb_build_object('id',p.id,'ownerId',p.owner_id,'algorithmId',p.algorithm_id,'minSetupsPerDay',p.min_setups_per_day,'kind',p.kind,'sourceStudyId',p.source_study_id,'deletePending',p.stop_pending and p.delete_requested,'deleteRequested',p.delete_requested,'desiredRunning',p.desired_running,'controlRevision',p.control_revision,'acceptedGenerationId',p.accepted_generation_id,'activeGenerationId',s.active_generation_id,'pendingGenerationId',s.pending_generation_id,'status',case when p.stop_pending then 'stopping' when p.desired_running then s.status else 'stopped' end,'error',p.error,'liveWatermark',s.live_watermark,'spec',g.spec,'result',g.result,'readiness',g.live_readiness,'initialization',g.live_initialization,'attempts',g.live_init_attempts,'attemptLimit',g.live_init_attempt_limit,'initializationStatus',g.live_init_status,'updatedAt',p.updated_at) from adaptive_profiles p join continuous_slots s on s.id=p.id join continuous_generations g on g.id=p.accepted_generation_id where p.owner_id=$1 and p.id=$2 and p.deleted_at is null")
         .bind(owner).bind(id).fetch_optional(pool).await?;
     if let Some(value) = result.as_mut() {
         value["limits"] = json!(limits(pool, owner).await?);
@@ -434,6 +439,9 @@ pub async fn command(
     let Some(row) = row else {
         return Ok(CommandOutcome::NotFound);
     };
+    if row.try_get::<String, _>("kind")? == "manual" {
+        return Ok(CommandOutcome::Conflict("manual_profile_use_delete"));
+    }
     if row.try_get::<i64, _>("control_revision")? != request.expected_revision
         || row.try_get::<i64, _>("accepted_generation_id")? != request.expected_generation_id
     {
@@ -464,7 +472,7 @@ pub async fn command(
     if play && !was_running {
         let cap = limits_in(&mut tx, owner).await?;
         let count: i64 = sqlx::query_scalar(
-            "select count(*) from adaptive_profiles where owner_id=$1 and desired_running",
+            "select count(*) from adaptive_profiles where owner_id=$1 and desired_running and deleted_at is null",
         )
         .bind(owner)
         .fetch_one(&mut *tx)

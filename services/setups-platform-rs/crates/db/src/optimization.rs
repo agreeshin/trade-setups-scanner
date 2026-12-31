@@ -215,6 +215,11 @@ fn recommended_pair(result: &Value, spec: &Value) -> Result<Option<RecommendedPa
     }))
 }
 
+/// Public read-only projection for profile creation from a saved generation.
+pub fn saved_recommended_pair(result: &Value, spec: &Value) -> Result<Option<RecommendedPair>, DbError> {
+    recommended_pair(result, spec)
+}
+
 fn archived_recommended_pair(source: &Value, cell: &Value, spec: &Value) -> Result<RecommendedPair, DbError> {
     let invalid = || DbError::Json("manual_recommended_pair_identity_mismatch".into());
     if !source.get("analytics").is_some_and(Value::is_object)
@@ -256,7 +261,7 @@ fn checked_archive_pair(same_source: Option<bool>, source: &Value, cell: Option<
     archived_recommended_pair(source, cell, spec).map_err(|_| "manual_recommended_pair_cell_invalid")
 }
 
-async fn manual_archived_pair(pool: &PgPool, study: &StudyRecord) -> Result<Option<RecommendedPair>, DbError> {
+pub(crate) async fn manual_archived_pair(pool: &PgPool, study: &StudyRecord) -> Result<Option<RecommendedPair>, DbError> {
     if study.origin != "manual" { return Ok(None); }
     let row = sqlx::query("select o.owner_id=s.owner_id and o.study_identity=md5(s.spec::text||coalesce(s.result::text,'null'))
             and o.source->>'ownerId'=s.owner_id and o.source->>'studyId'=s.id::text

@@ -213,6 +213,8 @@ impl<const B: bool> Engine<B> {
             self.params.clone(),
             self.algorithm_id,
             self.version.clone(),
+            self.profile_id,
+            self.fixed_analytics.clone(),
         );
         for item in &batch {
             history.states.insert(

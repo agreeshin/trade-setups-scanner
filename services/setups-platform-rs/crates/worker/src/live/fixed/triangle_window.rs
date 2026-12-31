@@ -605,6 +605,47 @@ async fn upsert_checkpoints(
     Ok(count as usize == venues.len())
 }
 
+async fn upsert_profile_checkpoints(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    profile_id: i64,
+    algorithm_id: &str,
+    version: &str,
+    venues: Vec<String>,
+    instruments: Vec<String>,
+    generations: Vec<i64>,
+    next_opens: Vec<i64>,
+    checkpoints: Vec<Vec<u8>>,
+    emit_froms: Vec<i64>,
+    expected_opens: &[i64],
+) -> Result<bool, WorkerError> {
+    let count: i64 = sqlx::query_scalar(
+        "with input as (select * from unnest($2::text[],$3::text[],$4::bigint[],$5::bigint[],$6::bytea[],$7::bigint[],$8::bigint[])
+            as v(venue,instrument,generation,next_open,checkpoint,emit_from,expected)),
+         created as (insert into triangle_fixed_profile_checkpoints(profile_id,algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open)
+            select $1,$9,$10,venue,instrument,generation,next_open,checkpoint,emit_from from input where generation=1
+            on conflict do nothing returning 1),
+         advanced as (update triangle_fixed_profile_checkpoints c set generation=v.generation,next_open=v.next_open,checkpoint=v.checkpoint
+            from input v where v.generation>1 and c.profile_id=$1
+            and c.algorithm_id=$9 and c.algorithm_version=$10
+            and c.venue=v.venue and c.instrument=v.instrument and c.generation=v.generation-1
+            and c.next_open=v.expected and c.emit_from_open=v.emit_from returning 1)
+         select (select count(*) from created)+(select count(*) from advanced)",
+    )
+    .bind(profile_id)
+    .bind(&venues)
+    .bind(&instruments)
+    .bind(&generations)
+    .bind(&next_opens)
+    .bind(&checkpoints)
+    .bind(&emit_froms)
+    .bind(expected_opens)
+    .bind(algorithm_id)
+    .bind(version)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(count as usize == venues.len())
+}
+
 fn compute_batch<T: Send>(
     memory: &crate::live::FixedMemory,
     items: &[CatalogInstrument],
@@ -638,6 +679,8 @@ struct Engine<const B: bool> {
     algorithm_id: &'static str,
     version: String,
     config_hash: String,
+    profile_id: Option<i64>,
+    fixed_analytics: Value,
     catalog: Option<(Instant, Vec<CatalogInstrument>)>,
     states: HashMap<i64, InstrumentState>,
     admitted: HashMap<i64, i64>,
@@ -664,6 +707,8 @@ impl<const B: bool> Engine<B> {
         params: VersionedTrianglesParams<B>,
         algorithm_id: &'static str,
         version: String,
+        profile_id: Option<i64>,
+        fixed_analytics: Value,
     ) -> Self {
         Self {
             pool,
@@ -673,6 +718,8 @@ impl<const B: bool> Engine<B> {
             params,
             algorithm_id,
             version,
+            profile_id,
+            fixed_analytics,
             catalog: None,
             states: HashMap::new(),
             admitted: HashMap::new(),
@@ -694,6 +741,48 @@ impl<const B: bool> Engine<B> {
             .indicator_params()
             .warmup_frames(target)
             .map_err(detector_error)
+    }
+
+    async fn current_stored(&self) -> Result<Option<Value>, WorkerError> {
+        if let Some(profile_id) = self.profile_id {
+            let row = sqlx::query(
+                "select params,algorithm_version,fixed_analytics,enabled,delete_requested
+                 from fixed_live_profiles where id=$1 and owner_id='admin'",
+            )
+            .bind(profile_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| invalid(e.to_string()))?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let enabled: bool = row.try_get("enabled").map_err(|e| invalid(e.to_string()))?;
+            let delete_requested: bool = row
+                .try_get("delete_requested")
+                .map_err(|e| invalid(e.to_string()))?;
+            if !enabled || delete_requested {
+                return Ok(None);
+            }
+            let params: Value = row.try_get("params").map_err(|e| invalid(e.to_string()))?;
+            let version: String = row
+                .try_get("algorithm_version")
+                .map_err(|e| invalid(e.to_string()))?;
+            let fixed_analytics: Option<Value> = row
+                .try_get("fixed_analytics")
+                .map_err(|e| invalid(e.to_string()))?;
+            Ok(Some(serde_json::json!({
+                "enabled": true,
+                "params": params,
+                "algorithmVersion": version,
+                "fixedAnalytics": fixed_analytics,
+            })))
+        } else {
+            Ok(setups_db::settings_get(
+                &self.pool,
+                &format!("algorithm:{}", self.algorithm_id),
+            )
+            .await?)
+        }
     }
 
     fn boundary(&self, target: i64) -> Result<bool, WorkerError> {
@@ -774,13 +863,22 @@ impl<const B: bool> Engine<B> {
             .iter()
             .map(|item| format!("{}:{}", item.category, item.symbol))
             .collect();
-        let rows = sqlx::query("select venue,instrument,generation,next_open,checkpoint,emit_from_open from triangle_fixed_checkpoints where algorithm_id=$1 and algorithm_version=$2 and instrument=any($3)")
-            .bind(self.algorithm_id)
-            .bind(&self.version)
-            .bind(&keys)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| invalid(e.to_string()))?;
+        let rows = if let Some(profile_id) = self.profile_id {
+            sqlx::query("select venue,instrument,generation,next_open,checkpoint,emit_from_open from triangle_fixed_profile_checkpoints where profile_id=$1 and instrument=any($2)")
+                .bind(profile_id)
+                .bind(&keys)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| invalid(e.to_string()))?
+        } else {
+            sqlx::query("select venue,instrument,generation,next_open,checkpoint,emit_from_open from triangle_fixed_checkpoints where algorithm_id=$1 and algorithm_version=$2 and instrument=any($3)")
+                .bind(self.algorithm_id)
+                .bind(&self.version)
+                .bind(&keys)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| invalid(e.to_string()))?
+        };
         let mut by_key = HashMap::new();
         for row in rows {
             let venue: String = row.try_get("venue").map_err(|e| invalid(e.to_string()))?;
@@ -1160,11 +1258,7 @@ impl<const B: bool> Engine<B> {
                 return Err(invalid("fixed live instrument deselected before commit"));
             }
         }
-        let current: Option<serde_json::Value> =
-            sqlx::query_scalar("select value from settings where key=$1 for share")
-                .bind(format!("algorithm:{}", self.algorithm_id))
-                .fetch_optional(&mut *tx)
-                .await?;
+        let current = self.current_stored().await?;
         let Some(current) = current else {
             return Err(invalid("triangle settings disappeared"));
         };
@@ -1195,18 +1289,33 @@ impl<const B: bool> Engine<B> {
             };
             let details =
                 serde_json::to_value(setup).map_err(|e| WorkerError::Json(e.to_string()))?;
-            let id: Option<i32> = sqlx::query_scalar(
-                "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_recommendation) \
-                 values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
-                 on conflict (exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,coalesce(details#>>'{figure,id}','')) \
-                 where adaptive_slot_id is null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id"
-            )
-            .bind(&item.exchange).bind(&item.category).bind(&item.symbol)
-            .bind(self.algorithm_id).bind(&self.version).bind(&params_value)
-            .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix, 0).ok_or_else(|| invalid("invalid triangle open time"))?)
-            .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix, 0).ok_or_else(|| invalid("invalid triangle close time"))?)
-            .bind(setup.close_price.to_string()).bind(&details).bind(&fixed)
-            .fetch_optional(&mut *tx).await?;
+            let id: Option<i32> = if let Some(profile_id) = self.profile_id {
+                sqlx::query_scalar(
+                    "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_recommendation,fixed_profile_id) \
+                     values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) \
+                     on conflict (exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,fixed_profile_id,coalesce(details#>>'{figure,id}','')) \
+                     where adaptive_slot_id is null and fixed_profile_id is not null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id"
+                )
+                .bind(&item.exchange).bind(&item.category).bind(&item.symbol)
+                .bind(self.algorithm_id).bind(&self.version).bind(&params_value)
+                .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix, 0).ok_or_else(|| invalid("invalid triangle open time"))?)
+                .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix, 0).ok_or_else(|| invalid("invalid triangle close time"))?)
+                .bind(setup.close_price.to_string()).bind(&details).bind(&fixed).bind(profile_id)
+                .fetch_optional(&mut *tx).await?
+            } else {
+                sqlx::query_scalar(
+                    "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_recommendation) \
+                     values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
+                     on conflict (exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,coalesce(details#>>'{figure,id}','')) \
+                     where adaptive_slot_id is null and fixed_profile_id is null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id"
+                )
+                .bind(&item.exchange).bind(&item.category).bind(&item.symbol)
+                .bind(self.algorithm_id).bind(&self.version).bind(&params_value)
+                .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix, 0).ok_or_else(|| invalid("invalid triangle open time"))?)
+                .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix, 0).ok_or_else(|| invalid("invalid triangle close time"))?)
+                .bind(setup.close_price.to_string()).bind(&details).bind(&fixed)
+                .fetch_optional(&mut *tx).await?
+            };
             let Some(id) = id else { continue };
             if inserted.len() == PUBLICATION_SAMPLES {
                 inserted.pop_front();
@@ -1298,20 +1407,37 @@ impl<const B: bool> Engine<B> {
             checkpoints.push(bytes);
             emit_froms.push(state.emit_from);
         }
-        if !upsert_checkpoints(
-            tx,
-            self.algorithm_id,
-            &self.version,
-            venues,
-            instruments,
-            generations,
-            next_opens.clone(),
-            checkpoints,
-            emit_froms,
-            &expected_opens,
-        )
-        .await?
-        {
+        let stored = if let Some(profile_id) = self.profile_id {
+            upsert_profile_checkpoints(
+                tx,
+                profile_id,
+                self.algorithm_id,
+                &self.version,
+                venues,
+                instruments,
+                generations,
+                next_opens.clone(),
+                checkpoints,
+                emit_froms,
+                &expected_opens,
+            )
+            .await?
+        } else {
+            upsert_checkpoints(
+                tx,
+                self.algorithm_id,
+                &self.version,
+                venues,
+                instruments,
+                generations,
+                next_opens.clone(),
+                checkpoints,
+                emit_froms,
+                &expected_opens,
+            )
+            .await?
+        };
+        if !stored {
             self.states.clear();
             return Err(invalid("triangle checkpoint CAS lost; reload required"));
         }
@@ -1344,6 +1470,16 @@ impl<const B: bool> Engine<B> {
 
     async fn has_window_checkpoint(&mut self, items: &[CatalogInstrument]) -> Result<bool, WorkerError> {
         // Inspect only the format marker in PostgreSQL, without loading checkpoint blobs.
+        if let Some(profile_id) = self.profile_id {
+            return Ok(sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from triangle_fixed_profile_checkpoints c
+                 join unnest($2::text[], $3::text[]) k(venue,instrument) using(venue,instrument)
+                 where c.profile_id=$1 and position($4::bytea in c.checkpoint)>0)"
+            ).bind(profile_id)
+                .bind(items.iter().map(|i| i.exchange.as_str()).collect::<Vec<_>>())
+                .bind(items.iter().map(|i| format!("{}:{}", i.category, i.symbol)).collect::<Vec<_>>())
+                .bind(WINDOW_FORMAT.as_bytes()).fetch_one(&self.pool).await?);
+        }
         Ok(sqlx::query_scalar::<_, bool>(
             "select exists(select 1 from triangle_fixed_checkpoints c
              join unnest($3::text[], $4::text[]) k(venue,instrument) using(venue,instrument)
@@ -1437,6 +1573,33 @@ impl<const B: bool> Engine<B> {
 
     async fn report(&mut self, target: i64, started: Instant, error: Option<&str>) {
         let value = self.status(target, started, error);
+        if let Some(profile_id) = self.profile_id {
+            let state = match value["state"].as_str() {
+                Some("ready") => "ready",
+                Some("warming") => "warming",
+                Some("lagging") => "partial",
+                Some("error") => "error",
+                _ => "waiting",
+            };
+            let ready = value["ready"].as_i64().unwrap_or(0) as i32;
+            let total = value["total"].as_i64().unwrap_or(0) as i32;
+            let waiting = value["waiting"].as_i64().unwrap_or(0) as i32;
+            let errors = value["errors"].as_i64().unwrap_or(0) as i32;
+            if let Err(error) = setups_db::fixed_profiles::set_status(
+                &self.pool,
+                profile_id,
+                state,
+                ready,
+                total,
+                waiting,
+                errors,
+                Some(&value),
+            )
+            .await
+            {
+                eprintln!("triangle profile status {profile_id} failed: {error}");
+            }
+        }
         let key = format!("live-directional-status:{}", self.algorithm_id);
         if let Err(e) = setups_db::settings_set(&self.pool, &key, &value).await {
             eprintln!("triangle status {} failed: {e}", self.algorithm_id);
@@ -1521,9 +1684,7 @@ impl<const B: bool> Engine<B> {
             let enabled = setups_db::settings_get(&self.pool, "live")
                 .await?
                 .is_some_and(|value| value["enabled"] == serde_json::json!(true));
-            let stored =
-                setups_db::settings_get(&self.pool, &format!("algorithm:{}", self.algorithm_id))
-                    .await?;
+            let stored = self.current_stored().await?;
             let Some(stored) = stored else {
                 // The algorithm was deleted; let the outer loop wait for a new
                 // configuration instead of publishing with stale parameters.
@@ -1912,22 +2073,100 @@ impl<const B: bool> Engine<B> {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ProfileSpec<const B: bool> {
+    pub profile_id: Option<i64>,
+    pub params: VersionedTrianglesParams<B>,
+    pub version: String,
+    pub fixed_analytics: Value,
+}
+
 pub(crate) async fn run_side_batched<const B: bool>(
     pool: PgPool,
     market_data: PgPool,
     market: Arc<MarketDataClient>,
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
-    params: VersionedTrianglesParams<B>,
+    profiles: Vec<ProfileSpec<B>>,
     reserve: &crate::live::FixedReserve,
 ) -> Result<bool, WorkerError> {
-    let id = params.identity();
-    let mut engine = Engine::new(pool,market_data,params,id.algorithm_id,id.version.into());
-    let result = engine.run(market,stopped,notify,reserve).await;
-    if result.is_err() && let Some((target, started)) = engine.scan.pass {
-        engine.report(target, started, Some("batch")).await;
+    if profiles.len() == 1 {
+        let spec = profiles.into_iter().next().expect("one profile");
+        let id = spec.params.identity();
+        let mut engine = Engine::new(
+            pool,
+            market_data,
+            spec.params,
+            id.algorithm_id,
+            spec.version,
+            spec.profile_id,
+            spec.fixed_analytics,
+        );
+        let result = engine.run(market, stopped, notify, reserve).await;
+        if result.is_err() && let Some((target, started)) = engine.scan.pass {
+            engine.report(target, started, Some("batch")).await;
+        }
+        return result;
     }
-    result
+    let local_stop = Arc::new(AtomicBool::new(false));
+    let global = stopped.clone();
+    let watcher_stop = local_stop.clone();
+    let watcher = tokio::spawn(async move {
+        while !global.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        watcher_stop.store(true, Ordering::SeqCst);
+    });
+    let mut tasks = tokio::task::JoinSet::new();
+    for spec in profiles {
+        let pool = pool.clone();
+        let market_data = market_data.clone();
+        let market = market.clone();
+        let stopped = local_stop.clone();
+        let notify = notify.clone();
+        let reserve = reserve.clone();
+        tasks.spawn(async move {
+            let id = spec.params.identity();
+            let mut engine = Engine::new(
+                pool,
+                market_data,
+                spec.params,
+                id.algorithm_id,
+                spec.version,
+                spec.profile_id,
+                spec.fixed_analytics,
+            );
+            engine.run(market, stopped, notify, &reserve).await
+        });
+    }
+    let mut keep = true;
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                keep = false;
+                local_stop.store(true, Ordering::SeqCst);
+                tasks.abort_all();
+                break;
+            }
+            Ok(Err(error)) => {
+                eprintln!("triangle profile batch failed: {error}");
+                keep = false;
+                local_stop.store(true, Ordering::SeqCst);
+                tasks.abort_all();
+                break;
+            }
+            Err(error) => {
+                eprintln!("triangle profile task panicked: {error}");
+                keep = false;
+                local_stop.store(true, Ordering::SeqCst);
+                tasks.abort_all();
+                break;
+            }
+        }
+    }
+    watcher.abort();
+    Ok(keep)
 }
 
 #[cfg(test)]

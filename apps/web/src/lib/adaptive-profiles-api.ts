@@ -4,6 +4,10 @@ import type { ContinuousSlot } from "./continuous-api";
 /** Live identity and control, never inferred from research queue membership. */
 export interface AdaptiveProfile extends ContinuousSlot {
   algorithmId: string;
+  kind: "adaptive" | "manual";
+  sourceStudyId: number | null;
+  deletePending?: boolean;
+  deleteRequested?: boolean;
   desiredRunning: boolean;
   controlRevision: number;
   acceptedGenerationId: number;
@@ -40,6 +44,8 @@ function isProfile(value: unknown): value is AdaptiveProfile {
   const p = value as AdaptiveProfile;
   const cell = p.selectedCell;
   return positiveId(p.id) && typeof p.algorithmId === "string" && Number.isFinite(p.minSetupsPerDay) && p.minSetupsPerDay >= 0
+    && (p.kind === "adaptive" || p.kind === "manual")
+    && (p.sourceStudyId === null || positiveId(p.sourceStudyId))
     && typeof p.desiredRunning === "boolean" && positiveId(p.controlRevision) && positiveId(p.acceptedGenerationId)
     && nullableId(p.activeGenerationId) && nullableId(p.pendingGenerationId) && nullableId(p.studyId)
     && typeof p.status === "string" && ["active", "inactive", "error"].includes(p.activeStatus ?? "")
