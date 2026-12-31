@@ -1495,6 +1495,7 @@ impl<const B: bool> Engine<B> {
         let mut warmup_offset = 0;
         let mut requests = tokio::task::JoinSet::new();
         let mut request_offset = (0, 0);
+        let mut fresh_after = (0, String::new());
         let mut request_after = Instant::now();
         loop {
             if stopped.load(Ordering::SeqCst) {
@@ -1649,18 +1650,13 @@ impl<const B: bool> Engine<B> {
                         continue;
                     }
                 }
-                if let Some(result) = requests.try_join_next() {
-                    match result {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => eprintln!("triangle warmup admission failed: {error}"),
-                        Err(error) => eprintln!("triangle warmup task failed: {error}"),
-                    }
-                }
+                recovery::reap_request(&mut requests, &mut fresh_after);
                 if requests.is_empty() && Instant::now() >= request_after {
                     request_after = Instant::now() + STATUS_POLL;
                     let gaps = self.warmup_gaps(&selected, &frames, minute, &mut request_offset);
                     if !gaps.is_empty() {
-                        requests.spawn(recovery::request_windows(self.market.clone(), market.clone(), gaps));
+                        let request = recovery::request_windows(self.market.clone(), market.clone(), gaps);
+                        requests.spawn(async move { request.await.map(|_| None) });
                     }
                 }
                 let result = self
@@ -1901,6 +1897,18 @@ impl<const B: bool> Engine<B> {
             self.scan.late = outcome.late;
             self.report(target, started, None).await;
             drop(priority);
+            // A new live job may start after the missing bar opened. Request that
+            // bar while readiness polling can still publish it, not on the next sweep.
+            if polling.is_some() && target == minute && Instant::now() >= request_after {
+                recovery::reap_request(&mut requests, &mut fresh_after);
+                if requests.is_empty() {
+                    let gaps = self.fresh_gaps(&missing, &frames, target);
+                    if !gaps.is_empty() {
+                        request_after = Instant::now() + STATUS_POLL;
+                        requests.spawn(recovery::request_uncovered(self.market.clone(), market.clone(), gaps, fresh_after.clone()));
+                    }
+                }
+            }
             let delay = if polling.is_some() {
                 READINESS_POLL
             } else {
@@ -1936,6 +1944,45 @@ pub(super) mod publication_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fresh_gaps_rotate_across_848_even_when_completed_keys_disappear() {
+        let params = VersionedTrianglesParams::V1(serde_json::from_value::<DirectionalTrianglesParams<true>>(
+            serde_json::json!({"timeframes":["15m"]})
+        ).unwrap());
+        let pool = PgPool::connect_lazy("postgres:///unused").unwrap();
+        let mut engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into());
+        let end = 1_800_000;
+        let frames = engine.frames(end).unwrap();
+        let mut missing = BTreeSet::new();
+        for id in 1..=848 {
+            let mut state = InstrumentState::new(1, 0, "test".into());
+            state.windows[0].push_back(missing_event(0, "15m", end - 900, end));
+            engine.states.insert(id, state);
+            missing.insert((id, 0, end - 900));
+            missing.insert((id, 0, end));
+        }
+        for shrink in [false, true] {
+            let mut after = (0, String::new());
+            let mut seen = BTreeSet::new();
+            for round in 0..14 {
+                let mut gaps = engine.fresh_gaps(&missing, &frames, end).into_iter()
+                    .map(|(id, tf, lo, hi)| (id, tf, lo, hi, String::new())).collect();
+                recovery::rotate_ready(&mut gaps, &after);
+                let last = gaps.last().unwrap();
+                after = (last.0, last.1.clone());
+                assert_eq!(gaps[0].0, 1 + round * 64);
+                assert!(gaps.len() <= 64);
+                for (id, tf, lo, hi, _) in gaps {
+                    assert_eq!((tf.as_str(), lo, hi), ("15m", end - 900, end));
+                    seen.insert(id);
+                    if shrink { assert!(missing.remove(&(id, 0, end))); }
+                }
+            }
+            assert_eq!(seen.len(), 848);
+        }
+        assert!(engine.fresh_gaps(&missing, &frames, end).is_empty());
+    }
 
     #[test]
     fn cpu_grants_bound_ordered_batch_and_return_before_memory() {

@@ -2,7 +2,129 @@ use super::*;
 
 type Gap = (i64, String, i64, i64);
 
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn fresh_history_only_requests_uncovered_ready_windows_once() {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let pool = &db.pool;
+    sqlx::raw_sql(r#"
+        create table aggregation_targets(instrument_id bigint,timeframe text,enabled boolean,revision bigint);
+        create table instrument_watermarks(instrument_id bigint,latest_open_time timestamptz);
+        create table aggregation_jobs(idempotency_key text unique,status text,kind text,instrument_id bigint,
+            timeframes text[],from_unix bigint,to_unix bigint,checkpoint jsonb);
+        insert into aggregation_targets select id,tf,id<>3,7 from generate_series(1,5) id
+            cross join unnest(array['15m','30m','1h']) tf;
+        insert into instrument_watermarks select id,to_timestamp(1800000000-case when id=2 then 120 else 60 end)
+            from generate_series(1,5) id;
+        insert into aggregation_jobs(instrument_id,status,kind,checkpoint)
+            select id,case id when 4 then 'done' when 5 then 'queued' else 'running' end,'live',
+            '{"live":{"floors":{"15m":1800000000,"30m":1799998200,"1h":1800000000}}}'::jsonb
+            from generate_series(1,5) id;
+        insert into aggregation_jobs values
+            ('live-warmup:window:1:1h:1799992800:1800000000:7','running','history',1,array['1h'],1799992800,1800000000),
+            ('live-warmup:window:5:15m:1799999100:1800000000:7','done','history',5,array['15m'],1799999100,1800000000);
+    "#).execute(pool).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+    let app = axum::Router::new().route("/v1/aggregates/jobs", axum::routing::post(
+        move |axum::Json(body): axum::Json<serde_json::Value>| async move { tx.send(body).await.unwrap() },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let market = Arc::new(MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture"));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let end = 1_800_000_000;
+    let mut gaps = Vec::new();
+    for id in 1..=5 {
+        for (tf, width) in [("15m", 900), ("30m", 1800), ("1h", 3600)] {
+            gaps.push((id, tf.to_owned(), end - width, end));
+        }
+    }
+    gaps.push(gaps[0].clone());
+    let send = || request_uncovered(pool.clone(), market.clone(), gaps.clone(), (0, String::new()));
+    send().await.unwrap();
+    assert_eq!(rx.len(), 2);
+    let mut expected = BTreeSet::from([(1, "15m".to_owned(), 900), (5, "1h".to_owned(), 3600)]);
+    while let Ok(body) = rx.try_recv() {
+        let id = body["instrumentId"].as_i64().unwrap();
+        let tf = body["timeframes"][0].as_str().unwrap();
+        let lo = body["fromUnix"].as_i64().unwrap();
+        assert!(expected.remove(&(id, tf.to_owned(), end - lo)));
+        assert_eq!(body["toUnix"], end);
+        let key = format!("live-warmup:window:{id}:{tf}:{lo}:{end}:7");
+        assert_eq!(body["idempotencyKey"], key);
+        sqlx::query("insert into aggregation_jobs values($1,'queued','history',$2,array[$3],$4,$5)")
+            .bind(key).bind(id).bind(tf).bind(lo).bind(end).execute(pool).await.unwrap();
+    }
+    assert!(expected.is_empty());
+    send().await.unwrap();
+    assert!(rx.is_empty());
+    sqlx::raw_sql(r#"
+        truncate aggregation_jobs, aggregation_targets, instrument_watermarks;
+        insert into aggregation_targets select id,tf,true,7 from generate_series(1,848) id
+            cross join unnest(array['15m','30m','1h']) tf;
+        insert into instrument_watermarks select id,to_timestamp(case when id=848 then 1799999940 else 1799999880 end)
+            from generate_series(1,848) id;
+        insert into aggregation_jobs(instrument_id,status,kind,checkpoint)
+            select id,'running','live','{"live":{"floors":{"15m":1799999100,"30m":1799998200,"1h":1800000000}}}'::jsonb
+            from generate_series(1,848) id;
+    "#).execute(pool).await.unwrap();
+    let mut batch = Vec::new();
+    for id in 1..=848 {
+        for (tf, width) in [("15m", 900), ("30m", 1800), ("1h", 3600)] {
+            batch.push((id, tf.to_owned(), end - width, end));
+        }
+    }
+    let run = |after| request_uncovered(pool.clone(), market.clone(), batch.clone(), after);
+    let mut cursor = run((0, String::new())).await.unwrap().unwrap();
+    assert_eq!(rx.len(), 1);
+    assert_eq!(rx.try_recv().unwrap()["idempotencyKey"], "live-warmup:window:848:1h:1799996400:1800000000:7");
+    sqlx::query("update instrument_watermarks set latest_open_time=to_timestamp(1799999940)").execute(pool).await.unwrap();
+    for first in [1, 65] {
+        cursor = run(cursor).await.unwrap().unwrap();
+        assert_eq!(rx.len(), 64);
+        let ids: BTreeSet<_> = (0..64).map(|_| rx.try_recv().unwrap()["instrumentId"].as_i64().unwrap()).collect();
+        assert_eq!(ids, (first..first+64).collect());
+    }
+    server.abort();
+    db.close().await;
+}
+
+type Cursor = (i64, String);
+
+pub(super) fn reap_request(requests: &mut tokio::task::JoinSet<Result<Option<Cursor>, sqlx::Error>>, after: &mut Cursor) {
+    match requests.try_join_next() {
+        Some(Ok(Ok(Some(last)))) => *after = last,
+        Some(Ok(Err(error))) => eprintln!("triangle warmup admission failed: {error}"),
+        Some(Err(error)) => eprintln!("triangle warmup task failed: {error}"),
+        _ => {}
+    }
+}
+
+pub(super) fn rotate_ready(rows: &mut Vec<(i64, String, i64, i64, String)>, after: &Cursor) {
+    rows.sort_unstable();
+    let start = rows.partition_point(|g| (g.0, &g.1) <= (after.0, &after.1));
+    rows.rotate_left(start);
+    rows.truncate(64);
+}
+
 impl<const B: bool> Engine<B> {
+    pub(super) fn fresh_gaps(
+        &self,
+        missing: &BTreeSet<(i64, usize, i64)>,
+        frames: &[TriangleWarmupFrame],
+        target: i64,
+    ) -> Vec<Gap> {
+        let mut gaps = Vec::new();
+        for &(id, index, at) in missing {
+            if at != target { continue; }
+            let Some(state) = self.states.get(&id) else { continue };
+            let Some(event) = state.windows[index].back() else { continue };
+            if event.close_at != at || event.bar.is_some() { continue; }
+            gaps.push((id, frames[index].timeframe.clone(), event.open_at, at));
+        }
+        gaps
+    }
+
     pub(super) fn warmup_gaps(&self, items: &[CatalogInstrument], frames: &[TriangleWarmupFrame],
         minute: i64, offset: &mut (usize, usize)) -> Vec<Gap> {
         let mut gaps = Vec::new();
@@ -40,8 +162,26 @@ impl<const B: bool> Engine<B> {
 
 // One bounded batch per engine. Dropping the run's JoinSet cancels outstanding I/O.
 pub(super) async fn request_windows(pool: PgPool, market: Arc<MarketDataClient>, gaps: Vec<Gap>) -> Result<(), sqlx::Error> {
+    request_batch(pool, market, gaps, None).await.map(|_| ())
+}
+
+pub(super) async fn request_uncovered(pool: PgPool, market: Arc<MarketDataClient>, gaps: Vec<Gap>, after: Cursor) -> Result<Option<Cursor>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, Gap>(
+        "select distinct g.id,g.tf,g.lo,g.hi from unnest($1::bigint[],$2::text[],$3::bigint[],$4::bigint[]) g(id,tf,lo,hi)
+         join aggregation_jobs j on j.instrument_id=g.id and j.kind='live' and j.status in ('queued','running')
+         where (j.checkpoint->'live'->'floors'->>g.tf)::bigint >= g.hi")
+        .bind(gaps.iter().map(|g| g.0).collect::<Vec<_>>())
+        .bind(gaps.iter().map(|g| g.1.as_str()).collect::<Vec<_>>())
+        .bind(gaps.iter().map(|g| g.2).collect::<Vec<_>>())
+        .bind(gaps.iter().map(|g| g.3).collect::<Vec<_>>())
+        .fetch_all(&pool).await?;
+    if rows.is_empty() { return Ok(None); }
+    request_batch(pool, market, rows, Some(after)).await
+}
+
+async fn request_batch(pool: PgPool, market: Arc<MarketDataClient>, gaps: Vec<Gap>, after: Option<Cursor>) -> Result<Option<Cursor>, sqlx::Error> {
     use futures::{stream, StreamExt};
-    let rows = sqlx::query_as::<_, (i64, String, i64, i64, String)>(
+    let mut rows = sqlx::query_as::<_, (i64, String, i64, i64, String)>(
         "with wanted as (select g.id,g.tf,g.lo,g.hi,t.revision,
           concat('live-warmup:window:',g.id,':',g.tf,':',g.lo,':',g.hi,':',t.revision) as key
           from unnest($1::bigint[],$2::text[],$3::bigint[],$4::bigint[]) g(id,tf,lo,hi)
@@ -60,6 +200,11 @@ pub(super) async fn request_windows(pool: PgPool, market: Arc<MarketDataClient>,
         .bind(gaps.iter().map(|g| g.2).collect::<Vec<_>>())
         .bind(gaps.iter().map(|g| g.3).collect::<Vec<_>>())
         .fetch_all(&pool).await?;
+    let mut cursor = None;
+    if let Some(after) = after {
+        rotate_ready(&mut rows, &after);
+        cursor = rows.last().map(|g| (g.0, g.1.clone()));
+    }
     let rejected = stream::iter(rows).map(|(id, tf, from, to, key)| {
         let market = market.clone();
         async move {
@@ -68,7 +213,7 @@ pub(super) async fn request_windows(pool: PgPool, market: Arc<MarketDataClient>,
         }
     }).buffer_unordered(4).fold(0, |sum, n| async move { sum + n }).await;
     if rejected > 0 { eprintln!("triangle warmup requests not admitted: {rejected}"); }
-    Ok(())
+    Ok(cursor)
 }
 
 // Store ranges rather than expanding a long outage into one entry per close.
