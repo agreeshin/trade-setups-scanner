@@ -49,6 +49,8 @@ export interface FixedProfileBody {
 export interface ProfileSummary {
   id: string;
   kind: "adaptive" | "manual" | "fixed";
+  /** Numeric profile id used by per-profile Telegram routes. */
+  profileId?: number;
   algorithmId: string;
   source?: { studyId: number | null; generationId: number | null };
   minSetupsPerDay?: number;

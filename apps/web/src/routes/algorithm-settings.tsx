@@ -19,7 +19,7 @@ import { useContinuousStudy } from "./use-continuous-study";
 import { useAdaptiveProfiles } from "./use-adaptive-profiles";
 import { FixedProfiles } from "./fixed-profiles";
 import { useToast } from "../components/ui/toast";
-import { AlgorithmTelegram, inheritedChannels, useTelegramRegistry } from "./telegram-channels";
+import { AlgorithmTelegram, useTelegramRegistry } from "./telegram-channels";
 import { AdaptiveLive, AdaptiveProfiles, ContinuousControls, ContinuousResearch } from "./continuous-study";
 import { ContinuousHistoryCleanup } from "./continuous-history-cleanup";
 
@@ -101,7 +101,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
       </TabsTrigger>)}
     </TabsList>
     {fixed && <TabsContent value="constant" forceMount hidden={liveMode !== "constant"} className="mt-0 min-w-0">
-    <FixedProfiles algorithm={algorithm} selected={selected && liveMode === "constant"} onSaved={refreshStates} />
+    <FixedProfiles algorithm={algorithm} selected={selected && liveMode === "constant"} onSaved={refreshStates} telegram={telegram} />
     </TabsContent>}
     <TabsContent value="flexible" forceMount hidden={liveMode !== "flexible"} className="mt-0 grid min-w-0 gap-4">
     {algorithm.version === "1" && algorithm.geometryDraft?.version === "2" &&
@@ -111,7 +111,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
         <InfoNote label="О самостоятельных адаптивных профилях">Профиль появляется только после полного принятого исследования. Stop/Play каждой строки не управляет исследованием. Research Stop и изменение очереди сохраняют профили, их рекомендации и историю. Кандидат инициализируется независимо, без повторной проверки исторического результата. Дата профиля — изменение состояния, не дата исследования.</InfoNote></div>
       {adaptive ? <AdaptiveLive controller={profiles} /> : <p role="status" className="text-sm">Адаптивный live недоступен.</p>}
       <Separator />
-      <AdaptiveProfiles algorithm={optimizerAlgorithm} controller={profiles} telegramChannels={inheritedChannels(telegram.data, algorithm.id)} />
+      <AdaptiveProfiles algorithm={optimizerAlgorithm} controller={profiles} telegram={telegram} />
     </section>
     <Separator />
     <ContinuousResearch controller={continuous}>

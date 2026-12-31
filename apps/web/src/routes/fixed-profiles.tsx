@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { Play, Plus, Settings, Square, Trash2 } from "lucide-react";
+import { Play, Plus, Send, Settings, Square, Trash2 } from "lucide-react";
 import { Alert } from "../components/ui/alert";
 import { Badge, type BadgeVariant } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -20,13 +20,17 @@ import {
 import { algorithmDisplayName, errorText, parseFixedAnalytics, type Algorithm } from "./platform-controls";
 import { AlgorithmParamFields, AnalyticsFields, defaultAnalytics, paramsDraft, versionDefaults, versionFields, type AnalyticsDraft } from "./algorithm-settings-fields";
 import { TriangleLatency, type DirectionalLiveStatus } from "./triangle-latency";
+import { effectiveTelegram, ProfileTelegramDialog, useTelegramRegistry, type ProfileTelegramTarget } from "./telegram-channels";
 
 function profileParams(profile: FixedProfile | null | undefined, algorithm: Algorithm, version: string): Record<string, string> {
   return paramsDraft(profile?.params ?? versionDefaults(algorithm, version), versionFields(algorithm, version));
 }
 
-export function FixedProfiles({ algorithm, selected, onSaved }: { algorithm: Algorithm; selected: boolean; onSaved: () => void }) {
+export function FixedProfiles({ algorithm, selected, onSaved, telegram }: {
+  algorithm: Algorithm; selected: boolean; onSaved: () => void; telegram?: ReturnType<typeof useTelegramRegistry> | undefined;
+}) {
   const toast = useToast();
+  const [telegramTarget, setTelegramTarget] = useState<ProfileTelegramTarget | null>(null);
   const [profiles, setProfiles] = useState<FixedProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -105,7 +109,7 @@ export function FixedProfiles({ algorithm, selected, onSaved }: { algorithm: Alg
     {error && <Alert variant="destructive" role="alert">{error}</Alert>}
     {!loading && !error && profiles.length === 0 && <p className="text-sm text-muted-foreground">Профилей постоянного live пока нет. Добавьте первый профиль.</p>}
     {profiles.length > 0 && <div className="overflow-x-auto"><Table aria-label={`Профили постоянного live · ${algorithmDisplayName(algorithm)}`}>
-      <TableHeader><TableRow>{["Профиль", "Параметры", "Аналитика", "Статус", "Управление профилем"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
+      <TableHeader><TableRow>{["Профиль", "Параметры", "Аналитика", "Статус", "Telegram", "Управление профилем"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
       <TableBody>{profiles.map((profile) => {
         const status = fixedStatus(profile);
         return <TableRow key={profile.id}>
@@ -113,9 +117,11 @@ export function FixedProfiles({ algorithm, selected, onSaved }: { algorithm: Alg
           <TableCell><span className="text-xs">{profileSummary(algorithm, profile)}</span></TableCell>
           <TableCell>{profile.fixedAnalytics ? `${profile.fixedAnalytics.direction.toUpperCase()} · TP ${profile.fixedAnalytics.tpPct ?? "—"}% / SL ${profile.fixedAnalytics.slPct ?? "—"}%` : "Без плана"}</TableCell>
           <TableCell><Tooltip content={<div className="grid gap-1"><span className="font-medium">{status.label}</span>{status.detail}</div>}><Badge variant={status.variant}>{status.label}</Badge></Tooltip></TableCell>
+          <TableCell>{effectiveTelegram(telegram?.data ?? null, algorithm.id, "fixed", profile.id).text}</TableCell>
           <TableCell><div className="flex flex-wrap items-center gap-1">
             <IconButton label={profile.enabled ? `Остановить профиль ${profile.id}` : `Запустить профиль ${profile.id}`} icon={profile.enabled ? Square : Play} filled disabled={busyId !== null || profile.deleteRequested === true} onClick={() => { void toggle(profile); }} />
             <IconButton label={`Настройки профиля ${profile.id}`} icon={Settings} disabled={busyId !== null} onClick={() => setDialog({ open: true, profile })} />
+            {telegram && <IconButton label={`Настройки Telegram профиля ${profile.id}`} icon={Send} disabled={telegram.busy} onClick={() => setTelegramTarget({ kind: "fixed", id: profile.id, algorithmId: algorithm.id, title: profile.label ?? `Профиль ${profile.id}` })} />}
             <IconButton label={`Создать копию профиля ${profile.id}`} icon={Plus} disabled={busyId !== null} onClick={() => setDialog({ open: true, copy: profile })} />
             <IconButton label={`Удалить профиль ${profile.id}`} icon={Trash2} disabled={busyId !== null || profile.deleteRequested === true} onClick={() => setDeleteTarget(profile)} />
             {profile.deleteRequested && <span className="text-xs">Удаление…</span>}
@@ -123,7 +129,8 @@ export function FixedProfiles({ algorithm, selected, onSaved }: { algorithm: Alg
         </TableRow>;
       })}</TableBody>
     </Table></div>}
-    <p className="text-xs text-muted-foreground">Профили постоянного live используют общие Telegram-настройки алгоритма. Статус показывает готовность инструментов после прогрева; при наведении — подробности.</p>
+    <p className="text-xs text-muted-foreground">Профили постоянного live по умолчанию используют Telegram-настройки алгоритма; кнопка Telegram в строке задаёт собственные каналы и параметры или отключает отправку. Статус показывает готовность инструментов после прогрева; при наведении — подробности.</p>
+    {telegramTarget && telegram && <ProfileTelegramDialog key={`fixed-${telegramTarget.id}`} target={telegramTarget} state={telegram} onClose={() => setTelegramTarget(null)} />}
     {dialog.open && <FixedProfileDialog key={dialog.profile?.id ?? dialog.copy?.id ?? "new"} algorithm={algorithm} state={dialog} onClose={() => setDialog({ open: false })} onSaved={() => { onSaved(); refresh(); }} onBusy={setBusyId} />}
     <Dialog open={deleteTarget !== null} onOpenChange={(open) => { if (!open && !deleting) setDeleteTarget(null); }}>
       <DialogContent>

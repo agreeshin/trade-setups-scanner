@@ -6,6 +6,8 @@ import { applyInterfaceSettings, formatUnix } from "../lib/datetime-format";
 import { AdaptiveProfiles, ContinuousControls, ContinuousResearch as ResearchSummary } from "./continuous-study";
 import type { AdaptiveProfile } from "../lib/adaptive-profiles-api";
 import type { AdaptiveProfilesController } from "./use-adaptive-profiles";
+import type { useTelegramRegistry } from "./telegram-channels";
+import type { Registry } from "../lib/telegram-api";
 import type { ContinuousController } from "./use-continuous-study";
 import { summarizeOptimizationStudy, type OptimizationSpec, type OptimizationStudy } from "../lib/optimization-api";
 import { AlgorithmsPage } from "./algorithms-page";
@@ -380,6 +382,43 @@ function profileController(patch: Partial<ContinuousSlot> = {}, processPatch: Pa
 function profileView(patch: Partial<ContinuousSlot> = {}) {
   return <ContinuousResearch algorithm={algorithm} controller={profileController(patch)} />;
 }
+
+const image = { expectancy: true, candles: false, timeframeMode: "fixed" as const, timeframe: "1m", timeframeSource: null, visibleIndicators: null, candleCount: 260, deliveryMode: "wait" as const };
+const telegramRegistry: Registry = {
+  channels: [{ id: "c1", name: "Main", telegramTitle: "Main", maskedChatId: "-100*****123", status: "ready", algorithmIds: ["future"] },
+    { id: "c2", name: "Alt", telegramTitle: "Alt", maskedChatId: "-100*****124", status: "ready", algorithmIds: ["future"] }],
+  routes: [{ algorithmId: "future", channelIds: ["c1"], mode: "immediate", image, availableIndicators: [] }],
+  profileRoutes: [{ algorithmId: "future", kind: "manual", profileId: 7, enabled: false, channelIds: ["c2"], mode: "confirmed", image: { ...image, candles: true }, availableIndicators: [] }],
+};
+
+it("shows each profile's effective Telegram route and opens the per-profile Telegram dialog on the inherited default", async () => {
+  const research = profileController({});
+  const controller = profileFixture(research);
+  if (!controller.page) throw new Error("Expected adaptive profile page fixture");
+  const adaptive = { ...asProfile(research.process!.slots[0]!), id: 5, kind: "adaptive" as const };
+  const manual: AdaptiveProfile = { ...adaptive, id: 7, kind: "manual", sourceStudyId: 42 };
+  controller.page = { ...controller.page, profiles: [adaptive, manual], total: 2 };
+  const run = vi.fn();
+  const telegram = { data: telegramRegistry, busy: false, error: "", message: "", run } as unknown as ReturnType<typeof useTelegramRegistry>;
+  render(<AdaptiveProfiles algorithm={algorithm} controller={controller} telegram={telegram} />);
+  const adaptiveTable = within(screen.getByRole("table", { name: "Адаптивные профили · Мой алгоритм" }));
+  // No override: the algorithm route is inherited and named as before.
+  expect(adaptiveTable.getByText("Main")).toBeInTheDocument();
+  expect(adaptiveTable.queryByText(/свои настройки/)).toBeNull();
+  const manualTable = within(screen.getByRole("table", { name: "Ручные профили · Мой алгоритм" }));
+  expect(manualTable.getByText("Не отправляется")).toBeInTheDocument();
+  await userEvent.click(adaptiveTable.getByRole("button", { name: "Настройки Telegram профиля 5" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Telegram профиля «Адаптивный профиль 5»" }));
+  expect(dialog.getByRole("radio", { name: "Как у алгоритма" })).toBeChecked();
+  expect(dialog.getByText("Профиль уже использует настройки алгоритма.")).toBeInTheDocument();
+  expect(dialog.getByRole("button", { name: "Сохранить" })).toBeDisabled();
+  // Choosing custom settings starts from the algorithm route's channels.
+  await userEvent.click(dialog.getByRole("radio", { name: "Свои настройки" }));
+  expect(dialog.getByRole("checkbox", { name: "Main" })).toHaveAttribute("aria-checked", "true");
+  expect(dialog.getByRole("checkbox", { name: "Alt" })).toHaveAttribute("aria-checked", "false");
+  expect(dialog.getByRole("button", { name: "Сохранить" })).toBeEnabled();
+  expect(run).not.toHaveBeenCalled();
+});
 
 function adaptiveProfileView(profilePatch: Partial<AdaptiveProfile>, processPatch: Partial<ContinuousProcess> = {}) {
   const research = profileController({}, processPatch);

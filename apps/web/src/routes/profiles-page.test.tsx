@@ -1,23 +1,36 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ProfileSummary } from "../lib/profiles-api";
 import { ProfilesPage } from "./profiles-page";
 
 const summary: ProfileSummary[] = [
-  { id: "adaptive-1", kind: "adaptive", algorithmId: "triangles_bullish", source: { studyId: 17, generationId: 21 }, minSetupsPerDay: 4, direction: "long",
+  { id: "adaptive-1", profileId: 1, kind: "adaptive", algorithmId: "triangles_bullish", source: { studyId: 17, generationId: 21 }, minSetupsPerDay: 4, direction: "long",
     selectedCell: { tpPct: 14, slPct: 4, rawR: 0.32 }, meanExpectancy: 0.21, desiredRunning: true, status: "active", activeStatus: "active", pendingStatus: null,
     liveReadinessSummary: { generationId: 21, totalInstruments: 822, readyInstruments: 815, waitingInstruments: 7, waitingReasons: [{ reason: "insufficient_history", count: 7 }], otherWaitingInstruments: 0 }, updatedAt: "2026-12-31T10:00:00Z" },
-  { id: "manual-9", kind: "manual", algorithmId: "triangles_bearish", source: { studyId: 42, generationId: null }, minSetupsPerDay: 2, direction: "short", selectedCell: null,
+  { id: "manual-9", profileId: 9, kind: "manual", algorithmId: "triangles_bearish", source: { studyId: 42, generationId: null }, minSetupsPerDay: 2, direction: "short", selectedCell: null,
     desiredRunning: true, status: "warming", activeStatus: "inactive", pendingStatus: "warming", pendingGenerationId: 30, liveReadinessSummary: null, blockingReason: null },
-  { id: "fixed-1", kind: "fixed", algorithmId: "triangles_bullish", label: "Профиль 1", algorithmVersion: "1", enabled: true,
+  { id: "fixed-1", profileId: 1, kind: "fixed", algorithmId: "triangles_bullish", label: "Профиль 1", algorithmVersion: "1", enabled: true,
     status: { state: "partial", ready: 812, total: 848, waiting: 36, errors: 0, lastScanAt: "2026-12-31T10:00:00Z" }, fixedAnalytics: { direction: "long", tpPct: 4, slPct: 2, timeShiftMinutes: 0, priceChangePct: null } },
-  { id: "fixed-2", kind: "fixed", algorithmId: "triangles_bullish", label: "Профиль 2", algorithmVersion: "1", enabled: false, status: { state: "stopped", ready: 0, total: 0, waiting: 0, errors: 0 }, fixedAnalytics: null },
+  { id: "fixed-2", profileId: 2, kind: "fixed", algorithmId: "triangles_bullish", label: "Профиль 2", algorithmVersion: "1", enabled: false, status: { state: "stopped", ready: 0, total: 0, waiting: 0, errors: 0 }, fixedAnalytics: null },
 ];
+
+const image = { expectancy: true, candles: false, timeframeMode: "fixed", timeframe: "1m", timeframeSource: null, visibleIndicators: null, candleCount: 260, deliveryMode: "wait" };
+const route = (algorithmId: string, channelIds: string[]) => ({ algorithmId, channelIds, mode: "immediate", image, availableIndicators: [] });
+const registry = {
+  channels: [{ id: "main", name: "Основной", telegramTitle: "Основной", maskedChatId: "-100*****1", status: "ready", algorithmIds: ["triangles_bullish", "triangles_bearish"] },
+    { id: "alt", name: "Запасной", telegramTitle: "Запасной", maskedChatId: "-100*****2", status: "ready", algorithmIds: ["triangles_bullish"] }],
+  routes: [route("triangles_bullish", ["main"]), route("triangles_bearish", ["main"])],
+  profileRoutes: [
+    { ...route("triangles_bearish", ["alt"]), kind: "manual", profileId: 9, enabled: false },
+    { ...route("triangles_bullish", ["alt"]), kind: "fixed", profileId: 1, enabled: true },
+  ],
+};
 
 beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn((path: string) => {
     if (path === "/v1/profiles") return Promise.resolve(Response.json({ profiles: summary }));
     if (path === "/v1/algorithms?scope=manual") return Promise.resolve(Response.json({ algorithms: [{ id: "triangles_bullish", name: "Бычьи треугольники", externalName: "Бычьи треугольники" }, { id: "triangles_bearish", name: "Медвежьи треугольники" }] }));
+    if (path === "/v1/telegram/channels") return Promise.resolve(Response.json(registry));
     return Promise.resolve(Response.json({}));
   }));
 });
@@ -64,4 +77,17 @@ it("filters to running profiles only without offering any controls", async () =>
   expect(rows()).toHaveLength(3);
   expect(within(table()).queryByText("Остановлен")).toBeNull();
   expect(within(table()).queryByText("Профиль 2")).toBeNull();
+});
+
+it("shows the effective Telegram route per profile: inherited, custom or not sent", async () => {
+  render(<ProfilesPage />);
+  const table = await screen.findByRole("table", { name: "Сводные профили" });
+  const [adaptive, manual, custom, stopped] = within(table).getAllByRole("row").slice(1) as [HTMLElement, HTMLElement, HTMLElement, HTMLElement];
+  const telegramCell = (row: HTMLElement) => row.querySelectorAll("td")[5]!;
+  await waitFor(() => expect(telegramCell(adaptive)).toHaveTextContent("Основной"));
+  expect(telegramCell(manual)).toHaveTextContent("Не отправляется");
+  expect(telegramCell(custom)).toHaveTextContent("Запасной · свои настройки");
+  // A profile without an override inherits even when another profile of the same algorithm has one.
+  expect(telegramCell(stopped)).toHaveTextContent("Основной");
+  expect(screen.queryByRole("button", { name: /Telegram/ })).toBeNull();
 });

@@ -4,6 +4,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ToastProvider } from "../components/ui/toast";
 import type { FixedProfile, FixedProfileStatus } from "../lib/profiles-api";
 import { FixedProfiles } from "./fixed-profiles";
+import { useTelegramRegistry } from "./telegram-channels";
+import type { Registry, TelegramImageSettings } from "../lib/telegram-api";
 import type { Algorithm } from "./platform-controls";
 
 const algorithm: Algorithm = {
@@ -26,15 +28,33 @@ let createStatus: number;
 let createError: string;
 const requests: { path: string; method: string; body: unknown }[] = [];
 const json = (value: unknown, code = 200) => Promise.resolve(new Response(JSON.stringify(value), { status: code }));
+const image: TelegramImageSettings = { expectancy: true, candles: false, timeframeMode: "fixed", timeframe: "1m", timeframeSource: null, visibleIndicators: null, candleCount: 260, deliveryMode: "wait" };
+let registry: Registry;
 
 beforeEach(() => {
   requests.length = 0;
   createStatus = 201;
   createError = "profile_duplicate";
   profiles = [];
+  registry = {
+    channels: [{ id: "main", name: "Основной", telegramTitle: "Основной", maskedChatId: "-100*****1", status: "ready", algorithmIds: [algorithm.id] },
+      { id: "alt", name: "Запасной", telegramTitle: "Запасной", maskedChatId: "-100*****2", status: "ready", algorithmIds: [] }],
+    routes: [{ algorithmId: algorithm.id, channelIds: ["main"], mode: "immediate", image, availableIndicators: [] }],
+    profileRoutes: [],
+  };
   vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
     requests.push({ path, method, body: typeof init?.body === "string" ? JSON.parse(init.body) as unknown : null });
+    if (path === "/v1/telegram/channels") return json(registry);
+    if (method === "PUT" && path === "/v1/telegram/profile-routes/fixed/1") {
+      const body = requests.at(-1)!.body as { mode: "immediate" | "confirmed"; channelIds: string[]; image: typeof image; enabled: boolean };
+      registry = { ...registry, profileRoutes: [{ algorithmId: algorithm.id, kind: "fixed", profileId: 1, enabled: body.enabled, channelIds: body.channelIds, mode: body.mode, image: body.image, availableIndicators: [] }] };
+      return json(registry);
+    }
+    if (method === "DELETE" && path === "/v1/telegram/profile-routes/fixed/1") {
+      registry = { ...registry, profileRoutes: [] };
+      return json(registry);
+    }
     if (path.startsWith("/v1/fixed-profiles?")) return json({ profiles });
     if (path === "/v1/fixed-profiles" && method === "POST") return createStatus === 201 ? json({ ...profile(9), ...requests.at(-1)?.body as object }, 201) : json({ error: createError }, createStatus);
     if (/^\/v1\/fixed-profiles\/\d+\/(start|stop)$/.test(path)) return json({ id: 1, enabled: path.endsWith("/start") });
@@ -146,4 +166,57 @@ it("deletes through confirmation after the server reports stop-then-delete", asy
   expect(requests.find((request) => request.method === "DELETE")).toMatchObject({ path: "/v1/fixed-profiles/1" });
   expect(await screen.findByText(/Профиль будет удалён после остановки\./)).toBeVisible();
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+});
+
+/** The page wires the shared registry controller into the fixed profile table. */
+function TelegramFixedProfiles({ onSaved }: { onSaved: () => void }) {
+  const telegram = useTelegramRegistry(true);
+  return <FixedProfiles algorithm={algorithm} selected onSaved={onSaved} telegram={telegram} />;
+}
+const telegramCell = (id: number) => row(id).querySelectorAll("td")[4]!;
+
+it("shows the inherited Telegram route and lets a profile override it or stop sending without a restart", async () => {
+  profiles = [profile(1), profile(2, { enabled: true })];
+  const onSaved = vi.fn();
+  render(<ToastProvider><TelegramFixedProfiles onSaved={onSaved} /></ToastProvider>);
+  await screen.findByRole("table", { name: /Профили постоянного live/ });
+  await waitFor(() => expect(telegramCell(1)).toHaveTextContent("Основной"));
+  expect(requests.filter((request) => request.method === "PUT")).toHaveLength(0);
+  await userEvent.click(screen.getByRole("button", { name: "Настройки Telegram профиля 1" }));
+  let dialog = within(await screen.findByRole("dialog", { name: "Telegram профиля «Профиль 1»" }));
+  expect(dialog.getByRole("radio", { name: "Как у алгоритма" })).toBeChecked();
+  await userEvent.click(dialog.getByRole("radio", { name: "Свои настройки" }));
+  await userEvent.click(dialog.getByRole("checkbox", { name: "Запасной" }));
+  await userEvent.click(dialog.getByRole("checkbox", { name: "Основной" }));
+  await userEvent.click(dialog.getByRole("radio", { name: "После подтверждения условий входа" }));
+  await userEvent.click(dialog.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(requests.find((request) => request.method === "PUT")?.body).toEqual({ mode: "confirmed", channelIds: ["alt"], image, enabled: true });
+  expect(await screen.findByText(/Настройки Telegram профиля «Профиль 1» сохранены\./)).toBeVisible();
+  await waitFor(() => expect(telegramCell(1)).toHaveTextContent("Запасной · свои настройки"));
+  expect(telegramCell(2)).toHaveTextContent("Основной");
+  // Telegram changes never touch Start/Stop: no fixed-profile command was sent.
+  expect(requests.filter((request) => request.path.startsWith("/v1/fixed-profiles/") && request.method === "POST")).toHaveLength(0);
+
+  // "Do not send" keeps the saved route but disables delivery.
+  await userEvent.click(screen.getByRole("button", { name: "Настройки Telegram профиля 1" }));
+  dialog = within(await screen.findByRole("dialog", { name: "Telegram профиля «Профиль 1»" }));
+  expect(dialog.getByRole("radio", { name: "Свои настройки" })).toBeChecked();
+  await userEvent.click(dialog.getByRole("radio", { name: "Не отправлять в Telegram" }));
+  await userEvent.click(dialog.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(requests.filter((request) => request.method === "PUT").at(-1)?.body).toMatchObject({ channelIds: ["alt"], enabled: false });
+  await waitFor(() => expect(telegramCell(1)).toHaveTextContent("Не отправляется"));
+  expect(await screen.findByText(/Telegram отключён для профиля «Профиль 1»/)).toBeVisible();
+
+  // Back to inheritance deletes the override and the algorithm route shows again.
+  await userEvent.click(screen.getByRole("button", { name: "Настройки Telegram профиля 1" }));
+  dialog = within(await screen.findByRole("dialog", { name: "Telegram профиля «Профиль 1»" }));
+  expect(dialog.getByRole("radio", { name: "Не отправлять в Telegram" })).toBeChecked();
+  await userEvent.click(dialog.getByRole("radio", { name: "Как у алгоритма" }));
+  await userEvent.click(dialog.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(requests.find((request) => request.method === "DELETE")?.path).toBe("/v1/telegram/profile-routes/fixed/1");
+  await waitFor(() => expect(telegramCell(1)).toHaveTextContent("Основной"));
+  expect(await screen.findByText(/снова наследует настройки алгоритма/)).toBeVisible();
 });

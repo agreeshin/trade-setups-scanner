@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { CircleCheck, Pause, Play, RefreshCw, Settings, Square, Trash2 } from "lucide-react";
+import { CircleCheck, Pause, Play, RefreshCw, Send, Settings, Square, Trash2 } from "lucide-react";
 import type { AdaptiveProfilesController } from "./use-adaptive-profiles";
 import type { AdaptiveProfile } from "../lib/adaptive-profiles-api";
 import { Alert } from "../components/ui/alert";
@@ -25,6 +25,7 @@ import { ANALYTICS_BASELINE, ANALYTICS_SEARCH_FIELDS, buildContinuousConfig, ini
 import { OptimizationFields } from "./optimization-fields";
 import type { CatalogInstrument } from "./instrument-picker";
 import { algorithmDisplayName, errorText, type Algorithm } from "./platform-controls";
+import { effectiveTelegram, ProfileTelegramDialog, useTelegramRegistry, type ProfileTelegramTarget } from "./telegram-channels";
 import type { ContinuousController } from "./use-continuous-study";
 import { applyOptimizationDraftScope, createOptimizationDraft, restoreOptimizationDraft, useOptimizationDraftSave, type OptimizationFormDraft } from "./optimization-draft";
 
@@ -233,11 +234,15 @@ export function AdaptiveLive({ controller }: { controller: AdaptiveProfilesContr
   </div>;
 }
 
-export function AdaptiveProfiles({ algorithm, controller, telegramChannels }: { algorithm: Algorithm; controller: AdaptiveProfilesController; telegramChannels?: string }) {
+export function AdaptiveProfiles({ algorithm, controller, telegram }: {
+  algorithm: Algorithm; controller: AdaptiveProfilesController; telegram?: ReturnType<typeof useTelegramRegistry> | undefined;
+}) {
   const allProfiles = controller.page?.profiles ?? [];
   const profiles = allProfiles.filter((profile) => profile.kind === "adaptive");
   const manualProfiles = allProfiles.filter((profile) => profile.kind === "manual");
   const adaptive = algorithm.liveSupport?.adaptive ?? true;
+  const [telegramTarget, setTelegramTarget] = useState<ProfileTelegramTarget | null>(null);
+  const telegramCell = (profile: AdaptiveProfile) => effectiveTelegram(telegram?.data ?? null, algorithm.id, profile.kind, profile.id).text;
   return <div className="grid min-w-0 gap-4">
     <div className="flex items-center justify-center gap-2 text-center"><h5 className="font-semibold">Профили алгоритмов</h5><InfoNote label="О профилях алгоритма">Адаптивные профили обновляются исследованиями по порогу «Минимум сетапов в день»; профили, добавленные вручную, закреплены за выбранным исследованием и не заменяются новыми. Кандидат инициализируется независимо, без повторной проверки исторического результата. Дата профиля — изменение состояния, не дата исследования. Stop исследования и удаление порога из очереди сохраняют профили.</InfoNote></div>
     {controller.loading && <Spinner label="Проверка самостоятельных профилей" />}
@@ -256,17 +261,20 @@ export function AdaptiveProfiles({ algorithm, controller, telegramChannels }: { 
           <TableCell><SlotMatrixMean slot={profile} /></TableCell>
           <TableCell>{profile.activeGenerationId !== null && profile.selectedCell ? <>{`${profile.direction?.toUpperCase() ?? ""} · TP ${profile.selectedCell.tpPct}% / SL ${profile.selectedCell.slPct}% · ${profile.selectedCell.rawR.toFixed(2)} R`}{profile.selectedCell.forecastR !== undefined && <p className="text-xs">Выбор по прогнозу: {profile.selectedCell.forecastR.toFixed(2)} R · score матрицы {profile.selectedCell.forecastMatrixR?.toFixed(2) ?? "—"} R</p>}</> : "Нет пригодного результата"}</TableCell>
           <TableCell>{profile.updatedAt ? formatIsoDateTime(profile.updatedAt) : "—"}</TableCell>
-          <TableCell>{telegramChannels ?? "Нет данных"}</TableCell>
-          {adaptive && <TableCell><ProfileControl profile={profile} controller={controller} /></TableCell>}
+          <TableCell>{telegramCell(profile)}</TableCell>
+          {adaptive && <TableCell><div className="flex flex-wrap items-start gap-1"><ProfileControl profile={profile} controller={controller} />
+            {telegram && <IconButton label={`Настройки Telegram профиля ${profile.id}`} icon={Send} disabled={telegram.busy} onClick={() => setTelegramTarget({ kind: "adaptive", id: profile.id, algorithmId: algorithm.id, title: `Адаптивный профиль ${profile.id}` })} />}
+          </div></TableCell>}
         </TableRow>)}</TableBody>
       </Table></div>
       {profiles.length === 0 && <p className="text-sm text-muted-foreground">Принятых адаптивных профилей пока нет. Настройка исследования сама по себе профиль не создаёт.</p>}
       </section>
-      <ManualProfiles algorithm={algorithm} controller={controller} profiles={manualProfiles} />
-      <p className="text-xs text-muted-foreground">Всего профилей: {controller.page.total} · квоты: всего {controller.page.limits.totalProfiles}, active/warming {controller.page.limits.runningProfiles}.</p>
+      <ManualProfiles algorithm={algorithm} controller={controller} profiles={manualProfiles} telegram={telegram} onTelegram={setTelegramTarget} />
+      <p className="text-xs text-muted-foreground">Всего профилей: {controller.page.total} · квоты: всего {controller.page.limits.totalProfiles}, active/warming {controller.page.limits.runningProfiles}. Колонка Telegram показывает эффективные адресата: унаследованные от алгоритма, собственные или «Не отправляется».</p>
       {(controller.page.total > 50 || controller.offset > 0) && <div className="flex gap-2"><Button type="button" variant="outline" disabled={controller.offset === 0 || !controller.available} onClick={() => controller.setOffset(Math.max(0, controller.offset - 50))}>Предыдущие профили</Button><Button type="button" variant="outline" disabled={controller.offset + 50 >= controller.page.total || !controller.available} onClick={() => controller.setOffset(controller.offset + 50)}>Следующие профили</Button></div>}
       {controller.page.blockedHandoffs.map((handoff) => <Alert key={handoff.generationId} variant="destructive" role="alert">Результат поколения #{handoff.generationId} сохранён, профиль не допущен: {pendingErrorMessage(handoff.error)}</Alert>)}
     </>}
+    {telegramTarget && telegram && <ProfileTelegramDialog key={`${telegramTarget.kind}-${telegramTarget.id}`} target={telegramTarget} state={telegram} onClose={() => setTelegramTarget(null)} />}
   </div>;
 }
 
@@ -283,7 +291,10 @@ function ProfileStatusBadge({ profile, available }: { profile: AdaptiveProfile; 
   </div>}><Badge variant={status.variant}>{status.label}</Badge></Tooltip>;
 }
 
-function ManualProfiles({ algorithm, controller, profiles }: { algorithm: Algorithm; controller: AdaptiveProfilesController; profiles: AdaptiveProfile[] }) {
+function ManualProfiles({ algorithm, controller, profiles, telegram, onTelegram }: {
+  algorithm: Algorithm; controller: AdaptiveProfilesController; profiles: AdaptiveProfile[];
+  telegram?: ReturnType<typeof useTelegramRegistry> | undefined; onTelegram: (target: ProfileTelegramTarget) => void;
+}) {
   const toast = useToast();
   const [deleteTarget, setDeleteTarget] = useState<AdaptiveProfile | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -300,15 +311,19 @@ function ManualProfiles({ algorithm, controller, profiles }: { algorithm: Algori
   return <section className="grid gap-2">
     <div className="flex items-center gap-2"><h6 className="font-semibold">Профили, добавленные вручную</h6><InfoNote label="О ручных профилях">Профиль закрепляется за выбранным завершённым исследованием и сразу активируется. Новые исследования его не заменяют. Удаление сначала останавливает профиль, затем убирает его из списка; опубликованные сетапы сохраняются.</InfoNote></div>
     {profiles.length === 0 ? <p className="text-sm text-muted-foreground">Ручных профилей пока нет. Добавьте профиль кнопкой в строке завершённого исследования.</p> : <div className="overflow-x-auto"><Table aria-label={`Ручные профили · ${algorithmDisplayName(algorithm)}`}>
-      <TableHeader><TableRow>{["ID", "Источник", "Направление / TP-SL", "Среднее МО", "Статус", "Действия"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
+      <TableHeader><TableRow>{["ID", "Источник", "Направление / TP-SL", "Среднее МО", "Статус", "Telegram", "Действия"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
       <TableBody>{profiles.map((profile) => <TableRow key={profile.id}>
         <TableCell>{profile.id}</TableCell>
         <TableCell>{(profile.sourceStudyId ?? profile.studyId) === null ? "—" : `Исследование #${profile.sourceStudyId ?? profile.studyId}`}</TableCell>
         <TableCell>{profile.selectedCell ? <>{`${profile.direction?.toUpperCase() ?? ""} · TP ${profile.selectedCell.tpPct}% / SL ${profile.selectedCell.slPct}% · ${profile.selectedCell.rawR.toFixed(2)} R`}</> : "Нет пригодного результата"}</TableCell>
         <TableCell><SlotMatrixMean slot={profile} /></TableCell>
         <TableCell><ProfileStatusBadge profile={profile} available={controller.available} /></TableCell>
+        <TableCell>{effectiveTelegram(telegram?.data ?? null, algorithm.id, "manual", profile.id).text}</TableCell>
         <TableCell><div className="grid gap-1">
-          <IconButton label={`Удалить профиль ${profile.id}`} icon={Trash2} disabled={!controller.available || controller.deletingManual[profile.id] === true || profile.deletePending === true || profile.deleteRequested === true} onClick={() => setDeleteTarget(profile)} />
+          <div className="flex flex-wrap gap-1">
+            {telegram && <IconButton label={`Настройки Telegram профиля ${profile.id}`} icon={Send} disabled={telegram.busy} onClick={() => onTelegram({ kind: "manual", id: profile.id, algorithmId: algorithm.id, title: `Ручной профиль ${profile.id}` })} />}
+            <IconButton label={`Удалить профиль ${profile.id}`} icon={Trash2} disabled={!controller.available || controller.deletingManual[profile.id] === true || profile.deletePending === true || profile.deleteRequested === true} onClick={() => setDeleteTarget(profile)} />
+          </div>
           {(profile.deletePending === true || profile.deleteRequested === true) && <span className="text-xs">Удаление…</span>}
           {controller.rowErrors[profile.id] && <Alert variant="destructive" role="alert">{controller.rowErrors[profile.id]}</Alert>}
         </div></TableCell>

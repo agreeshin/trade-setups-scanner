@@ -9,7 +9,7 @@ import { Tooltip } from "../components/ui/tooltip";
 import { fetchPlatform, type PlatformState } from "../lib/platform-api";
 import { fixedSummaryStatus, listProfileSummary, type ProfileSummary } from "../lib/profiles-api";
 import { errorText } from "./platform-controls";
-import { inheritedChannels, useTelegramRegistry } from "./telegram-channels";
+import { effectiveTelegram, useTelegramRegistry } from "./telegram-channels";
 import { blockingReasonText } from "./continuous-study";
 
 export function ProfilesPage() {
@@ -48,7 +48,7 @@ export function ProfilesPage() {
   const names = useMemo(() => new Map(algorithms.kind === "ready" ? algorithms.data.algorithms.map((algorithm) => [algorithm.id, algorithm.externalName ?? algorithm.name] as const) : []), [algorithms]);
   const profiles = state.kind === "ready" ? state.data.profiles.filter((profile) => filter === "all" || (profile.kind === "fixed" ? profile.enabled : profile.desiredRunning)) : [];
   return <section aria-labelledby="profiles-heading" className="grid gap-4">
-    <PageHeader id="profiles-heading" title="Профили" description="Сводная картина всех профилей, которые выпускают сетапы и передают их в Telegram. Страница только отображает статусы; управление остаётся на странице «Алгоритмы»." />
+    <PageHeader id="profiles-heading" title="Профили" description="Сводная картина всех профилей, которые выпускают сетапы и передают их в Telegram. Колонка Telegram показывает эффективные адресата: унаследованные от алгоритма, собственные или «Не отправляется». Страница только отображает статусы; управление остаётся на странице «Алгоритмы»." />
     <div className="flex flex-wrap items-center justify-between gap-2">
       <Select aria-label="Фильтр профилей" value={filter} onChange={(event) => setFilter(event.target.value === "active" ? "active" : "all")}>
         <option value="all">Все профили</option>
@@ -69,7 +69,7 @@ export function ProfilesPage() {
             <TableCell>{profile.kind === "fixed" ? `${profile.label ?? "Профиль"} · v${profile.algorithmVersion ?? "1"}` : profile.source?.studyId != null ? `Исследование #${profile.source.studyId}` : `Поколение #${profile.source?.generationId ?? "—"}`}</TableCell>
             <TableCell>{profile.kind === "fixed" ? `${profile.fixedAnalytics?.direction.toUpperCase() ?? "—"} · TP ${profile.fixedAnalytics?.tpPct ?? "—"}% / SL ${profile.fixedAnalytics?.slPct ?? "—"}%` : profile.selectedCell ? `${profile.direction?.toUpperCase() ?? ""} · TP ${profile.selectedCell.tpPct}% / SL ${profile.selectedCell.slPct}% · ${profile.selectedCell.rawR.toFixed(2)} R` : "—"}</TableCell>
             <TableCell><Tooltip content={<div className="grid gap-1"><span className="font-medium">{status.label}</span>{status.detail}</div>}><Badge variant={status.variant}>{status.label}</Badge></Tooltip></TableCell>
-            <TableCell>{inheritedChannels(telegram.data, profile.algorithmId)}</TableCell>
+            <TableCell>{effectiveTelegram(telegram.data, profile.algorithmId, profile.kind, profile.profileId).text}</TableCell>
           </TableRow>;
         })}</TableBody>
       </Table></div>}
