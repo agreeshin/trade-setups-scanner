@@ -791,7 +791,8 @@ export class ChartAdapter {
           return;
         }
       }
-      if (!this.loadAgain && this.target && !missingChartRanges(this.target, this.covered).length && !this.dragging && !this.wheelPending && this.canLoad() && !controller.signal.aborted) void this.loadIndicators(controller.signal);
+      // A pending timer owns the next pass even before it can set loadAgain.
+      if (this.timer === undefined && !this.loadAgain && this.target && !missingChartRanges(this.target, this.covered).length && !this.dragging && !this.wheelPending && this.canLoad() && !controller.signal.aborted) void this.loadIndicators(controller.signal);
     } catch (error) {
       if (!controller.signal.aborted) this.failure = error instanceof Error ? error.message : "Не удалось загрузить график.";
     } finally {

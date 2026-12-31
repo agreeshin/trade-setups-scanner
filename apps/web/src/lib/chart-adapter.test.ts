@@ -787,6 +787,21 @@ function indicatorTransport(post?: (body: { scope: IndicatorScope; instances: In
   return requests;
 }
 describe("indicators share the committed navigation plan but not candle failures", () => {
+  it("loads a layer once when settings arrive just before candle history resolves", async () => {
+    let finish!: (response: Response) => void;
+    historical = () => new Promise<Response>((resolve) => { finish = resolve; });
+    remount({ initialView: { from: 60_000, to: 60_240, priceRange: null } });
+    await tick(0);
+    const requests = indicatorTransport(async (body) => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return new Response(JSON.stringify(chartIndicatorResponseFixture(body.scope, body.instances)));
+    });
+    adapter.setIndicators([indicatorSetting("rsi-wilder")]);
+    finish(json(initial));
+    await tick(100);
+    expect(requests).toHaveLength(1);
+    expect(layer.update.mock.calls.some(([, response]) => response?.instances.length === 1)).toBe(true);
+  });
   it("retries a changed candle page and metadata anchor without exposing a manual retry", async () => {
     let attempts = 0;
     const conflict = () => Promise.resolve(new Response(JSON.stringify({ error: "chart_source_changed" }), { status: 409 }));
