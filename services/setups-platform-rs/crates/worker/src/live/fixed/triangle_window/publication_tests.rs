@@ -2042,7 +2042,7 @@ async fn two_profiles_share_one_frame_read_and_publish_under_their_own_identity(
         }
     }
     shared.persist(&selected, end, &mut batch, &current, &stop).await.unwrap();
-    let published = sqlx::query_as::<_, (i64, i64, Value)>("select fixed_profile_id,count(*),min(fixed_recommendation) from live_setups where algorithm_id='triangles_bullish' group by fixed_profile_id order by fixed_profile_id")
+    let published = sqlx::query_as::<_, (i64, i64, Value)>("select fixed_profile_id,count(*),(array_agg(fixed_recommendation))[1] from live_setups where algorithm_id='triangles_bullish' group by fixed_profile_id order by fixed_profile_id")
         .fetch_all(pool).await.unwrap();
     assert_eq!(published.iter().map(|(id, count, _)| (*id, *count)).collect::<Vec<_>>(), [(first, 3), (second, 3)]);
     assert_eq!(published[0].2["tpPct"], 4.0);

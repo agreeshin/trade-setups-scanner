@@ -1325,24 +1325,18 @@ impl<const B: bool> Engine<B> {
 
     /// One transaction for the whole engine: fence every detector, stage each
     /// detector's checkpoints, publish its setups, then advance its cursors.
-    /// For a detector an instrument takes part when it was evaluated this pass
-    /// (`outcome.recent`) or is being admitted for the first time.
+    /// Every selected instrument takes part for each detector that holds a
+    /// state for it (the caller already narrowed `selected` to this batch).
     fn detector_items(
         &self,
         detector_index: usize,
         selected: &[CatalogInstrument],
-        outcome: &BatchOutcome,
+        _outcome: &BatchOutcome,
     ) -> Vec<CatalogInstrument> {
         let detector = &self.detectors[detector_index];
         selected
             .iter()
-            .filter(|item| {
-                outcome.recent.contains_key(&(detector_index, item.id))
-                    || detector
-                        .states
-                        .get(&item.id)
-                        .is_some_and(|state| state.generation == 0)
-            })
+            .filter(|item| detector.states.contains_key(&item.id))
             .cloned()
             .collect()
     }
