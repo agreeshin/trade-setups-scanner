@@ -1517,7 +1517,7 @@ const indicatorWorkspace = (indicators: ChartIndicator[]): ChartWorkspace => ({ 
 async function openIndicators(page: Page) {
   await page.getByRole("button", { name: "Индикаторы", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Индикаторы", exact: true });
-  await expect(dialog.getByRole("button", { name: "Добавить RSI" })).toBeEnabled();
+  await expect(dialog.getByRole("button", { name: "Добавить RSI", exact: true })).toBeEnabled();
   return dialog;
 }
 async function renderedRsiRatio(page: Page) {
