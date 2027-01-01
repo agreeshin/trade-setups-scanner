@@ -305,6 +305,16 @@ async fn manual_archive_metrics_reach_live_profile() {
         }
         let check_limit = algorithm == "price_volume_spike" && mode == "mean";
         if check_limit {
+            sqlx::query("update continuous_generations set accepted=true where id=$1")
+                .bind(generation).execute(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,'admin',$2)")
+                .bind(generation).bind(research).execute(&pool).await.unwrap();
+            assert!(matches!(create(&pool,"admin",study).await.unwrap(),
+                ManualProfileOutcome::Conflict("profile_already_exists_for_study")));
+            sqlx::query("update adaptive_profile_handoffs set status='superseded' where generation_id=$1")
+                .bind(generation).execute(&pool).await.unwrap();
+            sqlx::query("update continuous_generations set accepted=false where id=$1")
+                .bind(generation).execute(&pool).await.unwrap();
             sqlx::query("insert into adaptive_profile_limits(owner_id,total_profiles,running_profiles) values('admin',30,1)")
                 .execute(&pool).await.unwrap();
             assert!(matches!(create(&pool,"admin",id).await.unwrap(), ManualProfileOutcome::Conflict(_)));
@@ -352,6 +362,17 @@ async fn manual_archive_metrics_reach_live_profile() {
         }
         assert!(!sqlx::query_scalar::<_,bool>("select accepted from continuous_generations where id=$1")
             .bind(generation).fetch_one(&pool).await.unwrap());
+        if check_limit {
+            // Replay a legacy handoff committed before the manual reservation check existed.
+            sqlx::query("update continuous_generations set accepted=true where id=$1")
+                .bind(generation).execute(&pool).await.unwrap();
+            sqlx::query("update adaptive_profile_handoffs set status='pending' where generation_id=$1")
+                .bind(generation).execute(&pool).await.unwrap();
+            assert_eq!(continuous::profiles::accept_handoffs(&pool,"admin").await.unwrap(),1);
+            assert!(sqlx::query_scalar::<_,bool>("select status='blocked' and error->>'code'='profile_already_exists_for_study'
+                and not exists(select from adaptive_profiles where id=$2) from adaptive_profile_handoffs where generation_id=$1")
+                .bind(generation).bind(research).fetch_one(&pool).await.unwrap());
+        }
     }
     }
     pool.close().await;

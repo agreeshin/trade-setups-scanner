@@ -258,6 +258,24 @@ async fn accept_handoffs_inner(
             .await?;
             continue;
         }
+        if let Some(study) = row.try_get::<Option<i64>, _>("study_id")? {
+            let reserved: bool = sqlx::query_scalar(
+                "select exists(select from adaptive_profiles where owner_id=$1
+                 and source_study_id=$2 and deleted_at is null)",
+            )
+            .bind(owner)
+            .bind(study)
+            .fetch_one(&mut *tx)
+            .await?;
+            if reserved {
+                fields["outcome"] = "blocked".into();
+                fields["reason"] = "profile_already_exists_for_study".into();
+                sqlx::query("update adaptive_profile_handoffs set status='blocked',error=$2 where generation_id=$1")
+                    .bind(generation).bind(json!({"code":"profile_already_exists_for_study"}))
+                    .execute(&mut *tx).await?;
+                continue;
+            }
+        }
         let mut running = current
             .as_ref()
             .is_none_or(|r| r.get::<bool, _>("desired_running"));

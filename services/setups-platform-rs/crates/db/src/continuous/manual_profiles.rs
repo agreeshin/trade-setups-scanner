@@ -106,6 +106,10 @@ pub async fn create(
                         select id from continuous_generations
                         where owner_id=$1 and study_id=$2))
            ) or exists(
+             select 1 from adaptive_profile_handoffs h
+             join continuous_generations g on g.id=h.generation_id
+             where h.owner_id=$1 and h.status='pending' and g.study_id=$2
+           ) or exists(
              select 1 from continuous_slots s
              where s.owner_id=$1
                and (s.active_generation_id in (
