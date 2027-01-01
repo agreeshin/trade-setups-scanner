@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Link } from "react-router";
 import { Alert } from "../components/ui/alert";
 import { Badge, runStatusVariant } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -13,8 +12,9 @@ import { Select } from "../components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { apiFetch, fetchPlatform, type PlatformState } from "../lib/platform-api";
 import { parameterLabels } from "../lib/parameter-labels";
-import { algorithmParameterDisplayLabel, formatParameter, getParameter, parameterText, parseParameter, setParameter, type AlgorithmParams } from "../lib/algorithm-parameters";
-import { ParameterInput } from "../components/algorithm-parameter-input";
+import { formatParameter, type AlgorithmParams } from "../lib/algorithm-parameters";
+import { RunAlgorithmSettingsDialog, RUN_ALGORITHM_SETTINGS_KEY, defaultRunSettings, describeRunSettings, materializeRunParams, parseRunSettings, type RunAlgorithmSettings, type SavedRunAlgorithmSettings } from "./run-algorithm-settings";
+import { parseFixedAnalytics } from "./platform-controls";
 import { endOfRangeDateChange, errorText, localDateInput, localTime, localTimezoneLabel, replayRange, savePreference, utcMidnightOnDateChange, writePlatform, type Algorithm, type ReplaySetupRow } from "./platform-controls";
 import { SetupTable } from "./setup-table";
 import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
@@ -51,7 +51,7 @@ interface RunRow {
   actualRevision?: number | null;
   actualJobId?: string | null;
 }
-interface ReplayForm { symbols: string; from: string; to: string; algorithmId: string; geometry?: Record<string, string> | undefined }
+interface ReplayForm { symbols: string; from: string; to: string; algorithmId: string }
 interface RunDetail { run: RunRow; setups: ReplaySetupRow[]; offset: number; limit: number; total: number }
 const RUN_STATUS_LABELS: Record<string, string> = { queued: "В очереди", running: "Выполняется", cancel_requested: "Отмена запрошена" };
 const RUN_ORIGIN_FILTERS = [
@@ -159,6 +159,10 @@ function PencilIcon() {
   return <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4" aria-hidden="true"><path d="m16 3 5 5-12 12-6 1 1-6Z" /><path d="m14 5 5 5" /></svg>;
 }
 
+function SettingsIcon() {
+  return <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" /><circle cx="12" cy="12" r="3" /></svg>;
+}
+
 function RunNameEditor({ run, onSaved }: { run: RunRow; onSaved: () => void }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(run.name);
@@ -218,6 +222,18 @@ export function RunsPage() {
   const [algorithms, setAlgorithms] = useState<PlatformState<{ algorithms: Algorithm[] }>>({ kind: "loading" });
   const selectedAlgorithm = algorithms.kind === "ready" ? algorithms.data.algorithms.find(item => item.id === form.algorithmId) : undefined;
   const geometry = selectedAlgorithm?.geometryDraft;
+  // Per-algorithm run settings (params/version/analytics) live in user preferences, not in the algorithm card.
+  const [runSettings, setRunSettings] = useState<SavedRunAlgorithmSettings>({});
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const currentRunSettings = selectedAlgorithm ? runSettings[selectedAlgorithm.id] ?? defaultRunSettings(selectedAlgorithm) : null;
+  async function persistRunSettings(algorithmId: string, settings: RunAlgorithmSettings) {
+    parseFixedAnalytics(settings.analytics);
+    const next = { ...runSettings, [algorithmId]: settings };
+    await savePreference(RUN_ALGORITHM_SETTINGS_KEY, next);
+    setRunSettings(next);
+  }
   const [catalog, setCatalog] = useState<PlatformState<{ instruments: CatalogInstrument[] }>>({ kind: "loading" });
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -253,13 +269,18 @@ export function RunsPage() {
   const checkRequest = useRef<AbortController | null>(null);
   useEffect(() => () => { checkRequest.current?.abort(); }, []);
   function changeForm(next: ReplayForm) {
-    checkRequest.current?.abort(); setChecking(false); setPreview(null); setError(null); setMessage(null); setForm(next);
+    checkRequest.current?.abort(); setChecking(false); setPreview(null); setError(null); setMessage(null); setSettingsOpen(false); setForm(next);
+  }
+  /** Any edit of the run settings invalidates a preview computed for other values. */
+  function changeRunSettings(algorithmId: string, next: RunAlgorithmSettings) {
+    checkRequest.current?.abort(); setChecking(false); setPreview(null); setError(null); setMessage(null);
+    setRunSettings((current) => ({ ...current, [algorithmId]: next }));
   }
   useEffect(() => {
     let cancelled = false;
     void Promise.all([
       fetchPlatform<{ algorithms: Algorithm[] }>("/v1/algorithms?scope=manual"),
-      fetchPlatform<{ value: { replay?: Partial<ReplayForm> & { fromUnix?: number; toUnix?: number; instruments?: ReplayInstrument[] } } }>("/v1/settings/ui"),
+      fetchPlatform<{ value: { replay?: Partial<ReplayForm> & { fromUnix?: number; toUnix?: number; instruments?: ReplayInstrument[]; geometry?: Record<string, string>; algorithmId?: string }; replayAlgorithms?: unknown } }>("/v1/settings/ui"),
       fetchPlatform<{ instruments: CatalogInstrument[] }>("/v1/instruments"),
     ]).then(([algorithmsResult, preferences, instrumentsResult]) => {
       if (cancelled) return;
@@ -271,10 +292,15 @@ export function RunsPage() {
       setKnownInstruments(instrumentsResult.kind === "ready" ? instruments : savedIdentities);
       setForm({ symbols: typeof saved?.symbols === "string" ? saved.symbols : (instrumentsResult.kind === "ready" ? instruments : savedIdentities).map((instrument) => instrument.symbol).join("\n"), from: typeof saved?.fromUnix === "number" ? localDateInput(saved.fromUnix) : typeof saved?.from === "string" ? saved.from : "", to: typeof saved?.toUnix === "number" ? localDateInput(saved.toUnix) : typeof saved?.to === "string" ? saved.to : "", algorithmId: typeof saved?.algorithmId === "string" ? saved.algorithmId : algorithmsResult.kind === "ready" ? algorithmsResult.data.algorithms[0]?.id ?? "" : "" });
       if (preferences.kind === "unreachable") setError(`Не удалось загрузить сохранённую форму (${preferences.detail})`);
-      if (saved?.geometry && typeof saved.geometry === "object" && !Array.isArray(saved.geometry)
-        && Object.values(saved.geometry).every(value => typeof value === "string")) {
-        setForm(current => ({ ...current, geometry: saved.geometry }));
+      const stored = parseRunSettings(preferences.kind === "ready" ? preferences.data.value.replayAlgorithms : undefined);
+      // Legacy v2 geometry drafts were saved on the replay form; migrate them once into per-algorithm settings.
+      const legacyGeometry = saved?.geometry;
+      if (saved?.algorithmId && !(saved.algorithmId in stored) && legacyGeometry && typeof legacyGeometry === "object" && !Array.isArray(legacyGeometry)
+        && Object.values(legacyGeometry).every(value => typeof value === "string")) {
+        const legacy = (algorithmsResult.kind === "ready" ? algorithmsResult.data.algorithms : []).find(item => item.id === saved.algorithmId);
+        if (legacy?.geometryDraft) stored[legacy.id] = { version: "2", params: { ...legacyGeometry }, analytics: defaultRunSettings(legacy).analytics };
       }
+      setRunSettings(stored);
       setReady(true);
     });
     return () => { cancelled = true; };
@@ -293,20 +319,15 @@ export function RunsPage() {
       const instruments = symbols.map((symbol) => knownInstruments.find((instrument) => instrument.symbol === symbol));
       if (instruments.some((instrument) => !instrument)) throw new Error("Нужен каталог либо сохранённые полные идентификаторы выбранных инструментов. По одним символам offline-проверка невозможна.");
       if (!selectedAlgorithm) throw new Error("Выберите доступный алгоритм.");
-      let params: AlgorithmParams | undefined;
-      if (form.geometry) {
-        if (!geometry) throw new Error("Геометрия v2 недоступна. Выберите алгоритм заново.");
-        params = geometry.params;
-        for (const field of geometry.fields) {
-          const value = form.geometry[field.key];
-          if (value !== undefined) params = setParameter(params, field, parseParameter(field, value));
-        }
-      }
+      if (!currentRunSettings) throw new Error("Настройки алгоритма недоступны. Выберите алгоритм заново.");
+      let params: AlgorithmParams;
+      try { params = materializeRunParams(selectedAlgorithm, currentRunSettings); parseFixedAnalytics(currentRunSettings.analytics); }
+      catch (cause) { throw new Error(`Параметры запуска: ${errorText(cause)}`, { cause }); }
       setChecking(true);
-      const response = await apiFetch("/v1/replay-preflight", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ algorithmId: form.algorithmId, ...(params && { algorithmVersion: "2", params }), instruments: instruments.map((item) => ({ exchange: item!.exchange, category: item!.category, symbol: item!.symbol })), ...range }), signal: controller.signal });
+      const response = await apiFetch("/v1/replay-preflight", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ algorithmId: form.algorithmId, algorithmVersion: currentRunSettings.version, params, instruments: instruments.map((item) => ({ exchange: item!.exchange, category: item!.category, symbol: item!.symbol })), ...range }), signal: controller.signal });
       if (!response.ok) throw new Error(`Проверка данных недоступна: HTTP ${response.status}`);
       const result = await response.json() as PreflightResponse;
-      if (geometry && (result.request.algorithmId !== form.algorithmId || result.request.algorithmVersion !== (form.geometry ? "2" : "1")
+      if (geometry && (result.request.algorithmId !== form.algorithmId || result.request.algorithmVersion !== currentRunSettings.version
         || result.algorithmVersion !== result.request.algorithmVersion)) throw new Error("Версия или направление не совпадают с проверенным запуском.");
       if (!controller.signal.aborted) setPreview(result);
     } catch (cause) { if (!controller.signal.aborted) setError(errorText(cause)); }
@@ -316,14 +337,27 @@ export function RunsPage() {
     if (!preview?.canRun) return;
     setBusy(true); setError(null); setMessage(null);
     try {
+      // The values this launch used become the algorithm's remembered run settings.
+      if (selectedAlgorithm && currentRunSettings) await persistRunSettings(selectedAlgorithm.id, currentRunSettings);
       await writePlatform("/v1/replay-runs", preview.request, "POST");
       setPreview(null); setMessage("Запрос запуска принят. Результаты и статус обновляются в списке ниже."); setReload((value) => value + 1);
     } catch (cause) { setError(errorText(cause)); }
     finally { setBusy(false); }
   }
+  async function saveRunSettings() {
+    if (!selectedAlgorithm || !currentRunSettings) return;
+    setSettingsSaving(true); setSettingsError(null);
+    try { await persistRunSettings(selectedAlgorithm.id, currentRunSettings); setSettingsOpen(false); setMessage("Настройки запуска алгоритма сохранены."); }
+    catch (cause) { setSettingsError(errorText(cause)); }
+    finally { setSettingsSaving(false); }
+  }
   async function saveForm() {
     setBusy(true); setError(null); setMessage(null);
-    try { await savePreference("replay", { symbols: [...normalizedSymbols].join("\n"), instruments: knownInstruments.filter((item) => normalizedSymbols.has(item.symbol)).map(({ exchange, category, symbol }) => ({ exchange, category, symbol })), algorithmId: form.algorithmId, geometry: form.geometry, ...replayRange(form.from, form.to) }); setMessage("Форма сохранена в базе сигналов."); }
+    try {
+      await savePreference("replay", { symbols: [...normalizedSymbols].join("\n"), instruments: knownInstruments.filter((item) => normalizedSymbols.has(item.symbol)).map(({ exchange, category, symbol }) => ({ exchange, category, symbol })), algorithmId: form.algorithmId, ...replayRange(form.from, form.to) });
+      if (selectedAlgorithm && currentRunSettings) await persistRunSettings(selectedAlgorithm.id, currentRunSettings);
+      setMessage("Форма и настройки запуска сохранены в базе сигналов.");
+    }
     catch (cause) { setError(errorText(cause)); }
     finally { setBusy(false); }
   }
@@ -392,27 +426,22 @@ export function RunsPage() {
     <form onSubmit={(event) => { void submit(event); }} className="mt-6">
       <Card className="grid gap-4">
         <Field label="Алгоритм">
-          {(control) => <Select required disabled={busy || !ready || algorithms.kind !== "ready"} value={form.algorithmId} onChange={(event) => changeForm({ ...form, algorithmId: event.target.value, geometry: undefined })} {...control}>
+          {(control) => <Select required disabled={busy || !ready || algorithms.kind !== "ready"} value={form.algorithmId} onChange={(event) => changeForm({ ...form, algorithmId: event.target.value })} {...control}>
             <option value="">Выберите алгоритм</option>
             {algorithms.kind === "ready" && algorithms.data.algorithms.map((algorithm) => <option key={algorithm.id} value={algorithm.id}>{algorithm.geometryDraft ? algorithm.name : `${algorithm.name} · ${algorithm.version}`}</option>)}
           </Select>}
         </Field>
         {algorithms.kind === "unreachable" && <Alert variant="destructive" role="alert">Алгоритмы недоступны ({algorithms.detail})</Alert>}
-        {geometry && <Field label="Версия треугольников">{control => <Select {...control} disabled={busy} value={form.geometry ? "2" : "1"}
-          onChange={event => changeForm({ ...form, geometry: event.target.value === "2" ? {} : undefined })}>
-          <option value="1">v1</option><option value="2">v2 · Геометрия</option>
-        </Select>}</Field>}
-        {geometry && form.geometry ? <details>
-          <summary className="cursor-pointer font-medium">Параметры геометрии v2 для этого запуска</summary>
-          <fieldset disabled={busy} className="mt-3 grid min-w-0 gap-3 sm:grid-cols-2">
-            {geometry.fields.map(field => {
-              const label = algorithmParameterDisplayLabel(field);
-              return <Field key={field.key} label={label}>{control => <ParameterInput {...control} field={field} label={label}
-                value={form.geometry?.[field.key] ?? parameterText(getParameter(geometry.params, field))}
-                onChange={value => changeForm({ ...form, geometry: { ...form.geometry, [field.key]: value } })} />}</Field>;
-            })}
-          </fieldset>
-        </details> : <div className="flex flex-wrap items-center gap-2"><InfoNote>Запуск использует сохранённый снимок общих параметров.</InfoNote><Link className="font-medium text-primary underline underline-offset-2" to="/settings">Настроить алгоритмы</Link></div>}
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-sm text-muted-foreground">{selectedAlgorithm
+            ? `Параметры запуска: ${describeRunSettings(selectedAlgorithm, currentRunSettings ?? defaultRunSettings(selectedAlgorithm))}.`
+            : "Параметры запуска выбираются для каждого алгоритма отдельно и запоминаются."}</p>
+          <Button type="button" variant="outline" size="sm" disabled={!selectedAlgorithm || busy} onClick={() => { setSettingsError(null); setSettingsOpen(true); }}><SettingsIcon />Настроить алгоритм</Button>
+        </div>
+        {settingsOpen && selectedAlgorithm && currentRunSettings && <RunAlgorithmSettingsDialog key={selectedAlgorithm.id} algorithm={selectedAlgorithm} settings={currentRunSettings}
+          saving={settingsSaving} error={settingsError}
+          onChange={(next) => changeRunSettings(selectedAlgorithm.id, next)}
+          onClose={() => setSettingsOpen(false)} onSave={() => { void saveRunSettings(); }} />}
         {catalog.kind === "loading" && <p className="text-sm text-muted-foreground">Загрузка инструментов из БД…</p>}
         {catalog.kind === "unreachable" && <Alert variant="warning" role="status">Каталог БД недоступен ({catalog.detail}). Проверка кеша возможна только для ранее сохранённых полных идентификаторов: {knownInstruments.map((item) => `${item.exchange}/${item.category}/${item.symbol}`).join(", ") || "не сохранены"}. Выбор: {form.symbols || "пусто"}.</Alert>}
         {catalog.kind === "ready" && <InstrumentPicker catalog={catalog.data.instruments} symbols={form.symbols} onChange={(symbols) => changeForm({ ...form, symbols })} disabled={!ready || busy} limit={null} />}

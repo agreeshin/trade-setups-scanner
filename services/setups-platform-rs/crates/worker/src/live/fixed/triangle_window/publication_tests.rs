@@ -47,7 +47,7 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         json!({"tpPct":12.0,"slPct":4.0,"timeShiftMinutes":15,"priceChangePct":-2.0});
     setups_db::settings_set(pool, &key, &stored).await.unwrap();
     sqlx::query("insert into telegram_routes(owner_id,algorithm_id,channel_ids,mode) values('admin',$1,array['fixture'],'immediate')").bind(id).execute(pool).await.unwrap();
-    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "1".into());
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "1".into(), None, serde_json::Value::Null);
     let selected = ["ONE", "TWO"].map(|symbol| CatalogInstrument {
         id: if symbol == "ONE" { 1 } else { 2 },
         exchange: "fixture".into(),
@@ -74,14 +74,15 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         expires_at: end + 3600,
     };
     let mut batch = BatchOutcome {
+        failed: HashSet::new(),
         recovered: None,
-        setups: vec![(2, setup)],
-        recent: HashMap::from([(2, vec![recent])]),
+        setups: vec![(0, 2, setup)],
+        recent: HashMap::from([((0, 2), vec![recent])]),
         late: 0,
     };
     let stop = AtomicBool::new(false);
     let err = engine
-        .persist(&selected, end, &mut batch, &expected, &stop)
+        .persist(&selected, end, &mut batch, std::slice::from_ref(&expected), &stop)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("deselected"), "{err}");
@@ -89,7 +90,7 @@ async fn exercise<const B: bool>(pool: &PgPool) {
     stop.store(true, Ordering::SeqCst);
     assert!(
         engine
-            .persist(&selected, end, &mut batch, &expected, &stop)
+            .persist(&selected, end, &mut batch, std::slice::from_ref(&expected), &stop)
             .await
             .is_err()
     );
@@ -101,13 +102,13 @@ async fn exercise<const B: bool>(pool: &PgPool) {
     .await
     .unwrap();
     let err = engine
-        .persist(&selected, end, &mut batch, &expected, &stop)
+        .persist(&selected, end, &mut batch, std::slice::from_ref(&expected), &stop)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("reject_fixture"), "{err}");
     assert!(engine.publication.status().is_none());
-    assert_eq!(engine.states[&2].generation, 0);
-    assert!(engine.states[&2].recent.is_empty());
+    assert_eq!(engine.detectors[0].states[&2].generation, 0);
+    assert!(engine.detectors[0].states[&2].recent.is_empty());
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "select count(*) from triangle_fixed_checkpoints where algorithm_id=$1"
@@ -131,15 +132,15 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         .await
         .unwrap();
     engine
-        .persist(&selected, end, &mut batch, &expected, &stop)
+        .persist(&selected, end, &mut batch, std::slice::from_ref(&expected), &stop)
         .await
         .unwrap();
-    assert_eq!(engine.states[&2].recent.len(), 1);
-    let latency = engine.status(end, Instant::now(), None)["publicationLatency"].clone();
+    assert_eq!(engine.detectors[0].states[&2].recent.len(), 1);
+    let latency = engine.status(0, end, Instant::now(), None)["publicationLatency"].clone();
     assert_eq!(latency["samples"], 1);
     assert!(latency["closeToCommitP95Ms"].is_u64());
     engine
-        .persist(&selected, end, &mut batch, &expected, &stop)
+        .persist(&selected, end, &mut batch, std::slice::from_ref(&expected), &stop)
         .await
         .unwrap();
     assert_eq!(engine.publication.status().unwrap(), latency);
@@ -151,7 +152,7 @@ async fn exercise<const B: bool>(pool: &PgPool) {
     assert_eq!(rows, vec![(fixed.clone(), fixed, expected_name.to_owned())]);
     sqlx::query("update triangle_fixed_checkpoints set next_open=next_open+60 where algorithm_id=$1 and instrument='linear:TWO'").bind(id).execute(pool).await.unwrap();
     let err = engine
-        .persist(&selected, end, &mut batch, &expected, &stop)
+        .persist(&selected, end, &mut batch, std::slice::from_ref(&expected), &stop)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("CAS lost"), "{err}");
@@ -159,19 +160,19 @@ async fn exercise<const B: bool>(pool: &PgPool) {
     engine.admitted.clear();
     engine.admit(&selected, end);
     engine.load_states(&selected, &frames).await.unwrap();
-    assert_eq!(engine.states[&1].emit_from, end - 600);
-    assert_eq!(engine.states[&1].generation, 2);
-    assert_eq!(engine.states[&2].committed_open, end + 60);
+    assert_eq!(engine.detectors[0].states[&1].emit_from, end - 600);
+    assert_eq!(engine.detectors[0].states[&1].generation, 2);
+    assert_eq!(engine.detectors[0].states[&2].committed_open, end + 60);
     sqlx::query("update triangle_fixed_checkpoints set generation=generation+1 where algorithm_id=$1 and instrument='linear:TWO'").bind(id).execute(pool).await.unwrap();
-    batch.setups[0].1.figure.id = "stale".into();
+    batch.setups[0].2.figure.id = "stale".into();
     let err = engine
-        .persist(&selected, end, &mut batch, &expected, &stop)
+        .persist(&selected, end, &mut batch, std::slice::from_ref(&expected), &stop)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("CAS lost"), "{err}");
     engine.load_states(&selected, &frames).await.unwrap();
-    assert_eq!(engine.states[&1].generation, 2);
-    assert_eq!(engine.states[&2].generation, 3);
+    assert_eq!(engine.detectors[0].states[&1].generation, 2);
+    assert_eq!(engine.detectors[0].states[&2].generation, 3);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("select count(*) from live_setups where algorithm_id=$1")
             .bind(id)
@@ -419,6 +420,14 @@ async fn shared_market_848_batch_default_v1() {
     batch_market(20, true, Some(json!({"enabled":true,"algorithmVersion":"1","params":{}}))).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "isolated PostgreSQL 16, V1 profile publication under load"]
+async fn shared_market_848_profile_signals_v1() {
+    let mut stored = figure_settings("1", "recognition");
+    stored["params"]["timeframes"] = json!(["5m", "15m", "30m", "1h", "4h"]);
+    batch_market(20, true, Some(stored)).await;
+}
+
 fn htf_groups(frames: &[TriangleWarmupFrame], end: i64, at: i64) -> [VecDeque<TriangleFrameEvent>; 4] {
     std::array::from_fn(|group| {
         let mut events = Vec::new();
@@ -492,7 +501,16 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
     let long = decode_params::<true>(&input.stored).unwrap().unwrap();
     let short = decode_params::<false>(&input.stored).unwrap().unwrap();
     let ids = [long.identity().algorithm_id, short.identity().algorithm_id];
-    for id in ids { setups_db::settings_set(pool, &format!("algorithm:{id}"), &input.stored).await.unwrap(); }
+    let mut profiles = [None; 2];
+    for (i, id) in ids.into_iter().enumerate() {
+        if input.stored["algorithmVersion"] == "1" && input.stored["params"]["signalMode"] == "recognition" {
+            profiles[i] = Some(sqlx::query_scalar::<_, i64>("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled)
+                values('admin',$1,'1',$2,true) returning id")
+                .bind(id).bind(&input.stored["params"]).fetch_one(pool).await.unwrap());
+        } else {
+            setups_db::settings_set(pool, &format!("algorithm:{id}"), &input.stored).await.unwrap();
+        }
+    }
     let end = input.end;
     let floor = end - 60;
     let bytes = window_bytes(&long, floor, input.items.len()).unwrap() + window_bytes(&short, floor, input.items.len()).unwrap();
@@ -519,9 +537,9 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
         let (long, short) = (long.clone(), short.clone());
         tokio::spawn(ROUTE_TIME.scope(clock.clone(), async move {
             if bullish {
-                Engine::new(pool.clone(), pool, long, ids[i], version.into()).run(client, stop, wake, &reserve).await
+                Engine::new(pool.clone(), pool, long, ids[i], version.into(), profiles[i], Value::Null).run(client, stop, wake, &reserve).await
             } else {
-                Engine::new(pool.clone(), pool, short, ids[i], version.into()).run(client, stop, wake, &reserve).await
+                Engine::new(pool.clone(), pool, short, ids[i], version.into(), profiles[i], Value::Null).run(client, stop, wake, &reserve).await
             }
         }))
     });
@@ -577,10 +595,12 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
                 }
             }
         }
-        for id in ids {
-            let committed: i64 = sqlx::query_scalar("select count(*) from triangle_fixed_checkpoints
-                where algorithm_id=$1 and algorithm_version=$4 and emit_from_open=$2 and next_open=$3")
-                .bind(id).bind(floor).bind(at).bind(version).fetch_one(pool).await.unwrap();
+        for (i,id) in ids.into_iter().enumerate() {
+            let committed: i64 = sqlx::query_scalar("select count(*) from (
+                select instrument from triangle_fixed_checkpoints where $5::bigint is null and algorithm_id=$1 and algorithm_version=$4 and emit_from_open=$2 and next_open=$3
+                union all select instrument from triangle_fixed_profile_checkpoints where profile_id=$5 and algorithm_id=$1 and algorithm_version=$4 and emit_from_open=$2 and next_open=$3
+                ) c")
+                .bind(id).bind(floor).bind(at).bind(version).bind(profiles[i]).fetch_one(pool).await.unwrap();
             assert_eq!(committed, 848);
         }
         if at == floor {
@@ -598,8 +618,9 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
     assert_eq!(Arc::strong_count(&budget), 1);
     if v1 { assert!(budget.try_reserve_memory(bytes + extra).is_some()); }
     for (i,id) in ids.iter().enumerate() {
-        let count: i64 = sqlx::query_scalar("select count(*) from live_setups where algorithm_id=$1").bind(id).fetch_one(pool).await.unwrap();
+        let count: i64 = sqlx::query_scalar("select count(*) from live_setups where algorithm_id=$1 and fixed_profile_id is not distinct from $2").bind(id).bind(profiles[i]).fetch_one(pool).await.unwrap();
         assert_eq!(count, verified[i]);
+        if profiles[i].is_some() { assert!(count > 0, "{id} did not publish"); }
         if !v1 { assert!(count > 212); }
     }
     times.sort_unstable();
@@ -633,7 +654,7 @@ async fn batch_side<const B: bool>(pool: &PgPool, input: &Market848, client: Arc
     let bytes = window_bytes(&params, floor, input.items.len()).unwrap();
     eprintln!("{id} window_bytes={bytes}");
     let reserve = setups_api::resources::ComputeBudget::new(1, 0, bytes * 2).fixed_reserve();
-    let mut engine = Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into());
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into(), None, serde_json::Value::Null);
     let run = ROUTE_TIME.scope(clock.clone(), engine.run(client, stop.clone(), wake.clone(), &reserve));
     let mut groups = input.groups.clone();
     let mut times = Vec::with_capacity(steps);
@@ -775,7 +796,7 @@ async fn shared_market_848_batch_replay() {
     market.load(&db.pool).await;
     let params = super::super::triangle_frames::decode_params::<true>(&market.stored).unwrap().unwrap();
     let id = params.identity().algorithm_id;
-    let mut engine = Engine::new(db.pool.clone(), db.pool.clone(), params, id, "2".into());
+    let mut engine = Engine::new(db.pool.clone(), db.pool.clone(), params, id, "2".into(), None, serde_json::Value::Null);
     let frames = engine.frames(market.end).unwrap();
     engine.admit(&market.items, market.end - 60);
     engine.load_states(&market.items, &frames).await.unwrap();
@@ -826,7 +847,7 @@ async fn recognition<const B: bool>(pool: &PgPool) {
         .unwrap()
         .unwrap();
     let id = params.identity().algorithm_id;
-    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into(), None, serde_json::Value::Null);
     let catalog = [1, 2].map(|id| CatalogInstrument {
         id,
         exchange: "fixture".into(),
@@ -842,8 +863,8 @@ async fn recognition<const B: bool>(pool: &PgPool) {
     let selected = engine.select(&catalog, end).await.unwrap();
     let frames = engine.frames(end).unwrap();
     engine.load_states(&selected, &frames).await.unwrap();
-    assert_eq!(engine.states[&1].emit_from, end - 180);
-    assert_eq!(engine.states[&2].emit_from, end);
+    assert_eq!(engine.detectors[0].states[&1].emit_from, end - 180);
+    assert_eq!(engine.detectors[0].states[&2].emit_from, end);
     let window = figure_window::<B>(end, 12, frames[0].bars.into());
     let windows = [window];
     let evaluate = |id: i64| {
@@ -851,7 +872,7 @@ async fn recognition<const B: bool>(pool: &PgPool) {
             &engine.params,
             &windows,
             &HashSet::from([end]),
-            engine.states[&id].emit_from,
+            engine.detectors[0].states[&id].emit_from,
         )
         .unwrap()
     };
@@ -913,11 +934,12 @@ async fn recognition<const B: bool>(pool: &PgPool) {
             .unwrap();
         assert!(engine.pending_frames(&selected[..1], end).is_empty());
         let state = &engine.states[&1];
+        let detector = &engine.detectors[0].states[&1];
         let signals = evaluate_instrument(
             &engine.params,
             &state.windows,
             &HashSet::from([end]),
-            state.emit_from,
+            detector.emit_from,
         )
         .unwrap();
         assert_eq!(signals, first);
@@ -929,7 +951,7 @@ async fn recognition<const B: bool>(pool: &PgPool) {
             });
             let params = &engine.params;
             let outputs = compute_batch(&memory, &catalog, |_| {
-                evaluate_instrument(params, &state.windows, &HashSet::from([end]), state.emit_from)
+                evaluate_instrument(params, &state.windows, &HashSet::from([end]), detector.emit_from)
             }).unwrap().unwrap();
             assert_eq!(outputs.len(), 2);
             for output in outputs {
@@ -938,8 +960,9 @@ async fn recognition<const B: bool>(pool: &PgPool) {
             assert_eq!(slots.available_permits(), n);
         }
         let mut batch = BatchOutcome {
+            failed: HashSet::new(),
             recovered: None,
-            setups: vec![(1, signals[0].clone())],
+            setups: vec![(0, 1, signals[0].clone())],
             recent: HashMap::new(),
             late: 0,
         };
@@ -948,7 +971,7 @@ async fn recognition<const B: bool>(pool: &PgPool) {
                 &selected[..1],
                 end,
                 &mut batch,
-                &stored,
+                std::slice::from_ref(&stored),
                 &AtomicBool::new(false),
             )
             .await
@@ -983,7 +1006,7 @@ async fn restart_pair<const B: bool>(
     let id = params.identity().algorithm_id;
     let stop = AtomicBool::new(false);
     let make = || {
-        let mut engine = Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into());
+        let mut engine = Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into(), None, serde_json::Value::Null);
         let slots = Arc::new(tokio::sync::Semaphore::new(2));
         engine.lease = Some((Box::new(move || Some(Box::new(slots.clone().try_acquire_owned().ok()?))), 1));
         engine
@@ -1008,7 +1031,7 @@ async fn restart_pair<const B: bool>(
     let mut engine = make();
     engine.admit(&items, end - 180);
     engine
-        .admit_durable(&items, end - 180, stored, &stop)
+        .admit_durable(&items, end - 180, std::slice::from_ref(stored), &stop)
         .await
         .unwrap();
     drop(engine);
@@ -1019,44 +1042,44 @@ async fn restart_pair<const B: bool>(
     let mut engine = make();
     engine.admit(&items, end + 60);
     engine
-        .admit_durable(&items, end + 60, stored, &stop)
+        .admit_durable(&items, end + 60, std::slice::from_ref(stored), &stop)
         .await
         .unwrap();
-    assert_eq!(engine.states[&201].emit_from, end - 180);
+    assert_eq!(engine.detectors[0].states[&201].emit_from, end - 180);
     let mut after = (0, 0);
     engine
-        .recover(&items, end + 60, stored, &stop, &mut after)
+        .recover(&items, end + 60, std::slice::from_ref(stored), &stop, &mut after)
         .await
         .unwrap();
     assert_eq!(after, (end, 200));
-    assert_eq!(engine.states[&201].committed_open, end - 180);
-    assert_eq!(engine.states[&1].pending, [(end, end)]);
+    assert_eq!(engine.detectors[0].states[&201].committed_open, end - 180);
+    assert_eq!(engine.detectors[0].states[&1].pending, [(end, end)]);
     engine
-        .recover(&items, end + 60, stored, &stop, &mut after)
+        .recover(&items, end + 60, std::slice::from_ref(stored), &stop, &mut after)
         .await
         .unwrap();
     assert_eq!(after, (end, 201));
-    assert_eq!(engine.states[&201].recent.len(), 1);
+    assert_eq!(engine.detectors[0].states[&201].recent.len(), 1);
     engine
-        .recover(&items, end + 60, stored, &stop, &mut after)
+        .recover(&items, end + 60, std::slice::from_ref(stored), &stop, &mut after)
         .await
         .unwrap();
     assert!(engine.recovery_resume.unwrap() > Instant::now());
     engine
-        .recover(&items, end + 60, stored, &stop, &mut after)
+        .recover(&items, end + 60, std::slice::from_ref(stored), &stop, &mut after)
         .await
         .unwrap();
     assert_eq!(after, (0, 0));
     let mut engine = make();
     engine.admit(&items, end + 120);
     engine
-        .admit_durable(&items, end + 120, stored, &stop)
+        .admit_durable(&items, end + 120, std::slice::from_ref(stored), &stop)
         .await
         .unwrap();
-    assert_eq!(engine.states[&201].recent.len(), 1);
-    assert_eq!(engine.states[&1].pending, [(end, end)]);
+    assert_eq!(engine.detectors[0].states[&201].recent.len(), 1);
+    assert_eq!(engine.detectors[0].states[&1].pending, [(end, end)]);
     engine
-        .recover(&items, end + 120, stored, &stop, &mut after)
+        .recover(&items, end + 120, std::slice::from_ref(stored), &stop, &mut after)
         .await
         .unwrap();
     let rows = sqlx::query_scalar::<_, Value>(
@@ -1072,7 +1095,7 @@ async fn restart_pair<const B: bool>(
     let mut fresh = one.to_vec();
     fresh[0].symbol = "PRIORITY".into();
     priority.admit(&fresh, end - 180);
-    priority.admit_durable(&fresh, end - 180, stored, &stop).await.unwrap();
+    priority.admit_durable(&fresh, end - 180, std::slice::from_ref(stored), &stop).await.unwrap();
     let denied: crate::live::FixedMemory = Box::new(|| None);
     assert!(compute_batch(&denied, &fresh, |_| unreachable!()).unwrap().is_none());
     assert_eq!(priority.live_target(end + 60, Some(end), Some(end)).unwrap(), end);
@@ -1081,14 +1104,14 @@ async fn restart_pair<const B: bool>(
     assert_eq!(priority.live_target(next_close, None, Some(end)).unwrap(), next_close);
     sqlx::query("insert into aggregated_candles select instrument_id,timeframe,$1,$1+300,open,high,low,close,volume,real_minutes,expected_minutes,jsonb_build_object('highTimeUnix',$1::bigint,'lowTimeUnix',$1::bigint),5 from aggregated_candles where end_time_unix=$1").bind(end).execute(pool).await.unwrap();
     priority.warmup(&fresh, &priority.frames(next_close).unwrap(), next_close).await.unwrap();
-    priority.persist(&fresh, next_close, &mut BatchOutcome::default(), stored, &stop).await.unwrap();
-    assert_eq!(priority.states[&201].committed_open, next_close);
-    assert_eq!(priority.states[&201].pending, [(end, next_close - 60)]);
+    priority.persist(&fresh, next_close, &mut BatchOutcome::default(), std::slice::from_ref(stored), &stop).await.unwrap();
+    assert_eq!(priority.detectors[0].states[&201].committed_open, next_close);
+    assert_eq!(priority.detectors[0].states[&201].pending, [(end, next_close - 60)]);
     let mut cursor = (0, 0);
     for _ in 0..2 {
-        priority.recover(&fresh, next_close, stored, &stop, &mut cursor).await.unwrap();
-        assert!(priority.states[&201].pending.is_empty());
-        assert_eq!(priority.states[&201].committed_open, next_close);
+        priority.recover(&fresh, next_close, std::slice::from_ref(stored), &stop, &mut cursor).await.unwrap();
+        assert!(priority.detectors[0].states[&201].pending.is_empty());
+        assert_eq!(priority.detectors[0].states[&201].committed_open, next_close);
     }
     let published = sqlx::query_scalar::<_, Value>("select details from live_setups where algorithm_id=$1 and symbol='PRIORITY'")
         .bind(id).fetch_all(pool).await.unwrap();
@@ -1166,7 +1189,7 @@ async fn restart_pair<const B: bool>(
     let mut engine = make();
     engine.admit(&late, end - 180);
     engine
-        .admit_durable(&late, end - 180, stored, &stop)
+        .admit_durable(&late, end - 180, std::slice::from_ref(stored), &stop)
         .await
         .unwrap();
     sqlx::query("delete from aggregated_candles where end_time_unix=$1")
@@ -1188,17 +1211,17 @@ async fn restart_pair<const B: bool>(
             params,
             &state.windows,
             &HashSet::from([end]),
-            state.emit_from
+            engine.detectors[0].states[&201].emit_from
         )
         .unwrap()
         .is_empty()
     );
     engine
-        .persist(&late, end, &mut BatchOutcome::default(), stored, &stop)
+        .persist(&late, end, &mut BatchOutcome::default(), std::slice::from_ref(stored), &stop)
         .await
         .unwrap();
     assert_eq!(
-        engine.states[&201].pending,
+        engine.detectors[0].states[&201].pending,
         [(end, end)],
         "live lost warmup gap"
     );
@@ -1208,7 +1231,7 @@ async fn restart_pair<const B: bool>(
         .await
         .unwrap();
     engine
-        .persist(&late, later, &mut BatchOutcome::default(), stored, &stop)
+        .persist(&late, later, &mut BatchOutcome::default(), std::slice::from_ref(stored), &stop)
         .await
         .unwrap();
     drop(engine);
@@ -1222,17 +1245,17 @@ async fn restart_pair<const B: bool>(
     let mut engine = make();
     engine.admit(&late, now);
     engine
-        .admit_durable(&late, now, stored, &stop)
+        .admit_durable(&late, now, std::slice::from_ref(stored), &stop)
         .await
         .unwrap();
     let mut cursor = (0, 0);
     engine
-        .recover(&late, now, stored, &stop, &mut cursor)
+        .recover(&late, now, std::slice::from_ref(stored), &stop, &mut cursor)
         .await
         .unwrap();
     assert_eq!(cursor, (end, 201));
     assert_eq!(
-        engine.states[&201].pending[0].0, end,
+        engine.detectors[0].states[&201].pending[0].0, end,
         "recovery lost warmup gap"
     );
     sqlx::raw_sql("update telegram_relay_config set enabled=true,endpoint_url='https://relay.example/',revision=1 where id=1;update telegram_registry set channels='[{\"id\":\"fixture\",\"name\":\"Fixture\"}]' where owner_id='admin'").execute(pool).await.unwrap();
@@ -1243,20 +1266,20 @@ async fn restart_pair<const B: bool>(
         let mut engine = make();
         engine.admit(&late, now);
         engine
-            .admit_durable(&late, now, stored, &stop)
+            .admit_durable(&late, now, std::slice::from_ref(stored), &stop)
             .await
             .unwrap();
         let mut cursor = (0, 0);
         engine
-            .recover(&late, until, stored, &stop, &mut cursor)
+            .recover(&late, until, std::slice::from_ref(stored), &stop, &mut cursor)
             .await
             .unwrap();
         if until == now {
             assert_eq!(cursor, (end, 201));
-            assert_eq!(engine.states[&201].recent.len(), 1);
+            assert_eq!(engine.detectors[0].states[&201].recent.len(), 1);
         }
-        assert_eq!(engine.states[&201].committed_open, later);
-        assert_eq!(engine.states[&201].pending[0].0, end + 300);
+        assert_eq!(engine.detectors[0].states[&201].committed_open, later);
+        assert_eq!(engine.detectors[0].states[&201].pending[0].0, end + 300);
     }
     let rows=sqlx::query_as::<_,(Value,String)>("select details,telegram_delivery_status from live_setups where algorithm_id=$1 and symbol='GAP'").bind(id).fetch_all(pool).await.unwrap();
     assert_eq!(rows, vec![(json!(signal), "expired".into())]);
@@ -1281,14 +1304,66 @@ async fn insert_event(pool: &PgPool, event: &TriangleFrameEvent) {
 
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16"]
+async fn missing_floor_isolated_through_rotation_and_recovery() {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let pool = &db.pool;
+    setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+    let end = 1_800_000_000;
+    let (stored, expected) = route_figure::<true>(pool, end).await;
+    let mut specs = Vec::new();
+    for tp in [4, 6] {
+        let plan = json!({"direction":"long","tpPct":tp,"slPct":2,"timeShiftMinutes":0,"priceChangePct":null});
+        let id = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,fixed_analytics,enabled)
+            values('admin','triangles_bullish','2',$1,$2,true) returning id")
+            .bind(&stored["params"]).bind(&plan).fetch_one(pool).await.unwrap();
+        specs.push(profile_spec(id, "2", stored["params"].clone(), plan));
+    }
+    let bad = specs[0].profile_id.unwrap();
+    let good = specs[1].profile_id.unwrap();
+    sqlx::query("insert into triangle_fixed_profile_checkpoints(profile_id,algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open)
+        values($1,'triangles_bullish','2','fixture','linear:S201',7,$2,$3,null)")
+        .bind(bad).bind(end-60).bind(vec![7u8;64]).execute(pool).await.unwrap();
+    let mut engine = Engine::with_detectors(pool.clone(),pool.clone(),"triangles_bullish",specs);
+    let slots = Arc::new(tokio::sync::Semaphore::new(2));
+    engine.lease = Some((Box::new(move || Some(Box::new(slots.clone().try_acquire_owned().ok()?))), 1));
+    let current = engine.current_stored_all().await.unwrap().unwrap();
+    let stop = AtomicBool::new(false);
+    let items = [201,202,203].map(|id| CatalogInstrument { id, exchange:"fixture".into(),
+        category:"linear".into(), symbol:format!("S{id}"), status:"active".into() });
+    for (index, pair) in [&items[..2], &items[1..], &items[..2]].into_iter().enumerate() {
+        let now = end - 60 + index as i64 * 60;
+        engine.admit(pair, now);
+        engine.admit_durable(pair, now, &current, &stop).await.unwrap();
+        for detector in &engine.detectors {
+            assert_eq!(detector.states.len() + detector.missing_floor.len(), 2);
+            assert_eq!(detector.states[&202].emit_from, end - 60);
+        }
+        assert_eq!(engine.status(0, now, Instant::now(), None)["missingEmissionFloor"], usize::from(index != 1));
+        assert_eq!(engine.status(1, now, Instant::now(), None)["missingEmissionFloor"], 0);
+    }
+    assert_eq!(engine.detectors[1].states[&201].emit_from, end-60);
+    engine.recover(&items[..1], end, &current, &stop, &mut (0,0)).await.unwrap();
+    let rows: Vec<(i64,Value)> = sqlx::query_as("select fixed_profile_id,details from live_setups").fetch_all(pool).await.unwrap();
+    assert_eq!(rows, [(good,expected)]);
+    assert_eq!(engine.detectors[1].states[&201].committed_open, end);
+    assert_eq!(sqlx::query_as::<_,(i64,i64,Option<i64>)>("select generation,next_open,emit_from_open from triangle_fixed_profile_checkpoints where profile_id=$1 and instrument='linear:S201'")
+        .bind(bad).fetch_one(pool).await.unwrap(), (7,end-60,None));
+    engine.admit(&[],end);
+    assert!(engine.detectors.iter().all(|d| d.states.is_empty() && d.missing_floor.is_empty()));
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
 async fn live_detector_failure_isolated_across_restart() {
-    detector_failure_across_restart(false).await;
+    detector_failure_across_restart(false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16"]
 async fn recovery_yields_then_isolates_detector_failure() {
-    detector_failure_across_restart(true).await;
+    detector_failure_across_restart(true, false).await;
 }
 
 #[tokio::test]
@@ -1311,14 +1386,15 @@ async fn window_gap_rotation_and_reenable() {
     let pool = &db.pool;
     let params = super::super::triangle_frames::decode_params::<true>(&figure_settings("2", "recognition")).unwrap().unwrap();
     let id = params.identity().algorithm_id;
-    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into(), None, serde_json::Value::Null);
     let items = [CatalogInstrument { id:201, exchange:"fixture".into(), category:"linear".into(), symbol:"T201".into(), status:"active".into() }];
     let end = 1_800_000_000;
     let frames = engine.frames(end).unwrap();
-    let mut state = InstrumentState::new(1, end, engine.config_hash.clone());
+    let mut state = InstrumentState::new(1);
     state.windows[0] = figure_window::<true>(end, 12, 130);
     for event in state.windows[0].iter_mut().rev().step_by(2) { event.bar = None; }
     engine.states.insert(201, state);
+    engine.detectors[0].states.insert(201, DetectorState::new(end, engine.config_hash.clone()));
     let mut cursor = (0, 0);
     let gaps = engine.warmup_gaps(&items, &frames, end, &mut cursor);
     assert_eq!(gaps.len(), 64);
@@ -1379,7 +1455,7 @@ async fn check_between_closes(late: bool) {
     setups_db::settings_set(pool, &format!("algorithm:{id}"), &stored).await.unwrap();
     let end = chrono::Utc::now().timestamp().div_euclid(300) * 300;
     let minute = end + 120;
-    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into(), None, serde_json::Value::Null);
     let events = figure_window::<true>(end, 12, engine.frames(minute).unwrap()[0].bars.into());
     let delayed = &events[events.len() - 2];
     for event in &events {
@@ -1439,11 +1515,19 @@ async fn check_between_closes(late: bool) {
     let state = &engine.states[&201];
     assert_eq!(state.last_close, [end]);
     assert!(state.windows[0].iter().any(|e| e.close_at == delayed.close_at && e.bar.is_some()));
-    assert_eq!((state.emit_from, state.committed_open, state.generation), (minute, minute, 1));
+    let detector = &engine.detectors[0].states[&201];
+    assert_eq!((detector.emit_from, detector.committed_open, detector.generation), (minute, minute, 1));
     assert_eq!(count, 0);
 }
 
-async fn detector_failure_across_restart(recovery: bool) {
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn shared_detector_failure_preserves_sibling_live_and_recovery() {
+    detector_failure_across_restart(false, true).await;
+    detector_failure_across_restart(true, true).await;
+}
+
+async fn detector_failure_across_restart(recovery: bool, shared: bool) {
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
     let pool = &db.pool;
@@ -1457,18 +1541,34 @@ async fn detector_failure_across_restart(recovery: bool) {
     let items: Vec<_> = (201..=202).map(|id| CatalogInstrument {
         id, exchange:"fixture".into(), category:"linear".into(), symbol:format!("T{id}"), status:"active".into()
     }).collect();
-    let fresh = || Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into());
+    let mut profiles = Vec::new();
+    if shared {
+        for tp in [4, 6] {
+            let plan = json!({"direction":"long","tpPct":tp,"slPct":2,"timeShiftMinutes":0,"priceChangePct":null});
+            let profile: i64 = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,fixed_analytics,enabled)
+                values('admin',$1,'2',$2,$3,true) returning id")
+                .bind(id).bind(&stored["params"]).bind(&plan).fetch_one(pool).await.unwrap();
+            profiles.push((profile, plan));
+        }
+    }
+    let fresh = || if shared {
+        Engine::with_detectors(pool.clone(), pool.clone(), id, profiles.iter()
+            .map(|(key, plan)| profile_spec(*key, "2", stored["params"].clone(), plan.clone())).collect())
+    } else {
+        Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into(), None, serde_json::Value::Null)
+    };
     let mut engine = fresh();
     for event in figure_window::<true>(end, 12, engine.frames(end).unwrap()[0].bars.into()) {
         insert_event(pool, &event).await;
     }
     sqlx::query("insert into aggregated_candles select 202,timeframe,open_time_unix,end_time_unix,open,high,low,close,volume,real_minutes,expected_minutes,provenance from aggregated_candles").execute(pool).await.unwrap();
     engine.admit(&items, end-60);
-    engine.admit_durable(&items, end-60, &stored, &AtomicBool::new(false)).await.unwrap();
+    let current = engine.current_stored_all().await.unwrap().unwrap();
+    engine.admit_durable(&items, end-60, &current, &AtomicBool::new(false)).await.unwrap();
     for (failed, published) in [(vec![201,202],0), (vec![201],1), (vec![],2)] {
         let mut run = fresh();
         run.catalog = Some((Instant::now(), items.clone()));
-        run.fail_evaluation.extend(failed.iter().copied());
+        run.fail_evaluation.extend(failed.iter().map(|&id| (0, id)));
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         run.timed_scan = Some((if recovery { end + 60 } else { end }, Instant::now(), tx));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1497,7 +1597,18 @@ async fn detector_failure_across_restart(recovery: bool) {
             tokio::join!(run.run(market, stop.clone(), notify.clone(), &reserve), observe)
         }).await.unwrap();
         assert!(!result.unwrap());
-        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), published, "{status}");
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), published + if shared { 2 } else { 0 }, "{status}");
+        if shared {
+            let sibling = profiles[1].0;
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(distinct symbol) from live_setups where fixed_profile_id=$1")
+                .bind(sibling).fetch_one(pool).await.unwrap(), 2);
+            assert_eq!(sqlx::query_scalar::<_,i32>("select errors from fixed_live_profile_status where profile_id=$1")
+                .bind(sibling).fetch_one(pool).await.unwrap(), 0);
+            for key in [201,202] {
+                assert_eq!(run.detectors[1].states[&key].committed_open, end);
+                if failed.contains(&key) { assert_eq!(run.detectors[0].states[&key].generation, 1); }
+            }
+        }
         assert_eq!(status["errors"], failed.len());
         assert_eq!(status["evaluationErrors"], failed.len());
         assert_eq!(status["liveBoundaryMs"].is_null(), recovery);
@@ -1516,11 +1627,11 @@ async fn detector_failure_across_restart(recovery: bool) {
         }
         if recovery {
             assert_eq!(status["targetUnix"], end);
-            assert_eq!(status["lateSetups"], i64::from(published > 0));
+            assert_eq!(status["lateSetups"], if shared && published == 0 { 2 } else { i64::from(published > 0) });
         }
         for key in failed {
-            assert_eq!(run.states[&key].committed_open, end-60);
-            assert!(run.states[&key].recent.is_empty());
+            assert_eq!(run.detectors[0].states[&key].committed_open, end-60);
+            assert!(run.detectors[0].states[&key].recent.is_empty());
         }
     }
     db.close().await;
@@ -1549,7 +1660,7 @@ async fn check_polling_then_recovery(late: bool) {
     let id = params.identity().algorithm_id;
     setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
     setups_db::settings_set(pool, &format!("algorithm:{id}"), &stored).await.unwrap();
-    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into());
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "2".into(), None, serde_json::Value::Null);
     let end = chrono::Utc::now().timestamp().div_euclid(300) * 300;
     let mut window = figure_window::<true>(end, 12, engine.frames(end).unwrap()[0].bars.into());
     let expected = evaluate_instrument(&engine.params, std::slice::from_ref(&window), &HashSet::from([end]), end-60).unwrap();
@@ -1559,21 +1670,21 @@ async fn check_polling_then_recovery(late: bool) {
     let item = CatalogInstrument { id:201, exchange:"fixture".into(), category:"linear".into(), symbol:"POLL".into(), status:"active".into() };
     let stop = Arc::new(AtomicBool::new(false));
     engine.admit(std::slice::from_ref(&item), end-60);
-    engine.admit_durable(&[item.clone()], end-60, &stored, &stop).await.unwrap();
+    engine.admit_durable(&[item.clone()], end-60, std::slice::from_ref(&stored), &stop).await.unwrap();
     if late {
         engine.lease = Some((Box::new(|| Some(Box::new(()))), 1));
         let items = [item];
         let mut after = (0, 0);
         for _ in 0..2 {
-            engine.recover(&items, end, &stored, &stop, &mut after).await.unwrap();
+            engine.recover(&items, end, std::slice::from_ref(&stored), &stop, &mut after).await.unwrap();
         }
         let resume = engine.recovery_resume.unwrap();
-        assert_eq!(engine.states[&201].pending, [(end, end)]);
+        assert_eq!(engine.detectors[0].states[&201].pending, [(end, end)]);
         insert_event(pool, &last).await;
-        engine.recover(&items, end, &stored, &stop, &mut after).await.unwrap();
+        engine.recover(&items, end, std::slice::from_ref(&stored), &stop, &mut after).await.unwrap();
         assert!(resume > Instant::now());
         assert_eq!(engine.recovery_resume, Some(resume));
-        assert!(engine.states[&201].pending.is_empty());
+        assert!(engine.detectors[0].states[&201].pending.is_empty());
         assert_eq!(sqlx::query_scalar::<_, Value>("select details from live_setups").fetch_all(pool).await.unwrap(), vec![json!(expected[0])]);
         db.close().await;
         return;
@@ -1630,8 +1741,8 @@ async fn check_polling_then_recovery(late: bool) {
     assert_eq!(rows, vec![(end, json!(expected[0]))]);
     assert_eq!(engine.states[&201].windows[0].back().unwrap().bar, last.bar);
     assert!(engine.states[&201].versions[&0].contains_key(&end));
-    assert_eq!(engine.states[&201].committed_open, end);
-    assert!(engine.states[&201].pending.is_empty());
+    assert_eq!(engine.detectors[0].states[&201].committed_open, end);
+    assert!(engine.detectors[0].states[&201].pending.is_empty());
     db.close().await;
 }
 
@@ -1645,7 +1756,7 @@ async fn delayed_closes<const B: bool>(mut engine: Engine<B>, stored: &Value, si
         symbol: format!("DELAY{delay}"), status: "active".into(),
     });
     engine.admit(&items, end - 180);
-    engine.admit_durable(&items, end - 180, stored, &stop).await.unwrap();
+    engine.admit_durable(&items, end - 180, std::slice::from_ref(stored), &stop).await.unwrap();
     sqlx::query("insert into aggregated_candles select i,timeframe,open_time_unix,end_time_unix,
         open,high,low,close,volume,real_minutes,expected_minutes,provenance,revision
         from aggregated_candles cross join unnest(array[305,315,330,360]) i
@@ -1663,18 +1774,18 @@ async fn delayed_closes<const B: bool>(mut engine: Engine<B>, stored: &Value, si
             engine.refresh(&items, &frames, end, &mut BTreeSet::new()).await.unwrap();
             for item in &items {
                 let state = &engine.states[&item.id];
-                let hits = evaluate_instrument(&engine.params, &state.windows, &HashSet::from([end]), state.emit_from).unwrap();
+                let hits = evaluate_instrument(&engine.params, &state.windows, &HashSet::from([end]), engine.detectors[0].states[&item.id].emit_from).unwrap();
                 if item.id > 300 + elapsed {
                     assert!(hits.is_empty());
                     continue;
                 }
                 assert_eq!(hits.as_slice(), std::slice::from_ref(signal));
                 let mut batch = BatchOutcome::default();
-                batch.setups.push((item.id, hits.into_iter().next().unwrap()));
-                engine.persist(std::slice::from_ref(item), end, &mut batch, stored, &stop).await.unwrap();
+                batch.setups.push((0, item.id, hits.into_iter().next().unwrap()));
+                engine.persist(std::slice::from_ref(item), end, &mut batch, std::slice::from_ref(stored), &stop).await.unwrap();
             }
         } else {
-            engine.recover(&items, minute, stored, &stop, &mut cursor).await.unwrap();
+            engine.recover(&items, minute, std::slice::from_ref(stored), &stop, &mut cursor).await.unwrap();
             if elapsed == 60 { assert_eq!(cursor, (end, 360)); }
         }
         let rows = sqlx::query_as::<_, (String, i64, Value)>("select symbol,extract(epoch from close_time)::bigint,details
@@ -1712,6 +1823,8 @@ async fn partial_boundary_retries_each_frame() {
         params,
         "triangles_bullish",
         "1".into(),
+        None,
+        serde_json::Value::Null,
     );
     let items: Vec<_> = (1..=10)
         .map(|id| CatalogInstrument {
@@ -1740,13 +1853,13 @@ async fn partial_boundary_retries_each_frame() {
         assert_eq!(fetched, count);
         let expected = match count { 2 => 4, 1 => 3, _ => 2 };
         assert_eq!(requests, expected);
-        let status = engine.status(end, Instant::now(), None);
+        let status = engine.status(0, end, Instant::now(), None);
         assert_eq!(status["requests"], expected);
         assert_eq!(status["archiveLagMs"], 1250);
         engine.scan.evaluation_started_ms = Some(end * 1000 + 1575);
-        assert_eq!(engine.status(end, Instant::now(), None)["archiveToEvaluationMs"], 325);
+        assert_eq!(engine.status(0, end, Instant::now(), None)["archiveToEvaluationMs"], 325);
         engine.scan.evaluation_started_ms = Some(end * 1000 + 1249);
-        assert!(engine.status(end, Instant::now(), None)["archiveToEvaluationMs"].is_null());
+        assert!(engine.status(0, end, Instant::now(), None)["archiveToEvaluationMs"].is_null());
         engine.scan.evaluation_started_ms = None;
         assert_eq!(status["pendingFrameCloses"], remaining);
         assert_eq!(status["waitingFrames"]["5m"], 10);
@@ -1769,7 +1882,7 @@ async fn partial_boundary_retries_each_frame() {
             let one = &items[8..9];
             let stop = AtomicBool::new(false);
             engine
-                .persist(one, end, &mut BatchOutcome::default(), &stored, &stop)
+                .persist(one, end, &mut BatchOutcome::default(), std::slice::from_ref(&stored), &stop)
                 .await
                 .unwrap();
             let mut other = Engine::new(
@@ -1778,24 +1891,26 @@ async fn partial_boundary_retries_each_frame() {
                 engine.params.clone(),
                 engine.algorithm_id,
                 "1".into(),
+                None,
+                serde_json::Value::Null,
             );
             other.admit(one, end + 600);
             other
-                .admit_durable(one, end + 600, &stored, &stop)
+                .admit_durable(one, end + 600, std::slice::from_ref(&stored), &stop)
                 .await
                 .unwrap();
-            assert_eq!(other.states[&9].pending, [(end, end)]);
+            assert_eq!(other.detectors[0].states[&9].pending, [(end, end)]);
             other
                 .warmup(one, &other.frames(end + 600).unwrap(), end + 600)
                 .await
                 .unwrap();
             other
-                .persist(one, end + 600, &mut BatchOutcome::default(), &stored, &stop)
+                .persist(one, end + 600, &mut BatchOutcome::default(), std::slice::from_ref(&stored), &stop)
                 .await
                 .unwrap();
-            assert_eq!(other.states[&9].committed_open, end + 600);
+            assert_eq!(other.detectors[0].states[&9].committed_open, end + 600);
             assert!(
-                other.states[&9]
+                other.detectors[0].states[&9]
                     .pending
                     .iter()
                     .any(|&(a, b)| a <= end + 300 && b >= end + 300)
@@ -1805,21 +1920,21 @@ async fn partial_boundary_retries_each_frame() {
             let slots = Arc::new(tokio::sync::Semaphore::new(0));
             let cpu = slots.clone();
             other.lease = Some((Box::new(move || Some(Box::new(cpu.clone().try_acquire_owned().ok()?))), 1));
-            let before = other.states[&9].clone();
-            other.recover(one, end + 600, &stored, &stop, &mut after).await.unwrap();
+            let before = other.detectors[0].states[&9].clone();
+            other.recover(one, end + 600, std::slice::from_ref(&stored), &stop, &mut after).await.unwrap();
             assert_eq!(after, (0, 0));
-            assert_eq!(other.states[&9].pending, before.pending);
-            assert_eq!(other.states[&9].generation, before.generation);
-            let status = other.status(end + 600, Instant::now(), None);
+            assert_eq!(other.detectors[0].states[&9].pending, before.pending);
+            assert_eq!(other.detectors[0].states[&9].generation, before.generation);
+            let status = other.status(0, end + 600, Instant::now(), None);
             assert_eq!(status["waitingReason"], "cpu");
             assert_eq!(status["state"], "lagging");
             assert_eq!(status["targetUnix"], end);
             assert!(status["sqlRequests"].as_u64().unwrap() >= 4);
-            assert_eq!(other.states[&9].committed_open, before.committed_open);
+            assert_eq!(other.detectors[0].states[&9].committed_open, before.committed_open);
             slots.add_permits(1);
             sqlx::query("alter table triangle_fixed_checkpoints add constraint reject_retry check(false) not valid").execute(pool).await.unwrap();
             let err = other
-                .recover(one, end + 600, &stored, &stop, &mut after)
+                .recover(one, end + 600, std::slice::from_ref(&stored), &stop, &mut after)
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("reject_retry"), "{err}");
@@ -1829,19 +1944,20 @@ async fn partial_boundary_retries_each_frame() {
                 .await
                 .unwrap();
             other.states.clear();
+            other.detectors[0].states.clear();
             other
-                .admit_durable(one, end + 600, &stored, &stop)
+                .admit_durable(one, end + 600, std::slice::from_ref(&stored), &stop)
                 .await
                 .unwrap();
-            assert_eq!(other.states[&9].pending[0].0, end);
+            assert_eq!(other.detectors[0].states[&9].pending[0].0, end);
             other
-                .recover(one, end + 600, &stored, &stop, &mut after)
+                .recover(one, end + 600, std::slice::from_ref(&stored), &stop, &mut after)
                 .await
                 .unwrap();
             assert_eq!(after, (end, 9));
             assert_eq!(slots.available_permits(), 1);
-            assert_eq!(other.states[&9].committed_open, end + 600);
-            assert_eq!(other.states[&9].pending[0].0, end + 300);
+            assert_eq!(other.detectors[0].states[&9].committed_open, end + 600);
+            assert_eq!(other.detectors[0].states[&9].pending[0].0, end + 300);
         } else if remaining == 2 {
             assert_eq!(missing, BTreeSet::from([(10, 0, end), (10, 1, end)]));
             sqlx::query("insert into aggregated_candles select 10,timeframe,open_time_unix,end_time_unix,open,high,low,close,volume,real_minutes,expected_minutes,provenance from aggregation_heads where instrument_id=9").execute(pool).await.unwrap();
@@ -1850,11 +1966,11 @@ async fn partial_boundary_retries_each_frame() {
     engine.scan = Scan::default();
     sqlx::query("update aggregated_candles set computed_at=to_timestamp(end_time_unix)").execute(pool).await.unwrap();
     engine.refresh(&items, &frames, end, &mut BTreeSet::new()).await.unwrap();
-    assert_eq!(engine.status(end, Instant::now(), None)["archiveLagMs"], 0);
+    assert_eq!(engine.status(0, end, Instant::now(), None)["archiveLagMs"], 0);
     engine.scan = Scan::default();
     let market = MarketDataClient::new("http://127.0.0.1:0", "fixture");
     assert!(engine.catalog(&market).await.is_err());
-    let failure = engine.status(end, Instant::now(), Some("catalog"));
+    let failure = engine.status(0, end, Instant::now(), Some("catalog"));
     assert_eq!(failure["httpRequests"], 1);
     assert_eq!(failure["lastError"], "catalog");
     engine.catalog = Some((Instant::now(), items.clone()));
@@ -1875,7 +1991,7 @@ async fn partial_boundary_retries_each_frame() {
     engine.states.remove(&1);
     engine.states.remove(&2);
     engine.scan.missing_floor = 2;
-    let status = engine.status(end, Instant::now(), None);
+    let status = engine.status(0, end, Instant::now(), None);
     assert_eq!(status["errors"], 2);
     assert_eq!(status["missingEmissionFloor"], 2);
     assert_eq!(status["state"], "lagging");
@@ -1884,8 +2000,243 @@ async fn partial_boundary_retries_each_frame() {
     assert!(status["archiveToEvaluationMs"].is_null());
     engine.scan = Scan::default();
     engine.scan.blocked = Some("memory");
-    let status = engine.status(end, Instant::now(), None);
+    let status = engine.status(0, end, Instant::now(), None);
     assert_eq!(status["errors"], 0);
     assert_eq!(status["waitingReason"], "memory");
+    db.close().await;
+}
+
+fn profile_spec(profile_id: i64, version: &str, params: Value, analytics: Value) -> ProfileSpec<true> {
+    let stored = json!({"enabled": true, "algorithmVersion": version, "params": params});
+    ProfileSpec {
+        epoch: 0,
+        profile_id: Some(profile_id),
+        params: super::super::triangle_frames::decode_params::<true>(&stored)
+            .unwrap()
+            .unwrap(),
+        version: version.into(),
+        fixed_analytics: analytics,
+    }
+}
+
+#[test]
+fn frame_groups_merge_detector_only_differences_and_split_geometry() {
+    let mut base = figure_settings("1", "recognition")["params"].clone();
+    base["minTouches"] = json!(9);
+    let mut wider = base.clone();
+    wider["timeframes"] = json!(["5m", "15m"]);
+    let mut deeper = base.clone();
+    deeper["maxBars"] = json!(90);
+    let mut shifted = base.clone();
+    shifted["gapLeftMinutes"] = json!(0);
+    let geometry = figure_settings("2", "recognition")["params"].clone();
+    let groups = group_by_frame(vec![
+        profile_spec(1, "1", base.clone(), serde_json::Value::Null),
+        profile_spec(2, "1", wider, serde_json::Value::Null),
+        profile_spec(3, "1", base.clone(), json!({"tpPct": 4})),
+        profile_spec(4, "1", deeper, serde_json::Value::Null),
+        profile_spec(5, "1", shifted, serde_json::Value::Null),
+        profile_spec(6, "2", geometry, serde_json::Value::Null),
+    ]);
+    let ids: Vec<Vec<_>> = groups
+        .iter()
+        .map(|group| group.iter().map(|profile| profile.profile_id).collect())
+        .collect();
+    // Detector-only differences (touches, analytics) share frames; every
+    // geometry or version difference gets its own frame layer.
+    assert_eq!(
+        ids,
+        vec![
+            vec![Some(1), Some(3)],
+            vec![Some(2)],
+            vec![Some(4)],
+            vec![Some(5)],
+            vec![Some(6)]
+        ]
+    );
+    assert_eq!(
+        engine_window_bytes(&profile_spec(1, "1", base.clone(), serde_json::Value::Null).params, 1_800_000_000, 848, 1).unwrap(),
+        window_bytes(&profile_spec(1, "1", base, serde_json::Value::Null).params, 1_800_000_000, 848).unwrap()
+    );
+    let one = profile_spec(1, "1", figure_settings("1", "recognition")["params"].clone(), serde_json::Value::Null).params;
+    let frames_only = engine_window_bytes(&one, 1_800_000_000, 848, 1).unwrap();
+    let four = engine_window_bytes(&one, 1_800_000_000, 848, 4).unwrap();
+    // Each extra detector adds only its own bookkeeping; the frame set is paid
+    // once, so four detectors cost less than four separate engines.
+    assert!(four > frames_only);
+    assert!(four < 4 * frames_only);
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn two_profiles_share_one_frame_read_and_publish_under_their_own_identity() {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let pool = &db.pool;
+    setups_db::settings_set(pool, "live", &json!({"enabled": true}))
+        .await
+        .unwrap();
+    sqlx::raw_sql("update telegram_relay_config set enabled=true,endpoint_url='https://relay.example/',revision=1 where id=1;
+        update telegram_registry set channels='[{\"id\":\"fixture\",\"name\":\"Fixture\"}]' where owner_id='admin';
+        insert into telegram_routes(owner_id,algorithm_id,channel_ids,mode) values('admin','triangles_bullish',array['fixture'],'immediate')")
+        .execute(pool).await.unwrap();
+    empty_aggregates(pool).await;
+    // The single legacy engine reads the settings row that predates profiles.
+    let legacy_stored = figure_settings("1", "recognition");
+    setups_db::settings_set(pool, "algorithm:triangles_bullish", &legacy_stored)
+        .await
+        .unwrap();
+    let params = figure_settings("1", "recognition")["params"].clone();
+    let insert = "insert into fixed_live_profiles(owner_id,algorithm_id,label,algorithm_version,params,fixed_analytics,enabled)
+        values('admin','triangles_bullish',$1,'1',$2,$3,true) returning id";
+    let first: i64 = sqlx::query_scalar(insert)
+        .bind("Первый")
+        .bind(&params)
+        .bind(json!({"direction":"long","tpPct":4.0,"slPct":2.0,"timeShiftMinutes":0,"priceChangePct":null}))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let second: i64 = sqlx::query_scalar(insert)
+        .bind("Второй")
+        .bind(&params)
+        .bind(json!({"direction":"long","tpPct":6.0,"slPct":3.0,"timeShiftMinutes":0,"priceChangePct":null}))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let stored = json!({"enabled": true, "algorithmVersion": "1", "params": params});
+    let decode = || {
+        super::super::triangle_frames::decode_params::<true>(&stored)
+            .unwrap()
+            .unwrap()
+    };
+    let specs = vec![
+        ProfileSpec { profile_id: Some(first), epoch: 0, params: decode(), version: "1".into(),
+            fixed_analytics: json!({"direction":"long","tpPct":4.0,"slPct":2.0,"timeShiftMinutes":0,"priceChangePct":null}) },
+        ProfileSpec { profile_id: Some(second), epoch: 0, params: decode(), version: "1".into(),
+            fixed_analytics: json!({"direction":"long","tpPct":6.0,"slPct":3.0,"timeShiftMinutes":0,"priceChangePct":null}) },
+    ];
+    let mut shared = Engine::with_detectors(pool.clone(), pool.clone(), "triangles_bullish", specs);
+    let mut single = Engine::new(pool.clone(), pool.clone(), decode(), "triangles_bullish", "1".into(), None, serde_json::Value::Null);
+    let end = 1_800_000_000;
+    let selected: Vec<_> = [301, 302, 303]
+        .map(|id| CatalogInstrument { id, exchange: "fixture".into(), category: "linear".into(), symbol: format!("S{id}"), status: "active".into() })
+        .to_vec();
+    let frames = shared.frames(end).unwrap();
+    // Seed the same figure history for every instrument.
+    let window = figure_window::<true>(end, 12, frames[0].bars.into());
+    for item in &selected {
+        for event in &window {
+            let b = event.bar.clone().unwrap();
+            sqlx::query("insert into aggregated_candles values($1,'5m',$2,$3,$4::text::numeric,$5::text::numeric,$6::text::numeric,$7::text::numeric,1,5,5,jsonb_build_object('highTimeUnix',$2::bigint,'lowTimeUnix',$2::bigint),1)")
+                .bind(item.id).bind(event.open_at).bind(event.close_at)
+                .bind(b.open.to_string()).bind(b.high.to_string()).bind(b.low.to_string()).bind(b.close.to_string())
+                .execute(pool).await.unwrap();
+        }
+    }
+    let stop = AtomicBool::new(false);
+    for engine in [&mut shared, &mut single] {
+        engine.admit(&selected, end - 600);
+    }
+    let current = shared.current_stored_all().await.unwrap().unwrap();
+    assert_eq!(current.len(), 2);
+    shared.admit_durable(&selected, end - 600, &current, &stop).await.unwrap();
+    single.admit_durable(&selected, end - 600, std::slice::from_ref(&stored), &stop).await.unwrap();
+    assert_eq!(shared.detectors[0].states[&301].generation, 1);
+    assert_eq!(shared.detectors[1].states[&301].generation, 1);
+    let checkpoints: Vec<i64> = sqlx::query_scalar(
+        "select profile_id from triangle_fixed_profile_checkpoints where instrument='linear:S301' order by profile_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(checkpoints, [first, second]);
+    // Cold and warm passes read the same HTF rows once, however many detectors evaluate them.
+    let mut repaired = BTreeSet::new();
+    shared.refresh(&selected, &frames, end, &mut repaired).await.unwrap();
+    let cold_shared = (shared.scan.sql, shared.scan.http);
+    single.refresh(&selected, &frames, end, &mut repaired).await.unwrap();
+    assert_eq!((single.scan.sql, single.scan.http), cold_shared);
+    shared.scan = Scan::default();
+    single.scan = Scan::default();
+    shared.refresh(&selected, &frames, end, &mut repaired).await.unwrap();
+    let warm_shared = (shared.scan.sql, shared.scan.http);
+    single.refresh(&selected, &frames, end, &mut repaired).await.unwrap();
+    assert_eq!((single.scan.sql, single.scan.http), warm_shared);
+    assert!(warm_shared.0 > 0);
+    // One window set in memory serves both detectors.
+    assert_eq!(shared.states.len(), 3);
+    let targets = HashSet::from([end]);
+    let mut batch = BatchOutcome::default();
+    for item in &selected {
+        let windows = &shared.states[&item.id].windows;
+        for (index, detector) in shared.detectors.iter().enumerate() {
+            let setups = evaluate_instrument(&detector.params, windows, &targets, detector.states[&item.id].emit_from).unwrap();
+            assert_eq!(setups.len(), 1, "the figure is recognised by every profile");
+            for setup in setups {
+                batch.recent.insert((index, item.id), Vec::new());
+                batch.setups.push((index, item.id, setup));
+            }
+        }
+    }
+    shared.persist(&selected, end, &mut batch, &current, &stop).await.unwrap();
+    let published = sqlx::query_as::<_, (i64, i64, Value)>("select fixed_profile_id,count(*),(array_agg(fixed_recommendation))[1] from live_setups where algorithm_id='triangles_bullish' group by fixed_profile_id order by fixed_profile_id")
+        .fetch_all(pool).await.unwrap();
+    assert_eq!(published.iter().map(|(id, count, _)| (*id, *count)).collect::<Vec<_>>(), [(first, 3), (second, 3)]);
+    assert_eq!(published[0].2["tpPct"], 4.0);
+    assert_eq!(published[1].2["tpPct"], 6.0);
+    let cursors: Vec<(i64, i64, i64)> = sqlx::query_as("select profile_id,generation,next_open from triangle_fixed_profile_checkpoints order by profile_id,instrument")
+        .fetch_all(pool).await.unwrap();
+    assert_eq!(cursors, vec![(first, 2, end), (first, 2, end), (first, 2, end), (second, 2, end), (second, 2, end), (second, 2, end)]);
+    assert_eq!(shared.detectors[0].states[&302].committed_open, end);
+    assert_eq!(shared.detectors[1].states[&302].committed_open, end);
+    // A profile edited underneath the engine fences the whole shared batch.
+    sqlx::query("update fixed_live_profiles set params=jsonb_set(params,'{minTouches}','7') where id=$1").bind(second).execute(pool).await.unwrap();
+    let mut stale = BatchOutcome::default();
+    stale.recent.insert((0, 301), Vec::new());
+    let err = shared.persist(&selected[..1], end, &mut stale, &current, &stop).await.unwrap_err();
+    assert!(err.to_string().contains("params changed"), "{err}");
+    sqlx::query("update fixed_live_profiles set params=$2 where id=$1")
+        .bind(second).bind(&params).execute(pool).await.unwrap();
+    let analytics = &current[0]["fixedAnalytics"];
+    for (epoch, version, enabled) in [(1, "2", true), (2, "1", true), (3, "2", false), (4, "1", false)] {
+        use setups_db::fixed_profiles::{self, FixedProfileOutcome};
+        fixed_profiles::set_enabled(pool, "admin", first, enabled).await.unwrap();
+        let next = figure_settings(version, "recognition")["params"].clone();
+        let result = fixed_profiles::update(pool, "admin", first, "triangles_bullish", None, version, &next, Some(analytics)).await.unwrap();
+        assert!(matches!(result, FixedProfileOutcome::Applied(_)));
+        assert_eq!(sqlx::query_as::<_, (bool,i64)>("select enabled,triangle_epoch from fixed_live_profiles where id=$1")
+            .bind(first).fetch_one(pool).await.unwrap(), (enabled, epoch));
+        let remaining: Vec<(i64,i64,i64)> = sqlx::query_as("select profile_id,generation,next_open from triangle_fixed_profile_checkpoints")
+            .fetch_all(pool).await.unwrap();
+        assert_eq!(remaining, vec![(second,2,end); 3]);
+        if !enabled {
+            fixed_profiles::set_enabled(pool, "admin", first, true).await.unwrap();
+        }
+        // Even after returning to identical V1 settings the old worker cannot write.
+        assert!(shared.current_stored_all().await.unwrap().is_none());
+        assert!(shared.persist(&selected, end, &mut BatchOutcome::default(), &current, &stop).await.is_err());
+        let mut spec = profile_spec(first, version, next, analytics.clone());
+        spec.epoch = epoch;
+        // Reuse the same market boundary so an old V1 plan cannot rely on time changing.
+        let floor = end - 300;
+        for restart in [false, true] {
+            let mut engine = Engine::with_detectors(pool.clone(), pool.clone(), "triangles_bullish", vec![spec.clone()]);
+            let stored = engine.current_stored_all().await.unwrap().unwrap();
+            let now = if restart { floor + 300 } else { floor };
+            engine.admit(&selected, now);
+            engine.admit_durable(&selected, now, &stored, &stop).await.unwrap();
+            assert_eq!(engine.detectors[0].states[&301].emit_from, floor);
+            if restart {
+                let frames = engine.frames(now).unwrap();
+                engine.refresh(&selected, &frames, now, &mut BTreeSet::new()).await.unwrap();
+                let mut pass = BatchOutcome::default();
+                for item in &selected { pass.recent.insert((0, item.id), Vec::new()); }
+                engine.persist(&selected, now, &mut pass, &stored, &stop).await.unwrap();
+                assert_eq!(engine.detectors[0].states[&301].committed_open, now);
+            }
+        }
+    }
+    assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups where fixed_profile_id=$1 and algorithm_version='1'")
+        .bind(first).fetch_one(pool).await.unwrap(), 3);
     db.close().await;
 }

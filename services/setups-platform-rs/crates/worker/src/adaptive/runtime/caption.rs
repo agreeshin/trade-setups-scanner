@@ -163,7 +163,7 @@ pub fn recommendation_current_telegram_caption(
         .map_err(|_|invalid("current caption objective invalid"))?;
     let snapshot=&current["snapshot"];
     let valid=current["status"]=="available" && snapshot["revision"].as_i64().is_some_and(|r|r>0)
-        && snapshot["studyId"].as_i64()==Some(envelope.study_id) && snapshot["generationId"].as_i64()==Some(envelope.generation_id)
+        && snapshot["studyId"].as_i64()==Some(envelope.study_id) && setups_db::study_presentation::delivery_generation(current)==Some(envelope.generation_id)
         && snapshot["tpPct"].as_f64()==Some(envelope.snapshot.tp_pct) && snapshot["slPct"].as_f64()==Some(envelope.snapshot.sl_pct)
         && snapshot["originalSnapshotHash"]==envelope.snapshot.provenance.snapshot_hash && snapshot["objective"]==serde_json::to_value(expected)?
         && snapshot["observationCutoff"].as_i64().is_some_and(|c|c>=envelope.snapshot.provenance.observation_cutoff)

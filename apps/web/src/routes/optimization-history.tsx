@@ -1,4 +1,5 @@
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { UserPlus } from "lucide-react";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
 import { Badge } from "../components/ui/badge";
@@ -45,10 +46,11 @@ function OptimizationExpectationSummary({ spec }: { spec: OptimizationStudySumma
   </div>;
 }
 
-function OptimizationHistoryRow({ study, latest, controller, busy, instanceId, onSelect, onDelete, onActualChanged, onPresentation }: {
+function OptimizationHistoryRow({ study, latest, controller, busy, instanceId, onSelect, onDelete, onActualChanged, onPresentation, onCreateProfile, creatingProfile }: {
   study: OptimizationStudySummary; latest: OptimizationStudySummary | undefined; controller: OptimizationController; busy: boolean; instanceId: string;
   onSelect: (id: number, triggerId: string, continuous: boolean) => void; onDelete: (study: OptimizationStudyAction) => void; onActualChanged: () => void;
   onPresentation: (id: number, triggerId: string) => void;
+  onCreateProfile?: (study: OptimizationStudySummary) => void; creatingProfile?: boolean;
 }) {
   const actual = useStudyActualAction(study.id, study.actual, onActualChanged);
   const actionStudy = latest?.id === study.id && isActiveStudy(study)
@@ -58,6 +60,9 @@ function OptimizationHistoryRow({ study, latest, controller, busy, instanceId, o
   const presentationId = `${instanceId}-study-${study.id}-png`;
   const presentation = study.currentPresentation;
   const pair = study.recommendedPair;
+  const profileReason = study.status !== "completed" ? "Профиль можно создать только из завершённого исследования"
+    : !pair ? "У исследования нет пригодной выбранной пары TP/SL"
+    : !study.manualProfileEligible ? "Сохранённый результат не подходит для ручного live-профиля" : null;
   const unavailableReason = presentation?.status === "unavailable" ? presentation.reason : "сохранённый снимок отсутствует";
   return <TableRow>
     <TableCell><div className="grid justify-items-start gap-1"><Button id={`${instanceId}-study-${study.id}`} type="button" variant="outline" size="sm" aria-label={`Результат исследования ${study.id}`} onClick={() => onSelect(study.id, `${instanceId}-study-${study.id}`, isContinuousStudy(study))}>#{study.id}</Button><StudyStatusBadge study={actionStudy} /></div></TableCell>
@@ -75,6 +80,11 @@ function OptimizationHistoryRow({ study, latest, controller, busy, instanceId, o
       ? <Button id={presentationId} type="button" variant="outline" size="sm" aria-label={`График PNG исследования ${study.id}`} onClick={() => onPresentation(study.id, presentationId)}>Открыть PNG</Button>
       : <><Button type="button" variant="outline" size="sm" disabled aria-label={`График PNG исследования ${study.id} недоступен`} aria-describedby={`${presentationId}-reason`} title={unavailableReason}>Недоступен</Button><span id={`${presentationId}-reason`} className="sr-only">{unavailableReason}</span></>}</TableCell>
     <TableCell className="w-px whitespace-nowrap pr-0"><div className="flex items-center gap-1">
+      {onCreateProfile && <Button type="button" variant="outline" size="sm"
+        disabled={busy || creatingProfile || profileReason !== null}
+        aria-label={`Создать профиль из исследования ${study.id}`}
+        title={profileReason ?? "Создать профиль из исследования"}
+        onClick={() => onCreateProfile(study)}><UserPlus /></Button>}
       <StudyActualRefreshButton studyId={study.id} action={actual} />
       <ManualStudyActions study={actionStudy} controller={controller} compact />
       <Button type="button" variant="outline" size="sm" disabled={busy || !canDeleteStudy(actionStudy)} aria-label={`Удалить исследование ${study.id}`} aria-describedby={activeContinuous ? deleteReasonId : undefined} onClick={() => onDelete(actionStudy)}><OptimizationTrashIcon /></Button>
@@ -84,12 +94,13 @@ function OptimizationHistoryRow({ study, latest, controller, busy, instanceId, o
 }
 
 /** One replaceable page of compact summaries per card; no full detail or page archive. */
-export function OptimizationHistory({ id, algorithmId, algorithmName, controller, onSelect, onDelete, pageSize = 20, pagination = true, active = true, actions, actualRefreshSupported = true }: {
+export function OptimizationHistory({ id, algorithmId, algorithmName, controller, onSelect, onDelete, pageSize = 20, pagination = true, active = true, actions, actualRefreshSupported = true, onCreateProfile, creatingProfile }: {
   id?: string;
   actualRefreshSupported?: boolean | null;
   algorithmId: string; algorithmName: string; controller: OptimizationController;
   onSelect: (id: number, triggerId: string, continuous: boolean) => void; onDelete: (study: OptimizationStudyAction) => void;
   pageSize?: number; pagination?: boolean; active?: boolean; actions?: ReactNode;
+  onCreateProfile?: (study: OptimizationStudySummary) => void; creatingProfile?: boolean;
 }) {
   const instanceId = useId();
   const regionId = id ?? `${instanceId}-history`;
@@ -195,7 +206,7 @@ export function OptimizationHistory({ id, algorithmId, algorithmName, controller
       <Table aria-label={`Исследования · ${algorithmName}`} aria-busy={fetching || placeholders} className="table-auto">
         <TableHeader><TableRow>{headers.map((lines, index) => <TableHead key={index} aria-label={lines.join(" ")} className={index === headers.length - 1 ? "w-px px-2 pr-0" : "px-2"}>{lines.map((line) => <span key={line} className="block whitespace-nowrap">{line}</span>)}</TableHead>)}</TableRow></TableHeader>
         <TableBody className="[&_td]:px-2 [&_td]:py-1.5 [&_td]:align-middle [&_td:last-child]:pr-0">{placeholders ? <TableSkeletonRows rows={pageSize} columns={headers.length} /> : <>
-          {currentPage?.studies.map((study) => <OptimizationHistoryRow key={study.id} study={study} latest={latest} controller={controller} busy={busy} instanceId={instanceId} onSelect={onSelect} onDelete={onDelete} onActualChanged={() => setRetry((value) => value + 1)} onPresentation={(studyId, triggerId) => setPresentationSelection({ id: studyId, triggerId, algorithmId, offset })} />)}
+          {currentPage?.studies.map((study) => <OptimizationHistoryRow key={study.id} study={study} latest={latest} controller={controller} busy={busy} instanceId={instanceId} onSelect={onSelect} onDelete={onDelete} onActualChanged={() => setRetry((value) => value + 1)} onPresentation={(studyId, triggerId) => setPresentationSelection({ id: studyId, triggerId, algorithmId, offset })} {...(onCreateProfile ? { onCreateProfile } : {})} creatingProfile={creatingProfile ?? false} />)}
           {Array.from({ length: padding }, (_, index) => <TableRow key={`padding-${index}`} aria-hidden="true" className="h-13 hover:bg-transparent"><TableCell colSpan={headers.length} /></TableRow>)}
         </>}</TableBody>
       </Table>

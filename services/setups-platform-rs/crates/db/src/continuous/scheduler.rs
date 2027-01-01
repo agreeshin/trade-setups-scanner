@@ -658,7 +658,7 @@ pub async fn apply_pending_config(
         .execute(&mut **tx)
         .await?;
     for frequency in thresholds {
-        sqlx::query("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,$3::text::numeric) on conflict(owner_id,algorithm_id,min_setups_per_day) do update set enabled=true")
+        sqlx::query("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,$3::text::numeric) on conflict(owner_id,algorithm_id,min_setups_per_day) where kind='research' do update set enabled=true")
             .bind(owner).bind(algorithm).bind(frequency).execute(&mut **tx).await?;
     }
     Ok(())

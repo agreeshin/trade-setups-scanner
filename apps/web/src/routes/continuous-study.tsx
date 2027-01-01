@@ -1,9 +1,10 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { CircleCheck, Pause, Play, RefreshCw, Settings, Square } from "lucide-react";
+import { CircleCheck, Pause, Play, RefreshCw, Send, Settings, Square, Trash2 } from "lucide-react";
 import type { AdaptiveProfilesController } from "./use-adaptive-profiles";
 import type { AdaptiveProfile } from "../lib/adaptive-profiles-api";
 import { Alert } from "../components/ui/alert";
 import { Badge, type BadgeVariant } from "../components/ui/badge";
+import { useToast } from "../components/ui/toast";
 import { Button } from "../components/ui/button";
 import { Switch } from "../components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../components/ui/dialog";
@@ -24,11 +25,12 @@ import { ANALYTICS_BASELINE, ANALYTICS_SEARCH_FIELDS, buildContinuousConfig, ini
 import { OptimizationFields } from "./optimization-fields";
 import type { CatalogInstrument } from "./instrument-picker";
 import { algorithmDisplayName, errorText, type Algorithm } from "./platform-controls";
+import { effectiveTelegram, ProfileTelegramDialog, useTelegramRegistry, type ProfileTelegramTarget } from "./telegram-channels";
 import type { ContinuousController } from "./use-continuous-study";
 import { applyOptimizationDraftScope, createOptimizationDraft, restoreOptimizationDraft, useOptimizationDraftSave, type OptimizationFormDraft } from "./optimization-draft";
 
 const statuses = { stopped: "Остановлено", running: "Непрерывное исследование включено", stopping: "Останавливается", error: "Ошибка непрерывного исследования" };
-const phases: Record<string, string> = { queued: "Ожидание очереди", idle: "Ожидание следующего исследования", research: "Исследование", searching: "Поиск параметров", acquiring: "Подготовка снимка", replay: "Служебный replay", analytics: "Аналитика сохранённого набора", cleanup: "Очистка незавершённых данных" };
+const phases: Record<string, string> = { queued: "Ждёт очереди", idle: "Ожидание следующего исследования", research: "Исследование", searching: "Поиск параметров", acquiring: "Подготовка снимка", replay: "Служебный replay", analytics: "Аналитика сохранённого набора", cleanup: "Очистка незавершённых данных" };
 const phaseVariants: Record<string, BadgeVariant> = { queued: "neutral", idle: "neutral", research: "info", searching: "info", acquiring: "info", replay: "info", analytics: "info", cleanup: "warning" };
 function phaseVariant(process: ContinuousProcess): BadgeVariant {
   if (process.status === "error") return "danger";
@@ -86,14 +88,31 @@ function currentCandidateError(slot: ContinuousSlot): string | null {
   return pendingErrorMessage(slot.pendingError) ?? (slot.pendingStatus === "error" ? "Описание ошибки не передано." : null);
 }
 
+/** Only a consistent summary of the incumbent generation may drive the short label. */
+function trustedReadiness(slot: ContinuousSlot): LiveReadinessSummary | null {
+  const summary = slot.liveReadinessSummary;
+  if (!summary || invalidReadinessCounts(summary) || slot.activeGenerationId === null || summary.generationId !== slot.activeGenerationId) return null;
+  return summary;
+}
+
 function liveStatus(slot: ContinuousSlot): { label: string; variant: BadgeVariant } {
   if (slot.activeStatus === "error") return { label: "Ошибка", variant: "danger" };
-  if (slot.activeGenerationId !== null && slot.activeStatus === "active") return { label: "Активно", variant: "success" };
+  if (slot.activeGenerationId !== null && slot.activeStatus === "active") {
+    const summary = trustedReadiness(slot);
+    if (summary && summary.totalInstruments > 0 && summary.readyInstruments < summary.totalInstruments) {
+      return { label: `Активны ${summary.readyInstruments} из ${summary.totalInstruments}`, variant: "warning" };
+    }
+    return { label: "Активно", variant: "success" };
+  }
   if (hasCurrentCandidate(slot) && slot.pendingStatus === "ready") return { label: "Ожидает", variant: "warning" };
   if (["error", "failed"].includes(slot.status) || currentCandidateError(slot) !== null) return { label: "Ошибка", variant: "danger" };
   if (slot.status === "stopping") return { label: "Останавливается", variant: "warning" };
   if (slot.status === "stopped") return { label: "Остановлен", variant: "warning" };
-  if (slot.pendingStatus === "warming" || slot.status === "warming") return { label: "Идёт инициализация", variant: "warning" };
+  if (slot.pendingStatus === "warming" || slot.status === "warming") {
+    const summary = trustedReadiness(slot);
+    if (summary && summary.totalInstruments > 0) return { label: `Прогрев ${summary.readyInstruments}/${summary.totalInstruments}`, variant: "warning" };
+    return { label: "Идёт инициализация", variant: "warning" };
+  }
   if (hasCurrentCandidate(slot)) return { label: "Ожидает", variant: "warning" };
   if ((slot.activeGenerationId !== null && slot.activeStatus === "inactive") || ["inactive", "nonpass", "rejected", "no_winner"].includes(slot.status)) return { label: "Неактивно", variant: "warning" };
   if (slot.activeGenerationId !== null) return { label: "Состояние live неизвестно (старый API)", variant: "warning" };
@@ -140,7 +159,7 @@ function SlotIncumbent({ slot, available }: { slot: ContinuousSlot; available: b
   </Tooltip>;
 }
 
-function pendingErrorMessage(value: unknown): string | null {
+export function pendingErrorMessage(value: unknown): string | null {
   if (value === undefined || value === null) return null;
   if (typeof value === "string" && value.trim()) return value.slice(0, 300);
   if (typeof value === "object" && !Array.isArray(value)) {
@@ -152,6 +171,13 @@ function pendingErrorMessage(value: unknown): string | null {
   // serde_json::Value can be a scalar/array too; never dump opaque payload or invent readiness.
   return "Сервер не передал текстовое описание ошибки.";
 }
+
+const BLOCKING_REASON_TEXT: Record<string, string> = {
+  global_live_disabled: "Общий live выключен",
+  adaptive_permission_disabled: "Адаптивный live не разрешён",
+  native_activation_authority_cut_closed: "Активация native-профиля пока закрыта: профиль сохранён остановленным",
+};
+export const blockingReasonText = (reason: string): string => BLOCKING_REASON_TEXT[reason] ?? reason.slice(0, 120);
 
 function SlotPending({ slot }: { slot: AdaptiveProfile }) {
   const legacy = slot.pendingGenerationId === undefined && slot.pendingStatus === undefined;
@@ -208,16 +234,23 @@ export function AdaptiveLive({ controller }: { controller: AdaptiveProfilesContr
   </div>;
 }
 
-export function AdaptiveProfiles({ algorithm, controller, telegramChannels }: { algorithm: Algorithm; controller: AdaptiveProfilesController; telegramChannels?: string }) {
-  const profiles = controller.page?.profiles ?? [];
+export function AdaptiveProfiles({ algorithm, controller, telegram }: {
+  algorithm: Algorithm; controller: AdaptiveProfilesController; telegram?: ReturnType<typeof useTelegramRegistry> | undefined;
+}) {
+  const allProfiles = controller.page?.profiles ?? [];
+  const profiles = allProfiles.filter((profile) => profile.kind === "adaptive");
+  const manualProfiles = allProfiles.filter((profile) => profile.kind === "manual");
   const adaptive = algorithm.liveSupport?.adaptive ?? true;
-  return <div className="grid min-w-0 gap-3">
-    <div className="flex items-center justify-center gap-2 text-center"><h5 className="font-semibold">Адаптивные профили</h5><InfoNote label="О настроенных адаптивных профилях">Исследование принято — это готовность рекомендаций, а не live. Кандидат инициализируется независимо, без повторной проверки исторического результата. Сохранённое исследование относится к последнему полностью завершённому поколению после replay, аналитики и gate. Дата ниже — изменение состояния профиля, не дата исследования. Stop исследования и удаление порога из очереди сохраняют самостоятельный профиль.</InfoNote></div>
+  const [telegramTarget, setTelegramTarget] = useState<ProfileTelegramTarget | null>(null);
+  const telegramCell = (profile: AdaptiveProfile) => effectiveTelegram(telegram?.data ?? null, algorithm.id, profile.kind, profile.id).text;
+  return <div className="grid min-w-0 gap-4">
+    <div className="flex items-center justify-center gap-2 text-center"><h5 className="font-semibold">Профили алгоритмов</h5><InfoNote label="О профилях алгоритма">Адаптивные профили обновляются исследованиями по порогу «Минимум сетапов в день»; профили, добавленные вручную, закреплены за выбранным исследованием и не заменяются новыми. Кандидат инициализируется независимо, без повторной проверки исторического результата. Дата профиля — изменение состояния, не дата исследования. Stop исследования и удаление порога из очереди сохраняют профили.</InfoNote></div>
     {controller.loading && <Spinner label="Проверка самостоятельных профилей" />}
     {controller.error && <Alert variant="destructive" role="alert">{controller.error}</Alert>}
     {!controller.available && controller.page && <p className="text-sm">Показан последний подтверждённый снимок профилей; актуальность не подтверждена.</p>}
     <div><IconButton label="Обновить статус адаптивных профилей" icon={RefreshCw} onClick={controller.refresh} /></div>
     {controller.page && <>
+      <section className="grid gap-2"><h6 className="font-semibold">Адаптивные профили</h6>
       <div className="overflow-x-auto"><Table aria-label={`Адаптивные профили · ${algorithmDisplayName(algorithm)}`}>
         <TableHeader><TableRow>{["Минимум сетапов в день", "Принятый результат", "Принятое поколение / live", "Кандидат / инициализация live", "Среднее матрицы", "Рекомендация", "Изменение состояния профиля", "Telegram-каналы"].map((title) => <TableHead key={title}>{title}</TableHead>)}{adaptive && <TableHead>Управление профилем</TableHead>}</TableRow></TableHeader>
         <TableBody>{profiles.map((profile) => <TableRow key={profile.id}>
@@ -228,16 +261,81 @@ export function AdaptiveProfiles({ algorithm, controller, telegramChannels }: { 
           <TableCell><SlotMatrixMean slot={profile} /></TableCell>
           <TableCell>{profile.activeGenerationId !== null && profile.selectedCell ? <>{`${profile.direction?.toUpperCase() ?? ""} · TP ${profile.selectedCell.tpPct}% / SL ${profile.selectedCell.slPct}% · ${profile.selectedCell.rawR.toFixed(2)} R`}{profile.selectedCell.forecastR !== undefined && <p className="text-xs">Выбор по прогнозу: {profile.selectedCell.forecastR.toFixed(2)} R · score матрицы {profile.selectedCell.forecastMatrixR?.toFixed(2) ?? "—"} R</p>}</> : "Нет пригодного результата"}</TableCell>
           <TableCell>{profile.updatedAt ? formatIsoDateTime(profile.updatedAt) : "—"}</TableCell>
-          <TableCell>{telegramChannels ?? "Нет данных"}</TableCell>
-          {adaptive && <TableCell><ProfileControl profile={profile} controller={controller} /></TableCell>}
+          <TableCell>{telegramCell(profile)}</TableCell>
+          {adaptive && <TableCell><div className="flex flex-wrap items-start gap-1"><ProfileControl profile={profile} controller={controller} />
+            {telegram && <IconButton label={`Настройки Telegram профиля ${profile.id}`} icon={Send} disabled={telegram.busy} onClick={() => setTelegramTarget({ kind: "adaptive", id: profile.id, algorithmId: algorithm.id, title: `Адаптивный профиль ${profile.id}` })} />}
+          </div></TableCell>}
         </TableRow>)}</TableBody>
       </Table></div>
       {profiles.length === 0 && <p className="text-sm text-muted-foreground">Принятых адаптивных профилей пока нет. Настройка исследования сама по себе профиль не создаёт.</p>}
-      <p className="text-xs text-muted-foreground">Всего профилей: {controller.page.total} · квоты: всего {controller.page.limits.totalProfiles}, active/warming {controller.page.limits.runningProfiles}.</p>
+      </section>
+      <ManualProfiles algorithm={algorithm} controller={controller} profiles={manualProfiles} telegram={telegram} onTelegram={setTelegramTarget} />
+      <p className="text-xs text-muted-foreground">Всего профилей: {controller.page.total} · квоты: всего {controller.page.limits.totalProfiles}, active/warming {controller.page.limits.runningProfiles}. Колонка Telegram показывает эффективные адресата: унаследованные от алгоритма, собственные или «Не отправляется».</p>
       {(controller.page.total > 50 || controller.offset > 0) && <div className="flex gap-2"><Button type="button" variant="outline" disabled={controller.offset === 0 || !controller.available} onClick={() => controller.setOffset(Math.max(0, controller.offset - 50))}>Предыдущие профили</Button><Button type="button" variant="outline" disabled={controller.offset + 50 >= controller.page.total || !controller.available} onClick={() => controller.setOffset(controller.offset + 50)}>Следующие профили</Button></div>}
       {controller.page.blockedHandoffs.map((handoff) => <Alert key={handoff.generationId} variant="destructive" role="alert">Результат поколения #{handoff.generationId} сохранён, профиль не допущен: {pendingErrorMessage(handoff.error)}</Alert>)}
     </>}
+    {telegramTarget && telegram && <ProfileTelegramDialog key={`${telegramTarget.kind}-${telegramTarget.id}`} target={telegramTarget} state={telegram} onClose={() => setTelegramTarget(null)} />}
   </div>;
+}
+
+function ProfileStatusBadge({ profile, available }: { profile: AdaptiveProfile; available: boolean }) {
+  const status = liveStatus(profile);
+  const invalid = invalidReadinessCounts(profile.liveReadinessSummary);
+  const problems = liveProblems(profile, available, invalid);
+  return <Tooltip content={<div className="grid gap-1">
+    <span className="font-medium">{status.label}</span>
+    {profile.pendingStatus && <span>Кандидат: {profile.pendingStatus}</span>}
+    <SlotReadiness slot={profile} invalid={invalid} />
+    {profile.blockingReason && <span>{blockingReasonText(profile.blockingReason)}</span>}
+    {problems.map((problem, index) => <span key={index} className="text-danger">{problem}</span>)}
+  </div>}><Badge variant={status.variant}>{status.label}</Badge></Tooltip>;
+}
+
+function ManualProfiles({ algorithm, controller, profiles, telegram, onTelegram }: {
+  algorithm: Algorithm; controller: AdaptiveProfilesController; profiles: AdaptiveProfile[];
+  telegram?: ReturnType<typeof useTelegramRegistry> | undefined; onTelegram: (target: ProfileTelegramTarget) => void;
+}) {
+  const toast = useToast();
+  const [deleteTarget, setDeleteTarget] = useState<AdaptiveProfile | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  async function confirmDelete() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    const target = deleteTarget;
+    const ok = await controller.removeManual(target);
+    setDeleting(false);
+    setDeleteTarget(null);
+    if (ok) toast.push("success", `Профиль из исследования #${target.sourceStudyId ?? target.studyId ?? "—"} будет удалён после остановки.`);
+    else toast.push("error", controller.rowErrors[target.id] ?? "Не удалось удалить профиль.");
+  }
+  return <section className="grid gap-2">
+    <div className="flex items-center gap-2"><h6 className="font-semibold">Профили, добавленные вручную</h6><InfoNote label="О ручных профилях">Профиль закрепляется за выбранным завершённым исследованием и сразу активируется. Новые исследования его не заменяют. Удаление сначала останавливает профиль, затем убирает его из списка; опубликованные сетапы сохраняются.</InfoNote></div>
+    {profiles.length === 0 ? <p className="text-sm text-muted-foreground">Ручных профилей пока нет. Добавьте профиль кнопкой в строке завершённого исследования.</p> : <div className="overflow-x-auto"><Table aria-label={`Ручные профили · ${algorithmDisplayName(algorithm)}`}>
+      <TableHeader><TableRow>{["ID", "Источник", "Направление / TP-SL", "Среднее МО", "Статус", "Telegram", "Действия"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
+      <TableBody>{profiles.map((profile) => <TableRow key={profile.id}>
+        <TableCell>{profile.id}</TableCell>
+        <TableCell>{(profile.sourceStudyId ?? profile.studyId) === null ? "—" : `Исследование #${profile.sourceStudyId ?? profile.studyId}`}</TableCell>
+        <TableCell>{profile.selectedCell ? <>{`${profile.direction?.toUpperCase() ?? ""} · TP ${profile.selectedCell.tpPct}% / SL ${profile.selectedCell.slPct}% · ${profile.selectedCell.rawR.toFixed(2)} R`}</> : "Нет пригодного результата"}</TableCell>
+        <TableCell><SlotMatrixMean slot={profile} /></TableCell>
+        <TableCell><ProfileStatusBadge profile={profile} available={controller.available} /></TableCell>
+        <TableCell>{effectiveTelegram(telegram?.data ?? null, algorithm.id, "manual", profile.id).text}</TableCell>
+        <TableCell><div className="grid gap-1">
+          <div className="flex flex-wrap gap-1">
+            {telegram && <IconButton label={`Настройки Telegram профиля ${profile.id}`} icon={Send} disabled={telegram.busy} onClick={() => onTelegram({ kind: "manual", id: profile.id, algorithmId: algorithm.id, title: `Ручной профиль ${profile.id}` })} />}
+            <IconButton label={`Удалить профиль ${profile.id}`} icon={Trash2} disabled={!controller.available || controller.deletingManual[profile.id] === true || profile.deletePending === true || profile.deleteRequested === true} onClick={() => setDeleteTarget(profile)} />
+          </div>
+          {(profile.deletePending === true || profile.deleteRequested === true) && <span className="text-xs">Удаление…</span>}
+          {controller.rowErrors[profile.id] && <Alert variant="destructive" role="alert">{controller.rowErrors[profile.id]}</Alert>}
+        </div></TableCell>
+      </TableRow>)}</TableBody>
+    </Table></div>}
+    <Dialog open={deleteTarget !== null} onOpenChange={(open) => { if (!open && !deleting) setDeleteTarget(null); }}>
+      <DialogContent>
+        <DialogHeader><DialogTitle>Удалить профиль?</DialogTitle><DialogDescription>Профиль сначала будет остановлен и дренирован, затем удалён из списка вместе с checkpoint'ами инициализации. Опубликованные сетапы и история сохранятся.</DialogDescription></DialogHeader>
+        <div className="flex justify-end gap-2"><Button type="button" variant="outline" disabled={deleting} onClick={() => setDeleteTarget(null)}>Отмена</Button><Button type="button" disabled={deleting} onClick={() => { void confirmDelete(); }}>{deleting ? "Удаление…" : "Удалить"}</Button></div>
+      </DialogContent>
+    </Dialog>
+  </section>;
 }
 function ProfileControl({ profile, controller }: { profile: AdaptiveProfile; controller: AdaptiveProfilesController }) {
   const action = profile.desiredRunning ? "stop" : "play";
@@ -248,7 +346,7 @@ function ProfileControl({ profile, controller }: { profile: AdaptiveProfile; con
     {profile.desiredRunning && profile.initializationStatus === "exhausted" && <IconButton label={`Повторить запуск адаптивного профиля ${profile.id}`} icon={Play} filled disabled={!controller.available || controller.busy[profile.id] !== undefined || profile.status === "stopping" || profile.blockingReason !== null} onClick={() => { void controller.command(profile, "play"); }} />}
     {profile.status === "stopping" && <span className="text-xs">Останавливается · ожидаем drain</span>}
     {profile.initializationStatus === "exhausted" && <span className="text-xs">Попытки исчерпаны: {profile.pendingAttempts}/{profile.attemptLimit}. Play выдаст ещё 3.</span>}
-    {profile.blockingReason && <span className="text-xs">{profile.blockingReason === "global_live_disabled" ? "Общий live выключен" : profile.blockingReason === "adaptive_permission_disabled" ? "Адаптивный live не разрешён" : profile.blockingReason.slice(0, 120)}</span>}
+    {profile.blockingReason && <span className="text-xs">{blockingReasonText(profile.blockingReason)}</span>}
     {controller.rowErrors[profile.id] && <Alert variant="destructive" role="alert">{controller.rowErrors[profile.id]}</Alert>}
   </div>;
 }

@@ -191,7 +191,7 @@ async fn triangle_fixed_identity_pg_isolates_same_minute() {
     };
     let last = async |side: usize| {
         let (id, params) = &sides[side];
-        setups_db::runs::last_live_setup_open_time(&pool,"test","linear","ABC",id.algorithm_id,id.version,params).await.unwrap()
+        setups_db::runs::last_live_setup_open_time(&pool,"test","linear","ABC",id.algorithm_id,id.version,params,None).await.unwrap()
     };
     for (first,second,at,previous) in [(0,1,660,None),(1,0,720,Some(660))] {
         let mut pending = pool.begin().await.unwrap();

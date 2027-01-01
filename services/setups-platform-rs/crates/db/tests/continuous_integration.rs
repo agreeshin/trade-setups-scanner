@@ -684,6 +684,59 @@ async fn n8_independent_lifecycle_research_stop_new_id_profile_play_grants_and_f
     }).await;
 }
 
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
+async fn manual_profile_releases_study_only_after_drain() {
+    use optimization::DeleteStudyOutcome::{Deleted, Referenced};
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        db::profiles::set_permission(&pool, OWNER, ALGORITHM, true).await.unwrap();
+        for running in [true, false] {
+            let source = study(&pool, OWNER, ALGORITHM, "completed", None, None).await;
+            let slot: i64 = sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day,kind,status)
+                values($1,$2,1,'manual_profile','stopped') returning id")
+                .bind(OWNER).bind(ALGORITHM).fetch_one(&pool).await.unwrap();
+            let g = generation(&pool, OWNER, ALGORITHM, slot, "completed").await;
+            sqlx::query("update continuous_generations set kind='manual_profile',accepted=true where id=$1")
+                .bind(g).execute(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,desired_running,accepted_generation_id,kind,source_study_id)
+                values($1,$2,$3,1,$4,$5,'manual',$6)")
+                .bind(slot).bind(OWNER).bind(ALGORITHM).bind(running).bind(g).bind(source).execute(&pool).await.unwrap();
+            assert_eq!(optimization::delete(&pool, source).await.unwrap(), Some(Referenced));
+            assert!(matches!(db::manual_profiles::delete(&pool, OWNER, slot).await.unwrap(), db::profiles::CommandOutcome::Applied(_)));
+            if running {
+                assert_eq!(optimization::delete(&pool, source).await.unwrap(), Some(Referenced));
+                db::profiles::acknowledge_stops(&pool, OWNER).await.unwrap();
+            }
+            assert_eq!(optimization::delete(&pool, source).await.unwrap(), Some(Deleted));
+            assert_eq!(sqlx::query_scalar::<_, i64>("select archived_source_study_id from adaptive_profiles
+                where id=$1 and deleted_at is not null and source_study_id is null and accepted_generation_id=$2")
+                .bind(slot).bind(g).fetch_one(&pool).await.unwrap(), source);
+            if running {
+                sqlx::query("update continuous_generations set result=$2 where id=$1")
+                    .bind(g).bind(json!({"analytics":{"manual":true}})).execute(&pool).await.unwrap();
+                let setup: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,adaptive_slot_id,adaptive_generation_id,recommendation)
+                    values('bybit','linear','BTCUSDT',$1,'1.1.1','{}',to_timestamp(0),to_timestamp(60),'100',$2,$3,$4) returning id")
+                    .bind(ALGORITHM).bind(slot).bind(g).bind(json!({"studyId":source})).fetch_one(&pool).await.unwrap();
+                sqlx::query("insert into adaptive_notification_outbox(setup_id,owner_id,algorithm_id,slot_id,generation_id,config_revision,raw_close_unix,expires_at,payload)
+                    values($1,'admin',$2,$3,$4,1,60,now()+interval '1 hour','{}')")
+                    .bind(setup).bind(ALGORITHM).bind(slot).bind(g).execute(&pool).await.unwrap();
+                let research: i64 = sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,4) returning id")
+                    .bind(OWNER).bind(ALGORITHM).fetch_one(&pool).await.unwrap();
+                let old = generation(&pool, OWNER, ALGORITHM, research, "failed").await;
+                let p = db::cleanup::preview(&pool, OWNER).await.unwrap();
+                assert!(p.eligible, "{:?}", p.blockers);
+                assert_eq!((p.counts.generations, p.counts.notification_jobs), (1, 0));
+                assert!(matches!(db::cleanup::purge(&pool, OWNER, &p.fingerprint).await.unwrap(), db::cleanup::Outcome::Deleted(_)));
+                assert!(sqlx::query_scalar::<_, bool>("select not exists(select from continuous_generations where id=$1)
+                    and exists(select from live_setups l join adaptive_notification_outbox o on o.setup_id=l.id
+                    join continuous_generations g on g.id=l.adaptive_generation_id where l.id=$2 and l.recommendation=$3 and g.result=$4)")
+                    .bind(old).bind(setup).bind(json!({"studyId":source})).bind(json!({"analytics":{"manual":true}})).fetch_one(&pool).await.unwrap());
+            }
+        }
+    }).await;
+}
+
 async fn handoff(pool: &PgPool, slot: i64) -> i64 {
     let generation = generation(pool, OWNER, ALGORITHM, slot, "completed").await;
     let study = study(pool, OWNER, ALGORITHM, "completed", Some(generation), Some(slot)).await;
@@ -706,6 +759,8 @@ async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_fa
             let candidate = generation(&pool, OWNER, id, slot, "completed").await;
             let old_cell = json!({"tpPct":14,"slPct":4});
             let new_cell = json!({"tpPct":8,"slPct":2});
+            let old_study = study(&pool, OWNER, id, "completed", Some(active), Some(slot)).await;
+            let new_study = study(&pool, OWNER, id, "completed", Some(candidate), Some(slot)).await;
             for (g, mean, cell) in [(active, 0.21, &old_cell), (candidate, 0.35, &new_cell)] {
                 let result = if id == NATIVE {
                     json!({"format":"resistance-continuous-v1","analytics":{"winner":{
@@ -713,8 +768,8 @@ async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_fa
                 } else {
                     json!({"meanExpectancy":mean,"selectedCell":cell})
                 };
-                sqlx::query("update continuous_generations set accepted=true,result=$2 where id=$1")
-                    .bind(g).bind(result).execute(&pool).await.unwrap();
+                sqlx::query("update continuous_generations set accepted=true,result=$2,study_id=$3 where id=$1")
+                    .bind(g).bind(result).bind(if g==active {old_study} else {new_study}).execute(&pool).await.unwrap();
             }
             // Read-only projection fixture: no native permission or activation command.
             sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")
@@ -728,6 +783,10 @@ async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_fa
             assert_eq!(row["activeGenerationId"], Value::Null);
             assert_eq!(row["meanExpectancy"], 0.35, "{id}");
             assert_eq!(row["selectedCell"], new_cell, "{id}");
+            let summary = || db::profiles::summary_page(&pool, OWNER, 0, 100, false);
+            let (rows,_,_) = summary().await.unwrap();
+            let initial = rows.iter().find(|r| r["id"]==slot).unwrap();
+            assert_eq!(initial["source"],json!({"studyId":new_study,"generationId":candidate}));
 
             sqlx::query("update continuous_slots set active_generation_id=$2 where id=$1")
                 .bind(slot).bind(active).execute(&pool).await.unwrap();
@@ -735,6 +794,11 @@ async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_fa
             let row = &during["profiles"][0];
             assert_eq!(row["activeGenerationId"], active);
             assert_eq!(row["pendingGenerationId"], candidate);
+            let (rows,_,_) = summary().await.unwrap();
+            let current = rows.iter().find(|r| r["id"]==slot).unwrap();
+            assert_eq!(current["source"],json!({"studyId":old_study,"generationId":active}));
+            assert_eq!(current["pendingStudyId"],new_study);
+            assert_eq!(current["selectedCell"],old_cell);
             assert_eq!(row["meanExpectancy"], 0.21, "{id}");
             assert_eq!(row["selectedCell"], old_cell, "{id}");
             if id == NATIVE {
@@ -747,6 +811,46 @@ async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_fa
                 assert_eq!(legacy["profiles"][0]["selectedCell"], old_cell);
             }
         }
+        sqlx::query("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled)
+            select $1,$2,'1.1.1',jsonb_build_object('windowMinutes',i),true from generate_series(1,101) i")
+            .bind(OWNER).bind(ALGORITHM).execute(&pool).await.unwrap();
+        let (live,fixed,total)=db::profiles::summary_page(&pool,OWNER,0,100,false).await.unwrap();
+        assert_eq!((live.len(),fixed.len(),total),(3,97,104));
+        assert!(fixed.iter().all(|p|p.get("params").is_none()));
+        let (live,tail,total)=db::profiles::summary_page(&pool,OWNER,100,100,false).await.unwrap();
+        assert_eq!((live.len(),tail.len(),total),(0,4,104));
+        assert!(fixed[96]["id"].as_i64().unwrap()<tail[0]["id"].as_i64().unwrap());
+        let (_,fixed,_)=db::profiles::summary_page(&pool,OWNER,0,100,true).await.unwrap();
+        assert!(fixed.is_empty(),"enabled alone does not mean ready");
+        for _ in 0..98 {
+            let source = study(&pool, OWNER, ALGORITHM, "completed", None, None).await;
+            let slot:i64=sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day,kind,status)
+                values($1,$2,1,'manual_profile','stopped') returning id")
+                .bind(OWNER).bind(ALGORITHM).fetch_one(&pool).await.unwrap();
+            let g=generation(&pool,OWNER,ALGORITHM,slot,"completed").await;
+            sqlx::query("update continuous_generations set kind='manual_profile',accepted=true where id=$1").bind(g).execute(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,desired_running,accepted_generation_id,kind,source_study_id)
+                values($1,$2,$3,1,false,$4,'manual',$5)").bind(slot).bind(OWNER).bind(ALGORITHM).bind(g).bind(source).execute(&pool).await.unwrap();
+        }
+        let (live,fixed,total)=db::profiles::summary_page(&pool,OWNER,100,50,false).await.unwrap();
+        assert_eq!((live.len(),fixed.len(),total),(1,49,202));
+        assert_eq!(live[0]["kind"],"manual");
+        let fixed_id = fixed[0]["id"].as_i64().unwrap();
+        let active_page = || db::profiles::summary_page(&pool,OWNER,0,50,true);
+        setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
+        setups_db::fixed_profiles::set_status(&pool,fixed_id,"partial",1,2,1,0,None).await.unwrap();
+        let (_,visible,_) = active_page().await.unwrap();
+        assert_eq!(visible.len(),1);
+        assert_eq!(visible[0]["id"],fixed_id);
+        for enabled in [false,true] {
+            setups_db::fixed_profiles::set_enabled(&pool,OWNER,fixed_id,enabled).await.unwrap();
+            assert!(active_page().await.unwrap().1.is_empty());
+        }
+        setups_db::fixed_profiles::set_status(&pool,fixed_id,"ready",2,2,0,0,None).await.unwrap();
+        assert_eq!(active_page().await.unwrap().1.len(),1);
+        setups_db::settings_set(&pool,"live",&json!({"enabled":false})).await.unwrap();
+        let (live,fixed,total) = active_page().await.unwrap();
+        assert!(live.is_empty() && fixed.is_empty() && total==0);
     }).await;
 }
 
@@ -1365,6 +1469,18 @@ struct PurgeFixture {
     lease: scheduler::OwnerLease,
 }
 
+async fn unreferenced_history(pool: &PgPool) -> PurgeFixture {
+    let f = purge_fixture(pool).await;
+    let preview = db::cleanup::preview(pool, OWNER).await.unwrap();
+    assert!(preview.blockers.iter().any(|b| b == "accepted_profile_references"));
+    // Model legacy history without a standalone live owner. Research Stop alone
+    // intentionally leaves the current profile and its pointers intact.
+    sqlx::query("delete from adaptive_profiles where id=$1").bind(f.active.slot_id).execute(pool).await.unwrap();
+    sqlx::query("update continuous_slots set active_generation_id=null,pending_generation_id=null where id=$1")
+        .bind(f.active.slot_id).execute(pool).await.unwrap();
+    f
+}
+
 async fn purge_fixture(pool: &PgPool) -> PurgeFixture {
     setups_db::migrate::ensure_migrations(pool).await.unwrap();
     let active = accepted(pool).await;
@@ -1479,7 +1595,7 @@ async fn history_purge_preserves_mixed_outputs_analytics_identity_and_supports_r
  {
     use db::cleanup::*;
     isolated(|pool|async move {
-        let f=purge_fixture(&pool).await;
+        let f=unreferenced_history(&pool).await;
         let original=purge_preserved(&pool).await;
         let run_before=setups_db::runs::get_run_full(&pool,i64::from(f.run)).await.unwrap().unwrap();
         let batch_before=setups_db::runs::get_replay_batch(&pool,i64::from(f.batch)).await.unwrap().unwrap();
@@ -1520,10 +1636,14 @@ async fn history_purge_preserves_mixed_outputs_analytics_identity_and_supports_r
         // Publish under the new fence but with an old signal identity: slot dedup
         // retains the existing signal and creates no replacement outbox job.
         sqlx::query("update continuous_generations set status='completed',accepted=true,result=$2 where id=$1").bind(next.generation_id).bind(&f.active.result).execute(&pool).await.unwrap();
-        sqlx::query("update continuous_slots set active_generation_id=$2 where id=$1").bind(next.slot_id).bind(next.generation_id).execute(&pool).await.unwrap();
-        let mut new_profile=f.active.clone();new_profile.generation_id=next.generation_id;new_profile.study_id=next.study_id;new_profile.config_revision=next.config_revision;
+        sqlx::query("update continuous_slots set active_generation_id=$2,mean_expectancy=0.21,selected_cell=$3,status='ready' where id=$1")
+            .bind(next.slot_id).bind(next.generation_id).bind(&f.active.selected_cell).execute(&pool).await.unwrap();
+        sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")
+            .bind(next.slot_id).bind(next.generation_id).execute(&pool).await.unwrap();
+        let new_profile = db::active_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+        assert_eq!(new_profile.generation_id, next.generation_id);
         let old_open=live_before.1.iter().find(|s|s.id==f.signal).unwrap().open_time.timestamp();
-        let replayed=db::commit_adaptive_scan_cas(&pool,&new_profile,INSTRUMENT,None,&promotion_state(next.generation_id,old_open+60),&[adaptive_write(old_open)]).await.unwrap();
+        let replayed=db::commit_adaptive_scan_cas(&pool,&new_profile,INSTRUMENT,None,&promotion_state(next.generation_id,old_open+60),&[profile_write(&new_profile,old_open)]).await.unwrap();
         assert!(replayed.applied&&replayed.inserted.is_empty());
         assert!(!db::commit_adaptive_scan_cas(&pool,&f.active,INSTRUMENT,None,&promotion_state(f.active.generation_id,old_open+60),&[]).await.unwrap().applied);
         assert!(matches!(setups_db::admission::delete_replay_run(&pool,i64::from(f.standalone)).await.unwrap(),Some(setups_db::admission::DeleteRunOutcome::Deleted{..})));
@@ -1538,7 +1658,7 @@ async fn history_purge_preserves_mixed_outputs_analytics_identity_and_supports_r
 async fn history_purge_guards_active_work_claimed_delivery_stale_preview_and_rolls_back_failure() {
     use db::cleanup::*;
     isolated(|pool|async move {
-        let f=purge_fixture(&pool).await;
+        let f=unreferenced_history(&pool).await;
         let p=preview(&pool,OWNER).await.unwrap();
         db::start(&pool,OWNER,ALGORITHM).await.unwrap();
         assert!(matches!(purge(&pool,OWNER,&p.fingerprint).await.unwrap(),Outcome::Blocked(_)));
@@ -1563,7 +1683,7 @@ async fn history_purge_preserves_analytics_null_missing_and_rejects_cross_owner_
  {
     use db::cleanup::*;
     isolated(|pool|async move {
-        let f=purge_fixture(&pool).await;
+        let f=unreferenced_history(&pool).await;
         sqlx::query("update continuous_generations set result=jsonb_set(result,'{analytics}','null') where id=$1").bind(f.active.generation_id).execute(&pool).await.unwrap();
         let p=preview(&pool,OWNER).await.unwrap();assert_eq!(p.retained.analytics_results,1);
         assert!(matches!(purge(&pool,OWNER,&p.fingerprint).await.unwrap(),Outcome::Deleted(_)));
@@ -1592,7 +1712,7 @@ async fn history_purge_preserves_analytics_null_missing_and_rejects_cross_owner_
 async fn history_purge_owner_fence_serializes_new_algorithm_insert() {
     use db::cleanup::*;
     isolated(|pool|async move {
-        purge_fixture(&pool).await;
+        unreferenced_history(&pool).await;
         let p=preview(&pool,OWNER).await.unwrap();
         let mut gate=pool.begin().await.unwrap();
         sqlx::query("select pg_advisory_xact_lock(4938261)").execute(&mut *gate).await.unwrap();
@@ -1614,7 +1734,10 @@ async fn history_purge_owner_fence_serializes_new_algorithm_insert() {
         assert!(reached.is_ok()&&serialized,"new algorithm insertion escaped the existing owner fence");
         assert!(matches!(purge_result,Outcome::Deleted(_))&&configured);
         let saved=db::get(&pool,OWNER,"new-algorithm").await.unwrap().unwrap();
-        assert_eq!(saved.config,config("new-algorithm"));assert_eq!(saved.slots.len(),1);
+        let mut expected = config("new-algorithm");
+        // Research configuration cannot grant the independent live permission.
+        expected["adaptiveEnabled"] = json!(false);
+        assert_eq!(saved.config,expected);assert_eq!(saved.slots.len(),1);
     }).await;
 }
 

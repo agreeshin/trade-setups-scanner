@@ -360,6 +360,7 @@ fn fixed_job(now: i64) -> TelegramJob {
         owner_id: "admin".into(),
         algorithm_id: raw.algorithm_id.clone(),
         slot_id: None,
+        fixed_profile_id: None,
         generation_id: None,
         config_revision: None,
         fixed_config: Some(
@@ -413,6 +414,7 @@ fn triangle_job(
         owner_id: "admin".into(),
         algorithm_id: algorithm.into(),
         slot_id,
+        fixed_profile_id: None,
         generation_id,
         config_revision: None,
         fixed_config,
@@ -549,6 +551,18 @@ fn confirmed_triangle_replaces_entry_time_with_immediately_and_keeps_study_foote
     v2::validate_entities(&content.text, &content.entities).unwrap();
 }
 
+#[tokio::test]
+async fn confirmed_fixed_uses_saved_price_gate_without_fetching_the_next_minute() {
+    let market = setups_mdclient::MarketDataClient::new("http://127.0.0.1:1", "test");
+    let mut job = fixed_job(86_340);
+    job.target = Some(job.raw_close_unix);
+    for (gate,passed) in [(Some(0),true),(Some(1),false),(None,true)] {
+        job.payload["fixedRecommendation"] = serde_json::json!({"direction":"short","tpPct":10,"slPct":2,
+            "timeShiftMinutes":0,"priceChangePct":gate});
+        assert_eq!(addressed::check(&job,&market).await,Some(passed));
+    }
+}
+
 #[test]
 fn fixed_message_uses_frozen_terms_and_preserves_planless_watch() {
     let mut job = fixed_job(86_340);
@@ -567,6 +581,11 @@ fn fixed_message_uses_frozen_terms_and_preserves_planless_watch() {
         assert!(text.contains("TP = 20%, SL = 4% (от фактической цены входа)"));
         assert_eq!(text.contains("Заходить в сделку"), gate.is_some());
         assert!(text.contains(expected), "{text}");
+        let mut content = presentation(&text,None);
+        addressed::confirmed(&mut content,db::confirmation_terms(&job.payload).unwrap()).unwrap();
+        assert!(content.text.contains("Рекомендуемое время входа: сразу"));
+        assert!(content.text.contains("TP = 20%, SL = 4%"));
+        assert!(!content.text.contains("Заходить в сделку") && !content.text.contains("+15 мин"));
         assert!(!["Исследование", "матожидание", "Прогноз", "WATCH"].iter().any(|s| text.contains(s)));
     }
     job.payload["fixedRecommendation"]["slPct"] = serde_json::Value::Null;
@@ -713,6 +732,17 @@ async fn current_admission_dispatch_owns_matching_png_and_caption_without_db_or_
     assert_ne!(saved_presentation_with_lane(&pool,&later, None, None, None).await.unwrap().text,message.text);
     let repeated=render_v2_message(&job,now+1,saved_presentation_with_lane(&pool,&job, None, None, None).await.unwrap(),true).unwrap();
     assert_eq!(repeated.body,admitted);
+    for source in [json!(null), json!(71)] {
+        let mut manual = job.clone();
+        manual.payload["studyPresentation"]["snapshot"]["generationId"] = source;
+        manual.payload["studyPresentation"]["manualGenerationId"] = json!(3);
+        let copied = saved_presentation_with_lane(&pool,&manual,None,None,None).await.unwrap();
+        assert_eq!(copied.png.as_ref(), Some(&png));
+        assert_eq!(copied.text, message.text);
+        manual.payload["studyPresentation"]["manualGenerationId"] = json!(4);
+        let stale = saved_presentation_with_lane(&pool,&manual,None,None,None).await.unwrap();
+        assert!(stale.png.is_none() && !stale.text.contains("матожидания торговли"));
+    }
     let mut corrupt=job.clone();corrupt.payload["studyPresentation"]["pngSha256"]=json!("0".repeat(64));
     let fallback=saved_presentation_with_lane(&pool,&corrupt, None, None, None).await.unwrap();assert!(fallback.png.is_none());assert_eq!(fallback.unavailable_reason,Some("png_hash_mismatch"));
     let body=render_v2_message(&corrupt,now,fallback,true).unwrap();assert!(v2::RelayMessage::parse(&body.body,now).unwrap().attachment.is_none());
@@ -2019,6 +2049,7 @@ async fn observed_admission_regression(
     use serde_json::json;
     use setups_db::continuous as live;
     let profile = live::ActiveAdaptiveSlot {
+        manual: false,
         owner_id: legacy.owner_id.clone(),
         algorithm_id: legacy.algorithm_id.clone(),
         slot_id: identity.slot_id,

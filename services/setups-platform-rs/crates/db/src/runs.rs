@@ -996,11 +996,13 @@ pub async fn last_live_setup_open_time(
     algorithm_id: &str,
     algorithm_version: &str,
     params: &Value,
+    fixed_profile_id: Option<i64>,
 ) -> Result<Option<i64>, DbError> {
     let row = sqlx::query(
         "select open_time from live_setups where exchange_code = $1 and category = $2 \
          and symbol = $3 and algorithm_id = $4 and algorithm_version = $5 \
-         and params = $6::jsonb and adaptive_slot_id is null order by open_time desc limit 1",
+         and params = $6::jsonb and adaptive_slot_id is null \
+         and fixed_profile_id is not distinct from $7 order by open_time desc limit 1",
     )
     .bind(exchange)
     .bind(category)
@@ -1008,6 +1010,7 @@ pub async fn last_live_setup_open_time(
     .bind(algorithm_id)
     .bind(algorithm_version)
     .bind(params)
+    .bind(fixed_profile_id)
     .fetch_optional(pool)
     .await?;
     match row {
@@ -1039,7 +1042,7 @@ pub async fn insert_live_setup(
     let row = sqlx::query(
         "insert into live_setups (exchange_code, category, symbol, algorithm_id, algorithm_version, \
          params, open_time, close_time, close_price, details, external_name, fixed_recommendation) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, coalesce((select value->>'externalName' from settings where key='algorithm:'||$4),$11),$12) \
-         on conflict (exchange_code, category, symbol, algorithm_id, algorithm_version, open_time) where adaptive_slot_id is null \
+         on conflict (exchange_code, category, symbol, algorithm_id, algorithm_version, open_time) where adaptive_slot_id is null and fixed_profile_id is null \
          and algorithm_id not in ('triangles_bullish','triangles_bearish') \
          do nothing returning id",
     )

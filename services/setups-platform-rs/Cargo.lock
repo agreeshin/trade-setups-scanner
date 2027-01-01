@@ -2769,6 +2769,7 @@ dependencies = [
  "setups-detector",
  "setups-domain",
  "setups-indicators",
+ "setups-optimizer",
  "sha2",
  "sqlx",
  "tokio",

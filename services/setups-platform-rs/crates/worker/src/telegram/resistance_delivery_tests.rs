@@ -125,6 +125,7 @@ fn fixture_admitted(
             owner_id: owner.into(),
             algorithm_id: ALGORITHM.into(),
             slot_id: adaptive.then_some(7),
+            fixed_profile_id: None,
             generation_id: adaptive.then_some(9),
             config_revision: adaptive.then_some(13),
             fixed_config: config,

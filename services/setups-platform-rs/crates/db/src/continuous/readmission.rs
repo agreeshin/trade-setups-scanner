@@ -153,7 +153,7 @@ async fn grant_inner(
     .execute(&mut *tx)
     .await?;
     owner_lock(&mut tx, owner).await?;
-    if let Some(prior)=sqlx::query("select r.*,g.study_id from continuous_live_readmissions r left join continuous_generations g on g.id=r.generation_id where r.owner_id=$1 and r.request_id=$2")
+    if let Some(prior)=sqlx::query("select r.*,coalesce(g.study_id,p.source_study_id,p.archived_source_study_id) study_id from continuous_live_readmissions r left join continuous_generations g on g.id=r.generation_id left join adaptive_profiles p on p.id=r.slot_id and p.owner_id=r.owner_id where r.owner_id=$1 and r.request_id=$2")
         .bind(owner).bind(&request.request_id).fetch_optional(&mut *tx).await? {
         if prior.try_get::<String,_>("algorithm_id")?!=algorithm || prior.try_get::<i64,_>("slot_id")?!=slot
             || prior.try_get::<i64,_>("generation_id")?!=request.expected_generation_id
@@ -163,9 +163,9 @@ async fn grant_inner(
         fields["study_id"]=json!(prior.try_get::<Option<i64>,_>("study_id")?);
         return Ok(LiveReadmissionOutcome::Granted(receipt(&prior,true)?));
     }
-    let process=sqlx::query("select desired_running,config_revision,config,accepted_generation_id from adaptive_live_controls where owner_id=$1 and algorithm_id=$2 and id=$3 for share")
+    let process=sqlx::query("select desired_running,config_revision,config,accepted_generation_id,source_study_id from adaptive_live_controls where owner_id=$1 and algorithm_id=$2 and id=$3 for share")
         .bind(owner).bind(algorithm).bind(slot).fetch_optional(&mut *tx).await?;
-    let target_slot=sqlx::query("select enabled,active_generation_id,pending_generation_id,pending_error,updated_at from continuous_slots where id=$1 and owner_id=$2 and algorithm_id=$3 for update")
+    let target_slot=sqlx::query("select kind,active_generation_id,pending_generation_id,pending_error,updated_at from continuous_slots where id=$1 and owner_id=$2 and algorithm_id=$3 for update")
         .bind(slot).bind(owner).bind(algorithm).fetch_optional(&mut *tx).await?;
     let (Some(process), Some(target_slot)) = (process, target_slot) else {
         return Ok(LiveReadmissionOutcome::NotFound);
@@ -189,19 +189,24 @@ async fn grant_inner(
     }
     let lane=sqlx::query("select slot_id,generation_id,lease_owner from adaptive_live_warmup_lane where id=1 for update")
         .fetch_one(&mut *tx).await?;
-    let generation=sqlx::query("select config_revision,status,accepted,study_id,live_initialization,live_init_attempts,live_init_attempt_limit,live_init_status,live_init_error,live_init_deadline,live_init_next_attempt_at,updated_at from continuous_generations where id=$1 and owner_id=$2 and algorithm_id=$3 and slot_id=$4 for update")
+    let generation=sqlx::query("select kind,config_revision,status,accepted,study_id,live_initialization,live_init_attempts,live_init_attempt_limit,live_init_status,live_init_error,live_init_deadline,live_init_next_attempt_at,updated_at from continuous_generations where id=$1 and owner_id=$2 and algorithm_id=$3 and slot_id=$4 for update")
         .bind(request.expected_generation_id).bind(owner).bind(algorithm).bind(slot).fetch_optional(&mut *tx).await?;
     let Some(generation) = generation else {
         return Ok(LiveReadmissionOutcome::NotFound);
     };
-    fields["study_id"] = json!(generation.try_get::<Option<i64>, _>("study_id")?);
+    let study_id: Option<i64> = match (target_slot.try_get::<&str, _>("kind")?, generation.try_get::<&str, _>("kind")?) {
+        ("research", "research") => generation.try_get("study_id")?,
+        ("manual_profile", "manual_profile") => process.try_get("source_study_id")?,
+        _ => None,
+    };
+    fields["study_id"] = json!(study_id);
     let attempts: i32 = generation.try_get("live_init_attempts")?;
     let limit: i32 = generation.try_get("live_init_attempt_limit")?;
     fields["attempt"] = attempts.into();
     fields["attempt_limit"] = limit.into();
     if generation.try_get::<String, _>("status")? != "completed"
         || generation.try_get::<Option<bool>, _>("accepted")? != Some(true)
-        || generation.try_get::<Option<i64>, _>("study_id")?.is_none()
+        || study_id.is_none()
         || generation
             .try_get::<Option<Value>, _>("live_initialization")?
             .is_none()

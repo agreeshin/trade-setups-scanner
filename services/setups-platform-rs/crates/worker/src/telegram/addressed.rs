@@ -27,7 +27,10 @@ pub(super) async fn send(pool:&PgPool,worker:&str,job:&TelegramJob,stopped:&Atom
             content.png=None;
             content.unavailable_reason=None;
         }
-        if job.target.is_some() && let Err(e)=confirmed(&mut content,&job.payload["recommendation"]) {return Ok(fail(e.code))}
+        if job.target.is_some() {
+            let Some(plan)=db::confirmation_terms(&job.payload) else {return Ok(fail("invalid_confirmation_terms"))};
+            if let Err(e)=confirmed(&mut content,plan) {return Ok(fail(e.code))}
+        }
         let edit_settings=content.edit_settings.take();
         let rendered=match render_v2_message_with_tall(job,now,content,photo_supported,tall_supported){Ok(v)=>v,Err(e)=>return Ok(fail(e.code))};
         let mut value:Value=serde_json::from_slice(&rendered.body)?;
@@ -77,7 +80,7 @@ fn price(value:&Value)->Option<f64>{
 
 pub(super) async fn check(job:&TelegramJob,market:&MarketDataClient)->Option<bool>{
     let target=job.target?;
-    let r=&job.payload["recommendation"];
+    let r=db::confirmation_terms(&job.payload)?;
     let threshold=r.get("priceChangePct")?;
     if threshold.is_null(){return Some(true)}
     let direction=match r["direction"].as_str()? {"long"=>TradeDirection::Long,"short"=>TradeDirection::Short,_=>return None};
@@ -151,7 +154,9 @@ pub(super) fn triangle_text(job:&TelegramJob)->Result<TelegramV2Presentation,Cli
 
 pub(super) fn confirmed(content:&mut TelegramV2Presentation,r:&Value)->Result<(),ClientFailure>{
     let bad=||ClientFailure::before("invalid_confirmation_terms");
-    let start=content.text.find("Условия сделки:\n").map(|i|i+"Условия сделки:\n".len()).or_else(||content.text.find("\n\nРекомендуемое время входа:").map(|i|i+2)).ok_or_else(bad)?;
+    let start=["Условия сделки:\n","Условия сделки (SHORT):\n","Условия сделки (LONG):\n"]
+        .into_iter().find_map(|header|content.text.find(header).map(|i|i+header.len()))
+        .or_else(||content.text.find("\n\nРекомендуемое время входа:").map(|i|i+2)).ok_or_else(bad)?;
     let tail=&content.text[start..];
     let end=start+tail.find("\n\nАлгоритм").or_else(||tail.find("\nИсследование №")).unwrap_or(tail.len());
     let replacement=format!("⏳ Рекомендуемое время входа: сразу\n🎯 TP = {}%, SL = {}% (от фактической цены входа)",r["tpPct"].as_f64().ok_or_else(bad)?,r["slPct"].as_f64().ok_or_else(bad)?);

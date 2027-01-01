@@ -147,7 +147,7 @@ describe("keep-alive navigation tabs", () => {
     const user = userEvent.setup();
     const view = renderAppAt("/");
     const navigation = within(screen.getByRole("navigation", { name: "Основная навигация" }));
-    expect(navigation.getAllByRole("link").map((link) => link.textContent)).toEqual(["График", "Обзор", "Сетапы", "Аналитика", "Запуски", "Алгоритмы", "Настройки", "История и сбор"]);
+    expect(navigation.getAllByRole("link").map((link) => link.textContent)).toEqual(["График", "Обзор", "Сетапы", "Аналитика", "Запуски", "Алгоритмы", "Профили", "Настройки", "История и сбор"]);
     const algorithmsLink = navigation.getByRole("link", { name: "Алгоритмы" });
     expect(algorithmsLink).toHaveAttribute("href", "/algorithms");
     expect(requests.filter((path) => path === "/v1/algorithms")).toHaveLength(0);
@@ -164,18 +164,19 @@ describe("keep-alive navigation tabs", () => {
     expect(fixed).toHaveAttribute("data-slot", "tabs-trigger");
     liveTabs.scrollLeft = 90;
     await user.click(fixed);
-    const growth = await screen.findByRole("spinbutton", { name: "Рост цены (%)" });
-    const fixedPanel = growth.closest('[data-slot="tabs-content"]')!;
+    const addProfile = await screen.findByRole("button", { name: "Добавить профиль" });
+    const fixedPanel = addProfile.closest('[data-slot="tabs-content"]')!;
     fixedPanel.scrollTop = 240;
-    fireEvent.change(growth, { target: { value: "15" } });
-    await user.click(screen.getByRole("checkbox", { name: "Включён для live-сканирования" }));
+    // Constant live is a profile list now; the retained draft probe is the algorithm name above the tabs.
+    const name = screen.getByLabelText("Внешнее название алгоритма");
+    fireEvent.change(name, { target: { value: "Черновик названия" } });
     await user.click(screen.getByRole("tab", { name: "Live-сканирование с гибкими параметрами" }));
-    expect(growth).toBeInTheDocument(); expect(growth).not.toBeVisible();
+    expect(addProfile).toBeInTheDocument(); expect(addProfile).not.toBeVisible();
     expect(fixedPanel).toHaveAttribute("hidden");
 
     await user.click(navigation.getByRole("link", { name: "Обзор" }));
     expect(view.container.querySelector('[data-page-path="/algorithms"]')).toHaveAttribute("hidden");
-    expect(growth).not.toBeVisible();
+    expect(addProfile).not.toBeVisible();
 
     await user.click(algorithmsLink);
     expect(view.container.querySelector('[data-page-path="/algorithms"]')).not.toHaveAttribute("hidden");
@@ -183,11 +184,10 @@ describe("keep-alive navigation tabs", () => {
     expect(screen.getByRole("tablist", { name: "Режим live · Рост цены и объёма" })).toBe(liveTabs);
     expect(liveTabs.scrollLeft).toBe(90);
     await user.click(fixed);
-    expect(screen.getByRole("spinbutton", { name: "Рост цены (%)" })).toBe(growth);
-    expect(growth.closest('[data-slot="tabs-content"]')).toBe(fixedPanel);
+    expect(screen.getByRole("button", { name: "Добавить профиль" })).toBe(addProfile);
+    expect(addProfile.closest('[data-slot="tabs-content"]')).toBe(fixedPanel);
     expect(fixedPanel.scrollTop).toBe(240);
-    expect(growth).toHaveValue(15);
-    expect(screen.getByRole("checkbox", { name: "Включён для live-сканирования" })).not.toBeChecked();
+    expect(screen.getByLabelText("Внешнее название алгоритма")).toHaveValue("Черновик названия");
     expect(requests.filter((path) => path === "/v1/algorithms?scope=manual")).toHaveLength(1);
     expect(requests.filter((path) => path === "/v1/algorithms")).toHaveLength(0);
     expect(mutations).toHaveLength(0);

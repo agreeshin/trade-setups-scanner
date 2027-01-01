@@ -190,7 +190,11 @@ async fn step(fixture: &Fixture, state: &mut Symbol, now: i64) -> Option<Vec<Spi
         .prepare(&page.page, page.observed_to, &stopped)
         .unwrap();
     batch.read_token = Some(page.token);
-    let setups = batch.setups.clone();
+    let setups: Vec<SpikeSetup> = batch
+        .setups
+        .iter()
+        .map(|(_, setup)| setup.clone())
+        .collect();
     state.accept(batch);
     Some(setups)
 }
@@ -562,19 +566,151 @@ async fn delayed_final_publication_case(restart: bool) {
 }
 
 #[tokio::test]
+async fn numeric_readiness_tracks_each_baseline_and_rejects_old_scans() {
+    let Some(db) = Database::new().await else { return };
+    let pool = &db.pool;
+    let profiles = db.start_profiles(&algorithms()).await;
+    let id = profiles[0].profile_id.unwrap();
+    let status = async |index: usize| {
+        let list = setups_db::fixed_profiles::list(pool,"admin",None).await.unwrap();
+        list["profiles"].as_array().unwrap().iter().find(|p| p["id"] == profiles[index].profile_id.unwrap())
+            .unwrap()["status"].clone()
+    };
+    let now = chrono::Utc::now().timestamp().div_euclid(60)*60;
+    let fixture = Fixture::new(bars(now - 1500*60, 1500)).await;
+    let mut runtime = Runtime::default();
+    runtime.sync(vec![item(1)], &profiles, usize::MAX).unwrap();
+    let (key, mut entry) = runtime.take(true).unwrap();
+    runtime.report_profiles(pool, &profiles, false).await.unwrap();
+    assert_eq!(status(0).await["state"], "warming");
+    finish_work(&db, &fixture, &mut entry, &profiles).await;
+    runtime.put(key,entry);
+    runtime.report_profiles(pool, &profiles, false).await.unwrap();
+    assert_eq!(status(0).await["state"], "ready");
+    assert_eq!(status(1).await["detail"]["waitingReason"], "insufficient_history");
+    runtime.sync(vec![item(1),item(2)], &profiles, usize::MAX).unwrap();
+    runtime.report_profiles(pool, &profiles, false).await.unwrap();
+    let partial = status(0).await;
+    assert_eq!(partial["state"], "partial");
+    assert_eq!(partial["ready"], 1);
+    assert_eq!(partial["total"], 2);
+    for enabled in [false,true] {
+        setups_db::fixed_profiles::set_enabled(pool,"admin",id,enabled).await.unwrap();
+        runtime.report_profiles(pool, &profiles, false).await.unwrap();
+        assert!(status(0).await.is_null());
+    }
+    let current = active_live_algorithms(pool).await.unwrap();
+    runtime.report_profiles(pool, &current, true).await.unwrap();
+    assert_eq!(status(0).await["state"], "error");
+    settings_set(pool,"live",&json!({"enabled":false})).await.unwrap();
+    assert_eq!(status(0).await["detail"]["waitingReason"], "live_disabled");
+    settings_set(pool,"live",&json!({"enabled":true})).await.unwrap();
+    assert!(status(0).await.is_null());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn identical_detectors_keep_separate_owners_plans_and_cooldowns() {
+    let Some(db) = Database::new().await else { return };
+    let pool = &db.pool;
+    let mut detector = algorithms().remove(0);
+    let AlgorithmParams::Spike(p) = &mut detector.params else { unreachable!() };
+    p.price_growth_pct = "6".into();
+    settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+    settings_set(pool, "notifications", &json!({"maxAgeSeconds":3600})).await.unwrap();
+    let plan = |tp| json!({"direction":"long","tpPct":tp,"slPct":2,"timeShiftMinutes":0,"priceChangePct":null});
+    let create = async |analytics: Option<Value>| sqlx::query_scalar::<_,i64>(
+        "insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,fixed_analytics,enabled)
+         values('admin',$1,$2,$3,$4,true) returning id")
+        .bind(detector.params.algorithm_id()).bind(detector.params.algorithm_version())
+        .bind(json!(detector.params)).bind(analytics).fetch_one(pool).await.unwrap();
+    let a = create(Some(plan(4))).await;
+    let b = create(Some(plan(6))).await;
+    let watch = create(None).await;
+    let first = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 120;
+    let origin = first - 1500 * 60;
+    let fixture = Fixture::new(bars(origin, 1500)).await;
+    let item = item(1);
+    let mut runtime = Runtime::default();
+    let profiles = active_live_algorithms(pool).await.unwrap();
+    runtime.sync(vec![item.clone()], &profiles, usize::MAX).unwrap();
+    let (id, mut entry) = runtime.take(true).unwrap();
+    finish_work(&db, &fixture, &mut entry, &profiles).await;
+    runtime.put(id, entry);
+    sqlx::query("update fixed_live_profiles set fixed_analytics=$2 where id=$1")
+        .bind(b).bind(plan(8)).execute(pool).await.unwrap();
+    let profiles = active_live_algorithms(pool).await.unwrap();
+    runtime.sync(vec![item.clone()], &profiles, usize::MAX).unwrap();
+    assert!(runtime.entries[&id].symbol.is_some());
+    let mut bar = bars(first, 1).remove(0);
+    bar.close = "110".into();
+    fixture.feed.lock().unwrap().insert(bar);
+    let source = ArrayCandleSource::new(fixture.feed.lock().unwrap().bars.clone());
+    let replay = replay_run(ReplayRunOptions { source:&source, from_unix:first, to_unix:first+60,
+        params:Some(detector.params.clone()), last_setup_unix:None, warmup_unix:Some(origin), cancel:None }).await.unwrap();
+    assert_eq!(replay.setups.len(), 1);
+    let signal = &replay.setups[0];
+    assert_eq!(setups_db::continuous::outbox::commit_fixed_profile_setup(pool, &item.exchange,
+        &item.category, &item.symbol, signal, b, Some(&plan(6))).await.unwrap(), None);
+    assert!(saved_setups(pool, &item.symbol, 0).await.is_empty());
+    runtime.entries.get_mut(&id).unwrap().next_poll = Instant::now();
+    prefetch(&mut runtime, &fixture.client, &AtomicBool::new(false)).await.unwrap();
+    let (_, mut entry) = runtime.take(false).unwrap();
+    finish_work(&db, &fixture, &mut entry, &profiles).await;
+    runtime.put(id, entry);
+    assert_eq!(saved_setups(pool, &item.symbol, 0).await, vec![comparable_setup(signal); 3]);
+    let owners: Vec<(i64,Option<f64>)> = sqlx::query_as("select s.fixed_profile_id,(s.fixed_recommendation->>'tpPct')::float8
+        from live_setups s join adaptive_notification_outbox o on o.setup_id=s.id
+        where o.fixed_config->'profileId'=to_jsonb(s.fixed_profile_id) and o.payload->'fixedRecommendation'=s.fixed_recommendation
+        order by s.fixed_profile_id").fetch_all(pool).await.unwrap();
+    assert_eq!(owners, [(a,Some(4.0)),(b,Some(8.0)),(watch,None)]);
+    setups_db::fixed_profiles::set_enabled(pool, "admin", watch, false).await.unwrap();
+    let replacement = create(Some(plan(10))).await;
+    let profiles = active_live_algorithms(pool).await.unwrap();
+    runtime.sync(vec![item.clone()], &profiles, usize::MAX).unwrap();
+    assert!(runtime.entries[&id].symbol.is_none());
+    let loaded = Symbol::load(pool, &item, &profiles, first+120, first+120).await.unwrap();
+    assert_eq!(loaded.profiles.iter().map(|p| (p.algorithm.profile_id.unwrap(), p.previous_setup)).collect::<Vec<_>>(),
+        [(a,Some(first)),(b,Some(first)),(replacement,None)]);
+    let key = checkpoint_key(id, &loaded.profiles[0].algorithm);
+    assert!(settings_get(pool,&key).await.unwrap().is_some());
+    setups_db::fixed_profiles::delete(pool,"admin",watch).await.unwrap();
+    setups_db::fixed_profiles::delete(pool,"admin",a).await.unwrap();
+    assert_eq!(setups_db::fixed_profiles::purge_deleted(pool,"admin").await.unwrap(),1);
+    assert!(settings_get(pool,&key).await.unwrap().is_none());
+    assert!(settings_get(pool,&checkpoint_key(id,&profiles[1])).await.unwrap().is_some());
+    assert_eq!(sqlx::query_scalar::<_,i64>("select s.fixed_profile_id from live_setups s join adaptive_notification_outbox o on o.setup_id=s.id")
+        .fetch_all(pool).await.unwrap(),[b]);
+    assert_eq!(sqlx::query_scalar::<_,i64>("select fixed_profile_id from live_setups order by fixed_profile_id")
+        .fetch_all(pool).await.unwrap(),[a,b,watch]);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn fixed_profiles_publish_only_their_own_closed_minute_after_shared_warmup() {
     let Some(db) = Database::new().await else {
         return;
     };
-    for mut algorithm in algorithms() {
+    let mut detectors = algorithms();
+    for algorithm in &mut detectors {
         match &mut algorithm.params {
             AlgorithmParams::Spike(p) => p.price_growth_pct = "6".into(),
             AlgorithmParams::SpikeDrop(p) => p.price_drop_pct = "6".into(),
         }
-        algorithm.stored = Some(Arc::new(json!({"enabled":true,"params":algorithm.params})));
-        enable_publication(&db, &algorithm).await;
     }
+    let healthy = db.start_profiles(&detectors).await;
+    let bad: Vec<i64> = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,fixed_analytics,enabled) values
+        ('admin','price_volume_spike','1.1.1','{}',null,true),
+        ('admin','price_volume_spike','1.1.1',jsonb_set($1,'{volumeMultiplier}','\"broken\"'),null,true),
+        ('admin','price_volume_spike','1.1.1',$1,'{\"direction\":\"long\",\"tpPct\":3}',true),
+        ('admin','unknown_fixture','1','{}',null,true) returning id")
+        .bind(json!(setups_domain::SpikeParams::default())).fetch_all(&db.pool).await.unwrap();
     let profiles = active_live_algorithms(&db.pool).await.unwrap();
+    assert_eq!(profiles.iter().map(|p| p.profile_id).collect::<Vec<_>>(),
+        healthy.iter().map(|p| p.profile_id).collect::<Vec<_>>());
+    let errors = async || sqlx::query_scalar::<_,String>("select detail->>'lastError' from fixed_live_profile_status where state='error' order by profile_id")
+        .fetch_all(&db.pool).await.unwrap();
+    assert_eq!(errors().await, ["invalid_params","invalid_params","invalid_analytics","unknown_algorithm"]);
     assert_eq!(profiles.len(), 2);
     let first = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 120;
     let origin = first - 2900 * 60;
@@ -624,6 +760,9 @@ async fn fixed_profiles_publish_only_their_own_closed_minute_after_shared_warmup
                 runtime.put(id, entry);
             }
             assert_eq!(saved_setups(&db.pool, &item.symbol, 0).await, expected);
+            let owner: Option<i64> = sqlx::query_scalar("select fixed_profile_id from live_setups where symbol=$1 and open_time=to_timestamp($2::bigint)")
+                .bind(&item.symbol).bind(open).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(owner, profile.profile_id);
             for profile in &profiles {
                 let cp = settings_get(&db.pool, &checkpoint_key(id, profile))
                     .await
@@ -636,6 +775,12 @@ async fn fixed_profiles_publish_only_their_own_closed_minute_after_shared_warmup
             assert_eq!(jobs, expected.len() as i64);
         }
     }
+    sqlx::query("update fixed_live_profiles set params=$2,updated_at=now() where id=$1")
+        .bind(bad[0]).bind(json!(setups_domain::SpikeParams::default())).execute(&db.pool).await.unwrap();
+    let repaired = active_live_algorithms(&db.pool).await.unwrap();
+    assert_eq!(repaired.len(), 3);
+    assert_eq!(repaired[2].profile_id, Some(bad[0]));
+    assert_eq!(errors().await, ["invalid_params","invalid_analytics","unknown_algorithm"]);
     runtime.clear();
     db.close().await;
 }

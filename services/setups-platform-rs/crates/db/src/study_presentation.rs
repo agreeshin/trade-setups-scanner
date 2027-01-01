@@ -118,10 +118,22 @@ pub async fn active_initial_page(pool:&PgPool,after:i64,through:i64)->Result<Vec
 /// New Telegram admissions copy this row in the live transaction. No pointer
 /// survives a refresh; base64 bytes are owned by the bounded existing outbox.
 pub async fn freeze_in(tx:&mut Transaction<'_,Postgres>,owner:&str,study:i64,generation:i64,recommendation:&Value,_raw:i64)->Result<Value,DbError> {
-    let row=sqlx::query("select p.snapshot,p.png,p.png_sha256,p.source_identity=md5(s.spec::text||coalesce(s.result::text,'null')) same_source from study_current_presentations p join optimization_studies s on s.id=p.study_id and s.owner_id=p.owner_id where p.owner_id=$1 and p.study_id=$2 and s.continuous_generation_id=$3 and p.snapshot is not null")
+    let row=sqlx::query("select p.snapshot,p.png,p.png_sha256,s.continuous_generation_id,
+        p.source_identity=md5(s.spec::text||coalesce(s.result::text,'null')) same_source
+        from study_current_presentations p join optimization_studies s on s.id=p.study_id and s.owner_id=p.owner_id
+        where p.owner_id=$1 and p.study_id=$2 and p.snapshot is not null and
+        (s.continuous_generation_id=$3 or exists(
+            select from adaptive_profiles a join continuous_generations g on g.id=a.accepted_generation_id and g.slot_id=a.id
+            where a.owner_id=s.owner_id and a.algorithm_id=s.algorithm_id and a.source_study_id=s.id
+            and a.kind='manual' and a.deleted_at is null and g.kind='manual_profile' and g.id=$3
+            and g.owner_id=a.owner_id and g.algorithm_id=a.algorithm_id))")
         .bind(owner).bind(study).bind(generation).fetch_optional(&mut **tx).await?;
     let Some(row)=row else {return Ok(unavailable("study_presentation_unavailable"));};
     let snapshot:Value=row.try_get("snapshot")?;
+    let source_generation: Option<i64> = row.try_get("continuous_generation_id")?;
+    if snapshot["studyId"] != study || snapshot.get("generationId") != Some(&json!(source_generation)) {
+        return Ok(unavailable("study_presentation_identity_mismatch"));
+    }
     let expected: setups_domain::AdaptiveRecommendationSnapshot=serde_json::from_value(recommendation.clone()).map_err(crate::json_error)?;
     let objective=setups_domain::expectancy::ExpectancyObjective::from_recommendation(&expected).map_err(|e|DbError::Json(e.to_string()))?;
     if !row.try_get::<bool,_>("same_source")? || snapshot["tpPct"].as_f64()!=Some(expected.tp_pct) || snapshot["slPct"].as_f64()!=Some(expected.sl_pct)
@@ -134,5 +146,14 @@ pub async fn freeze_in(tx:&mut Transaction<'_,Postgres>,owner:&str,study:i64,gen
         crate::diagnostics::emit(crate::diagnostics::Level::Warn,"study_presentation_optional_unavailable",json!({"study_id":study,"generation_id":generation,"code":"study_presentation_png_corrupt"}));
         return Ok(unavailable("study_presentation_png_corrupt"));
     }
-    Ok(json!({"status":"available","snapshot":snapshot,"pngBase64":STANDARD.encode(png),"pngSha256":hash}))
+    let mut frozen=json!({"status":"available","snapshot":snapshot,"pngBase64":STANDARD.encode(png),"pngSha256":hash});
+    if source_generation != Some(generation) {
+        frozen["manualGenerationId"] = json!(generation);
+    }
+    Ok(frozen)
+}
+
+/// A manual profile runs a copy; the immutable chart still names the source generation.
+pub fn delivery_generation(current: &Value) -> Option<i64> {
+    current.get("manualGenerationId").unwrap_or(&current["snapshot"]["generationId"]).as_i64()
 }

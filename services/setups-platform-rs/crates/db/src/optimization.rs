@@ -215,6 +215,11 @@ fn recommended_pair(result: &Value, spec: &Value) -> Result<Option<RecommendedPa
     }))
 }
 
+/// Public read-only projection for profile creation from a saved generation.
+pub fn saved_recommended_pair(result: &Value, spec: &Value) -> Result<Option<RecommendedPair>, DbError> {
+    recommended_pair(result, spec)
+}
+
 fn archived_recommended_pair(source: &Value, cell: &Value, spec: &Value) -> Result<RecommendedPair, DbError> {
     let invalid = || DbError::Json("manual_recommended_pair_identity_mismatch".into());
     if !source.get("analytics").is_some_and(Value::is_object)
@@ -256,7 +261,7 @@ fn checked_archive_pair(same_source: Option<bool>, source: &Value, cell: Option<
     archived_recommended_pair(source, cell, spec).map_err(|_| "manual_recommended_pair_cell_invalid")
 }
 
-async fn manual_archived_pair(pool: &PgPool, study: &StudyRecord) -> Result<Option<RecommendedPair>, DbError> {
+pub(crate) async fn manual_archived_pair(pool: &PgPool, study: &StudyRecord) -> Result<Option<RecommendedPair>, DbError> {
     if study.origin != "manual" { return Ok(None); }
     let row = sqlx::query("select o.owner_id=s.owner_id and o.study_identity=md5(s.spec::text||coalesce(s.result::text,'null'))
             and o.source->>'ownerId'=s.owner_id and o.source->>'studyId'=s.id::text
@@ -323,6 +328,7 @@ pub struct StudySummary {
     pub best_score: Option<f64>,
     pub forecast_best: Option<ForecastBestPair>,
     pub recommended_pair: Option<RecommendedPair>,
+    pub manual_profile_eligible: bool,
     pub origin: String,
     pub owner_id: String,
     pub continuous_generation_id: Option<i64>,
@@ -370,6 +376,14 @@ pub async fn list(
          page.origin,page.owner_id,page.continuous_generation_id,page.continuous_slot_id,page.manual_format_version,page.manual_control_revision, \
          page.result->'selectedCell' legacy_selected_cell,archive.source manual_source,archive.cell manual_cell,archive.same_source manual_same_source, \
          generation.selection continuous_selection,generation.accepted continuous_accepted, \
+         case when page.status='completed' and page.algorithm_id=page.spec->>'algorithmId' \
+          and jsonb_typeof(page.result#>'{best,matrix}')='array' and page.result#>'{best,matrix}' <> '[]'::jsonb \
+          and ((page.origin='manual' and archive.same_source and archive.source->'provenance'=page.result#>'{best,provenance}' \
+            and archive.source->'fromUnix'=page.spec->'fromUnix' and archive.source->'toUnix'=page.spec->'toUnix' \
+            and jsonb_typeof(archive.source->'observationCutoff')='number') \
+           or (page.origin='continuous' and generation.accepted is not null and generation.profile_source)) \
+          then jsonb_build_object('params',page.result#>'{best,params}','analytics',page.result#>'{best,analytics}', \
+            'partial',page.result#>'{best,partial}','provenance',page.result#>'{best,provenance}') end profile_winner, \
          (",
         resistance_read::SUMMARY_SCORE_SQL,
         ")::double precision as best_score, \
@@ -414,7 +428,9 @@ pub async fn list(
               then page.result#>'{best,matrix}' else '[]'::jsonb end) as m(cell) \
               where m.cell->'tpPct'=o.source->'tpPct' and m.cell->'slPct'=o.source->'slPct' limit 1) cell \
             from study_manual_original_outcomes o where o.study_id=page.id) archive on page.origin='manual' \
-          left join lateral (select g.accepted,case when page.algorithm_id=$8 then \
+          left join lateral (select g.accepted,g.kind='research' and g.algorithm_id=page.algorithm_id \
+            and jsonb_typeof(g.result->'meanExpectancy')='number' and g.result->'meanExpectancy'=g.result#>'{selectedCell,meanR}' profile_source, \
+            case when page.algorithm_id=$8 then \
               jsonb_build_object('selectedCell',g.result#>'{analytics,winner,recommendation}') \
             else jsonb_build_object('selectedCell',g.result->'selectedCell','recommendation',g.result->'recommendation') end selection \
             from continuous_generations g where g.id=page.continuous_generation_id and g.study_id=page.id \
@@ -465,11 +481,22 @@ pub async fn list(
                 if let Some(pair) = &mut pair { pair.adaptive_accepted = row.try_get("continuous_accepted")?; }
                 pair
             };
+            let spec: Value = row.try_get("spec")?;
+            let owner_id: String = row.try_get("owner_id")?;
+            let manual_profile_eligible = owner_id == crate::continuous::ADMIN_OWNER
+                && recommended_pair.is_some_and(|pair| pair.decision_r.is_some())
+                && row.try_get::<Option<Value>, _>("profile_winner")?.is_some_and(|best| {
+                    serde_json::from_value::<setups_optimizer::StudyRequest>(spec.clone()).is_ok_and(|request| {
+                        best["provenance"]["seed"] == request.seed
+                            && crate::continuous::manual_profiles::check_winner(&request, &best).is_ok()
+                    })
+                });
             Ok(StudySummary {
+                manual_profile_eligible,
                 manual_control: manual_control(&row)?,
                 id: row.try_get("id")?,
                 status: row.try_get("status")?,
-                spec: row.try_get("spec")?,
+                spec,
                 progress: row.try_get("progress")?,
                 error: row.try_get("error")?,
                 created_at: row.try_get("created_at")?,
@@ -480,7 +507,7 @@ pub async fn list(
                     .and_then(|cell| forecast_pair(cell, mode.as_ref().and_then(Value::as_str))),
                 recommended_pair,
                 origin: row.try_get("origin")?,
-                owner_id: row.try_get("owner_id")?,
+                owner_id,
                 continuous_generation_id: row.try_get("continuous_generation_id")?,
                 continuous_slot_id: row.try_get("continuous_slot_id")?,
                 actual: Some(crate::study_actual::compact_summary(
@@ -536,7 +563,8 @@ pub async fn delete(pool: &PgPool, id: i64) -> Result<Option<DeleteStudyOutcome>
         return Ok(Some(DeleteStudyOutcome::Active));
     }
     if sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from continuous_generations where study_id=$1)",
+        "select exists(select 1 from continuous_generations where study_id=$1)
+         or exists(select 1 from adaptive_profiles where source_study_id=$1 and deleted_at is null)",
     )
     .bind(id)
     .fetch_one(&mut *tx)

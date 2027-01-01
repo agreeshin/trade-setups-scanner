@@ -2,6 +2,7 @@
 //! rolling profiles. Source and DB work are page-sized; cold symbols and current
 //! symbols have separate round-robin queues and independently reserved workers.
 use super::*;
+use setups_db::{settings_get, settings_set};
 use setups_detector::shared::{HistoryIdentity, HistoryLimits, SharedHistory, SharedProfile};
 use setups_domain::DetectorBar;
 use setups_mdclient::{
@@ -136,7 +137,7 @@ struct Symbol {
 
 struct Prepared {
     profiles: Vec<Profile>,
-    setups: Vec<SpikeSetup>,
+    setups: Vec<(usize, SpikeSetup)>,
     after: Option<i64>,
     caught_up: bool,
     observed_to: i64,
@@ -183,6 +184,7 @@ impl Symbol {
                 algorithm.params.algorithm_id(),
                 algorithm.params.algorithm_version(),
                 &serde_json::to_value(&algorithm.params)?,
+                algorithm.profile_id,
             )
             .await?;
             profiles.push(Profile {
@@ -306,7 +308,7 @@ impl Symbol {
                 self.history.push(&bar, now)
             }
             .map_err(detector)?;
-            for profile in &mut profiles {
+            for (profile_index, profile) in profiles.iter_mut().enumerate() {
                 if bar.open_time_unix < profile.warmup_from {
                     continue;
                 }
@@ -331,7 +333,7 @@ impl Symbol {
                 if let Some(setup) = result.setup
                     && bar.open_time_unix >= profile.emit_from
                 {
-                    setups.push(setup);
+                    setups.push((profile_index, setup));
                 }
             }
             after = Some(bar.open_time_unix);
@@ -448,20 +450,37 @@ async fn persist(
     let mut tx = pool.begin().await?;
     fence(&mut tx, item, batch).await?;
     tx.commit().await?;
-    for setup in &batch.setups {
+    for (profile_index, setup) in &batch.setups {
         if stopped.load(Ordering::SeqCst) {
             return Err(invalid("fixed live stopped before persistence"));
         }
+        let profile = batch
+            .profiles
+            .get(*profile_index)
+            .ok_or_else(|| invalid("fixed live setup profile index missing"))?;
         // None is deliberately NOT treated as proof of current permission: the
         // post-write settings/checkpoint fence below still has to succeed.
-        setups_db::continuous::outbox::commit_fixed_setup(
-            pool,
-            &item.exchange,
-            &item.category,
-            &item.symbol,
-            setup,
-        )
-        .await?;
+        if let Some(profile_id) = profile.algorithm.profile_id {
+            setups_db::continuous::outbox::commit_fixed_profile_setup(
+                pool,
+                &item.exchange,
+                &item.category,
+                &item.symbol,
+                setup,
+                profile_id,
+                profile.algorithm.fixed_analytics.as_ref(),
+            )
+            .await?;
+        } else {
+            setups_db::continuous::outbox::commit_fixed_setup(
+                pool,
+                &item.exchange,
+                &item.category,
+                &item.symbol,
+                setup,
+            )
+            .await?;
+        }
     }
     let mut tx = pool.begin().await?;
     fence(&mut tx, item, batch).await?;
@@ -528,16 +547,29 @@ async fn fence(
         return Err(invalid(reason));
     }
     for profile in &batch.profiles {
-        let key = format!("algorithm:{}", profile.algorithm.params.algorithm_id());
-        let current: Option<Value> =
-            sqlx::query_scalar("select value from settings where key=$1 for share")
-                .bind(key)
-                .fetch_optional(&mut **tx)
-                .await?;
-        if current.map(super::detector_settings).as_ref().unwrap_or(&json!({}))
-            != profile.algorithm.stored.as_deref().unwrap_or(&json!({}))
-        {
-            return Err(invalid("fixed live configuration changed before commit"));
+        if let Some(profile_id) = profile.algorithm.profile_id {
+            let current: Option<Value> = sqlx::query_scalar(
+                "select jsonb_build_object('params',params,'algorithmVersion',algorithm_version,'fixedAnalytics',fixed_analytics)
+                 from fixed_live_profiles where id=$1 and owner_id='admin' and enabled and not delete_requested for share",
+            )
+            .bind(profile_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if current.as_ref() != profile.algorithm.stored.as_deref() {
+                return Err(invalid("fixed live profile changed before commit"));
+            }
+        } else {
+            let key = format!("algorithm:{}", profile.algorithm.params.algorithm_id());
+            let current: Option<Value> =
+                sqlx::query_scalar("select value from settings where key=$1 for share")
+                    .bind(key)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+            if current.map(super::detector_settings).as_ref().unwrap_or(&json!({}))
+                != profile.algorithm.stored.as_deref().unwrap_or(&json!({}))
+            {
+                return Err(invalid("fixed live configuration changed before commit"));
+            }
         }
         let current: Option<Value> =
             sqlx::query_scalar("select value from settings where key=$1 for update")
@@ -573,7 +605,7 @@ struct Runtime {
     entries: HashMap<i64, Entry>,
     ready: VecDeque<i64>,
     cold: VecDeque<i64>,
-    signature: Option<String>,
+    signature: Option<Vec<(Option<i64>, String)>>,
     admitted_symbols: usize,
     admitted_history_bytes: usize,
 }
@@ -603,10 +635,9 @@ impl Runtime {
         }
         let signature = algorithms
             .iter()
-            .map(|a| a.config_hash.as_str())
-            .collect::<Vec<_>>()
-            .join("/");
-        if self.signature.as_deref() != Some(&signature) {
+            .map(|a| (a.profile_id, a.config_hash.clone()))
+            .collect::<Vec<_>>();
+        if self.signature.as_ref() != Some(&signature) {
             self.clear();
             self.signature = Some(signature);
         }
@@ -652,16 +683,13 @@ impl Runtime {
         }
         // Names/metadata do not alter rolling arithmetic and must not cause an
         // 820-symbol baseline rewarm. Refresh their cheap persistence fences.
-        for profile in self
+        for symbol in self
             .entries
             .values_mut()
             .filter_map(|e| e.symbol.as_mut())
-            .flat_map(|s| &mut s.profiles)
         {
-            if let Some(algorithm) = algorithms
-                .iter()
-                .find(|a| a.config_hash == profile.algorithm.config_hash)
-            {
+            // The ordered owner/hash signature above invalidates any membership change.
+            for (profile, algorithm) in symbol.profiles.iter_mut().zip(algorithms) {
                 profile.algorithm = algorithm.clone();
             }
         }
@@ -700,6 +728,53 @@ impl Runtime {
             self.cold.push_back(id);
         }
         self.entries.insert(id, entry);
+    }
+
+    async fn report_profiles(&self, pool: &PgPool, algorithms: &[LiveAlgorithm], failed: bool) -> Result<(), WorkerError> {
+        let now = chrono::Utc::now().timestamp();
+        let total = self.admitted_symbols;
+        let mut reports = Vec::new();
+        for (index, algorithm) in algorithms.iter().enumerate() {
+            let Some(id) = algorithm.profile_id else { continue };
+            let (mut ready, mut errors, mut stale, mut short) = (0usize, 0usize, 0usize, 0usize);
+            for entry in self.entries.values() {
+                if entry.error.is_some() {
+                    errors += 1;
+                } else if let Some(symbol) = entry.symbol.as_ref().filter(|s| s.caught_up) {
+                    let profile = symbol.profiles.get(index)
+                        .filter(|p| p.algorithm.profile_id == Some(id))
+                        .ok_or_else(|| invalid("fixed readiness owner mismatch"))?;
+                    if symbol.last_closed.is_none_or(|at| now - at > 120) { stale += 1; }
+                    else if profile.ready { ready += 1; }
+                    else { short += 1; }
+                }
+            }
+            let (state, reason) = if failed {
+                ready = 0;
+                errors = errors.max(1);
+                ("error", "scan_failed")
+            } else if total == 0 { ("waiting", "no_instruments") }
+            else if errors == total { ("error", "instrument_error") }
+            else if ready == total { ("ready", "") }
+            else {
+                let reason = if errors > 0 { "instrument_error" } else if stale > 0 { "waiting_tail" }
+                    else if short > 0 { "insufficient_history" } else { "warming" };
+                (if ready > 0 { "partial" } else if stale + short + errors == total { "waiting" } else { "warming" }, reason)
+            };
+            reports.push(json!({"id":id,"revision":algorithm.profile_updated,"state":state,"ready":ready,
+                "total":total,"errors":errors,"detail":{"state":state,"waitingReason":(!reason.is_empty()).then_some(reason),
+                "stale":stale,"insufficientHistory":short,"inFlight":total.saturating_sub(self.entries.len())}}));
+        }
+        if reports.is_empty() { return Ok(()); }
+        sqlx::query("insert into fixed_live_profile_status(profile_id,state,ready,total,waiting,errors,detail,last_scan_at,updated_at)
+            select p.id,r.state,r.ready,r.total,r.total-r.ready,r.errors,r.detail,now(),now()
+            from jsonb_to_recordset($1) r(id bigint,revision timestamptz,state text,ready int,total int,errors int,detail jsonb)
+            join fixed_live_profiles p on p.id=r.id and p.updated_at=r.revision
+            where p.enabled and not p.delete_requested and p.owner_id='admin' order by p.id for share of p
+            on conflict(profile_id) do update set state=excluded.state,ready=excluded.ready,total=excluded.total,
+            waiting=excluded.waiting,errors=excluded.errors,detail=excluded.detail,last_scan_at=now(),updated_at=now()")
+            .bind(Value::Array(reports)).execute(pool).await?;
+        Ok(())
     }
 
     fn status(&self) -> Value {
@@ -966,6 +1041,7 @@ async fn work(
                     profile.algorithm.params.algorithm_id(),
                     profile.algorithm.params.algorithm_version(),
                     &serde_json::to_value(&profile.algorithm.params)?,
+                    profile.algorithm.profile_id,
                 )
                 .await?,
             );
@@ -1134,7 +1210,7 @@ async fn run_fixed(pool: &PgPool, client: &Arc<MarketDataClient>, stopped: &Arc<
                     let next_plan = json!([
                         next_algorithms
                             .iter()
-                            .map(|a| json!([a.config_hash, a.stored.as_deref().unwrap_or(&json!({}))]))
+                            .map(|a| json!([a.profile_id, a.config_hash, a.stored.as_deref()]))
                             .collect::<Vec<_>>(),
                         instruments
                     ])
@@ -1185,6 +1261,9 @@ async fn run_fixed(pool: &PgPool, client: &Arc<MarketDataClient>, stopped: &Arc<
                 }
             }
             let mut status = runtime.status();
+            if let Err(error) = runtime.report_profiles(pool, &algorithms, global_error.is_some()).await {
+                eprintln!("fixed numeric status failed: {error}");
+            }
             status["preparation"]=preparation.status();
             if global_error.is_some() {
                 status["lastError"] = serde_json::to_value(&global_error).unwrap_or(Value::Null);

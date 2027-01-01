@@ -279,15 +279,26 @@ impl<const B: bool> Engine<B> {
         &mut self,
         items: &[CatalogInstrument],
         minute: i64,
-        stored: &Value,
+        stored: &[Value],
         stop: &AtomicBool,
     ) -> Result<(), WorkerError> {
-        if items.iter().any(|i| !self.states.contains_key(&i.id)) {
+        // A failed read can leave a frame allocated before all detectors loaded.
+        if items.iter().any(|i| !self.states.contains_key(&i.id) || self.detectors.iter().any(|d|
+            !d.states.contains_key(&i.id) && !d.missing_floor.contains(&i.id))) {
             self.load_states(items, &self.frames(minute)?).await?;
         }
+        // An instrument is admitted as soon as any detector has no durable
+        // cursor for it yet (a profile added to a running group, or a new listing).
         let fresh: Vec<_> = items
             .iter()
-            .filter(|i| self.states.get(&i.id).is_some_and(|s| s.generation == 0))
+            .filter(|i| {
+                self.detectors.iter().any(|detector| {
+                    detector
+                        .states
+                        .get(&i.id)
+                        .is_some_and(|state| state.generation == 0)
+                })
+            })
             .cloned()
             .collect();
         if !fresh.is_empty() {
@@ -302,7 +313,7 @@ impl<const B: bool> Engine<B> {
         &mut self,
         items: &[CatalogInstrument],
         minute: i64,
-        stored: &Value,
+        stored: &[Value],
         stop: &AtomicBool,
         after: &mut (i64, i64),
     ) -> Result<(), WorkerError> {
@@ -316,23 +327,28 @@ impl<const B: bool> Engine<B> {
         }
         let mut at = i64::MAX;
         for item in items {
-            let Some(s) = self.states.get(&item.id) else {
-                continue;
-            };
-            let lower = (after.0 + if item.id > after.1 { 0 } else { 60 }).max(s.emit_from + 60);
-            if fresh_only {
-                if lower <= minute && s.pending.last().is_some_and(|&(a, b)| a <= minute && minute <= b) {
-                    at = minute;
-                    break;
-                }
+            if !self.states.contains_key(&item.id) {
                 continue;
             }
-            at = at.min(next(&self.params, lower.max(s.committed_open + 60))?);
-            for &(a, b) in &s.pending {
-                let candidate = next(&self.params, lower.max(a))?;
-                if candidate <= b {
-                    at = at.min(candidate);
-                    break;
+            for detector in &self.detectors {
+                let Some(s) = detector.states.get(&item.id) else {
+                    continue;
+                };
+                let lower = (after.0 + if item.id > after.1 { 0 } else { 60 }).max(s.emit_from + 60);
+                if fresh_only {
+                    if lower <= minute && s.pending.last().is_some_and(|&(a, b)| a <= minute && minute <= b) {
+                        at = minute;
+                        break;
+                    }
+                    continue;
+                }
+                at = at.min(next(&self.params, lower.max(s.committed_open + 60))?);
+                for &(a, b) in &s.pending {
+                    let candidate = next(&self.params, lower.max(a))?;
+                    if candidate <= b {
+                        at = at.min(candidate);
+                        break;
+                    }
                 }
             }
         }
@@ -347,10 +363,13 @@ impl<const B: bool> Engine<B> {
             .iter()
             .filter(|i| {
                 (at, i.id) > *after
-                    && self.states.get(&i.id).is_some_and(|s| {
-                        at > s.emit_from
-                            && ((!fresh_only && at > s.committed_open)
-                                || s.pending.iter().any(|&(a, b)| a <= at && at <= b))
+                    && self.states.contains_key(&i.id)
+                    && self.detectors.iter().any(|detector| {
+                        detector.states.get(&i.id).is_some_and(|s| {
+                            at > s.emit_from
+                                && ((!fresh_only && at > s.committed_open)
+                                    || s.pending.iter().any(|&(a, b)| a <= at && at <= b))
+                        })
                     })
             })
             .collect();
@@ -361,22 +380,30 @@ impl<const B: bool> Engine<B> {
             .ok_or_else(|| invalid("empty triangle recovery batch"))?
             .id;
         let frames = self.frames(at)?;
-        let mut history = Engine::new(
+        // The history engine carries the same detectors, so one historical read
+        // is evaluated by every profile; its frames are discarded afterwards.
+        let mut history = Engine::with_detectors(
             self.pool.clone(),
             self.market.clone(),
-            self.params.clone(),
             self.algorithm_id,
-            self.version.clone(),
+            self.detectors
+                .iter()
+                .map(|detector| ProfileSpec {
+                    profile_id: detector.profile_id,
+                    epoch: detector.epoch,
+                    params: detector.params.clone(),
+                    version: detector.version.clone(),
+                    fixed_analytics: detector.fixed_analytics.clone(),
+                })
+                .collect(),
         );
         for item in &batch {
-            history.states.insert(
-                item.id,
-                InstrumentState::new(
-                    frames.len(),
-                    self.states[&item.id].emit_from,
-                    self.config_hash.clone(),
-                ),
-            );
+            history.states.insert(item.id, InstrumentState::new(frames.len()));
+            for (live, replay) in self.detectors.iter().zip(&mut history.detectors) {
+                if live.missing_floor.contains(&item.id) { continue; }
+                let emit_from = live.states[&item.id].emit_from;
+                replay.states.insert(item.id, DetectorState::new(emit_from, live.config_hash.clone()));
+            }
         }
         self.scan.recovery = Some(at);
         let read = history.warmup(&batch, &frames, at).await;
@@ -392,51 +419,67 @@ impl<const B: bool> Engine<B> {
         let targets = HashSet::from([at]);
         let (memory, _) = self.lease.as_ref().expect("admitted recovery");
         let states = &history.states;
-        let params = &self.params;
+        let detectors = &history.detectors;
         let Some(results) = compute_batch(memory, &batch, |item| {
-            #[cfg(test)]
-            if self.fail_evaluation.contains(&item.id) {
-                return Err(invalid("injected recovery detector error"));
-            }
-            let state = &states[&item.id];
-            evaluate_instrument(params, &state.windows, &targets, state.emit_from)
+            let windows = &states[&item.id].windows;
+            detectors
+                .iter()
+                .enumerate()
+                .map(|(_index, detector)| {
+                    let Some(state) = detector.states.get(&item.id) else { return Ok(Vec::new()); };
+                    #[cfg(test)]
+                    if self.fail_evaluation.contains(&(_index, item.id)) {
+                        return Err(invalid("injected recovery detector error"));
+                    }
+                    evaluate_instrument(&detector.params, windows, &targets, state.emit_from)
+                })
+                .collect::<Vec<_>>()
         })? else {
             self.scan.blocked = Some("cpu");
             return Ok(());
         };
         let now = chrono::Utc::now().timestamp();
         let mut changed = Vec::new();
-        for (item, result) in batch.into_iter().zip(results) {
-            let Ok(setups) = result else {
-                // Rotate past this key, but leave its durable cursor and pending ranges intact.
-                self.scan.failed.insert(item.id);
-                continue;
-            };
-            let s = &self.states[&item.id];
-            let mut recent = s.recent.clone();
-            recent.retain(|entry| entry.expires_at >= now);
-            for setup in setups {
-                let fingerprint = fingerprint(&self.params, &setup)?;
-                if recent.iter().any(|entry| entry.fingerprint == fingerprint) {
+        for (item, per_detector) in batch.into_iter().zip(results) {
+            let mut any_changed = false;
+            for (detector_index, (detector, setups)) in
+                self.detectors.iter().zip(per_detector).enumerate()
+            {
+                if detector.missing_floor.contains(&item.id) { continue; }
+                let Ok(setups) = setups else {
+                    outcome.failed.insert((detector_index, item.id));
+                    continue;
+                };
+                let s = &detector.states[&item.id];
+                let mut recent = s.recent.clone();
+                recent.retain(|entry| entry.expires_at >= now);
+                for setup in setups {
+                    let fingerprint = fingerprint(&detector.params, &setup)?;
+                    if recent.iter().any(|entry| entry.fingerprint == fingerprint) {
+                        continue;
+                    }
+                    recent.push(RecentSetup {
+                        fingerprint,
+                        expires_at: now + LATE_DEDUP_SECONDS,
+                    });
+                    outcome.setups.push((detector_index, item.id, setup));
+                    outcome.recent.entry((detector_index, item.id)).or_default();
+                }
+                if incomplete.contains(&item.id)
+                    && at <= s.committed_open
+                    && !outcome.recent.contains_key(&(detector_index, item.id))
+                {
                     continue;
                 }
-                recent.push(RecentSetup {
-                    fingerprint,
-                    expires_at: now + LATE_DEDUP_SECONDS,
-                });
-                outcome.setups.push((item.id, setup));
-                outcome.recent.entry(item.id).or_default();
+                recent.drain(..recent.len().saturating_sub(MAX_RECENT));
+                outcome.recent.insert((detector_index, item.id), recent);
+                any_changed = true;
             }
-            if incomplete.contains(&item.id)
-                && at <= s.committed_open
-                && !outcome.recent.contains_key(&item.id)
-            {
-                continue;
+            if any_changed {
+                changed.push(item);
             }
-            recent.drain(..recent.len().saturating_sub(MAX_RECENT));
-            outcome.recent.insert(item.id, recent);
-            changed.push(item);
         }
+        self.scan.failed.clone_from(&outcome.failed);
         outcome.recovered = Some((at, incomplete));
         if !changed.is_empty() {
             self.persist(&changed, at, &mut outcome, stored, stop)

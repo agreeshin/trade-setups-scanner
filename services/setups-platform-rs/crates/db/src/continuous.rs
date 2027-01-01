@@ -2,6 +2,7 @@
 pub mod cleanup;
 pub mod frozen;
 pub mod live;
+pub mod manual_profiles;
 pub mod maintenance;
 pub mod outbox;
 pub mod profiles;
@@ -327,7 +328,7 @@ pub async fn configure(
         .execute(&mut *tx)
         .await?;
     for frequency in thresholds {
-        sqlx::query("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,$3::text::numeric) on conflict(owner_id,algorithm_id,min_setups_per_day) do update set enabled=true")
+        sqlx::query("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,$3::text::numeric) on conflict(owner_id,algorithm_id,min_setups_per_day) where kind='research' do update set enabled=true")
             .bind(owner).bind(algorithm).bind(frequency.to_string()).execute(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -504,6 +505,7 @@ async fn cleanup_stopped_inner(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveAdaptiveSlot {
+    pub manual: bool,
     pub owner_id: String,
     pub algorithm_id: String,
     pub slot_id: i64,
@@ -529,11 +531,13 @@ pub async fn active_adaptive_slots(
     pool: &PgPool,
     owner: &str,
 ) -> Result<Vec<ActiveAdaptiveSlot>, DbError> {
-    let rows = sqlx::query("select s.id slot_id,s.owner_id,s.algorithm_id,s.min_setups_per_day::double precision frequency,g.id generation_id,g.study_id,p.config_revision,g.spec,g.result,g.live_initialization,g.live_readiness,g.result#>'{best,params}' as params,g.result#>'{best,analytics}' as analytics,g.result->'selectedCell' as selected_cell,s.mean_expectancy,g.spec->>'direction' as direction,n.value->>'externalName' external_name from continuous_slots s join continuous_generations g on g.id=s.active_generation_id join adaptive_live_controls p on p.id=s.id left join settings n on n.key='algorithm:'||s.algorithm_id where s.owner_id=$1 and s.algorithm_id <> all($2::text[]) and p.desired_running and coalesce((p.config->>'adaptiveEnabled')::boolean,false) and g.accepted=true and g.status='completed' order by s.id")
+    let rows = sqlx::query("select g.kind='manual_profile' and s.kind='manual_profile' and p.source_study_id is not null as manual,
+        s.id slot_id,s.owner_id,s.algorithm_id,s.min_setups_per_day::double precision frequency,g.id generation_id,coalesce(g.study_id,p.source_study_id) study_id,p.config_revision,g.spec,g.result,g.live_initialization,g.live_readiness,g.result#>'{best,params}' as params,g.result#>'{best,analytics}' as analytics,g.result->'selectedCell' as selected_cell,s.mean_expectancy,g.spec->>'direction' as direction,n.value->>'externalName' external_name from continuous_slots s join continuous_generations g on g.id=s.active_generation_id join adaptive_live_controls p on p.id=s.id left join settings n on n.key='algorithm:'||s.algorithm_id where s.owner_id=$1 and s.algorithm_id <> all($2::text[]) and p.desired_running and coalesce((p.config->>'adaptiveEnabled')::boolean,false) and g.accepted=true and g.status='completed' order by s.id")
         .bind(owner).bind(live::native_adaptive_ids()).fetch_all(pool).await?;
     rows.into_iter()
         .map(|r| {
             Ok(ActiveAdaptiveSlot {
+                manual: r.try_get("manual")?,
                 owner_id: r.try_get("owner_id")?,
                 algorithm_id: r.try_get("algorithm_id")?,
                 slot_id: r.try_get("slot_id")?,
@@ -957,6 +961,27 @@ async fn persist_adaptive_setups(
     Ok(inserted)
 }
 
+/// Only continuous studies have generation-bound numerical artifacts. Resolve
+/// the same immutable source at capture and again inside the publication CAS.
+pub async fn expectancy_source<'a>(
+    db: impl sqlx::Executor<'a, Database = Postgres>,
+    slot: &ActiveAdaptiveSlot,
+) -> Result<Option<(i64, i64)>, DbError> {
+    if !slot.manual {
+        return Ok(Some((slot.generation_id, slot.slot_id)));
+    }
+    Ok(sqlx::query_as("select g.id,g.slot_id from adaptive_profiles p
+        join continuous_generations copy_g on copy_g.id=p.accepted_generation_id and copy_g.slot_id=p.id
+            and copy_g.owner_id=p.owner_id and copy_g.algorithm_id=p.algorithm_id and copy_g.kind='manual_profile'
+        join optimization_studies s on s.id=p.source_study_id and s.owner_id=p.owner_id and s.algorithm_id=p.algorithm_id
+        join continuous_generations g on g.id=s.continuous_generation_id and g.study_id=s.id
+            and g.owner_id=s.owner_id and g.algorithm_id=s.algorithm_id and g.status='completed'
+        where p.id=$1 and p.owner_id=$2 and p.algorithm_id=$3 and p.kind='manual' and p.deleted_at is null
+            and copy_g.id=$4 and s.id=$5 and s.origin='continuous' and s.status='completed'")
+        .bind(slot.slot_id).bind(&slot.owner_id).bind(&slot.algorithm_id).bind(slot.generation_id)
+        .bind(slot.study_id).fetch_optional(db).await?)
+}
+
 /// Pin the exact evidence already frozen by the worker, never the current
 /// preferred pointer. A KEY SHARE lock protects captured A from concurrent GC
 /// until this transaction installs its real FK, even if B is now preferred.
@@ -979,10 +1004,11 @@ async fn adaptive_expectancy_reference(
         serde_json::from_value(row.try_get("identity")?).map_err(|_| invalid())?;
     let key: String = row.try_get("artifact_key")?;
     let provenance = &setup.recommendation["provenance"];
+    let (generation, slot) = expectancy_source(&mut **tx, expected).await?.ok_or_else(invalid)?;
     if identity.owner_id != expected.owner_id
-        || identity.generation_id != expected.generation_id
+        || identity.generation_id != generation
         || identity.study_id != expected.study_id
-        || identity.slot_id != expected.slot_id
+        || identity.slot_id != slot
         || identity.tp_pct != expected.selected_cell["tpPct"].as_f64().unwrap_or(f64::NAN)
         || identity.sl_pct != expected.selected_cell["slPct"].as_f64().unwrap_or(f64::NAN)
         || identity.effective_analytics != expected.analytics
@@ -1050,7 +1076,7 @@ async fn adaptive_expectancy_reference(
             }
             // Validate immutable operation evidence for A, not B's publication.
             let matched:bool=sqlx::query_scalar("select exists(select 1 from study_expectancy_recalculations where artifact_id=$1 and original_artifact_id=$2 and owner_id=$3 and generation_id=$4 and study_id=$5 and slot_id=$6 and revision_key=$7 and provenance=$8 and matched)")
-                .bind(id).bind(original_id).bind(&expected.owner_id).bind(expected.generation_id).bind(expected.study_id).bind(expected.slot_id)
+                .bind(id).bind(original_id).bind(&expected.owner_id).bind(generation).bind(expected.study_id).bind(slot)
                 .bind(hash).bind(&historical["provenance"]).fetch_one(&mut **tx).await?;
             if !matched {
                 return Err(invalid());

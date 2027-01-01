@@ -158,6 +158,7 @@ export interface OptimizationStudy {
   forecastBest?: OptimizationForecastBestPair | null;
   /** Original study choice, independent of the maximum forecast. */
   recommendedPair?: OptimizationRecommendedPair | null;
+  manualProfileEligible?: boolean;
   /** Joined compact post-study job state; absent only on older servers. */
   actual?: StudyActualSummary | null;
   /** Last complete PNG/statistics publication; replacement jobs do not clear it. */
@@ -218,6 +219,7 @@ export function summarizeOptimizationStudy(study: OptimizationStudy): Optimizati
     bestScore: (isResistanceContinuousResult(study.result) ? study.result.best?.objective_score : study.result?.best?.score) ?? optimizationProgress(study).bestScore ?? null,
     forecastBest: study.forecastBest ?? null,
     recommendedPair: study.recommendedPair ?? null,
+    ...(study.manualProfileEligible !== undefined ? { manualProfileEligible: study.manualProfileEligible } : {}),
     ...(study.currentPresentation !== undefined ? { currentPresentation: study.currentPresentation === null ? null : parseCurrentStudyPresentation(study.currentPresentation) } : {}),
     ...(study.actual !== undefined ? { actual: study.actual === null ? null : parseStudyActualSummary(study.actual, study.id) } : {}) };
 }

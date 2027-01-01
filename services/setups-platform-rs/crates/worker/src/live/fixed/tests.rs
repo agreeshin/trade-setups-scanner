@@ -47,12 +47,15 @@ fn algorithms() -> Vec<LiveAlgorithm> {
             &serde_json::to_value(&params).unwrap(),
         ),
         checkpoint_suffix: if matches!(params, AlgorithmParams::Spike(_)) {
-            ""
+            "".to_string()
         } else {
-            ":price_drop_volume_spike"
+            ":price_drop_volume_spike".to_string()
         },
         stored: Some(Arc::new(json!({"params":params}))),
         params,
+        profile_id: None,
+        profile_updated: None,
+        fixed_analytics: None,
     })
     .collect()
 }
@@ -157,7 +160,7 @@ async fn two_profiles_match_reference_replay_through_eviction_gaps_and_retries()
         assert!(pages < 100);
     }
     let mut expected = Vec::new();
-    for algorithm in &algorithms {
+    for (profile_index, algorithm) in algorithms.iter().enumerate() {
         let run = replay_run(ReplayRunOptions {
             source: &source,
             from_unix: emit,
@@ -169,15 +172,15 @@ async fn two_profiles_match_reference_replay_through_eviction_gaps_and_retries()
         })
         .await
         .unwrap();
-        expected.extend(run.setups);
+        expected.extend(run.setups.into_iter().map(|setup| (profile_index, setup)));
     }
-    actual.sort_by_key(|s| (s.algorithm_id.clone(), s.open_time_unix));
-    expected.sort_by_key(|s| (s.algorithm_id.clone(), s.open_time_unix));
+    actual.sort_by_key(|(index, setup)| (*index, setup.open_time_unix));
+    expected.sort_by_key(|(index, setup)| (*index, setup.open_time_unix));
     assert!(!expected.is_empty());
     assert_eq!(
         serde_json::to_value(actual).unwrap(),
         serde_json::to_value(expected).unwrap(),
-        "exact raw close strings, decimal details, cooldown, and export times"
+        "profile ownership, exact raw close strings, decimal details, cooldown, and export times"
     );
     assert_eq!(symbol.query(now).after_unix, Some(now - 60));
     assert!(
@@ -423,6 +426,31 @@ impl Database {
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
         Self { pool, admin, name }
     }
+    async fn start_profiles(&self, expected: &[LiveAlgorithm]) -> Vec<LiveAlgorithm> {
+        use setups_db::fixed_profiles::{self, FixedProfileOutcome};
+        settings_set(&self.pool, "live", &json!({"enabled":true})).await.unwrap();
+        settings_set(&self.pool, "notifications", &json!({"maxAgeSeconds":3600})).await.unwrap();
+        let mut ids = Vec::new();
+        for algorithm in expected {
+            let params = &algorithm.params;
+            let analytics = setups_domain::parameter_metadata::fixed_analytics(params.algorithm_id(), None).unwrap();
+            let FixedProfileOutcome::Applied(row) = fixed_profiles::create(
+                &self.pool, "admin", params.algorithm_id(), None, params.algorithm_version(),
+                &json!(params), Some(&analytics),
+            ).await.unwrap() else { panic!("fixed creation rejected") };
+            let id = row["id"].as_i64().unwrap();
+            assert!(matches!(fixed_profiles::set_enabled(&self.pool, "admin", id, true).await.unwrap(), FixedProfileOutcome::Applied(_)));
+            ids.push(id);
+        }
+        let profiles = active_live_algorithms(&self.pool).await.unwrap();
+        assert_eq!(profiles.len(), ids.len());
+        for ((profile, expected), id) in profiles.iter().zip(expected).zip(ids) {
+            assert_eq!(profile.profile_id, Some(id));
+            assert_eq!(profile.params, expected.params);
+            assert_eq!(profile.checkpoint_suffix, format!("{}:profile:{id}", expected.checkpoint_suffix));
+        }
+        profiles
+    }
     pub(super) async fn close(mut self) {
         self.pool.close().await;
         sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
@@ -440,7 +468,7 @@ async fn real_btc_spike_fixed_worker_timing() {
     assert_eq!(format!("{:x}",Sha256::digest(&input)),"64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
     let rows:Vec<(i64,String,String,String,String)>=serde_json::from_slice(&input).unwrap();
     let params=AlgorithmParams::Spike(SpikeParams{price_growth_pct:"12".into(),window_minutes:5,baseline_long_days:1,baseline_short_days:1,volume_multiplier:"3".into(),cooldown_minutes:5,max_gap_percent:"1".into(),max_consecutive_gap_minutes:5,required_recent_minutes:10});
-    let algorithms=vec![LiveAlgorithm{config_hash:live_config_hash(params.algorithm_version(),&serde_json::to_value(&params).unwrap()),checkpoint_suffix:"",stored:Some(Arc::new(json!({"params":params}))),params}];
+    let algorithms=vec![LiveAlgorithm{config_hash:live_config_hash(params.algorithm_version(),&serde_json::to_value(&params).unwrap()),checkpoint_suffix:"".to_string(),stored:Some(Arc::new(json!({"params":params}))),params,profile_id:None,profile_updated:None,fixed_analytics:None}];
     settings_set(&db.pool,"live",&json!({"enabled":true})).await.unwrap();
     settings_set(&db.pool,"algorithm:price_volume_spike",algorithms[0].stored.as_ref().unwrap()).await.unwrap();
     let mut item=item(41);item.symbol="BTCUSDT".into();
@@ -483,29 +511,12 @@ async fn postgres_fixed_batch_rolls_back_errors_stop_config_and_checkpoint_confl
     let Some(db) = Database::new().await else {
         return;
     };
-    settings_set(&db.pool, "live", &json!({"enabled":true}))
-        .await
-        .unwrap();
-    settings_set(&db.pool, "notifications", &json!({"maxAgeSeconds":3600}))
-        .await
-        .unwrap();
     let expected = algorithms();
-    for a in &expected {
-        settings_set(
-            &db.pool,
-            &format!("algorithm:{}", a.params.algorithm_id()),
-            a.stored.as_ref().unwrap(),
-        )
-        .await
-        .unwrap();
-    }
     let item = item(41);
-    let algorithms = active_live_algorithms(&db.pool).await.unwrap();
-    assert_eq!(algorithms.len(), expected.len());
+    let algorithms = db.start_profiles(&expected).await;
     for (actual, expected) in algorithms.iter().zip(&expected) {
-        assert_eq!(actual.params.algorithm_id(), expected.params.algorithm_id());
         assert_eq!(actual.config_hash, expected.config_hash);
-        assert_eq!(checkpoint_key(item.id, actual), checkpoint_key(item.id, expected));
+        assert_eq!(checkpoint_key(item.id, actual), format!("{}:profile:{}", checkpoint_key(item.id, expected), actual.profile_id.unwrap()));
     }
     let now = chrono::Utc::now().timestamp().div_euclid(60) * 60;
     let mut symbol = Symbol::load(&db.pool, &item, &algorithms, now, now)
@@ -580,28 +591,23 @@ async fn postgres_fixed_batch_rolls_back_errors_stop_config_and_checkpoint_confl
     )
     .await
     .unwrap();
-    settings_set(
-        &db.pool,
-        "algorithm:price_volume_spike",
-        &json!({"enabled":false}),
-    )
-    .await
-    .unwrap();
+    let profile_id = algorithms[0].profile_id.unwrap();
+    setups_db::fixed_profiles::set_enabled(&db.pool, "admin", profile_id, false).await.unwrap();
+    assert_eq!(active_live_algorithms(&db.pool).await.unwrap().len(), 1);
     assert!(
         persist(&db.pool, &item, &mut pending, &stopped)
             .await
-            .is_err()
+            .unwrap_err().to_string().contains("profile changed")
     );
-    settings_set(
-        &db.pool,
-        "algorithm:price_volume_spike",
-        algorithms[0].stored.as_ref().unwrap(),
-    )
-    .await
-    .unwrap();
+    setups_db::fixed_profiles::set_enabled(&db.pool, "admin", profile_id, true).await.unwrap();
+    sqlx::query("update fixed_live_profiles set params=params || '{\"windowMinutes\":2}' where id=$1")
+        .bind(profile_id).execute(&db.pool).await.unwrap();
+    assert!(persist(&db.pool, &item, &mut pending, &stopped).await.unwrap_err().to_string().contains("profile changed"));
+    sqlx::query("update fixed_live_profiles set params=$2 where id=$1")
+        .bind(profile_id).bind(json!(algorithms[0].params)).execute(&db.pool).await.unwrap();
     assert!(pending.setups.len() > 1);
     let reject = &pending.setups[1];
-    sqlx::raw_sql(&format!("create function fixed_test_partial() returns trigger language plpgsql as $$begin if new.open_time=to_timestamp({}) and new.algorithm_id='{}' then raise exception 'fixed test partial failure';end if;return new;end$$;create trigger fixed_test_partial before insert on live_setups for each row execute function fixed_test_partial();",reject.open_time_unix,reject.algorithm_id))
+    sqlx::raw_sql(&format!("create function fixed_test_partial() returns trigger language plpgsql as $$begin if new.open_time=to_timestamp({}) and new.algorithm_id='{}' then raise exception 'fixed test partial failure';end if;return new;end$$;create trigger fixed_test_partial before insert on live_setups for each row execute function fixed_test_partial();",reject.1.open_time_unix,reject.1.algorithm_id))
         .execute(&db.pool).await.unwrap();
     assert!(
         persist(&db.pool, &item, &mut pending, &stopped)
@@ -628,7 +634,7 @@ async fn postgres_fixed_batch_rolls_back_errors_stop_config_and_checkpoint_confl
         .unwrap();
     let count=sqlx::query_scalar::<_,i64>("select count(*) from live_setups where adaptive_slot_id is null and recommendation is null and extract(epoch from close_time-open_time)=60").fetch_one(&db.pool).await.unwrap();
     assert_eq!(count, pending.setups.len() as i64);
-    assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_notification_outbox where fixed_config is not null and payload->'recommendation'='null'::jsonb and extract(epoch from expires_at)::bigint=raw_close_unix+3600").fetch_one(&db.pool).await.unwrap(),count,"all fixed WATCH signals have one durable job with raw-close TTL; retry created no duplicate");
+    assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_notification_outbox o join live_setups s on s.id=o.setup_id join fixed_live_profiles p on p.id=s.fixed_profile_id where p.algorithm_id=s.algorithm_id and o.fixed_config->'profileId'=to_jsonb(p.id) and o.payload->'recommendation'='null'::jsonb and extract(epoch from o.expires_at)::bigint=o.raw_close_unix+3600").fetch_one(&db.pool).await.unwrap(),count,"all fixed WATCH signals have one profile-owned durable job with raw-close TTL; retry created no duplicate");
     symbol.accept(pending);
     let saved = settings_get(&db.pool, &key).await.unwrap().unwrap();
     assert_eq!(saved["nextUnix"], symbol.after.unwrap() + 60);
@@ -645,6 +651,7 @@ async fn postgres_fixed_batch_rolls_back_errors_stop_config_and_checkpoint_confl
                 profile.algorithm.params.algorithm_id(),
                 profile.algorithm.params.algorithm_version(),
                 &serde_json::to_value(&profile.algorithm.params).unwrap(),
+                profile.algorithm.profile_id,
             )
             .await
             .unwrap(),

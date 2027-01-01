@@ -566,7 +566,8 @@ async fn saved_presentation_with_lane(
     catalog: Option<&candle::CatalogCache>,
 ) -> Result<TelegramV2Presentation, ClientFailure> {
     let settings = if job.wire_version == 3 {
-        db::routes::image_settings(pool, &job.owner_id, &job.algorithm_id)
+        // Decision 77: the producing profile's override wins over the algorithm.
+        db::routes::image_settings_for(pool, &job.owner_id, &job.algorithm_id, job.slot_id, job.fixed_profile_id)
             .await.map_err(|_| ClientFailure::before("image_settings_unavailable"))?
     } else {
         // Legacy deliveries predate channel routes and carry their own presentation.
@@ -678,6 +679,7 @@ async fn enqueue_chart_edit(
             owner_id: &job.owner_id,
             endpoint_url: &job.endpoint_url,
             slot_id: job.slot_id,
+            fixed_profile_id: job.fixed_profile_id,
             generation_id: job.generation_id,
             config_revision: job.config_revision,
             fixed_config: job.fixed_config.as_ref(),
@@ -1090,7 +1092,7 @@ fn saved_current_png(job:&TelegramJob)->Result<Option<Vec<u8>>,&'static str> {
     if current["status"]!="available" {return Err("png_unavailable");}
     let snapshot=&current["snapshot"];
     if snapshot["studyId"]!=job.payload["recommendation"]["studyId"]
-        || snapshot["generationId"].as_i64()!=job.generation_id
+        || setups_db::study_presentation::delivery_generation(current)!=job.generation_id
         || snapshot["observationCutoff"].as_i64().zip(job.payload["recommendation"]["provenance"]["observationCutoff"].as_i64()).is_none_or(|(c,original)|c<original)
         || snapshot["revision"].as_i64().is_none_or(|r|r<=0) {return Err("png_identity_mismatch");}
     let encoded=current["pngBase64"].as_str().ok_or("png_unavailable")?;
@@ -2052,6 +2054,7 @@ fn edit_render_job(edit: &db::TelegramEditJob) -> TelegramJob {
         owner_id: edit.owner_id.clone(),
         algorithm_id: edit.algorithm_id.clone(),
         slot_id: edit.slot_id,
+        fixed_profile_id: edit.fixed_profile_id,
         generation_id: edit.generation_id,
         config_revision: edit.config_revision,
         fixed_config: edit.fixed_config.clone(),
@@ -2449,7 +2452,7 @@ pub async fn preview_chart(
     overrides: impl FnOnce(&mut setups_domain::telegram_chart::TelegramImageSettings),
 ) -> Result<Vec<u8>, String> {
     let job = preview_job(pool, setup_id).await?;
-    let mut settings = db::routes::image_settings(pool, &job.owner_id, &job.algorithm_id)
+    let mut settings = db::routes::image_settings_for(pool, &job.owner_id, &job.algorithm_id, job.slot_id, job.fixed_profile_id)
         .await.map_err(|_| "image_settings_unavailable".to_owned())?;
     overrides(&mut settings);
     setups_domain::telegram_chart::validate_image_settings(&job.algorithm_id, &settings)
@@ -2471,7 +2474,7 @@ pub async fn preview_chart(
 async fn preview_job(pool: &PgPool, setup_id: i64) -> Result<TelegramJob, String> {
     use setups_detector::{ResistanceShortSetup, triangles::TriangleSetup};
     use setups_domain::{AlgorithmParams, SetupDetails, SpikeSetup};
-    let row = sqlx::query("select id,exchange_code,category,symbol,algorithm_id,algorithm_version,params,extract(epoch from close_time)::bigint close_unix,close_price,details,recommendation,external_name,adaptive_slot_id,adaptive_generation_id from live_setups where id=$1")
+    let row = sqlx::query("select id,exchange_code,category,symbol,algorithm_id,algorithm_version,params,extract(epoch from close_time)::bigint close_unix,close_price,details,recommendation,external_name,adaptive_slot_id,adaptive_generation_id,fixed_profile_id from live_setups where id=$1")
         .bind(setup_id).fetch_optional(pool).await.map_err(|error| error.to_string())?
         .ok_or_else(|| "setup_not_found".to_string())?;
     let id: i32 = row.try_get("id").map_err(|error| error.to_string())?;
@@ -2487,6 +2490,7 @@ async fn preview_job(pool: &PgPool, setup_id: i64) -> Result<TelegramJob, String
     let recommendation: Option<Value> = row.try_get("recommendation").map_err(|error| error.to_string())?;
     let external_name: Option<String> = row.try_get("external_name").map_err(|error| error.to_string())?;
     let slot_id: Option<i64> = row.try_get("adaptive_slot_id").map_err(|error| error.to_string())?;
+    let fixed_profile_id: Option<i64> = row.try_get("fixed_profile_id").map_err(|error| error.to_string())?;
     let generation_id: Option<i64> = row.try_get("adaptive_generation_id").map_err(|error| error.to_string())?;
     let raw = if algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
         let raw: ResistanceShortSetup = serde_json::from_value(
@@ -2541,6 +2545,7 @@ async fn preview_job(pool: &PgPool, setup_id: i64) -> Result<TelegramJob, String
         owner_id,
         algorithm_id,
         slot_id,
+        fixed_profile_id,
         generation_id,
         config_revision: None,
         fixed_config: None,

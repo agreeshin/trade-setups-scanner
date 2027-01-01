@@ -1315,6 +1315,7 @@ mod tests {
             for id in 1..=6 {
                 let mut spec=f.spec.clone();spec.fence.slot_id=id;
                 slots.insert(spec.key(),Arc::new(ActiveAdaptiveSlot {
+                    manual:false,
                     owner_id:spec.fence.owner_id.clone(),algorithm_id:spec.fence.algorithm_id.clone(),slot_id:id,
                     generation_id:1,study_id:id,config_revision:1,min_setups_per_day:0.0,
                     spec:json!({}),result:json!({}),params:json!({}),analytics:json!({}),selected_cell:json!({}),
@@ -1375,6 +1376,7 @@ mod tests {
             initialization:live::LiveInitialization {version:1,anchor_close_unix:f.frontier,detector_from_open_unix:0,emit_from_close_unix:f.frontier+60},
             lease_valid_until:Instant::now()+Duration::from_secs(30)};
         let profile=ActiveAdaptiveSlot {owner_id:lease.owner_id.clone(),algorithm_id:lease.algorithm_id.clone(),slot_id:1,generation_id:2,study_id:2,
+            manual:false,
             config_revision:1,min_setups_per_day:0.0,spec:json!({}),result:json!({}),params:json!({}),analytics:json!({}),selected_cell:json!({}),
             mean_expectancy:0.21,direction:"short".into(),external_name:"fixture".into(),live_initialization:Some(lease.initialization.clone()),live_readiness:Vec::new()};
         let plan=SymbolPlan {epoch:f.epoch.clone(),instrument:f.instrument.clone(),catalog_id:1,specs:vec![f.spec.clone(),candidate],slots:BTreeMap::new()};

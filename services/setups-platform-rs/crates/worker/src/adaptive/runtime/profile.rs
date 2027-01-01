@@ -168,7 +168,7 @@ impl LiveProfile {
             (setups_optimizer::TrendMode::Mean, None) => {},
             (setups_optimizer::TrendMode::Forecast, Some(forecast))
                 if forecast.bend_days==effective_bend && forecast.cell_r.is_finite()
-                    && forecast.blend.is_none() && forecast.matrix_r.is_finite() && forecast.matrix_r>spec.min_forecast_expectancy
+                    && forecast.blend.is_none() && forecast.matrix_r.is_finite() && (slot.manual || forecast.matrix_r>spec.min_forecast_expectancy)
                     && slot.selected_cell["forecastR"].as_f64()==Some(forecast.cell_r)
                     && slot.selected_cell["forecastMatrixR"].as_f64()==Some(forecast.matrix_r) => {},
             (setups_optimizer::TrendMode::Blend, Some(forecast))
@@ -176,7 +176,7 @@ impl LiveProfile {
                     && slot.selected_cell["forecastR"].as_f64()==Some(forecast.cell_r)
                     && slot.selected_cell["forecastMatrixR"].as_f64()==Some(forecast.matrix_r)
                     && forecast.blend.is_some_and(|blend| blend.lambda==spec.trend_blend_lambda
-                        && blend.cell_r.is_finite() && blend.matrix_r.is_finite() && blend.matrix_r>spec.min_forecast_expectancy
+                        && blend.cell_r.is_finite() && blend.matrix_r.is_finite() && (slot.manual || blend.matrix_r>spec.min_forecast_expectancy)
                         && slot.selected_cell["blendR"].as_f64()==Some(blend.cell_r)
                         && slot.selected_cell["blendMatrixR"].as_f64()==Some(blend.matrix_r)) => {},
             _ => return Err(invalid("accepted search metric identity mismatch")),

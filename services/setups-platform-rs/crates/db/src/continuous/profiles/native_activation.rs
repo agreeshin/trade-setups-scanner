@@ -159,7 +159,7 @@ pub mod stopped_predecessor;
 /// profile from its authorized fresh handoff. Never infer freshness from NULL
 /// epoch or desired_running on an existing row. Existing/replayed handoffs do
 /// not call this; the outer handoff COMMIT remains the only acceptance ACK.
-pub(super) async fn initial_handoff_epoch_in(
+pub(crate) async fn initial_handoff_epoch_in(
     tx:&mut Transaction<'_,Postgres>,owner:&str,id:i64,generation:i64,
 )->Result<Option<NativeActivationEpoch>,DbError> {
     if !AUTHORITY_CUT_READY {return Ok(None);}

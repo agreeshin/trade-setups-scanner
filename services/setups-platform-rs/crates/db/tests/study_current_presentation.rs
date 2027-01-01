@@ -214,6 +214,42 @@ async fn publish_fenced(pool: &PgPool, candidate: &Prepared) -> Result<bool, DbE
 
 #[tokio::test]
 #[ignore = "explicit loopback TEST_DATABASE_URL and CREATEDB required"]
+async fn manual_delivery_requires_the_exact_owned_working_copy() {
+    isolated(|pool| async move {
+        let study = seed(&pool, "alice").await;
+        let algorithm = "price_volume_spike";
+        setups_db::continuous::profiles::set_permission(&pool, &study.owner, algorithm, true).await.unwrap();
+        let slot: i64 = sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day,kind) values($1,$2,1,'manual_profile') returning id")
+            .bind(&study.owner).bind(algorithm).fetch_one(&pool).await.unwrap();
+        let generation: i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,status,spec,execution_started_at,observation_cutoff,accepted,kind)
+            values($1,$2,$3,1,1,'completed',$4,now(),$5,true,'manual_profile') returning id")
+            .bind(&study.owner).bind(algorithm).bind(slot).bind(&study.spec).bind(INITIAL_CUTOFF).fetch_one(&pool).await.unwrap();
+        sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id,kind,source_study_id) values($1,$2,$3,1,$4,'manual',$5)")
+            .bind(slot).bind(&study.owner).bind(algorithm).bind(generation).bind(study.id).execute(&pool).await.unwrap();
+        let recommendation = json!({"direction":"short","tpPct":2,"slPct":1,"rawR":1.25,"meanR":1.25,"robustScore":1.25,
+            "timeShiftMinutes":0,"clusterEnabled":false,"provenance":{"algorithmId":algorithm,"algorithmVersion":"1.1.1",
+            "optimizerVersion":"plan-a-3","seed":42,"snapshotHash":"original-frozen-input","capturedAt":"2026-11-12T00:00:00Z",
+            "fromUnix":START-86400,"toUnix":INITIAL_CUTOFF,"observationCutoff":INITIAL_CUTOFF}});
+        let mut candidate = prepared(&study, None, INITIAL_CUTOFF);
+        candidate.snapshot["objective"] = json!(setups_domain::expectancy::ExpectancyObjective::from_recommendation(
+            &serde_json::from_value(recommendation.clone()).unwrap()).unwrap());
+        assert!(presentation::publish_initial(&pool, &candidate).await.unwrap());
+        let mut tx = pool.begin().await.unwrap();
+        for (owner, id) in [("alice",generation+1),("bob",generation)] {
+            let missing = presentation::freeze_in(&mut tx,owner,study.id,id,&recommendation,INITIAL_CUTOFF).await.unwrap();
+            assert_eq!(missing["status"], "unavailable");
+        }
+        let frozen = presentation::freeze_in(&mut tx,"alice",study.id,generation,&recommendation,INITIAL_CUTOFF).await.unwrap();
+        assert_eq!(frozen["status"], "available", "{}", frozen["reason"]);
+        assert_eq!(frozen["snapshot"]["generationId"], Value::Null);
+        assert_eq!(presentation::delivery_generation(&frozen), Some(generation));
+        assert_eq!(frozen["pngSha256"], INITIAL_PNG_HASH);
+        tx.rollback().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "explicit loopback TEST_DATABASE_URL and CREATEDB required"]
 async fn initial_publication_is_one_complete_bundle_with_revision_qualified_png() {
     isolated(|pool| async move {
         let study = seed(&pool, "alice").await;

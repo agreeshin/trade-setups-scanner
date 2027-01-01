@@ -5,10 +5,12 @@ import { Switch } from "../components/ui/switch";
 import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
-import { channelAction, getDeliveries, getRegistry, saveChannel, saveRoute, telegramError,
-  type Channel, type Delivery, type Registry, type Route, type TelegramImageSettings } from "../lib/telegram-api";
+import { channelAction, deleteProfileRoute, getDeliveries, getRegistry, saveChannel, saveProfileRoute, saveRoute, telegramError,
+  type Channel, type Delivery, type ProfileKind, type Registry, type Route, type TelegramImageSettings } from "../lib/telegram-api";
 import { CHART_TIMEFRAMES } from "../lib/chart-api";
 import { useRouteActive } from "./route-active";
+import { useToast } from "../components/ui/toast";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../components/ui/dialog";
 
 export function useTelegramRegistry(selected: boolean) {
   const active = useRouteActive() && selected;
@@ -130,8 +132,21 @@ export function TelegramChannels({ disabled }: { disabled: boolean }) {
 
 export function inheritedChannels(data: Registry | null, algorithmId: string) {
   if (!data) return "Нет данных";
-  const ids = data.routes.find(route => route.algorithmId === algorithmId)?.channelIds ?? [];
+  return channelNames(data, data.routes.find(route => route.algorithmId === algorithmId)?.channelIds ?? []);
+}
+
+function channelNames(data: Registry, ids: string[]) {
   return data.channels.filter(channel => ids.includes(channel.id)).map(channel => channel.name).join(", ") || "Не настроено";
+}
+
+export interface EffectiveTelegram { state: "unknown" | "inherited" | "custom" | "off"; text: string }
+/** Decision 77: the profile override when present, otherwise the algorithm route. */
+export function effectiveTelegram(data: Registry | null, algorithmId: string, kind?: ProfileKind, profileId?: number): EffectiveTelegram {
+  if (!data) return { state: "unknown", text: "Нет данных" };
+  const saved = kind && profileId !== undefined ? data.profileRoutes.find(route => route.kind === kind && route.profileId === profileId) : undefined;
+  if (saved && !saved.enabled) return { state: "off", text: "Не отправляется" };
+  if (saved) return { state: "custom", text: `${channelNames(data, saved.channelIds)} · свои настройки` };
+  return { state: "inherited", text: channelNames(data, data.routes.find(route => route.algorithmId === algorithmId)?.channelIds ?? []) };
 }
 
 const defaultImage = (): TelegramImageSettings => ({
@@ -142,8 +157,10 @@ function emptyRoute(algorithmId: string): Route {
   return { algorithmId, mode: "immediate", channelIds: [], image: defaultImage(), availableIndicators: [] };
 }
 
-function ImageSettings({ route, onChange, disabled }: {
-  route: Route; onChange: (image: TelegramImageSettings) => void; disabled: boolean;
+/** `scope` keeps radio-group names unique when an algorithm block and a
+ * profile dialog are mounted in the same document. */
+export function ImageSettings({ route, onChange, disabled, scope = route.algorithmId }: {
+  route: Route; onChange: (image: TelegramImageSettings) => void; disabled: boolean; scope?: string;
 }) {
   const image = route.image;
   const sources = route.availableIndicators.filter(indicator => indicator.canSourceTimeframe);
@@ -169,8 +186,8 @@ function ImageSettings({ route, onChange, disabled }: {
     {image.candles && <div className="grid gap-2">
       <fieldset disabled={disabled} className="grid gap-1">
         <legend className="font-medium">Таймфрейм свечного графика</legend>
-        <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-tf-${route.algorithmId}`} checked={image.timeframeMode === "fixed"} onChange={() => setMode("fixed")} />Задать явно</label>
-        <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-tf-${route.algorithmId}`} checked={image.timeframeMode === "indicator"} disabled={!sources.length} onChange={() => setMode("indicator")} />По индикатору{!sources.length && " (нет подходящего индикатора)"}</label>
+        <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-tf-${scope}`} checked={image.timeframeMode === "fixed"} onChange={() => setMode("fixed")} />Задать явно</label>
+        <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-tf-${scope}`} checked={image.timeframeMode === "indicator"} disabled={!sources.length} onChange={() => setMode("indicator")} />По индикатору{!sources.length && " (нет подходящего индикатора)"}</label>
       </fieldset>
       {image.timeframeMode === "fixed"
         ? <Field label="Таймфрейм">{control => <Select {...control} value={image.timeframe} disabled={disabled}
@@ -198,8 +215,8 @@ function ImageSettings({ route, onChange, disabled }: {
     </div>}
     <fieldset disabled={disabled} className="grid gap-1">
       <legend className="font-medium">Когда добавлять график</legend>
-      <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-delivery-${route.algorithmId}`} checked={image.deliveryMode === "wait"} onChange={() => onChange({ ...image, deliveryMode: "wait" })} />Ждать подготовки графика</label>
-      <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-delivery-${route.algorithmId}`} checked={image.deliveryMode === "edit"} onChange={() => onChange({ ...image, deliveryMode: "edit" })} />Отправить текст сразу, затем добавить график редактированием</label>
+      <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-delivery-${scope}`} checked={image.deliveryMode === "wait"} onChange={() => onChange({ ...image, deliveryMode: "wait" })} />Ждать подготовки графика</label>
+      <label className="flex items-center gap-2"><input type="radio" name={`telegram-image-delivery-${scope}`} checked={image.deliveryMode === "edit"} onChange={() => onChange({ ...image, deliveryMode: "edit" })} />Отправить текст сразу, затем добавить график редактированием</label>
       <p className="text-muted-foreground">Telegram не превращает текстовое сообщение в фото: сначала уходит фото-заглушка с полным текстом в подписи, затем заглушка заменяется графиком. Если посредник не поддерживает редактирование, останется обычное текстовое сообщение.</p>
     </fieldset>
   </section>;
@@ -211,7 +228,7 @@ export function AlgorithmTelegram({ state, algorithmId }: { state: Controller; a
   const route: Route = draft ?? saved ?? emptyRoute(algorithmId);
   return <section aria-label="Telegram" className="grid min-w-0 gap-2 rounded-md border p-3 text-sm">
     <h4 className="font-semibold">Telegram</h4>
-    <p>Общие настройки для всех live-профилей алгоритма, включая постоянные, адаптивные и добавленные вручную. Без выбранных каналов отправок нет.</p>
+    <p>Настройки алгоритма по умолчанию для всех его live-профилей, включая постоянные, адаптивные и добавленные вручную. Профиль может переопределить их или отключить отправку кнопкой Telegram в своей строке. Без выбранных каналов отправок нет.</p>
     {state.data && <>
       <div className="flex flex-wrap gap-3">{state.data.channels.map(({ id, name, topicId }) => {
         const checked = route.channelIds.includes(id);
@@ -269,4 +286,81 @@ export function TelegramDeliveries({ setupId }: { setupId: number }) {
     {deliveries?.length === 0 && <p>Нет записей о доставке этого сетапа.</p>}
     {deliveries?.map(({ channelId, name, status }) => <p key={channelId}>{name}: {Object.hasOwn(deliveryLabels, status) ? deliveryLabels[status] : status}</p>)}
   </section>;
+}
+
+export interface ProfileTelegramTarget { kind: ProfileKind; id: number; algorithmId: string; title: string }
+
+type TelegramChoice = "inherit" | "custom" | "off";
+const choiceLabels: Record<TelegramChoice, string> = { inherit: "Как у алгоритма", custom: "Свои настройки", off: "Не отправлять в Telegram" };
+
+/** Per-profile Telegram route (decision 77). The draft starts from the saved
+ * override or, for a first-time override, from the algorithm route. Saving
+ * never restarts the profile; pending unsent messages follow the new route. */
+export function ProfileTelegramDialog({ target, state, onClose, onSaved }: {
+  target: ProfileTelegramTarget; state: Controller; onClose: () => void; onSaved?: () => void;
+}) {
+  const toast = useToast();
+  const saved = state.data?.profileRoutes.find(route => route.kind === target.kind && route.profileId === target.id) ?? null;
+  const algorithm = state.data?.routes.find(route => route.algorithmId === target.algorithmId);
+  const [choice, setChoice] = useState<TelegramChoice>(() => saved ? (saved.enabled ? "custom" : "off") : "inherit");
+  const [draft, setDraft] = useState<Route>(() => saved ?? algorithm ?? emptyRoute(target.algorithmId));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const dirty = choice !== (saved ? (saved.enabled ? "custom" : "off") : "inherit")
+    || (saved !== null && (draft.mode !== saved.mode || draft.channelIds.join("\u0000") !== saved.channelIds.join("\u0000") || JSON.stringify(draft.image) !== JSON.stringify(saved.image)));
+  async function submit() {
+    if (busy || !dirty) return;
+    setBusy(true); setError("");
+    try {
+      if (choice === "inherit") {
+        if (saved) await deleteProfileRoute(target.kind, target.id, new AbortController().signal);
+      } else {
+        await saveProfileRoute(target.kind, target.id, { mode: draft.mode, channelIds: draft.channelIds, image: draft.image, enabled: choice !== "off" }, new AbortController().signal);
+      }
+      await state.run();
+      toast.push("success", choice === "inherit" ? `Профиль «${target.title}» снова наследует настройки алгоритма.` : choice === "off" ? `Telegram отключён для профиля «${target.title}»; сетапы остаются в ленте.` : `Настройки Telegram профиля «${target.title}» сохранены.`);
+      onSaved?.();
+      onClose();
+    } catch (cause) {
+      setError(telegramError(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
+    <DialogContent className="max-w-3xl">
+      <DialogHeader><DialogTitle>Telegram профиля «{target.title}»</DialogTitle><DialogDescription>По умолчанию профиль использует настройки алгоритма. Свои настройки заменяют их полностью: каналы и топики, момент отправки и изображения. Изменения применяются к новым сетапам без перезапуска профиля; ещё не отправленные сообщения проверяются по новому маршруту.</DialogDescription></DialogHeader>
+      <div className="grid max-h-[70dvh] gap-4 overflow-y-auto pr-1">
+        <fieldset disabled={busy || !state.data} className="grid gap-1" aria-label="Источник настроек Telegram">
+          <legend className="font-medium">Настройки отправки</legend>
+          {(["inherit", "custom", "off"] as const).map(value => <label key={value} className="flex items-center gap-2">
+            <input type="radio" name={`telegram-profile-${target.kind}-${target.id}`} checked={choice === value} onChange={() => setChoice(value)} />{choiceLabels[value]}
+          </label>)}
+          <p className="text-muted-foreground">«Не отправлять в Telegram» оставляет сетапы только в ленте и истории; уже отправленные сообщения не удаляются.</p>
+        </fieldset>
+        {state.data && choice !== "off" && (choice === "custom" || saved !== null) && <>
+          <div className="flex flex-wrap gap-3">{state.data.channels.map(({ id, name, topicId }) => {
+            const checked = draft.channelIds.includes(id);
+            return <label key={id} className="flex items-center gap-2"><Checkbox checked={checked} disabled={busy}
+              onCheckedChange={() => setDraft({ ...draft, channelIds: checked ? draft.channelIds.filter(value => value !== id) : [...draft.channelIds, id] })} />{name}{topicId && ` · Топик ${topicId}`}</label>;
+          })}</div>
+          {!state.data.channels.length && <p>Добавьте каналы в «Настройки → Уведомления».</p>}
+          <fieldset disabled={busy} className="grid gap-1">
+            <legend className="font-medium">Когда отправлять</legend>
+            {(["immediate", "confirmed"] as const).map(mode => <label key={mode} className="flex items-center gap-2">
+              <input type="radio" name={`telegram-profile-mode-${target.kind}-${target.id}`} checked={draft.mode === mode} onChange={() => setDraft({ ...draft, mode })} />
+              {mode === "immediate" ? "Сразу после обнаружения сетапа" : "После подтверждения условий входа"}
+            </label>)}
+          </fieldset>
+          <ImageSettings route={draft} scope={`${target.kind}-${target.id}`} disabled={busy} onChange={image => setDraft({ ...draft, image })} />
+        </>}
+        {choice === "inherit" && saved === null && <p className="text-sm text-muted-foreground">Профиль уже использует настройки алгоритма.</p>}
+        {error && <p role="alert" className="text-destructive">{error}</p>}
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="outline" disabled={busy} onClick={onClose}>Отмена</Button>
+          <Button type="button" disabled={busy || !dirty || !state.data} onClick={() => { void submit(); }}>{busy ? "Сохранение…" : "Сохранить"}</Button>
+        </div>
+      </div>
+    </DialogContent>
+  </Dialog>;
 }

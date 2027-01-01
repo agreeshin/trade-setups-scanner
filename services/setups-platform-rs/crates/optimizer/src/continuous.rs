@@ -1683,3 +1683,42 @@ pub(crate) fn recommendation_snapshot(
         },
     }
 }
+
+/// Build the same immutable recommendation envelope for an already selected
+/// study pair (manual profile creation). This does not re-run the research gate.
+pub fn recommendation_snapshot_for_selected(
+    spec: &StudyRequest,
+    analytics: &AnalyticsParams,
+    cell: RobustCell,
+    provenance: &Provenance,
+    context: ContinuousContext,
+    continuous_source: bool,
+) -> Result<AdaptiveRecommendationSnapshot, StudyError> {
+    if setups_domain::parameter_metadata::algorithm_direction(&spec.algorithm_id).is_some() {
+        if continuous_source {
+            crate::search::normalize_continuous_triangles(&mut spec.clone(), context)?;
+        } else {
+            crate::search::validate_directional_search(spec)?;
+        }
+    } else if continuous_source {
+        validate_continuous_request(spec, context)?;
+    } else {
+        crate::validation::validate_request(spec, &default_parameter_descriptors(&spec.algorithm_id)?)?;
+    }
+    // Manual archives can observe outcomes beyond the signal interval.
+    if !continuous_source && (context.observation_cutoff < 0 || context.observation_cutoff % 60 != 0
+        || context.observation_cutoff > crate::validation::input_bounds_with_warmup(spec, 0)?.candles_to_unix)
+    {
+        return Err(invalid("manual observation cutoff outside frozen candle bounds"));
+    }
+    validate_analytics(analytics)?;
+    if !cell.tp_pct.is_finite()
+        || !cell.sl_pct.is_finite()
+        || !cell.raw_r.is_finite()
+        || !cell.mean_r.is_finite()
+        || !cell.robust_score.is_finite()
+    {
+        return Err(invalid("selected recommendation cell is not finite"));
+    }
+    Ok(recommendation_snapshot(spec, analytics, cell, provenance, context))
+}

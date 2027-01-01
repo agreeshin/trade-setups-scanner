@@ -1,6 +1,7 @@
 export interface DirectionalLiveStatus {
   algorithmVersion: "1" | "2"; state: string; running?: boolean; total?: number; ready?: number;
   waiting?: number; errors?: number; deferred?: number; targetUnix?: number; lastScanAt?: string;
+  waitingReason?: string | null; pendingInstruments?: number; evaluationErrors?: number;
   warmupFrames?: { timeframe: string; requiredBars: number; startUnix: number }[];
   waitingFrames?: Record<string, number>; readyFrames?: Record<string, number>;
   liveBoundaryMs?: number | null;

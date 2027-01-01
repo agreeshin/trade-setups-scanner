@@ -53,6 +53,13 @@ const FIXED_RECOMMENDATION: &str = "0057_fixed_recommendation.sql";
 const TELEGRAM_IMAGE_SETTINGS: &str = "0058_telegram_image_settings.sql";
 const TELEGRAM_EDIT_QUEUE: &str = "0059_telegram_edit_queue.sql";
 const TELEGRAM_EDIT_FENCE: &str = "0060_telegram_edit_fence.sql";
+const PROFILES_FIXED_LIVE: &str = "0061_profiles_fixed_live.sql";
+pub(crate) const PROFILE_TELEGRAM_ROUTES: &str = "0062_profile_telegram_routes.sql";
+const FIXED_PROFILE_VERSIONS: &str = "0063_fixed_profile_versions.sql";
+const TRIANGLE_VERSION_EPOCH: &str = "0064_triangle_version_epoch.sql";
+const FIXED_PROFILE_ARCHIVE: &str = "0065_fixed_profile_archive.sql";
+const MANUAL_PROFILE_ARCHIVE: &str = "0066_manual_profile_archive.sql";
+const LIVE_READMISSION_SLOT: &str = "0067_live_readmission_slot.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -109,9 +116,16 @@ const MIGRATIONS: &[&str] = &[
     TELEGRAM_IMAGE_SETTINGS,
     TELEGRAM_EDIT_QUEUE,
     TELEGRAM_EDIT_FENCE,
+    PROFILES_FIXED_LIVE,
+    PROFILE_TELEGRAM_ROUTES,
+    FIXED_PROFILE_VERSIONS,
+    TRIANGLE_VERSION_EPOCH,
+    FIXED_PROFILE_ARCHIVE,
+    MANUAL_PROFILE_ARCHIVE,
+    LIVE_READMISSION_SLOT,
 ];
 
-fn migration_source(name: &str) -> &'static str {
+pub(crate) fn migration_source(name: &str) -> &'static str {
     match name {
         BASELINE => include_str!("../migrations/0010_baseline.sql"),
         RUN_NAMES => include_str!("../migrations/0011_run_names.sql"),
@@ -170,6 +184,13 @@ fn migration_source(name: &str) -> &'static str {
         TELEGRAM_IMAGE_SETTINGS => include_str!("../migrations/0058_telegram_image_settings.sql"),
         TELEGRAM_EDIT_QUEUE => include_str!("../migrations/0059_telegram_edit_queue.sql"),
         TELEGRAM_EDIT_FENCE => include_str!("../migrations/0060_telegram_edit_fence.sql"),
+        PROFILES_FIXED_LIVE => include_str!("../migrations/0061_profiles_fixed_live.sql"),
+        PROFILE_TELEGRAM_ROUTES => include_str!("../migrations/0062_profile_telegram_routes.sql"),
+        FIXED_PROFILE_VERSIONS => include_str!("../migrations/0063_fixed_profile_versions.sql"),
+        TRIANGLE_VERSION_EPOCH => include_str!("../migrations/0064_triangle_version_epoch.sql"),
+        FIXED_PROFILE_ARCHIVE => include_str!("../migrations/0065_fixed_profile_archive.sql"),
+        MANUAL_PROFILE_ARCHIVE => include_str!("../migrations/0066_manual_profile_archive.sql"),
+        LIVE_READMISSION_SLOT => include_str!("../migrations/0067_live_readmission_slot.sql"),
         TRIANGLE_BOUNDED_FRAME_CHECKPOINTS => include_str!(
             "../migrations/0056_triangle_bounded_frame_checkpoints.sql"
         ),
@@ -227,6 +248,292 @@ pub async fn ensure_migrations(pool: &PgPool) -> Result<String, sqlx::Error> {
         "{applied_now} applied, {} up to date",
         MIGRATIONS.len() - applied_now
     ))
+}
+
+#[cfg(test)]
+mod profiles_fixed_live_upgrade {
+    use super::*;
+
+    /// Production state before 0061: one enabled bullish triangle scan in settings
+    /// with its 848-style checkpoints, a disabled algorithm, and legacy fixed setups.
+    const BULLISH_PARAMS: &str = r#"{"flatPct":"10","maxBars":180,"minBars":8,"atrPeriod":14,"signalMode":"recognition",
+        "timeframes":["1h","30m","15m"],"requirePole":true,"bullishAscending":true,"volumeMultiplier":"1.5"}"#;
+
+    #[tokio::test]
+    #[ignore = "requires explicit local TEST_DATABASE_URL ending _test with CREATEDB"]
+    async fn profiles_fixed_live_upgrade_keeps_running_scan_first_with_checkpoints() {
+        use sqlx::Connection as _;
+        let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
+            .expect("explicit isolated TEST_DATABASE_URL")
+            .parse()
+            .unwrap();
+        assert!(options.get_database().unwrap().ends_with("_test"));
+        assert!(matches!(options.get_host(), "localhost" | "127.0.0.1" | "::1"));
+        let name = format!("profiles_fixed_upgrade_{}_test", std::process::id());
+        let mut admin = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        sqlx::query(&format!("create database {name}"))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options.database(&name))
+            .await
+            .unwrap();
+        let baseline = migration_source(BASELINE)
+            .lines()
+            .filter(|line| !line.starts_with('\\') && !line.starts_with("SET transaction_timeout"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(&format!(
+            "{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| **m != PROFILES_FIXED_LIVE) {
+            if *migration != BASELINE {
+                sqlx::raw_sql(migration_source(migration)).execute(&mut *tx).await.unwrap();
+            }
+            sqlx::query("insert into kysely_migration values($1,'prefix-fixture')")
+                .bind(migration)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        let analytics = serde_json::json!({"direction":"long","tpPct":null,"slPct":null,"timeShiftMinutes":0,"priceChangePct":null});
+        sqlx::query("insert into settings(key,value) values('algorithm:price_volume_spike',$1),('algorithm:triangles_bearish',$2),('algorithm:triangles_bullish',$3),('algorithm:price_drop_volume_spike',$4),('algorithm:unregistered',$5)")
+            .bind(serde_json::json!({"algorithmVersion":setups_domain::SPIKE_ALGORITHM_VERSION,"params":{"priceGrowthPct":"17"},"fixedAnalytics":analytics}))
+            .bind(serde_json::json!({"enabled":false,"algorithmVersion":"1","params":{"atrPeriod":9}}))
+            .bind(serde_json::json!({"enabled":true,"algorithmVersion":"1","params":serde_json::from_str::<serde_json::Value>(BULLISH_PARAMS).unwrap(),"fixedAnalytics":analytics}))
+            .bind(serde_json::json!({"enabled":false,"fixedAnalytics":null}))
+            .bind(serde_json::json!({"enabled":true,"params":{}}))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("insert into triangle_fixed_checkpoints(algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open)
+            select 'triangles_bullish','1','bybit','S'||n,n,1800000000,repeat(md5(n::text),2)::bytea,1799990040 from generate_series(1,846) n")
+            .execute(&mut *tx).await.unwrap();
+        let checkpoint = vec![7u8; 64];
+        sqlx::query("insert into triangle_fixed_checkpoints(algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open) values('triangles_bullish','1','bybit','BTCUSDT',12,1800000000,$1,1799990040),('triangles_bullish','1','bybit','ETHUSDT',3,1800000060,$1,null)")
+            .bind(&checkpoint)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details) values('bybit','linear','BTCUSDT','triangles_bullish','1','{}',to_timestamp(1799999940),to_timestamp(1800000000),'100','{\"figure\":{\"id\":\"legacy-1\"}}'),('bybit','linear','ETHUSDT','price_volume_spike','1','{}',to_timestamp(1799999940),to_timestamp(1800000000),'100','{}')")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let history: Vec<(String, String)> =
+            sqlx::query_as("select name,timestamp from kysely_migration order by name")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(ensure_migrations(&pool).await.unwrap(), format!("{} applied, {} up to date", MIGRATIONS.len() - history.len(), history.len()));
+        assert_eq!(ensure_migrations(&pool).await.unwrap(), format!("0 applied, {} up to date", MIGRATIONS.len()));
+
+        // The running bullish scan becomes the first profile with exactly its current parameters and analytics.
+        let profiles: Vec<(i64, String, bool, String, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+            "select id,algorithm_id,enabled,algorithm_version,params,coalesce(fixed_analytics,'null'::jsonb) from fixed_live_profiles order by id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(profiles.len(), 4);
+        assert_eq!(profiles[0].1, "triangles_bullish");
+        assert!(profiles[0].2);
+        assert_eq!(profiles[0].3, "1");
+        assert_eq!(profiles[0].4, serde_json::from_str::<serde_json::Value>(BULLISH_PARAMS).unwrap());
+        assert_eq!(profiles[0].5, analytics);
+        // Then the remaining algorithms alphabetically, each with its own enabled flag.
+        assert_eq!(profiles[1].1, setups_domain::SPIKE_DROP_ALGORITHM_ID);
+        assert!(!profiles[1].2);
+        assert_eq!(profiles[1].5, setups_domain::parameter_metadata::fixed_analytics(&profiles[1].1, None).unwrap());
+        assert_eq!(profiles[2].1, setups_domain::SPIKE_ALGORITHM_ID);
+        assert!(profiles[2].2);
+        assert_eq!(profiles[2].5, analytics);
+        for (_, algorithm, _, version, params, _) in &profiles[1..3] {
+            let legacy = crate::runs::get_algorithm_params(&pool, algorithm).await.unwrap();
+            assert_eq!(version, legacy.algorithm_version());
+            assert_eq!(params, &serde_json::json!(legacy));
+        }
+        assert_eq!(profiles[3].1, "triangles_bearish");
+        assert!(!profiles[3].2);
+        for (profile, wrong_version) in [(profiles[0].0, "1.1.1"), (profiles[1].0, "1"), (profiles[2].0, "2")] {
+            let err = sqlx::query("update fixed_live_profiles set algorithm_version=$2 where id=$1")
+                .bind(profile).bind(wrong_version).execute(&pool).await.unwrap_err();
+            assert_eq!(err.as_database_error().unwrap().constraint(), Some("fixed_live_profiles_algorithm_version_check"));
+        }
+
+        // Checkpoints move with generation/emit_from intact so the restart resumes without duplicate setups.
+        let checkpoints: Vec<(i64, String, i64, i64, Option<i64>, i64)> = sqlx::query_as(
+            "select profile_id,instrument,generation,next_open,emit_from_open,octet_length(checkpoint)::bigint from triangle_fixed_profile_checkpoints where instrument in ('BTCUSDT','ETHUSDT') order by instrument",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            checkpoints,
+            vec![
+                (profiles[0].0, "BTCUSDT".into(), 12, 1_800_000_000, Some(1_799_990_040), 64),
+                (profiles[0].0, "ETHUSDT".into(), 3, 1_800_000_060, None, 64),
+            ]
+        );
+        let legacy: i64 = sqlx::query_scalar("select count(*) from triangle_fixed_checkpoints")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(legacy, 848);
+        let matching = async || sqlx::query_scalar::<_, i64>("select count(*) from triangle_fixed_profile_checkpoints p
+            join triangle_fixed_checkpoints c using(algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint)
+            where p.profile_id=$1 and p.emit_from_open is not distinct from c.emit_from_open")
+            .bind(profiles[0].0).fetch_one(&pool).await.unwrap();
+        assert_eq!(matching().await, 848);
+
+        // Legacy setups keep their identity: the old conflict target still infers the partial unique index,
+        // and a profile-owned setup may coexist with a legacy setup of the same figure.
+        let legacy_again = sqlx::query_scalar::<_, Option<i32>>(
+            "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details) values('bybit','linear','BTCUSDT','triangles_bullish','1','{}',to_timestamp(1799999940),to_timestamp(1800000000),'100','{\"figure\":{\"id\":\"legacy-1\"}}') on conflict (exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,coalesce(details#>>'{figure,id}','')) where adaptive_slot_id is null and fixed_profile_id is null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert!(legacy_again.is_none());
+        let profile_setup: i32 = sqlx::query_scalar(
+            "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_profile_id) values('bybit','linear','BTCUSDT','triangles_bullish','1','{}',to_timestamp(1799999940),to_timestamp(1800000000),'100','{\"figure\":{\"id\":\"legacy-1\"}}',$1) on conflict (exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,fixed_profile_id,coalesce(details#>>'{figure,id}','')) where adaptive_slot_id is null and fixed_profile_id is not null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id",
+        )
+        .bind(profiles[0].0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(profile_setup > 0);
+        let setups: i64 = sqlx::query_scalar("select count(*) from live_setups")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(setups, 3);
+        for (version, count) in [("1",848), ("2",0), ("1",0)] {
+            let result = crate::fixed_profiles::update(&pool, "admin", profiles[0].0, &profiles[0].1, Some("Renamed"),
+                version, &profiles[0].4, Some(&analytics)).await.unwrap();
+            assert!(matches!(result, crate::fixed_profiles::FixedProfileOutcome::Applied(_)));
+            assert_eq!(matching().await, count);
+        }
+        assert_eq!(sqlx::query_scalar::<_,i64>("select fixed_profile_id from live_setups where id=$1")
+            .bind(profile_setup).fetch_one(&pool).await.unwrap(), profiles[0].0);
+        sqlx::query("insert into triangle_fixed_profile_checkpoints(profile_id,algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open)
+            values($1,'triangles_bullish','1','bybit','BTCUSDT',1,1800000000,repeat('a',64)::bytea,1800000000)")
+            .bind(profiles[0].0).execute(&pool).await.unwrap();
+        crate::fixed_profiles::delete(&pool,"admin",profiles[0].0).await.unwrap();
+        crate::fixed_profiles::purge_deleted(&pool,"admin").await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_fixed_profile_checkpoints where profile_id=$1")
+            .bind(profiles[0].0).fetch_one(&pool).await.unwrap(),0);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select fixed_profile_id from live_setups where id=$1")
+            .bind(profile_setup).fetch_one(&pool).await.unwrap(), profiles[0].0);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&pool).await.unwrap(),3);
+        pool.close().await;
+        sqlx::query(&format!("drop database {name} with (force)"))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod profile_telegram_routes_upgrade {
+    use super::*;
+
+    /// Queue rows admitted before 0062 learn their fixed profile from the
+    /// admitted setup, so lease renewal, edits and image settings resolve the
+    /// same effective route after the restart. The view is replaced in place.
+    #[tokio::test]
+    #[ignore = "requires explicit local TEST_DATABASE_URL ending _test with CREATEDB"]
+    async fn profile_telegram_routes_upgrade_backfills_fixed_profile_queue_identity() {
+        use sqlx::Connection as _;
+        let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
+            .expect("explicit isolated TEST_DATABASE_URL")
+            .parse()
+            .unwrap();
+        assert!(options.get_database().unwrap().ends_with("_test"));
+        assert!(matches!(options.get_host(), "localhost" | "127.0.0.1" | "::1"));
+        let name = format!("profile_telegram_upgrade_{}_test", std::process::id());
+        let mut admin = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        sqlx::query(&format!("create database {name}")).execute(&mut admin).await.unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2)
+            .connect_with(options.database(&name)).await.unwrap();
+        {
+            let baseline = migration_source(BASELINE).lines()
+                .filter(|line| !line.starts_with('\\') && !line.starts_with("SET transaction_timeout"))
+                .collect::<Vec<_>>().join("\n");
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);"))
+                .execute(&mut *tx).await.unwrap();
+            for migration in MIGRATIONS.iter().take_while(|m| **m != PROFILE_TELEGRAM_ROUTES) {
+                if *migration != BASELINE {
+                    sqlx::raw_sql(migration_source(migration)).execute(&mut *tx).await.unwrap();
+                }
+                sqlx::query("insert into kysely_migration values($1,'prefix-fixture')").bind(migration).execute(&mut *tx).await.unwrap();
+            }
+            sqlx::query("update telegram_relay_config set enabled=true,endpoint_url='https://relay.example/',revision=1 where id=1").execute(&mut *tx).await.unwrap();
+            sqlx::query("update telegram_registry set channels='[{\"id\":\"c\",\"name\":\"C\"}]' where owner_id='admin'").execute(&mut *tx).await.unwrap();
+            // Reproduce the original 0061 constraint and stopped profile, not the corrected bootstrap.
+            sqlx::raw_sql("alter table fixed_live_profiles drop constraint fixed_live_profiles_algorithm_version_check;
+                alter table fixed_live_profiles add constraint fixed_live_profiles_algorithm_version_check check (algorithm_version in ('1','2'));
+                insert into settings(key,value) values('algorithm:price_volume_spike','{\"enabled\":true}');")
+                .execute(&mut *tx).await.unwrap();
+            let profile: i64 = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled) values('admin','price_volume_spike','1','{\"windowMinutes\":17}',false) returning id")
+                .fetch_one(&mut *tx).await.unwrap();
+            let setup: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_profile_id) values('bybit','linear','BTCUSDT','price_volume_spike','1','{}',to_timestamp(0),to_timestamp(60),'1','{}',$1) returning id")
+                .bind(profile).fetch_one(&mut *tx).await.unwrap();
+            let legacy: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details) values('bybit','linear','ETHUSDT','price_volume_spike','1','{}',to_timestamp(0),to_timestamp(60),'1','{}') returning id")
+                .fetch_one(&mut *tx).await.unwrap();
+            for (id, delivery) in [(setup, "live:1:1"), (legacy, "live:1:2")] {
+                sqlx::query("insert into telegram_delivery_outbox(setup_id,delivery_id,endpoint_url,settings_revision,owner_id,algorithm_id,fixed_config,raw_close_unix,expires_at,payload,wire_version,channel_id) values($1,$2,'https://relay.example/',1,'admin','price_volume_spike','{}',60,clock_timestamp()+interval '1 hour','{}',3,'c')")
+                    .bind(id).bind(delivery).execute(&mut *tx).await.unwrap();
+                sqlx::query("insert into telegram_edit_outbox(setup_id,delivery_id,original_delivery_id,channel_id,message_id,original_body_hash,text,entities,payload,settings,algorithm_id,owner_id,endpoint_url,raw_close_unix,expires_at,settings_revision) values($1,$2,$3,'c',1,$4,'t','[]','{}','{}','price_volume_spike','admin','https://relay.example/',60,clock_timestamp()+interval '1 hour',1)")
+                    .bind(id).bind(format!("edit:{delivery}")).bind(delivery).bind("0".repeat(64)).execute(&mut *tx).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+
+            let history = sqlx::query_scalar::<_, i64>("select count(*) from kysely_migration").fetch_one(&pool).await.unwrap();
+            assert_eq!(ensure_migrations(&pool).await.unwrap(), format!("{} applied, {} up to date", MIGRATIONS.len() as i64 - history, history));
+            let repaired: (String, bool, serde_json::Value, serde_json::Value) = sqlx::query_as(
+                "select algorithm_version,enabled,params,fixed_analytics from fixed_live_profiles where id=$1")
+                .bind(profile).fetch_one(&pool).await.unwrap();
+            assert_eq!(repaired.0, setups_domain::SPIKE_ALGORITHM_VERSION);
+            assert!(!repaired.1, "stale settings must not undo Stop");
+            assert_eq!(repaired.2, serde_json::json!(setups_domain::SpikeParams { window_minutes: 17, ..Default::default() }));
+            assert_eq!(repaired.3, setups_domain::parameter_metadata::fixed_analytics(setups_domain::SPIKE_ALGORITHM_ID, None).unwrap());
+            let rows: Vec<(i32, Option<i64>)> = sqlx::query_as("select setup_id,fixed_profile_id from telegram_delivery_outbox order by setup_id").fetch_all(&pool).await.unwrap();
+            assert_eq!(rows, vec![(setup, Some(profile)), (legacy, None)]);
+            let edits: Vec<(i32, Option<i64>)> = sqlx::query_as("select setup_id,fixed_profile_id from telegram_edit_outbox order by setup_id").fetch_all(&pool).await.unwrap();
+            assert_eq!(edits, vec![(setup, Some(profile)), (legacy, None)]);
+            // Without any route the inherited route is empty; a profile override is honoured by the view.
+            let allowed: i64 = sqlx::query_scalar("select count(*) from telegram_allowed_edits").fetch_one(&pool).await.unwrap();
+            assert_eq!(allowed, 0);
+            sqlx::query("insert into profile_telegram_routes(owner_id,fixed_profile_id,channel_ids,mode,enabled) values('admin',$1,array['c'],'immediate',true)").bind(profile).execute(&pool).await.unwrap();
+            let allowed: i64 = sqlx::query_scalar("select count(*) from telegram_allowed_edits e join telegram_edit_outbox o on o.id=e.id where o.fixed_profile_id=$1").bind(profile).fetch_one(&pool).await.unwrap();
+            assert_eq!(allowed, 1);
+            crate::fixed_profiles::delete(&pool,"admin",profile).await.unwrap();
+            assert_eq!(sqlx::query_scalar::<_,i32>("select setup_id from telegram_edit_outbox").fetch_all(&pool).await.unwrap(),[legacy]);
+            assert_eq!(sqlx::query_scalar::<_,i32>("select setup_id from telegram_delivery_outbox").fetch_all(&pool).await.unwrap(),[legacy]);
+        }
+        pool.close().await;
+        sqlx::query(&format!("drop database {name} with (force)")).execute(&mut admin).await.unwrap();
+    }
+
+    #[test]
+    fn profile_telegram_routes_migration_is_registered() {
+        assert!(MIGRATIONS.windows(2).any(|pair| pair == [PROFILE_TELEGRAM_ROUTES, FIXED_PROFILE_VERSIONS]));
+        let source = migration_source(PROFILE_TELEGRAM_ROUTES);
+        assert!(source.contains("CREATE TABLE profile_telegram_routes"));
+        assert!(source.contains("CREATE FUNCTION telegram_effective_route"));
+        assert!(source.contains("CREATE FUNCTION telegram_route_allows"));
+        assert!(source.contains("DROP VIEW telegram_allowed_edits"));
+        assert!(source.contains("ADD COLUMN fixed_profile_id bigint"));
+    }
 }
 
 #[cfg(test)]
@@ -324,6 +631,13 @@ mod tests {
                 TELEGRAM_IMAGE_SETTINGS,
                 TELEGRAM_EDIT_QUEUE,
                 TELEGRAM_EDIT_FENCE,
+                PROFILES_FIXED_LIVE,
+                PROFILE_TELEGRAM_ROUTES,
+                FIXED_PROFILE_VERSIONS,
+                TRIANGLE_VERSION_EPOCH,
+                FIXED_PROFILE_ARCHIVE,
+                MANUAL_PROFILE_ARCHIVE,
+                LIVE_READMISSION_SLOT,
             ]
         );
         let source = migration_source(RUN_NAMES);

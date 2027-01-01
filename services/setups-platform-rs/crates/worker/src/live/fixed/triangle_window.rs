@@ -36,6 +36,13 @@ const MAX_PENDING: usize = 256;
 const READ_BATCH: usize = 200;
 
 fn window_bytes<const B: bool>(params: &VersionedTrianglesParams<B>, target: i64, count: usize) -> Result<u64, WorkerError> {
+    engine_window_bytes(params, target, count, 1)
+}
+
+/// Memory one engine reserves: the shared frame windows plus the durable
+/// position of every detector. Frames are paid once per instrument; each
+/// additional profile adds only its own recent/pending bookkeeping.
+fn engine_window_bytes<const B: bool>(params: &VersionedTrianglesParams<B>, target: i64, count: usize, detectors: usize) -> Result<u64, WorkerError> {
     use std::mem::size_of;
     if count == 0 {
         return Ok(0);
@@ -57,14 +64,19 @@ fn window_bytes<const B: bool>(params: &VersionedTrianglesParams<B>, target: i64
     // VecDeque slack, timeframe allocation, BTreeMap stamp and node overhead.
     let row = 2 * size_of::<TriangleFrameEvent>() + 16 + 2 * size_of::<(i64,i64,i64,bool)>() + 32;
     let windows = rows * row as u128 + frames.len() as u128 * 512 + 4096;
-    // Live and staged recent/pending, serialized checkpoint and SQL bind copy.
-    let checkpoints = MAX_RECENT * (2 * (size_of::<RecentSetup>() + 64) + 2 * 128)
-        + MAX_PENDING * (2 * size_of::<(i64,i64)>() + 2 * 48);
+    // Live and staged recent/pending, serialized checkpoint and SQL bind copy, per detector.
+    let checkpoints = detector_bytes() as u128 * detectors.max(1) as u128;
     // Historical Engine coexists with live. Refresh fetches one group/frame
     // at a time: PgRow payload, stamps, bind keys and decoded change map.
     let read = largest * batch * (1024 + row as u128);
-    let peak = (selected + batch) * windows + selected * checkpoints as u128 + read;
+    let peak = (selected + batch) * windows + selected * checkpoints + read;
     u64::try_from(peak).map_err(|_| invalid("triangle window budget overflow"))
+}
+
+fn detector_bytes() -> usize {
+    use std::mem::size_of;
+    MAX_RECENT * (2 * (size_of::<RecentSetup>() + 64) + 2 * 128)
+        + MAX_PENDING * (2 * size_of::<(i64,i64)>() + 2 * 48)
 }
 
 fn invalid(message: impl Into<String>) -> WorkerError {
@@ -184,6 +196,8 @@ struct RecentSetup {
     expires_at: i64,
 }
 
+/// Durable position of one profile on one instrument. The frame windows are
+/// not persisted: they are rebuilt from HTF history on load.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WindowState {
@@ -196,16 +210,13 @@ struct WindowState {
     recent: Vec<RecentSetup>,
 }
 
+/// Frame layer of one instrument: the HTF windows read by every detector of the
+/// engine. Profiles with the same frame geometry share this layer, so the
+/// candles are read and held once per instrument, not once per profile.
 #[derive(Debug, Clone)]
 struct InstrumentState {
     versions: HashMap<usize, BTreeMap<i64, (i64, i64, bool)>>,
-    pending: Vec<(i64, i64)>,
-    generation: i64,
-    committed_open: i64,
-    config_hash: String,
-    emit_from: i64,
     last_close: Vec<i64>,
-    recent: Vec<RecentSetup>,
     windows: Vec<VecDeque<TriangleFrameEvent>>,
     warmup_done: bool,
 }
@@ -235,31 +246,95 @@ impl InstrumentState {
         })
     }
 
-    fn new(timeframes: usize, emit_from: i64, config_hash: String) -> Self {
+    fn new(timeframes: usize) -> Self {
         Self {
-            generation: 0,
             versions: HashMap::new(),
-            pending: Vec::new(),
-            committed_open: emit_from,
-            config_hash,
-            emit_from,
             last_close: vec![0; timeframes],
-            recent: Vec::new(),
             windows: vec![VecDeque::new(); timeframes],
             warmup_done: false,
         }
     }
+}
 
-    fn state(&self, recent: Option<&Vec<RecentSetup>>) -> WindowState {
+/// Detector layer of one profile on one instrument: its own durable cursor,
+/// pending replay ranges, emission floor and deduplication window.
+#[derive(Debug, Clone)]
+struct DetectorState {
+    pending: Vec<(i64, i64)>,
+    generation: i64,
+    committed_open: i64,
+    config_hash: String,
+    emit_from: i64,
+    recent: Vec<RecentSetup>,
+}
+
+impl DetectorState {
+    fn new(emit_from: i64, config_hash: String) -> Self {
+        Self {
+            generation: 0,
+            committed_open: emit_from,
+            config_hash,
+            emit_from,
+            pending: Vec::new(),
+            recent: Vec::new(),
+        }
+    }
+
+    fn state(&self, last_close: &[i64], recent: Option<&Vec<RecentSetup>>) -> WindowState {
         WindowState {
             pending: self.pending.clone(),
             format: WINDOW_FORMAT.into(),
             config_hash: self.config_hash.clone(),
             emit_from: self.emit_from,
-            last_close: self.last_close.clone(),
+            last_close: last_close.to_vec(),
             recent: recent.unwrap_or(&self.recent).clone(),
         }
     }
+}
+
+/// Everything a profile needs beside the shared frames: its own detector
+/// parameters and the row fence it commits under.
+struct Detector<const B: bool> {
+    missing_floor: HashSet<i64>,
+    epoch: i64,
+    profile_id: Option<i64>,
+    params: VersionedTrianglesParams<B>,
+    version: String,
+    fixed_analytics: Value,
+    config_hash: String,
+    states: HashMap<i64, DetectorState>,
+}
+
+impl<const B: bool> Detector<B> {
+    fn from_spec(spec: ProfileSpec<B>) -> Self {
+        Self {
+            config_hash: params_hash(&spec.params),
+            missing_floor: HashSet::new(),
+            profile_id: spec.profile_id,
+            epoch: spec.epoch,
+            params: spec.params,
+            version: spec.version,
+            fixed_analytics: spec.fixed_analytics,
+            states: HashMap::new(),
+        }
+    }
+}
+
+/// Everything that shapes the shared frame windows: the warmup horizon per
+/// timeframe, the gap padding, the extrema requirement of the version and the
+/// timeframe order the detectors zip with the windows. Profiles with equal
+/// signatures may share one frame layer; anything else gets its own engine.
+fn frame_signature<const B: bool>(params: &VersionedTrianglesParams<B>) -> (String, Vec<String>, usize, usize, u32, u32, u32) {
+    let p = params.indicator_params();
+    (
+        params.identity().version.to_string(),
+        p.timeframes.clone(),
+        p.max_bars,
+        p.max_pole_bars,
+        p.atr_period,
+        p.gap_left_minutes,
+        p.gap_right_minutes,
+    )
 }
 
 fn params_hash<const B: bool>(params: &VersionedTrianglesParams<B>) -> String {
@@ -285,7 +360,11 @@ fn timeframe_seconds(name: &str) -> Result<i64, WorkerError> {
     }
 }
 
-/// HTTP owns raw minutes and calendar buckets for the entire direction.
+pub(super) fn batch_supported<const B: bool>(params: &VersionedTrianglesParams<B>) -> bool {
+    params.indicator_params().timeframes.iter().all(|tf| tf != "1m" && timeframe_seconds(tf).is_ok())
+}
+
+/// HTTP owns raw minutes and calendar buckets for this group only.
 pub(crate) fn stored_timeframes_supported(stored: &Value) -> bool {
     stored
         .get("params")
@@ -502,9 +581,13 @@ fn replace_missing(
 
 #[derive(Default)]
 struct BatchOutcome {
+    failed: HashSet<(usize, i64)>,
     recovered: Option<(i64, HashSet<i64>)>,
-    setups: Vec<(i64, TriangleSetup)>,
-    recent: HashMap<i64, Vec<RecentSetup>>,
+    /// (detector index, instrument id, setup)
+    setups: Vec<(usize, i64, TriangleSetup)>,
+    /// Staged deduplication window per detector and instrument; presence also
+    /// marks a successful evaluation of that pair in this pass.
+    recent: HashMap<(usize, i64), Vec<RecentSetup>>,
     late: usize,
 }
 
@@ -549,7 +632,7 @@ struct Scan {
     evaluation_time: Option<Duration>,
     #[cfg(test)]
     stamp_time: Duration,
-    failed: HashSet<i64>,
+    failed: HashSet<(usize, i64)>,
     missing_floor: usize,
     live_boundary: bool,
     pass: Option<(i64, Instant)>,
@@ -605,6 +688,47 @@ async fn upsert_checkpoints(
     Ok(count as usize == venues.len())
 }
 
+async fn upsert_profile_checkpoints(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    profile_id: i64,
+    algorithm_id: &str,
+    version: &str,
+    venues: Vec<String>,
+    instruments: Vec<String>,
+    generations: Vec<i64>,
+    next_opens: Vec<i64>,
+    checkpoints: Vec<Vec<u8>>,
+    emit_froms: Vec<i64>,
+    expected_opens: &[i64],
+) -> Result<bool, WorkerError> {
+    let count: i64 = sqlx::query_scalar(
+        "with input as (select * from unnest($2::text[],$3::text[],$4::bigint[],$5::bigint[],$6::bytea[],$7::bigint[],$8::bigint[])
+            as v(venue,instrument,generation,next_open,checkpoint,emit_from,expected)),
+         created as (insert into triangle_fixed_profile_checkpoints(profile_id,algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open)
+            select $1,$9,$10,venue,instrument,generation,next_open,checkpoint,emit_from from input where generation=1
+            on conflict do nothing returning 1),
+         advanced as (update triangle_fixed_profile_checkpoints c set generation=v.generation,next_open=v.next_open,checkpoint=v.checkpoint
+            from input v where v.generation>1 and c.profile_id=$1
+            and c.algorithm_id=$9 and c.algorithm_version=$10
+            and c.venue=v.venue and c.instrument=v.instrument and c.generation=v.generation-1
+            and c.next_open=v.expected and c.emit_from_open=v.emit_from returning 1)
+         select (select count(*) from created)+(select count(*) from advanced)",
+    )
+    .bind(profile_id)
+    .bind(&venues)
+    .bind(&instruments)
+    .bind(&generations)
+    .bind(&next_opens)
+    .bind(&checkpoints)
+    .bind(&emit_froms)
+    .bind(expected_opens)
+    .bind(algorithm_id)
+    .bind(version)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(count as usize == venues.len())
+}
+
 fn compute_batch<T: Send>(
     memory: &crate::live::FixedMemory,
     items: &[CatalogInstrument],
@@ -630,15 +754,22 @@ fn compute_batch<T: Send>(
     Ok(Some(results))
 }
 
+/// One frame layer (HTF windows per instrument) plus one or more detectors.
+/// Detectors share the frame geometry (timeframes, depth, gaps, version); the
+/// caller groups profiles by `frame_signature` before building an engine.
 struct Engine<const B: bool> {
     scan: Scan,
     pool: PgPool,
     market: PgPool,
+    /// Frame geometry source; equal to every detector's frame signature.
     params: VersionedTrianglesParams<B>,
     algorithm_id: &'static str,
     version: String,
+    /// Hash of the primary detector's parameters (the frame owner's config).
     config_hash: String,
+    detectors: Vec<Detector<B>>,
     catalog: Option<(Instant, Vec<CatalogInstrument>)>,
+    /// Shared frame layer: instrument id -> HTF windows.
     states: HashMap<i64, InstrumentState>,
     admitted: HashMap<i64, i64>,
     /// The last boundary whose full pass (including the checkpoint write) has
@@ -650,7 +781,7 @@ struct Engine<const B: bool> {
     // Drop after states. CPU grants never cross an await.
     lease: Option<(crate::live::FixedMemory, u64)>,
     #[cfg(test)]
-    fail_evaluation: HashSet<i64>,
+    fail_evaluation: HashSet<(usize, i64)>,
     #[cfg(test)]
     observed: Option<tokio::sync::mpsc::Sender<(Vec<i64>, Vec<(i64, i64)>)>>,
     #[cfg(test)]
@@ -658,21 +789,48 @@ struct Engine<const B: bool> {
 }
 
 impl<const B: bool> Engine<B> {
+    /// A single legacy detector reading `settings algorithm:*` (no profile row).
     fn new(
         pool: PgPool,
         market: PgPool,
         params: VersionedTrianglesParams<B>,
         algorithm_id: &'static str,
         version: String,
+        profile_id: Option<i64>,
+        fixed_analytics: Value,
     ) -> Self {
-        Self {
+        Self::with_detectors(
             pool,
             market,
-            config_hash: params_hash(&params),
-            scan: Scan::default(),
-            params,
             algorithm_id,
-            version,
+            vec![ProfileSpec { profile_id, epoch: 0, params, version, fixed_analytics }],
+        )
+    }
+
+    /// Every profile of `specs` must share one frame signature; the windows are
+    /// read once and every detector evaluates them with its own parameters.
+    fn with_detectors(
+        pool: PgPool,
+        market: PgPool,
+        algorithm_id: &'static str,
+        specs: Vec<ProfileSpec<B>>,
+    ) -> Self {
+        let mut detectors: Vec<Detector<B>> = specs.into_iter().map(Detector::from_spec).collect();
+        assert!(!detectors.is_empty(), "triangle engine without detectors");
+        assert!(
+            detectors.iter().zip(detectors.iter().skip(1)).all(|(a, b)| frame_signature(&a.params) == frame_signature(&b.params)),
+            "triangle detectors must share one frame signature"
+        );
+        let first = detectors.first_mut().expect("detector");
+        Self {
+            config_hash: first.config_hash.clone(),
+            params: first.params.clone(),
+            version: first.version.clone(),
+            algorithm_id,
+            pool,
+            market,
+            detectors,
+            scan: Scan::default(),
             catalog: None,
             states: HashMap::new(),
             admitted: HashMap::new(),
@@ -689,11 +847,85 @@ impl<const B: bool> Engine<B> {
         }
     }
 
+    /// The primary detector (frame owner); the legacy settings path has only this one.
+    #[cfg(test)]
+    fn primary(&self) -> &Detector<B> {
+        &self.detectors[0]
+    }
+
     fn frames(&self, target: i64) -> Result<Vec<TriangleWarmupFrame>, WorkerError> {
         self.params
             .indicator_params()
             .warmup_frames(target)
             .map_err(detector_error)
+    }
+
+    /// The row fence of one detector inside the caller's transaction, or `None`
+    /// when the profile/settings row disappeared, was stopped or changed.
+    async fn lock_stored_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        detector: &Detector<B>,
+    ) -> Result<Option<Value>, WorkerError> {
+        if let Some(profile_id) = detector.profile_id {
+            let row = sqlx::query(
+                "select params,algorithm_version,fixed_analytics,enabled,delete_requested
+                 from fixed_live_profiles where id=$1 and owner_id='admin' and algorithm_id=$2 and triangle_epoch=$3 for share",
+            )
+            .bind(profile_id)
+            .bind(self.algorithm_id)
+            .bind(detector.epoch)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| invalid(e.to_string()))?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let enabled: bool = row.try_get("enabled").map_err(|e| invalid(e.to_string()))?;
+            let delete_requested: bool = row
+                .try_get("delete_requested")
+                .map_err(|e| invalid(e.to_string()))?;
+            if !enabled || delete_requested {
+                return Ok(None);
+            }
+            let params: Value = row.try_get("params").map_err(|e| invalid(e.to_string()))?;
+            let version: String = row
+                .try_get("algorithm_version")
+                .map_err(|e| invalid(e.to_string()))?;
+            let fixed_analytics: Option<Value> = row
+                .try_get("fixed_analytics")
+                .map_err(|e| invalid(e.to_string()))?;
+            Ok(Some(serde_json::json!({
+                "enabled": true,
+                "params": params,
+                "algorithmVersion": version,
+                "fixedAnalytics": fixed_analytics,
+            })))
+        } else {
+            Ok(setups_db::settings_get(&self.pool, &format!("algorithm:{}", self.algorithm_id))
+                .await?)
+        }
+    }
+
+    /// Current row of one detector (outside a transaction) for loop decisions.
+    async fn current_stored(&self, detector: &Detector<B>) -> Result<Option<Value>, WorkerError> {
+        let mut tx = self.pool.begin().await?;
+        let stored = self.lock_stored_in(&mut tx, detector).await?;
+        tx.rollback().await?;
+        Ok(stored)
+    }
+
+    /// All detectors' rows, or `None` as soon as one is gone: the engine then
+    /// yields so the outer loop can rebuild the plan without it.
+    async fn current_stored_all(&self) -> Result<Option<Vec<Value>>, WorkerError> {
+        let mut result = Vec::with_capacity(self.detectors.len());
+        for detector in &self.detectors {
+            let Some(stored) = self.current_stored(detector).await? else {
+                return Ok(None);
+            };
+            result.push(stored);
+        }
+        Ok(Some(result))
     }
 
     fn boundary(&self, target: i64) -> Result<bool, WorkerError> {
@@ -759,6 +991,10 @@ impl<const B: bool> Engine<B> {
     fn admit(&mut self, selected: &[CatalogInstrument], minute: i64) {
         let ids: HashSet<_> = selected.iter().map(|item| item.id).collect();
         self.states.retain(|id, _| ids.contains(id));
+        for detector in &mut self.detectors {
+            detector.states.retain(|id, _| ids.contains(id));
+            detector.missing_floor.retain(|id| ids.contains(id));
+        }
         self.admitted.retain(|id, _| ids.contains(id));
         for id in ids {
             self.admitted.entry(id).or_insert(minute);
@@ -774,106 +1010,97 @@ impl<const B: bool> Engine<B> {
             .iter()
             .map(|item| format!("{}:{}", item.category, item.symbol))
             .collect();
-        let rows = sqlx::query("select venue,instrument,generation,next_open,checkpoint,emit_from_open from triangle_fixed_checkpoints where algorithm_id=$1 and algorithm_version=$2 and instrument=any($3)")
-            .bind(self.algorithm_id)
-            .bind(&self.version)
-            .bind(&keys)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| invalid(e.to_string()))?;
-        let mut by_key = HashMap::new();
-        for row in rows {
-            let venue: String = row.try_get("venue").map_err(|e| invalid(e.to_string()))?;
-            let instrument: String = row
-                .try_get("instrument")
-                .map_err(|e| invalid(e.to_string()))?;
-            let generation: i64 = row
-                .try_get("generation")
-                .map_err(|e| invalid(e.to_string()))?;
-            let next_open: i64 = row
-                .try_get("next_open")
-                .map_err(|e| invalid(e.to_string()))?;
-            let bytes: Vec<u8> = row
-                .try_get("checkpoint")
-                .map_err(|e| invalid(e.to_string()))?;
-            let emit_from: Option<i64> = row
-                .try_get("emit_from_open")
-                .map_err(|e| invalid(e.to_string()))?;
-            by_key.insert(
-                (venue, instrument),
-                (generation, next_open, bytes, emit_from),
-            );
-        }
+        // Frame windows are rebuilt from history; only the detectors' durable
+        // positions come from the checkpoint tables, one row set per profile.
         for item in selected {
-            let key = (
-                item.exchange.clone(),
-                format!("{}:{}", item.category, item.symbol),
-            );
-            if self.states.contains_key(&item.id) {
-                continue;
-            }
-            let state = if let Some((generation, next_open, bytes, emit_from)) = by_key.get(&key) {
-                let Some(emit_from) = emit_from else {
-                    eprintln!(
-                        "triangle checkpoint missing emission floor: {} {}",
-                        self.algorithm_id, item.id
-                    );
-                    continue;
-                };
-                if let Ok(saved) = serde_json::from_slice::<WindowState>(bytes) {
-                    if saved.format == WINDOW_FORMAT
-                        && saved.config_hash == self.config_hash
-                        && saved.emit_from == *emit_from
-                        && saved.last_close.len() == frames.len()
-                    {
-                        InstrumentState {
-                            generation: *generation,
-                            committed_open: *next_open,
-                            versions: HashMap::new(),
-                            config_hash: self.config_hash.clone(),
-                            emit_from: saved.emit_from,
-                            last_close: saved.last_close,
-                            pending: saved.pending,
-                            recent: saved.recent,
-                            windows: vec![VecDeque::new(); frames.len()],
-                            warmup_done: false,
-                        }
-                    } else {
-                        InstrumentState {
-                            generation: *generation,
-                            committed_open: *next_open,
-                            versions: HashMap::new(),
-                            config_hash: self.config_hash.clone(),
-                            emit_from: *emit_from,
-                            last_close: vec![*next_open; frames.len()],
-                            pending: Vec::new(),
-                            recent: Vec::new(),
-                            windows: vec![VecDeque::new(); frames.len()],
-                            warmup_done: false,
-                        }
-                    }
-                } else {
-                    InstrumentState {
-                        generation: *generation,
-                        committed_open: *next_open,
-                        versions: HashMap::new(),
-                        config_hash: self.config_hash.clone(),
-                        emit_from: *emit_from,
-                        last_close: vec![*next_open; frames.len()],
-                        pending: Vec::new(),
-                        recent: Vec::new(),
-                        windows: vec![VecDeque::new(); frames.len()],
-                        warmup_done: false,
-                    }
-                }
+            self.states
+                .entry(item.id)
+                .or_insert_with(|| InstrumentState::new(frames.len()));
+        }
+        for detector in &mut self.detectors {
+            let rows = if let Some(profile_id) = detector.profile_id {
+                sqlx::query("select venue,instrument,generation,next_open,checkpoint,emit_from_open from triangle_fixed_profile_checkpoints where profile_id=$1 and instrument=any($2)")
+                    .bind(profile_id)
+                    .bind(&keys)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| invalid(e.to_string()))?
             } else {
-                let floor = self
-                    .admitted
-                    .get(&item.id)
-                    .ok_or_else(|| invalid("missing triangle admission"))?;
-                InstrumentState::new(frames.len(), *floor, self.config_hash.clone())
+                sqlx::query("select venue,instrument,generation,next_open,checkpoint,emit_from_open from triangle_fixed_checkpoints where algorithm_id=$1 and algorithm_version=$2 and instrument=any($3)")
+                    .bind(self.algorithm_id)
+                    .bind(&detector.version)
+                    .bind(&keys)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| invalid(e.to_string()))?
             };
-            self.states.insert(item.id, state);
+            let mut by_key = HashMap::new();
+            for row in rows {
+                let venue: String = row.try_get("venue").map_err(|e| invalid(e.to_string()))?;
+                let instrument: String = row
+                    .try_get("instrument")
+                    .map_err(|e| invalid(e.to_string()))?;
+                let generation: i64 = row
+                    .try_get("generation")
+                    .map_err(|e| invalid(e.to_string()))?;
+                let next_open: i64 = row
+                    .try_get("next_open")
+                    .map_err(|e| invalid(e.to_string()))?;
+                let bytes: Vec<u8> = row
+                    .try_get("checkpoint")
+                    .map_err(|e| invalid(e.to_string()))?;
+                let emit_from: Option<i64> = row
+                    .try_get("emit_from_open")
+                    .map_err(|e| invalid(e.to_string()))?;
+                by_key.insert(
+                    (venue, instrument),
+                    (generation, next_open, bytes, emit_from),
+                );
+            }
+            for item in selected {
+                if detector.states.contains_key(&item.id) {
+                    continue;
+                }
+                let key = (
+                    item.exchange.clone(),
+                    format!("{}:{}", item.category, item.symbol),
+                );
+                let state = if let Some((generation, next_open, bytes, emit_from)) = by_key.get(&key) {
+                    let Some(emit_from) = emit_from else {
+                        detector.missing_floor.insert(item.id);
+                        continue;
+                    };
+                    let mut state = DetectorState::new(*emit_from, detector.config_hash.clone());
+                    state.generation = *generation;
+                    state.committed_open = *next_open;
+                    if let Ok(saved) = serde_json::from_slice::<WindowState>(bytes) {
+                        if saved.format == WINDOW_FORMAT
+                            && saved.config_hash == detector.config_hash
+                            && saved.emit_from == *emit_from
+                            && saved.last_close.len() == frames.len()
+                        {
+                            state.pending = saved.pending;
+                            state.recent = saved.recent;
+                        }
+                    }
+                    // A legacy or foreign checkpoint keeps its cursor and floor;
+                    // the frame layer learns its closes from the first refresh.
+                    if let Some(frame) = self.states.get_mut(&item.id) {
+                        if frame.last_close.iter().all(|&close| close == 0) {
+                            frame.last_close.fill(*next_open);
+                        }
+                    }
+                    state
+                } else {
+                    let floor = self
+                        .admitted
+                        .get(&item.id)
+                        .ok_or_else(|| invalid("missing triangle admission"))?;
+                    DetectorState::new(*floor, detector.config_hash.clone())
+                };
+                detector.missing_floor.remove(&item.id);
+                detector.states.insert(item.id, state);
+            }
         }
         Ok(())
     }
@@ -1109,12 +1336,31 @@ impl<const B: bool> Engine<B> {
         missing
     }
 
+    /// One transaction for the whole engine: fence every detector, stage each
+    /// detector's checkpoints, publish its setups, then advance its cursors.
+    /// Every selected instrument takes part for each detector that holds a
+    /// state for it (the caller already narrowed `selected` to this batch).
+    fn detector_items(
+        &self,
+        detector_index: usize,
+        selected: &[CatalogInstrument],
+        outcome: &BatchOutcome,
+    ) -> Vec<CatalogInstrument> {
+        let detector = &self.detectors[detector_index];
+        selected
+            .iter()
+            .filter(|item| detector.states.contains_key(&item.id)
+                && !outcome.failed.contains(&(detector_index, item.id)))
+            .cloned()
+            .collect()
+    }
+
     async fn persist(
         &mut self,
         selected: &[CatalogInstrument],
         boundary: i64,
         outcome: &mut BatchOutcome,
-        expected: &Value,
+        expected: &[Value],
         stopped: &AtomicBool,
     ) -> Result<(), WorkerError> {
         let check_stop = || {
@@ -1126,9 +1372,16 @@ impl<const B: bool> Engine<B> {
         };
         check_stop()?;
         if selected.is_empty()
-            || selected
-                .iter()
-                .any(|item| item.status != "active" || !self.states.contains_key(&item.id))
+            || selected.iter().any(|item| {
+                item.status != "active"
+                    || !self.states.contains_key(&item.id)
+                    || self
+                        .detectors
+                        .iter()
+                        .any(|detector| !detector.states.contains_key(&item.id)
+                            && !detector.missing_floor.contains(&item.id))
+            })
+            || expected.len() != self.detectors.len()
         {
             return Err(invalid("invalid triangle selection"));
         }
@@ -1160,53 +1413,79 @@ impl<const B: bool> Engine<B> {
                 return Err(invalid("fixed live instrument deselected before commit"));
             }
         }
-        let current: Option<serde_json::Value> =
-            sqlx::query_scalar("select value from settings where key=$1 for share")
-                .bind(format!("algorithm:{}", self.algorithm_id))
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some(current) = current else {
-            return Err(invalid("triangle settings disappeared"));
-        };
-        if super::super::detector_settings(current.clone())
-            != super::super::detector_settings(expected.clone())
-            || super::triangle_frames::fixed_version(&current)? != self.version
-            || crate::live::fixed::triangle_frames::decode_params::<B>(&current)?.as_ref()
-                != Some(&self.params)
-        {
-            return Err(invalid("triangle params changed before commit"));
+        // Every detector's row is locked and verified before any write.
+        let mut currents = Vec::with_capacity(self.detectors.len());
+        for (detector, expected) in self.detectors.iter().zip(expected) {
+            let Some(current) = self.lock_stored_in(&mut tx, detector).await? else {
+                return Err(invalid("triangle profile disappeared"));
+            };
+            if super::super::detector_settings(current.clone())
+                != super::super::detector_settings(expected.clone())
+                || super::triangle_frames::fixed_version(&current)? != detector.version
+                || crate::live::fixed::triangle_frames::decode_params::<B>(&current)?.as_ref()
+                    != Some(&detector.params)
+            {
+                return Err(invalid("triangle params changed before commit"));
+            }
+            currents.push(current);
         }
-        let fixed = setups_domain::parameter_metadata::fixed_analytics(
-            self.algorithm_id,
-            current.get("fixedAnalytics"),
-        )
-        .map_err(invalid)?;
         // Fence the entire batch before taking setup/outbox locks, as in HTTP publication.
         check_stop()?;
-        let next_opens = self
-            .stage_checkpoints(&mut tx, selected, boundary, outcome)
-            .await?;
-        let params_value =
-            serde_json::to_value(&self.params).map_err(|e| WorkerError::Json(e.to_string()))?;
-        for (instrument_id, setup) in &outcome.setups {
-            check_stop()?;
+        let mut next_opens: Vec<Vec<(i64, (i64, Vec<(i64, i64)>))>> =
+            Vec::with_capacity(self.detectors.len());
+        for index in 0..self.detectors.len() {
+            let items = self.detector_items(index, selected, outcome);
+            next_opens.push(
+                self.stage_checkpoints(&mut tx, index, &items, boundary, outcome)
+                    .await?,
+            );
+        }
+        for (detector_index, instrument_id, setup) in &outcome.setups {
+            let detector = &self.detectors[*detector_index];
+            if !detector.states.contains_key(instrument_id) {
+                return Err(invalid("triangle setup without emission floor"));
+            }
+            let current = &currents[*detector_index];
             let Some(item) = selected.iter().find(|item| item.id == *instrument_id) else {
                 return Err(invalid("unselected triangle setup"));
             };
+            check_stop()?;
             let details =
                 serde_json::to_value(setup).map_err(|e| WorkerError::Json(e.to_string()))?;
-            let id: Option<i32> = sqlx::query_scalar(
-                "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_recommendation) \
-                 values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
-                 on conflict (exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,coalesce(details#>>'{figure,id}','')) \
-                 where adaptive_slot_id is null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id"
+            let params_value =
+                serde_json::to_value(&detector.params).map_err(|e| WorkerError::Json(e.to_string()))?;
+            let fixed = setups_domain::parameter_metadata::fixed_analytics(
+                self.algorithm_id,
+                current.get("fixedAnalytics").filter(|v| !v.is_null()),
             )
-            .bind(&item.exchange).bind(&item.category).bind(&item.symbol)
-            .bind(self.algorithm_id).bind(&self.version).bind(&params_value)
-            .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix, 0).ok_or_else(|| invalid("invalid triangle open time"))?)
-            .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix, 0).ok_or_else(|| invalid("invalid triangle close time"))?)
-            .bind(setup.close_price.to_string()).bind(&details).bind(&fixed)
-            .fetch_optional(&mut *tx).await?;
+            .map_err(invalid)?;
+            let id: Option<i32> = if let Some(profile_id) = detector.profile_id {
+                sqlx::query_scalar(
+                    "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_recommendation,fixed_profile_id) \
+                     values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) \
+                     on conflict (exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,fixed_profile_id,coalesce(details#>>'{figure,id}','')) \
+                     where adaptive_slot_id is null and fixed_profile_id is not null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id"
+                )
+                .bind(&item.exchange).bind(&item.category).bind(&item.symbol)
+                .bind(self.algorithm_id).bind(&detector.version).bind(&params_value)
+                .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix, 0).ok_or_else(|| invalid("invalid triangle open time"))?)
+                .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix, 0).ok_or_else(|| invalid("invalid triangle close time"))?)
+                .bind(setup.close_price.to_string()).bind(&details).bind(&fixed).bind(profile_id)
+                .fetch_optional(&mut *tx).await?
+            } else {
+                sqlx::query_scalar(
+                    "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_recommendation) \
+                     values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
+                     on conflict (exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,coalesce(details#>>'{figure,id}','')) \
+                     where adaptive_slot_id is null and fixed_profile_id is null and algorithm_id in ('triangles_bullish','triangles_bearish') do nothing returning id"
+                )
+                .bind(&item.exchange).bind(&item.category).bind(&item.symbol)
+                .bind(self.algorithm_id).bind(&detector.version).bind(&params_value)
+                .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix, 0).ok_or_else(|| invalid("invalid triangle open time"))?)
+                .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix, 0).ok_or_else(|| invalid("invalid triangle close time"))?)
+                .bind(setup.close_price.to_string()).bind(&details).bind(&fixed)
+                .fetch_optional(&mut *tx).await?
+            };
             let Some(id) = id else { continue };
             if inserted.len() == PUBLICATION_SAMPLES {
                 inserted.pop_front();
@@ -1216,34 +1495,42 @@ impl<const B: bool> Engine<B> {
                 &mut tx,
                 id,
                 self.algorithm_id,
+                &detector.version,
                 &params_value,
                 setup.close_time_unix,
                 details,
+                detector.profile_id,
             )
             .await?;
         }
         check_stop()?;
         tx.commit().await?;
         self.publication.committed(inserted, chrono::Utc::now().timestamp_millis(), write_started.elapsed());
-        for (item, (cursor, pending)) in selected.iter().zip(next_opens) {
-            let state = self.states.get_mut(&item.id).unwrap();
-            state.pending = pending;
-            state.committed_open = cursor;
-            state.generation += 1;
-            if let Some(recent) = outcome.recent.remove(&item.id) {
-                state.recent = recent;
+        for (detector_index, next) in next_opens.into_iter().enumerate() {
+            let detector = &mut self.detectors[detector_index];
+            for (id, (cursor, pending)) in next {
+                let state = detector.states.get_mut(&id).expect("staged detector state");
+                state.pending = pending;
+                state.committed_open = cursor;
+                state.generation += 1;
+                if let Some(recent) = outcome.recent.remove(&(detector_index, id)) {
+                    state.recent = recent;
+                }
             }
         }
         Ok(())
     }
 
+    /// Stage one detector's checkpoints and return `(instrument, next cursor,
+    /// pending)` for the instruments it owns in this batch.
     async fn stage_checkpoints(
         &mut self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        detector_index: usize,
         selected: &[CatalogInstrument],
         boundary: i64,
         outcome: &BatchOutcome,
-    ) -> Result<Vec<(i64, Vec<(i64, i64)>)>, WorkerError> {
+    ) -> Result<Vec<(i64, (i64, Vec<(i64, i64)>))>, WorkerError> {
         let mut venues = Vec::new();
         let mut instruments = Vec::new();
         let mut generations = Vec::new();
@@ -1252,13 +1539,18 @@ impl<const B: bool> Engine<B> {
         let mut emit_froms = Vec::new();
         let mut expected_opens = Vec::new();
         let mut pending = Vec::new();
+        let detector = &self.detectors[detector_index];
         for item in selected {
-            let state = &self.states[&item.id];
-            let mut staged = state.state(outcome.recent.get(&item.id));
+            let frame = &self.states[&item.id];
+            let state = &detector.states[&item.id];
+            let mut staged = state.state(
+                &frame.last_close,
+                outcome.recent.get(&(detector_index, item.id)),
+            );
             let max_close = if let Some((at, _)) = &outcome.recovered {
                 state.committed_open.max(*at)
             } else {
-                state
+                frame
                     .last_close
                     .iter()
                     .copied()
@@ -1276,15 +1568,15 @@ impl<const B: bool> Engine<B> {
                     } else {
                         staged.finish(&self.params, *at)?;
                     }
-                } else if state.needs_replay(max_close) {
+                } else if frame.needs_replay(max_close) {
                     staged.defer(&self.params, max_close, max_close)?;
-                } else if max_close == boundary && !state.windows.iter().all(VecDeque::is_empty) {
+                } else if max_close == boundary && !frame.windows.iter().all(VecDeque::is_empty) {
                     staged.finish(&self.params, max_close)?;
                 }
             }
             let bytes =
                 serde_json::to_vec(&staged).map_err(|e| WorkerError::Json(e.to_string()))?;
-            pending.push(staged.pending);
+            pending.push((item.id, staged.pending.clone()));
             venues.push(item.exchange.clone());
             instruments.push(format!("{}:{}", item.category, item.symbol));
             generations.push(
@@ -1298,24 +1590,52 @@ impl<const B: bool> Engine<B> {
             checkpoints.push(bytes);
             emit_froms.push(state.emit_from);
         }
-        if !upsert_checkpoints(
-            tx,
-            self.algorithm_id,
-            &self.version,
-            venues,
-            instruments,
-            generations,
-            next_opens.clone(),
-            checkpoints,
-            emit_froms,
-            &expected_opens,
-        )
-        .await?
-        {
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stored = if let Some(profile_id) = detector.profile_id {
+            upsert_profile_checkpoints(
+                tx,
+                profile_id,
+                self.algorithm_id,
+                &detector.version,
+                venues,
+                instruments,
+                generations,
+                next_opens.clone(),
+                checkpoints,
+                emit_froms,
+                &expected_opens,
+            )
+            .await?
+        } else {
+            upsert_checkpoints(
+                tx,
+                self.algorithm_id,
+                &detector.version,
+                venues,
+                instruments,
+                generations,
+                next_opens.clone(),
+                checkpoints,
+                emit_froms,
+                &expected_opens,
+            )
+            .await?
+        };
+        if !stored {
             self.states.clear();
+            for detector in &mut self.detectors {
+                detector.states.clear();
+                detector.missing_floor.clear();
+            }
             return Err(invalid("triangle checkpoint CAS lost; reload required"));
         }
-        Ok(next_opens.into_iter().zip(pending).collect())
+        let cursors = next_opens.into_iter().zip(pending);
+        Ok(cursors
+            .into_iter()
+            .map(|(cursor, (id, pending))| (id, (cursor, pending)))
+            .collect())
     }
 
     fn resize(&mut self, bytes: u64, reserve: &crate::live::FixedReserve) -> bool {
@@ -1323,6 +1643,10 @@ impl<const B: bool> Engine<B> {
             return true;
         }
         self.states = HashMap::new();
+        for detector in &mut self.detectors {
+            detector.states = HashMap::new();
+            detector.missing_floor = HashSet::new();
+        }
         self.lease = None;
         self.last_processed = 0;
         self.recovery_resume = None;
@@ -1342,20 +1666,49 @@ impl<const B: bool> Engine<B> {
         !stopped.load(Ordering::SeqCst) && self.resize(bytes, reserve)
     }
 
-    async fn has_window_checkpoint(&mut self, items: &[CatalogInstrument]) -> Result<bool, WorkerError> {
-        // Inspect only the format marker in PostgreSQL, without loading checkpoint blobs.
-        Ok(sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from triangle_fixed_checkpoints c
-             join unnest($3::text[], $4::text[]) k(venue,instrument) using(venue,instrument)
-             where c.algorithm_id=$1 and c.algorithm_version=$2 and position($5::bytea in c.checkpoint)>0)"
-        ).bind(self.algorithm_id).bind(&self.version)
-            .bind(items.iter().map(|i| i.exchange.as_str()).collect::<Vec<_>>())
-            .bind(items.iter().map(|i| format!("{}:{}", i.category, i.symbol)).collect::<Vec<_>>())
-            .bind(WINDOW_FORMAT.as_bytes()).fetch_one(&self.pool).await?)
+    /// Memory of this engine: shared frames plus every detector's position.
+    fn engine_bytes(&self, target: i64, count: usize) -> Result<u64, WorkerError> {
+        engine_window_bytes(&self.params, target, count, self.detectors.len())
     }
 
-    fn status(&self, target: i64, started: Instant, error: Option<&str>) -> Value {
+    /// A warm window can only be restored from HTTP if some detector already
+    /// holds a durable checkpoint for every selected instrument.
+    async fn has_window_checkpoint(&mut self, items: &[CatalogInstrument]) -> Result<bool, WorkerError> {
+        // Inspect only the format marker in PostgreSQL, without loading checkpoint blobs.
+        for detector in &self.detectors {
+            let present = if let Some(profile_id) = detector.profile_id {
+                sqlx::query_scalar::<_, bool>(
+                    "select exists(select 1 from triangle_fixed_profile_checkpoints c
+                     join unnest($2::text[], $3::text[]) k(venue,instrument) using(venue,instrument)
+                     where c.profile_id=$1 and position($4::bytea in c.checkpoint)>0)",
+                )
+                .bind(profile_id)
+                    .bind(items.iter().map(|i| i.exchange.as_str()).collect::<Vec<_>>())
+                    .bind(items.iter().map(|i| format!("{}:{}", i.category, i.symbol)).collect::<Vec<_>>())
+                    .bind(WINDOW_FORMAT.as_bytes()).fetch_one(&self.pool).await?
+            } else {
+                sqlx::query_scalar::<_, bool>(
+                    "select exists(select 1 from triangle_fixed_checkpoints c
+                     join unnest($3::text[], $4::text[]) k(venue,instrument) using(venue,instrument)
+                     where c.algorithm_id=$1 and c.algorithm_version=$2 and position($5::bytea in c.checkpoint)>0)",
+                )
+                    .bind(self.algorithm_id).bind(&detector.version)
+                    .bind(items.iter().map(|i| i.exchange.as_str()).collect::<Vec<_>>())
+                    .bind(items.iter().map(|i| format!("{}:{}", i.category, i.symbol)).collect::<Vec<_>>())
+                    .bind(WINDOW_FORMAT.as_bytes()).fetch_one(&self.pool).await?
+            };
+            if !present {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Readiness of one detector: shared frame readiness (gaps, warmup) plus
+    /// its own replay backlog and evaluation failures.
+    fn status(&self, detector_index: usize, target: i64, started: Instant, error: Option<&str>) -> Value {
         let total = self.admitted.len();
+        let detector = &self.detectors[detector_index];
         let mut waiting_frames = BTreeMap::new();
         let mut ready_frames = BTreeMap::new();
         let mut waiting = HashSet::new();
@@ -1364,8 +1717,10 @@ impl<const B: bool> Engine<B> {
         let mut absent = 0;
         let frames = self.frames(target);
         let error = error.or_else(|| frames.is_err().then_some("frames"));
+        let mut failures = 0;
         for id in self.admitted.keys() {
-            if self.scan.failed.contains(id) {
+            if self.scan.failed.contains(&(detector_index, *id)) {
+                failures += 1;
                 waiting.insert(id);
             }
             let Some(s) = self.states.get(id) else {
@@ -1373,9 +1728,16 @@ impl<const B: bool> Engine<B> {
                 waiting.insert(id);
                 continue;
             };
-            if !s.pending.is_empty() {
-                pending += 1;
-                waiting.insert(id);
+            match detector.states.get(id) {
+                Some(state) if !state.pending.is_empty() => {
+                    pending += 1;
+                    waiting.insert(id);
+                }
+                None => {
+                    waiting.insert(id);
+                    absent += 1;
+                }
+                _ => {}
             }
             let Ok(frames) = &frames else { continue };
             for (f, w) in frames.iter().zip(&s.windows) {
@@ -1389,8 +1751,9 @@ impl<const B: bool> Engine<B> {
             }
         }
         let blocked = self.scan.blocked;
-        let error = error.or_else(|| (absent > self.scan.missing_floor && blocked.is_none()).then_some("missing checkpoint state"));
-        let errors = self.scan.failed.len() + self.scan.missing_floor + usize::from(error.is_some());
+        let missing_floor = self.scan.missing_floor + detector.missing_floor.len();
+        let error = error.or_else(|| (absent > missing_floor && blocked.is_none()).then_some("missing checkpoint state"));
+        let errors = failures + missing_floor + usize::from(error.is_some());
         let ready = if error.is_some() || blocked.is_some() { 0 } else { total - waiting.len() };
         let state = if error.is_some() || (errors > 0 && errors >= total) {
             "error"
@@ -1399,10 +1762,10 @@ impl<const B: bool> Engine<B> {
         } else if ready < total || total == 0 { "warming" } else { "ready" };
         let recovery = self.scan.recovery.is_some();
         let error = error.or_else(|| {
-            if !self.scan.failed.is_empty() {
+            if failures > 0 {
                 Some(if recovery { "recovery_evaluation" } else { "evaluation" })
             } else {
-                (self.scan.missing_floor > 0).then_some("missing checkpoint emission floor")
+                (missing_floor > 0).then_some("missing checkpoint emission floor")
             }
         });
         let elapsed = started.elapsed().as_millis() as u64;
@@ -1412,9 +1775,9 @@ impl<const B: bool> Engine<B> {
             start.checked_sub(computed).filter(|ms| *ms >= 0 && !recovery)
         });
         serde_json::json!({
-            "state":state,"running":true,"algorithmVersion":self.version,"total":total,
+            "state":state,"running":true,"algorithmVersion":detector.version,"total":total,
             "ready":ready,"waiting":total-ready,"deferred":total-ready,"errors":errors,
-            "evaluationErrors":self.scan.failed.len(),"missingEmissionFloor":self.scan.missing_floor,
+            "evaluationErrors":failures,"missingEmissionFloor":missing_floor,
             "waitingFrames":waiting_frames,"waitingByTimeframe":waiting_frames,"readyFrames":ready_frames,
             "pendingFrameCloses":gaps,"pendingInstruments":pending,"waitingReason":blocked.or_else(|| {
                 if gaps > 0 { Some("missing_frame") } else if pending > 0 { Some("recovery") }
@@ -1435,8 +1798,46 @@ impl<const B: bool> Engine<B> {
         })
     }
 
+    /// Persist one status row per profile from one shared pass report; the
+    /// legacy directional key keeps the primary detector's view.
     async fn report(&mut self, target: i64, started: Instant, error: Option<&str>) {
-        let value = self.status(target, started, error);
+        let mut primary = None;
+        for (index, detector) in self.detectors.iter().enumerate() {
+            let value = self.status(index, target, started, error);
+            let Some(profile_id) = detector.profile_id else {
+                primary = Some(value);
+                continue;
+            };
+            let state = match value["state"].as_str() {
+                Some("ready") => "ready",
+                Some("warming") => "warming",
+                Some("lagging") => "partial",
+                Some("error") => "error",
+                _ => "waiting",
+            };
+            let ready = value["ready"].as_i64().unwrap_or(0) as i32;
+            let total = value["total"].as_i64().unwrap_or(0) as i32;
+            let waiting = value["waiting"].as_i64().unwrap_or(0) as i32;
+            let errors = value["errors"].as_i64().unwrap_or(0) as i32;
+            if let Err(error) = setups_db::fixed_profiles::set_status(
+                &self.pool,
+                profile_id,
+                state,
+                ready,
+                total,
+                waiting,
+                errors,
+                Some(&value),
+            )
+            .await
+            {
+                eprintln!("triangle profile status {profile_id} failed: {error}");
+            }
+            if index == 0 {
+                primary = Some(value);
+            }
+        }
+        let value = primary.unwrap_or_else(|| self.status(0, target, started, error));
         let key = format!("live-directional-status:{}", self.algorithm_id);
         if let Err(e) = setups_db::settings_set(&self.pool, &key, &value).await {
             eprintln!("triangle status {} failed: {e}", self.algorithm_id);
@@ -1515,27 +1916,31 @@ impl<const B: bool> Engine<B> {
             if cpu_target.or(retry).is_some_and(|at| at < target) {
                 // A fresh commit defers skipped closes from the durable cursor.
                 // Keep repairs at/before that cursor; they may already be pending.
-                repaired.retain(|(id, at)| self.states.get(id).is_some_and(|s| *at <= s.committed_open));
+                // Repairs at or before a detector's durable cursor may still be pending for it.
+                repaired.retain(|(id, at)| {
+                    self.detectors.iter().any(|detector| {
+                        detector.states.get(id).is_some_and(|s| *at <= s.committed_open)
+                    })
+                });
                 cpu_target = None;
                 retry_target = None;
             }
             let enabled = setups_db::settings_get(&self.pool, "live")
                 .await?
                 .is_some_and(|value| value["enabled"] == serde_json::json!(true));
-            let stored =
-                setups_db::settings_get(&self.pool, &format!("algorithm:{}", self.algorithm_id))
-                    .await?;
-            let Some(stored) = stored else {
-                // The algorithm was deleted; let the outer loop wait for a new
-                // configuration instead of publishing with stale parameters.
+            let Some(stored) = self.current_stored_all().await? else {
+                // A profile was deleted or stopped; let the outer loop rebuild the
+                // plan instead of publishing with stale parameters.
                 return Ok(false);
             };
-            if !enabled || !stored_timeframes_supported(&stored) {
+            if !enabled || !stored_timeframes_supported(&stored[0]) {
                 return Ok(false);
             }
-            match crate::live::fixed::triangle_frames::decode_params::<B>(&stored) {
-                Ok(Some(current)) if current == self.params => {}
-                _ => return Ok(false),
+            if self.detectors.iter().zip(&stored).any(|(detector, stored)| {
+                crate::live::fixed::triangle_frames::decode_params::<B>(stored).ok().flatten()
+                    != Some(detector.params.clone())
+            }) {
+                return Ok(false);
             }
             let next_plan = serde_json::json!([enabled, stored]).to_string();
             let changed = next_plan != plan;
@@ -1560,7 +1965,7 @@ impl<const B: bool> Engine<B> {
             };
             repaired.retain(|(id, _)| self.admitted.contains_key(id));
             missing.retain(|(id, _, _)| self.admitted.contains_key(id));
-            let bytes = window_bytes(&self.params, target, selected.len())?;
+            let bytes = self.engine_bytes(target, selected.len())?;
             if self.lease.as_ref().map_or(0, |l| l.1) != bytes {
                 after = (0, 0);
                 polling = None;
@@ -1569,7 +1974,7 @@ impl<const B: bool> Engine<B> {
                     if stopped.load(Ordering::SeqCst) { return Ok(false); }
                     self.scan.blocked = Some("memory");
                     self.report(target, started, None).await;
-                    if !self.has_window_checkpoint(&selected).await? {
+                    if self.detectors[0].profile_id.is_none() && !self.has_window_checkpoint(&selected).await? {
                         return Ok(true);
                     }
                     // HTTP cannot restore window pending ranges. Retry from durable
@@ -1599,8 +2004,9 @@ impl<const B: bool> Engine<B> {
             }
             #[cfg(test)]
             if let Some(tx) = &self.observed {
+                let primary = self.primary();
                 tx.send((self.admitted.keys().copied().collect(),
-                    self.states.iter().map(|(&id, s)| (id, s.generation)).collect()))
+                    self.states.keys().map(|&id| (id, primary.states.get(&id).map_or(0, |s| s.generation))).collect()))
                     .await.unwrap();
             }
             self.scan.missing_floor = selected.iter().filter(|i| !self.states.contains_key(&i.id)).count();
@@ -1628,9 +2034,11 @@ impl<const B: bool> Engine<B> {
                     for _ in 0..selected.len() {
                         let item = &selected[warmup_offset % selected.len()];
                         warmup_offset = (warmup_offset + 1) % selected.len();
-                        if self.states.get(&item.id).is_some_and(|s| s.pending.is_empty()
-                            // A missing live close can still be ahead of the durable cursor.
-                            && s.last_close.iter().all(|&at| at <= s.committed_open)
+                        if self.states.get(&item.id).is_some_and(|s| self.detectors.iter().all(|detector| {
+                            detector.missing_floor.contains(&item.id) || detector.states.get(&item.id).is_some_and(|d| d.pending.is_empty()
+                                // A missing live close can still be ahead of the durable cursor.
+                                && s.last_close.iter().all(|&at| at <= d.committed_open))
+                        })
                             && frames.iter().zip(&s.windows).any(|(f, w)| !InstrumentState::frame_ready(f, w))) {
                             cold.push(item.clone());
                             if cold.len() == READ_BATCH { break; }
@@ -1769,14 +2177,23 @@ impl<const B: bool> Engine<B> {
             });
             let (memory, _) = self.lease.as_ref().expect("admitted window");
             let states = &self.states;
-            let params = &self.params;
+            let detectors = &self.detectors;
+            // One read of the shared windows feeds every detector of the engine.
             let evaluate = || compute_batch(memory, &selected, |item| {
-                #[cfg(test)]
-                if self.fail_evaluation.contains(&item.id) {
-                    return Err(invalid("injected detector error"));
-                }
-                let state = &states[&item.id];
-                evaluate_instrument(params, &state.windows, &target_closes[&item.id], state.emit_from)
+                let windows = &states[&item.id].windows;
+                detectors
+                    .iter()
+                    .enumerate()
+                    .map(|(_index, detector)| {
+                        if detector.missing_floor.contains(&item.id) { return Ok(Vec::new()); }
+                        #[cfg(test)]
+                        if self.fail_evaluation.contains(&(_index, item.id)) {
+                            return Err(invalid("injected detector error"));
+                        }
+                        let state = &detector.states[&item.id];
+                        evaluate_instrument(&detector.params, windows, &target_closes[&item.id], state.emit_from)
+                    })
+                    .collect::<Vec<_>>()
             });
             let mut eval_start_ms = chrono::Utc::now().timestamp_millis();
             let mut eval_start = Instant::now();
@@ -1807,51 +2224,51 @@ impl<const B: bool> Engine<B> {
             let eval_time = eval_start.elapsed();
             self.scan.evaluation_time = (!selected.is_empty()).then_some(eval_time);
             self.scan.evaluation_started_ms = (!selected.is_empty()).then_some(eval_start_ms);
-            let mut outcome = BatchOutcome {
-                recovered: None,
-                setups: Vec::new(),
-                recent: HashMap::new(),
-                late: 0,
-            };
-            for (item, result) in selected.iter().zip(evaluated) {
-                let Ok(setups) = result else {
-                    self.scan.failed.insert(item.id);
-                    continue;
-                };
+            let mut outcome = BatchOutcome::default();
+            for (item, per_detector) in selected.iter().zip(evaluated) {
                 let id = item.id;
-                let Some(state) = self.states.get(&id) else {
-                    continue;
-                };
-                let now = chrono::Utc::now().timestamp();
-                let mut recent = state.recent.clone();
-                recent.retain(|entry| entry.expires_at >= now);
-                let mut known: HashSet<String> = recent
-                    .iter()
-                    .map(|entry| entry.fingerprint.clone())
-                    .collect();
-                for setup in setups {
-                    let fingerprint = fingerprint::<B>(&self.params, &setup)?;
-                    if !known.insert(fingerprint.clone()) {
+                for (detector_index, (detector, setups)) in
+                    self.detectors.iter().zip(per_detector).enumerate()
+                {
+                    let Some(state) = detector.states.get(&id) else {
                         continue;
+                    };
+                    let Ok(setups) = setups else {
+                        outcome.failed.insert((detector_index, id));
+                        continue;
+                    };
+                    let now = chrono::Utc::now().timestamp();
+                    let mut recent = state.recent.clone();
+                    recent.retain(|entry| entry.expires_at >= now);
+                    let mut known: HashSet<String> = recent
+                        .iter()
+                        .map(|entry| entry.fingerprint.clone())
+                        .collect();
+                    for setup in setups {
+                        let fingerprint = fingerprint::<B>(&detector.params, &setup)?;
+                        if !known.insert(fingerprint.clone()) {
+                            continue;
+                        }
+                        if setup.close_time_unix < target {
+                            outcome.late += 1;
+                        }
+                        recent.push(RecentSetup {
+                            fingerprint,
+                            expires_at: setup.close_time_unix.max(now) + LATE_DEDUP_SECONDS,
+                        });
+                        outcome.setups.push((detector_index, id, setup));
                     }
-                    if setup.close_time_unix < target {
-                        outcome.late += 1;
+                    if recent.len() > MAX_RECENT {
+                        let excess = recent.len() - MAX_RECENT;
+                        recent.drain(..excess);
                     }
-                    recent.push(RecentSetup {
-                        fingerprint,
-                        expires_at: setup.close_time_unix.max(now) + LATE_DEDUP_SECONDS,
-                    });
-                    outcome.setups.push((id, setup));
+                    outcome.recent.insert((detector_index, id), recent);
                 }
-                if recent.len() > MAX_RECENT {
-                    let excess = recent.len() - MAX_RECENT;
-                    recent.drain(..excess);
-                }
-                outcome.recent.insert(id, recent);
             }
             // Only successful evaluations stage recent, including those without setups.
             // Keep failed cursors untouched for retry and durable recovery.
-            selected.retain(|item| outcome.recent.contains_key(&item.id));
+            self.scan.failed.clone_from(&outcome.failed);
+            selected.retain(|item| (0..self.detectors.len()).any(|i| outcome.recent.contains_key(&(i, item.id))));
             #[cfg(test)]
             let persist_start = Instant::now();
             let result = if selected.is_empty() {
@@ -1873,6 +2290,7 @@ impl<const B: bool> Engine<B> {
             }
             cpu_target = None;
             let committed: HashSet<_> = selected.iter().map(|item| item.id).collect();
+            let retry_ids: HashSet<_> = outcome.failed.iter().map(|&(_, id)| id).collect();
             missing.retain(|&(id, index, close)| {
                 let Some(state) = self.states.get(&id) else {
                     return true;
@@ -1884,7 +2302,7 @@ impl<const B: bool> Engine<B> {
                             .iter()
                             .any(|e| e.close_at == close && e.bar.is_some()))
             });
-            repaired.retain(|(id, _)| !committed.contains(id));
+            repaired.retain(|(id, _)| !committed.contains(id) || retry_ids.contains(id));
             retry_target = None;
             let deadline = polling.map_or(started + READINESS_MAX, |(_, deadline)| deadline);
             polling = ((!self.scan.failed.is_empty() || missing.iter().any(|(_, _, at)| *at == target)) && Instant::now() < deadline)
@@ -1920,22 +2338,53 @@ impl<const B: bool> Engine<B> {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ProfileSpec<const B: bool> {
+    pub epoch: i64,
+    pub profile_id: Option<i64>,
+    pub params: VersionedTrianglesParams<B>,
+    pub version: String,
+    pub fixed_analytics: Value,
+}
+
+impl<const B: bool> ProfileSpec<B> {
+    /// Profiles with one signature share the frame layer of one engine.
+    fn frame_signature(&self) -> (String, Vec<String>, usize, usize, u32, u32, u32) {
+        frame_signature(&self.params)
+    }
+}
+
+/// Profiles of equal frame geometry share one engine (one HTF read, one window
+/// set per instrument); the remaining groups run side by side and yield to
+/// each other through the common resource reservation.
+pub(super) fn group_by_frame<const B: bool>(profiles: Vec<ProfileSpec<B>>) -> Vec<Vec<ProfileSpec<B>>> {
+    let mut groups: Vec<((String, Vec<String>, usize, usize, u32, u32, u32), Vec<ProfileSpec<B>>)> = Vec::new();
+    for profile in profiles {
+        let signature = profile.frame_signature();
+        match groups.iter_mut().find(|(key, _)| *key == signature) {
+            Some((_, group)) => group.push(profile),
+            None => groups.push((signature, vec![profile])),
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
 pub(crate) async fn run_side_batched<const B: bool>(
     pool: PgPool,
     market_data: PgPool,
     market: Arc<MarketDataClient>,
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
-    params: VersionedTrianglesParams<B>,
+    profiles: Vec<ProfileSpec<B>>,
     reserve: &crate::live::FixedReserve,
-) -> Result<bool, WorkerError> {
-    let id = params.identity();
-    let mut engine = Engine::new(pool,market_data,params,id.algorithm_id,id.version.into());
-    let result = engine.run(market,stopped,notify,reserve).await;
+) -> Result<(), WorkerError> {
+    let algorithm_id = setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+    let mut engine = Engine::with_detectors(pool, market_data, algorithm_id, profiles);
+    let result = engine.run(market, stopped, notify, reserve).await;
     if result.is_err() && let Some((target, started)) = engine.scan.pass {
         engine.report(target, started, Some("batch")).await;
     }
-    result
+    result.map(|_| ())
 }
 
 #[cfg(test)]
@@ -1951,12 +2400,12 @@ mod tests {
             serde_json::json!({"timeframes":["15m"]})
         ).unwrap());
         let pool = PgPool::connect_lazy("postgres:///unused").unwrap();
-        let mut engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into());
+        let mut engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into(), None, serde_json::Value::Null);
         let end = 1_800_000;
         let frames = engine.frames(end).unwrap();
         let mut missing = BTreeSet::new();
         for id in 1..=848 {
-            let mut state = InstrumentState::new(1, 0, "test".into());
+            let mut state = InstrumentState::new(1);
             state.windows[0].push_back(missing_event(0, "15m", end - 900, end));
             engine.states.insert(id, state);
             missing.insert((id, 0, end - 900));
@@ -2022,7 +2471,7 @@ mod tests {
             serde_json::json!({"timeframes":["5m"]})
         ).unwrap());
         let pool = PgPool::connect_lazy("postgres:///unused").unwrap();
-        let engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into());
+        let engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into(), None, serde_json::Value::Null);
         let stop = AtomicBool::new(false);
         let wake = Notify::new();
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(300));
@@ -2047,7 +2496,7 @@ mod tests {
             serde_json::json!({"timeframes":["5m"]})
         ).unwrap());
         let pool = PgPool::connect_lazy("postgres:///unused").unwrap();
-        let mut engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into());
+        let mut engine = Engine::new(pool.clone(), pool, params, "triangles_bullish", "1".into(), None, serde_json::Value::Null);
         for (grant, stopping) in [(true, false), (false, false), (true, true)] {
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let attempts = calls.clone();
@@ -2083,7 +2532,7 @@ mod tests {
         assert!(bytes(201) - bytes(200) < bytes(200) - bytes(199));
         eprintln!("window budget 1/200/1000: {}/{}/{} bytes", bytes(1), bytes(200), bytes(1000));
         let pool = PgPool::connect_lazy("postgres:///unused").unwrap();
-        let mut engine = Engine::new(pool.clone(), pool, p.clone(), p.identity().algorithm_id, "1".into());
+        let mut engine = Engine::new(pool.clone(), pool, p.clone(), p.identity().algorithm_id, "1".into(), None, serde_json::Value::Null);
         let guard = Arc::new(());
         let held = guard.clone();
         let reserve: crate::live::FixedReserve = Arc::new(move |_| {
@@ -2120,6 +2569,7 @@ mod tests {
                     }
                     let params=super::super::triangle_frames::decode_params::<B>(&stored).unwrap().unwrap();
                     assert_eq!(stored_timeframes_supported(&stored),batch);
+                    assert_eq!(batch_supported(&params),batch);
                     if frames[0]=="1M" {
                         let feb=1_706_745_600;
                         let march=feb+29*86400;
@@ -2220,7 +2670,7 @@ mod tests {
             bars: 2,
             start_unix: boundary - 2 * 900,
         };
-        let mut state = InstrumentState::new(1, 0, "test".into());
+        let mut state = InstrumentState::new(1);
         state.windows[0].push_back(missing_event(0, "15m", boundary - 1800, boundary - 900));
         state.windows[0].push_back(
             row(7, "15m", boundary - 900, boundary)

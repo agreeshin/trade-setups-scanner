@@ -180,7 +180,7 @@ pub async fn commit_fixed_setup(
     let params = serde_json::to_value(&setup.params).map_err(crate::json_error)?;
     let fixed = setups_domain::parameter_metadata::fixed_analytics(&setup.algorithm_id, algorithm.get("fixedAnalytics"))
         .map_err(|e| DbError::Json(e.into()))?;
-    let id: Option<i32> = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,external_name,fixed_recommendation) values($1,$2,$3,$4,$5,$6,to_timestamp($7),to_timestamp($8),$9,$10,$11,$12) on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time) where adaptive_slot_id is null and algorithm_id not in ('triangles_bullish','triangles_bearish') do nothing returning id")
+    let id: Option<i32> = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,external_name,fixed_recommendation) values($1,$2,$3,$4,$5,$6,to_timestamp($7),to_timestamp($8),$9,$10,$11,$12) on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time) where adaptive_slot_id is null and fixed_profile_id is null and algorithm_id not in ('triangles_bullish','triangles_bearish') do nothing returning id")
         .bind(exchange).bind(category).bind(symbol).bind(&setup.algorithm_id).bind(&setup.algorithm_version).bind(&params)
         .bind(setup.open_time_unix as f64).bind(setup.close_time_unix as f64).bind(&setup.close_price)
         .bind(details).bind(&external_name).bind(&fixed).fetch_optional(&mut *tx).await?;
@@ -192,6 +192,144 @@ pub async fn commit_fixed_setup(
     let fence = json!({"algorithmVersion":setup.algorithm_version,"params":params});
     sqlx::query("insert into adaptive_notification_outbox(setup_id,owner_id,algorithm_id,fixed_config,raw_close_unix,expires_at,payload) values($1,'admin',$2,$3,$4,to_timestamp($5),$6)")
         .bind(id).bind(&setup.algorithm_id).bind(&fence).bind(setup.close_time_unix).bind(expiry as f64).bind(&payload).execute(&mut *tx).await?;
+    crate::telegram::enqueue(
+        &mut tx,
+        crate::telegram::Enqueue {
+            setup_id: id,
+            owner_id: "admin",
+            algorithm_id: &setup.algorithm_id,
+            slot_id: None,
+            generation_id: None,
+            config_revision: None,
+            fixed_config: Some(&fence),
+            raw_close_unix: setup.close_time_unix,
+            expires_at_unix: expiry,
+            payload: &payload,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Some(i64::from(id)))
+}
+
+/// Constant-parameter profile entry point. The profile row owns enabled,
+/// params/version and fixed analytics; the legacy settings row only supplies
+/// the shared external algorithm name.
+pub async fn commit_fixed_profile_setup(
+    pool: &PgPool,
+    exchange: &str,
+    category: &str,
+    symbol: &str,
+    setup: &setups_domain::SpikeSetup,
+    profile_id: i64,
+    fixed_analytics: Option<&Value>,
+) -> Result<Option<i64>, DbError> {
+    let key = format!("{exchange}/{category}/{symbol}");
+    if key.len() > 400
+        || [exchange, category, symbol]
+            .iter()
+            .any(|s| s.is_empty() || s.chars().any(char::is_control))
+        || setup.open_time_unix % 60 != 0
+        || setup.open_time_unix.checked_add(60) != Some(setup.close_time_unix)
+        || setup.algorithm_id != setup.params.algorithm_id()
+        || setup.algorithm_version != setup.params.algorithm_version()
+    {
+        return Err(DbError::Json(
+            "invalid fixed profile setup identity/time/algorithm".into(),
+        ));
+    }
+    let details = crate::live_chart_context::details(setup)
+        .map_err(|error| DbError::Json(error.to_string()))?;
+    let mut tx = pool.begin().await?;
+    let profile = sqlx::query(
+        "select params,algorithm_version,enabled,delete_requested from fixed_live_profiles
+         where id=$1 and owner_id='admin' and algorithm_id=$2 and fixed_analytics is not distinct from $3 for share",
+    )
+    .bind(profile_id)
+    .bind(&setup.algorithm_id)
+    .bind(fixed_analytics)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(profile) = profile else {
+        return Ok(None);
+    };
+    let params: Value = profile.try_get("params")?;
+    let version: String = profile.try_get("algorithm_version")?;
+    let enabled: bool = profile.try_get("enabled")?;
+    let delete_requested: bool = profile.try_get("delete_requested")?;
+    if !enabled
+        || delete_requested
+        || version != setup.algorithm_version
+        || params != serde_json::to_value(&setup.params).map_err(crate::json_error)?
+    {
+        return Ok(None);
+    }
+    let global: Option<Value> =
+        sqlx::query_scalar("select value from settings where key='live' for share")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if global.as_ref().is_none_or(|v| v["enabled"] != true) {
+        return Ok(None);
+    }
+    let setting_key = format!("algorithm:{}", setup.algorithm_id);
+    sqlx::query("insert into settings(key,value) values($1,'{}') on conflict do nothing")
+        .bind(&setting_key)
+        .execute(&mut *tx)
+        .await?;
+    let algorithm: Value = sqlx::query_scalar("select value from settings where key=$1 for share")
+        .bind(&setting_key)
+        .fetch_one(&mut *tx)
+        .await?;
+    let external_name = algorithm["externalName"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::algorithm_name(&setup.algorithm_id));
+    if external_name.is_empty()
+        || external_name.chars().count() > 120
+        || external_name.len() > 480
+        || external_name.chars().any(char::is_control)
+    {
+        return Err(DbError::Json("invalid fixed profile external name".into()));
+    }
+    let params = serde_json::to_value(&setup.params).map_err(crate::json_error)?;
+    let fixed = setups_domain::parameter_metadata::fixed_analytics(
+        &setup.algorithm_id,
+        fixed_analytics,
+    )
+    .map_err(|e| DbError::Json(e.into()))?;
+    let id: Option<i32> = sqlx::query_scalar(
+        "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,external_name,fixed_recommendation,fixed_profile_id) values($1,$2,$3,$4,$5,$6,to_timestamp($7),to_timestamp($8),$9,$10,$11,$12,$13) on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,fixed_profile_id) where adaptive_slot_id is null and fixed_profile_id is not null and algorithm_id not in ('triangles_bullish','triangles_bearish') do nothing returning id",
+    )
+    .bind(exchange)
+    .bind(category)
+    .bind(symbol)
+    .bind(&setup.algorithm_id)
+    .bind(&setup.algorithm_version)
+    .bind(&params)
+    .bind(setup.open_time_unix as f64)
+    .bind(setup.close_time_unix as f64)
+    .bind(&setup.close_price)
+    .bind(details)
+    .bind(&external_name)
+    .bind(&fixed)
+    .bind(profile_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let expiry = notification_expiry(&mut tx, setup.close_time_unix).await?;
+    let payload = json!({"instrument":{"exchange":exchange,"category":category,"symbol":symbol},"raw":setup,"recommendation":null,"fixedRecommendation":fixed,"externalName":external_name});
+    let fence = json!({"algorithmVersion":setup.algorithm_version,"params":params,"profileId":profile_id});
+    sqlx::query("insert into adaptive_notification_outbox(setup_id,owner_id,algorithm_id,fixed_config,raw_close_unix,expires_at,payload) values($1,'admin',$2,$3,$4,to_timestamp($5),$6)")
+        .bind(id)
+        .bind(&setup.algorithm_id)
+        .bind(&fence)
+        .bind(setup.close_time_unix)
+        .bind(expiry as f64)
+        .bind(&payload)
+        .execute(&mut *tx)
+        .await?;
     crate::telegram::enqueue(
         &mut tx,
         crate::telegram::Enqueue {
@@ -293,6 +431,12 @@ pub async fn notification_permitted(
             .bind(job.id).bind(worker).bind(job.lease_token).fetch_one(pool).await?;
         if !current {
             return Ok(false);
+        }
+        if let Some(profile_id)=fence["profileId"].as_i64() {
+            // Profile-owned setups are fenced by the profile row, not by the
+            // legacy settings row (decision 77; same rule as Telegram).
+            return Ok(sqlx::query_scalar("select exists(select 1 from fixed_live_profiles p where p.id=$1 and p.owner_id='admin' and p.enabled and not p.delete_requested and p.algorithm_id=$2 and p.algorithm_version=$3 and p.params=$4) and exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb)")
+                .bind(profile_id).bind(&job.algorithm_id).bind(fence["algorithmVersion"].as_str()).bind(&fence["params"]).fetch_one(pool).await?);
         }
         let row = sqlx::query("select (select value from settings where key='live') global,(select value from settings where key=$1) algorithm")
             .bind(format!("algorithm:{}",job.algorithm_id)).fetch_one(pool).await?;
