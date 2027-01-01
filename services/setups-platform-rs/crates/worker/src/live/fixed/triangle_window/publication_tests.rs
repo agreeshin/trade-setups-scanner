@@ -1282,6 +1282,58 @@ async fn insert_event(pool: &PgPool, event: &TriangleFrameEvent) {
 
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16"]
+async fn missing_floor_isolated_through_rotation_and_recovery() {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let pool = &db.pool;
+    setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+    let end = 1_800_000_000;
+    let (stored, expected) = route_figure::<true>(pool, end).await;
+    let mut specs = Vec::new();
+    for tp in [4, 6] {
+        let plan = json!({"direction":"long","tpPct":tp,"slPct":2,"timeShiftMinutes":0,"priceChangePct":null});
+        let id = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,fixed_analytics,enabled)
+            values('admin','triangles_bullish','2',$1,$2,true) returning id")
+            .bind(&stored["params"]).bind(&plan).fetch_one(pool).await.unwrap();
+        specs.push(profile_spec(id, "2", stored["params"].clone(), plan));
+    }
+    let bad = specs[0].profile_id.unwrap();
+    let good = specs[1].profile_id.unwrap();
+    sqlx::query("insert into triangle_fixed_profile_checkpoints(profile_id,algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open)
+        values($1,'triangles_bullish','2','fixture','linear:S201',7,$2,$3,null)")
+        .bind(bad).bind(end-60).bind(vec![7u8;64]).execute(pool).await.unwrap();
+    let mut engine = Engine::with_detectors(pool.clone(),pool.clone(),"triangles_bullish",specs);
+    let slots = Arc::new(tokio::sync::Semaphore::new(2));
+    engine.lease = Some((Box::new(move || Some(Box::new(slots.clone().try_acquire_owned().ok()?))), 1));
+    let current = engine.current_stored_all().await.unwrap().unwrap();
+    let stop = AtomicBool::new(false);
+    let items = [201,202,203].map(|id| CatalogInstrument { id, exchange:"fixture".into(),
+        category:"linear".into(), symbol:format!("S{id}"), status:"active".into() });
+    for (index, pair) in [&items[..2], &items[1..], &items[..2]].into_iter().enumerate() {
+        let now = end - 60 + index as i64 * 60;
+        engine.admit(pair, now);
+        engine.admit_durable(pair, now, &current, &stop).await.unwrap();
+        for detector in &engine.detectors {
+            assert_eq!(detector.states.len() + detector.missing_floor.len(), 2);
+            assert_eq!(detector.states[&202].emit_from, end - 60);
+        }
+        assert_eq!(engine.status(0, now, Instant::now(), None)["missingEmissionFloor"], usize::from(index != 1));
+        assert_eq!(engine.status(1, now, Instant::now(), None)["missingEmissionFloor"], 0);
+    }
+    assert_eq!(engine.detectors[1].states[&201].emit_from, end-60);
+    engine.recover(&items[..1], end, &current, &stop, &mut (0,0)).await.unwrap();
+    let rows: Vec<(i64,Value)> = sqlx::query_as("select fixed_profile_id,details from live_setups").fetch_all(pool).await.unwrap();
+    assert_eq!(rows, [(good,expected)]);
+    assert_eq!(engine.detectors[1].states[&201].committed_open, end);
+    assert_eq!(sqlx::query_as::<_,(i64,i64,Option<i64>)>("select generation,next_open,emit_from_open from triangle_fixed_profile_checkpoints where profile_id=$1 and instrument='linear:S201'")
+        .bind(bad).fetch_one(pool).await.unwrap(), (7,end-60,None));
+    engine.admit(&[],end);
+    assert!(engine.detectors.iter().all(|d| d.states.is_empty() && d.missing_floor.is_empty()));
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
 async fn live_detector_failure_isolated_across_restart() {
     detector_failure_across_restart(false).await;
 }

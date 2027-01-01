@@ -137,7 +137,9 @@ impl<const B: bool> Engine<B> {
         stored: &[Value],
         stop: &AtomicBool,
     ) -> Result<(), WorkerError> {
-        if items.iter().any(|i| !self.states.contains_key(&i.id)) {
+        // A failed read can leave a frame allocated before all detectors loaded.
+        if items.iter().any(|i| !self.states.contains_key(&i.id) || self.detectors.iter().any(|d|
+            !d.states.contains_key(&i.id) && !d.missing_floor.contains(&i.id))) {
             self.load_states(items, &self.frames(minute)?).await?;
         }
         // An instrument is admitted as soon as any detector has no durable
@@ -244,6 +246,7 @@ impl<const B: bool> Engine<B> {
         for item in &batch {
             history.states.insert(item.id, InstrumentState::new(frames.len()));
             for (live, replay) in self.detectors.iter().zip(&mut history.detectors) {
+                if live.missing_floor.contains(&item.id) { continue; }
                 let emit_from = live.states[&item.id].emit_from;
                 replay.states.insert(item.id, DetectorState::new(emit_from, live.config_hash.clone()));
             }
@@ -272,7 +275,7 @@ impl<const B: bool> Engine<B> {
             detectors
                 .iter()
                 .map(|detector| {
-                    let state = &detector.states[&item.id];
+                    let Some(state) = detector.states.get(&item.id) else { return Ok(Vec::new()); };
                     evaluate_instrument(&detector.params, windows, &targets, state.emit_from)
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -292,6 +295,7 @@ impl<const B: bool> Engine<B> {
             for (detector_index, (detector, setups)) in
                 self.detectors.iter().zip(per_detector).enumerate()
             {
+                if detector.missing_floor.contains(&item.id) { continue; }
                 let s = &detector.states[&item.id];
                 let mut recent = s.recent.clone();
                 recent.retain(|entry| entry.expires_at >= now);

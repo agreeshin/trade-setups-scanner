@@ -295,6 +295,7 @@ impl DetectorState {
 /// Everything a profile needs beside the shared frames: its own detector
 /// parameters and the row fence it commits under.
 struct Detector<const B: bool> {
+    missing_floor: HashSet<i64>,
     epoch: i64,
     profile_id: Option<i64>,
     params: VersionedTrianglesParams<B>,
@@ -308,6 +309,7 @@ impl<const B: bool> Detector<B> {
     fn from_spec(spec: ProfileSpec<B>) -> Self {
         Self {
             config_hash: params_hash(&spec.params),
+            missing_floor: HashSet::new(),
             profile_id: spec.profile_id,
             epoch: spec.epoch,
             params: spec.params,
@@ -988,6 +990,10 @@ impl<const B: bool> Engine<B> {
     fn admit(&mut self, selected: &[CatalogInstrument], minute: i64) {
         let ids: HashSet<_> = selected.iter().map(|item| item.id).collect();
         self.states.retain(|id, _| ids.contains(id));
+        for detector in &mut self.detectors {
+            detector.states.retain(|id, _| ids.contains(id));
+            detector.missing_floor.retain(|id| ids.contains(id));
+        }
         self.admitted.retain(|id, _| ids.contains(id));
         for id in ids {
             self.admitted.entry(id).or_insert(minute);
@@ -1060,10 +1066,7 @@ impl<const B: bool> Engine<B> {
                 );
                 let state = if let Some((generation, next_open, bytes, emit_from)) = by_key.get(&key) {
                     let Some(emit_from) = emit_from else {
-                        eprintln!(
-                            "triangle checkpoint missing emission floor: {} {}",
-                            self.algorithm_id, item.id
-                        );
+                        detector.missing_floor.insert(item.id);
                         continue;
                     };
                     let mut state = DetectorState::new(*emit_from, detector.config_hash.clone());
@@ -1094,6 +1097,7 @@ impl<const B: bool> Engine<B> {
                         .ok_or_else(|| invalid("missing triangle admission"))?;
                     DetectorState::new(*floor, detector.config_hash.clone())
                 };
+                detector.missing_floor.remove(&item.id);
                 detector.states.insert(item.id, state);
             }
         }
@@ -1372,7 +1376,8 @@ impl<const B: bool> Engine<B> {
                     || self
                         .detectors
                         .iter()
-                        .any(|detector| !detector.states.contains_key(&item.id))
+                        .any(|detector| !detector.states.contains_key(&item.id)
+                            && !detector.missing_floor.contains(&item.id))
             })
             || expected.len() != self.detectors.len()
         {
@@ -1435,6 +1440,9 @@ impl<const B: bool> Engine<B> {
         }
         for (detector_index, instrument_id, setup) in &outcome.setups {
             let detector = &self.detectors[*detector_index];
+            if !detector.states.contains_key(instrument_id) {
+                return Err(invalid("triangle setup without emission floor"));
+            }
             let current = &currents[*detector_index];
             let Some(item) = selected.iter().find(|item| item.id == *instrument_id) else {
                 return Err(invalid("unselected triangle setup"));
@@ -1617,6 +1625,7 @@ impl<const B: bool> Engine<B> {
             self.states.clear();
             for detector in &mut self.detectors {
                 detector.states.clear();
+                detector.missing_floor.clear();
             }
             return Err(invalid("triangle checkpoint CAS lost; reload required"));
         }
@@ -1634,6 +1643,7 @@ impl<const B: bool> Engine<B> {
         self.states = HashMap::new();
         for detector in &mut self.detectors {
             detector.states = HashMap::new();
+            detector.missing_floor = HashSet::new();
         }
         self.lease = None;
         self.last_processed = 0;
@@ -1719,7 +1729,10 @@ impl<const B: bool> Engine<B> {
                     pending += 1;
                     waiting.insert(id);
                 }
-                None => absent += 1,
+                None => {
+                    waiting.insert(id);
+                    absent += 1;
+                }
                 _ => {}
             }
             let Ok(frames) = &frames else { continue };
@@ -1734,8 +1747,9 @@ impl<const B: bool> Engine<B> {
             }
         }
         let blocked = self.scan.blocked;
-        let error = error.or_else(|| (absent > self.scan.missing_floor && blocked.is_none()).then_some("missing checkpoint state"));
-        let errors = self.scan.failed.len() + self.scan.missing_floor + usize::from(error.is_some());
+        let missing_floor = self.scan.missing_floor + detector.missing_floor.len();
+        let error = error.or_else(|| (absent > missing_floor && blocked.is_none()).then_some("missing checkpoint state"));
+        let errors = self.scan.failed.len() + missing_floor + usize::from(error.is_some());
         let ready = if error.is_some() || blocked.is_some() { 0 } else { total - waiting.len() };
         let state = if error.is_some() || (errors > 0 && errors >= total) {
             "error"
@@ -1747,7 +1761,7 @@ impl<const B: bool> Engine<B> {
             if !self.scan.failed.is_empty() {
                 Some(if recovery { "recovery_evaluation" } else { "evaluation" })
             } else {
-                (self.scan.missing_floor > 0).then_some("missing checkpoint emission floor")
+                (missing_floor > 0).then_some("missing checkpoint emission floor")
             }
         });
         let elapsed = started.elapsed().as_millis() as u64;
@@ -1759,7 +1773,7 @@ impl<const B: bool> Engine<B> {
         serde_json::json!({
             "state":state,"running":true,"algorithmVersion":detector.version,"total":total,
             "ready":ready,"waiting":total-ready,"deferred":total-ready,"errors":errors,
-            "evaluationErrors":self.scan.failed.len(),"missingEmissionFloor":self.scan.missing_floor,
+            "evaluationErrors":self.scan.failed.len(),"missingEmissionFloor":missing_floor,
             "waitingFrames":waiting_frames,"waitingByTimeframe":waiting_frames,"readyFrames":ready_frames,
             "pendingFrameCloses":gaps,"pendingInstruments":pending,"waitingReason":blocked.or_else(|| {
                 if gaps > 0 { Some("missing_frame") } else if pending > 0 { Some("recovery") }
@@ -2016,7 +2030,7 @@ impl<const B: bool> Engine<B> {
                         let item = &selected[warmup_offset % selected.len()];
                         warmup_offset = (warmup_offset + 1) % selected.len();
                         if self.states.get(&item.id).is_some_and(|s| self.detectors.iter().all(|detector| {
-                            detector.states.get(&item.id).is_some_and(|d| d.pending.is_empty()
+                            detector.missing_floor.contains(&item.id) || detector.states.get(&item.id).is_some_and(|d| d.pending.is_empty()
                                 // A missing live close can still be ahead of the durable cursor.
                                 && s.last_close.iter().all(|&at| at <= d.committed_open))
                         })
@@ -2174,6 +2188,7 @@ impl<const B: bool> Engine<B> {
                 detectors
                     .iter()
                     .map(|detector| {
+                        if detector.missing_floor.contains(&item.id) { return Ok(Vec::new()); }
                         let state = &detector.states[&item.id];
                         evaluate_instrument(&detector.params, windows, &target_closes[&item.id], state.emit_from)
                     })
@@ -2256,8 +2271,8 @@ impl<const B: bool> Engine<B> {
             }
             // Only successful evaluations stage recent, including those without setups.
             // Keep failed cursors untouched for retry and durable recovery.
-            let detector_count = self.detectors.len();
-            selected.retain(|item| (0..detector_count).all(|index| outcome.recent.contains_key(&(index, item.id))));
+            selected.retain(|item| !self.scan.failed.contains(&item.id)
+                && self.detectors.iter().any(|d| d.states.contains_key(&item.id)));
             #[cfg(test)]
             let persist_start = Instant::now();
             let result = if selected.is_empty() {
