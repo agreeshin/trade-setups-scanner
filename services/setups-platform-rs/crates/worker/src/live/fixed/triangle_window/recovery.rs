@@ -234,6 +234,7 @@ impl<const B: bool> Engine<B> {
                 .iter()
                 .map(|detector| ProfileSpec {
                     profile_id: detector.profile_id,
+                    epoch: detector.epoch,
                     params: detector.params.clone(),
                     version: detector.version.clone(),
                     fixed_analytics: detector.fixed_analytics.clone(),

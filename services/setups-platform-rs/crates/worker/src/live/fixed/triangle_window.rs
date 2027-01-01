@@ -295,6 +295,7 @@ impl DetectorState {
 /// Everything a profile needs beside the shared frames: its own detector
 /// parameters and the row fence it commits under.
 struct Detector<const B: bool> {
+    epoch: i64,
     profile_id: Option<i64>,
     params: VersionedTrianglesParams<B>,
     version: String,
@@ -308,6 +309,7 @@ impl<const B: bool> Detector<B> {
         Self {
             config_hash: params_hash(&spec.params),
             profile_id: spec.profile_id,
+            epoch: spec.epoch,
             params: spec.params,
             version: spec.version,
             fixed_analytics: spec.fixed_analytics,
@@ -798,7 +800,7 @@ impl<const B: bool> Engine<B> {
             pool,
             market,
             algorithm_id,
-            vec![ProfileSpec { profile_id, params, version, fixed_analytics }],
+            vec![ProfileSpec { profile_id, epoch: 0, params, version, fixed_analytics }],
         )
     }
 
@@ -865,10 +867,11 @@ impl<const B: bool> Engine<B> {
         if let Some(profile_id) = detector.profile_id {
             let row = sqlx::query(
                 "select params,algorithm_version,fixed_analytics,enabled,delete_requested
-                 from fixed_live_profiles where id=$1 and owner_id='admin' and algorithm_id=$2 for share",
+                 from fixed_live_profiles where id=$1 and owner_id='admin' and algorithm_id=$2 and triangle_epoch=$3 for share",
             )
             .bind(profile_id)
             .bind(self.algorithm_id)
+            .bind(detector.epoch)
             .fetch_optional(&mut **tx)
             .await
             .map_err(|e| invalid(e.to_string()))?;
@@ -2313,6 +2316,7 @@ impl<const B: bool> Engine<B> {
 
 #[derive(Clone)]
 pub(crate) struct ProfileSpec<const B: bool> {
+    pub epoch: i64,
     pub profile_id: Option<i64>,
     pub params: VersionedTrianglesParams<B>,
     pub version: String,

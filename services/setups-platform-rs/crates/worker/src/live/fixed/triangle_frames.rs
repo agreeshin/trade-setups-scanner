@@ -168,7 +168,7 @@ pub(super) fn decode_params<const B: bool>(
 async fn load_triangle_profiles(pool: &PgPool, algorithm_id: &str) -> Result<Vec<(i64, Value)>, WorkerError> {
     // Compare the entire direction, including additions, but not cosmetic label changes.
     Ok(sqlx::query_as("select id,jsonb_build_object('enabled',true,'algorithmVersion',algorithm_version,
-            'params',params,'fixedAnalytics',fixed_analytics) from fixed_live_profiles
+            'params',params,'fixedAnalytics',fixed_analytics,'triangleEpoch',triangle_epoch) from fixed_live_profiles
         where owner_id='admin' and algorithm_id=$1 and enabled and not delete_requested
           and exists(select from settings where key='live' and value->'enabled'='true'::jsonb)
         order by id").bind(algorithm_id).fetch_all(pool).await?)
@@ -187,7 +187,7 @@ async fn lock_settings<const B: bool>(
     let id = expected.identity();
     let current: Option<Value> =
         sqlx::query_scalar("select jsonb_build_object('enabled',true,'algorithmVersion',algorithm_version,
-                'params',params,'fixedAnalytics',fixed_analytics) from fixed_live_profiles
+                'params',params,'fixedAnalytics',fixed_analytics,'triangleEpoch',triangle_epoch) from fixed_live_profiles
             where id=$1 and algorithm_id=$2 and owner_id='admin' and enabled and not delete_requested for share")
             .bind(profile_id).bind(id.algorithm_id)
             .fetch_optional(&mut **tx)
@@ -217,7 +217,7 @@ fn bootstrap_marker(hash: &str, floor: i64, target: i64) -> Result<Vec<u8>, Work
 async fn claim<const B: bool>(
     pool: &PgPool,
     instrument: &CatalogInstrument,
-    profile_id: i64,
+    (profile_id, epoch): (i64, i64),
     params: &VersionedTrianglesParams<B>,
     hash: &str,
     target: i64,
@@ -226,6 +226,9 @@ async fn claim<const B: bool>(
     let key = format!("{}:{}", instrument.category, instrument.symbol);
     let mut tx = pool.begin().await?;
     let stored = super::super::detector_settings(lock_settings(&mut tx, instrument, profile_id, params, None).await?);
+    if stored["triangleEpoch"] != epoch {
+        return Err(invalid("triangle profile epoch changed"));
+    }
     let row = sqlx::query(
         "select generation,next_open,checkpoint,emit_from_open from triangle_fixed_profile_checkpoints \
         where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4 and profile_id=$5 for update",
@@ -568,7 +571,7 @@ async fn process_item<const B: bool>(
     pool: &PgPool,
     market: &MarketDataClient,
     instrument: &CatalogInstrument,
-    profile_id: i64,
+    profile: (i64, i64),
     params: &VersionedTrianglesParams<B>,
     hash: &str,
     target: i64,
@@ -581,7 +584,7 @@ async fn process_item<const B: bool>(
     if stopped.load(Ordering::SeqCst) {
         return Err(invalid("fixed triangle frame live stopped"));
     }
-    let claim = claim(pool, instrument, profile_id, params, hash, target).await?;
+    let claim = claim(pool, instrument, profile, params, hash, target).await?;
     let state = decode_state(&claim.bytes, claim.emit_from, hash)?;
     let replay = state.as_ref().and_then(|state| state.pending.as_ref());
     let retry_bootstrap = if state.is_none() {
@@ -789,6 +792,7 @@ async fn run_side<const B: bool>(
                 };
                 profiles.push(super::triangle_window::ProfileSpec {
                     profile_id: Some(*id), version: params.identity().version.into(),
+                    epoch: stored["triangleEpoch"].as_i64().ok_or_else(|| invalid("missing triangle epoch"))?,
                     params, fixed_analytics: stored["fixedAnalytics"].clone(),
                 });
             }
@@ -825,7 +829,7 @@ async fn run_side<const B: bool>(
                             stopped, notify, group, &reserve).await?;
                     } else {
                         let profile = group.into_iter().next().unwrap();
-                        run_http(pool, market, reserve, stopped, notify, profile.profile_id.unwrap(), profile.params).await?;
+                        run_http(pool, market, reserve, stopped, notify, (profile.profile_id.unwrap(), profile.epoch), profile.params).await?;
                     }
                     Ok::<_, WorkerError>(())
                 });
@@ -876,7 +880,7 @@ async fn run_http<const B: bool>(
     reserve: Reserve,
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
-    profile_id: i64,
+    (profile_id, epoch): (i64, i64),
     params: VersionedTrianglesParams<B>,
 ) -> Result<(), WorkerError> {
     let status_key = format!("live-directional-status:{}", params.identity().algorithm_id);
@@ -980,7 +984,7 @@ async fn run_http<const B: bool>(
                                 &pool,
                                 &market,
                                 instrument,
-                                profile_id,
+                                (profile_id, epoch),
                                 &params,
                                 &hash,
                                 target,
@@ -1330,7 +1334,7 @@ mod tests {
             let before = counts.each_ref().map(|n| n.load(Ordering::Relaxed));
             let started = Instant::now();
             for item in &input.items {
-                outcomes.push(process_item(pool, market, item, profile_id, &params, &hash, at, 120, &reserve, &stop, false, &jobs).await.unwrap());
+                outcomes.push(process_item(pool, market, item, (profile_id, 0), &params, &hash, at, 120, &reserve, &stop, false, &jobs).await.unwrap());
             }
             let elapsed = started.elapsed();
             let [reads, proofs] = std::array::from_fn(|i| counts[i].load(Ordering::Relaxed) - before[i]);
@@ -1813,7 +1817,7 @@ mod tests {
         let reserve = setups_api::resources::ComputeBudget::new(1, 0, 1 << 30).fixed_reserve();
         let stopped = AtomicBool::new(false);
         let warmup_jobs = Arc::new(Semaphore::new(1));
-        let run = |at, force| process_item(pool, &market, &item, profile, &params, &hash, at, 120,
+        let run = |at, force| process_item(pool, &market, &item, (profile, 0), &params, &hash, at, 120,
             &reserve, &stopped, force, &warmup_jobs);
         phase.store(0, Ordering::SeqCst);
         assert!(matches!(run(close - 60, true).await, Err(WorkerError::Source(_))));
@@ -2042,7 +2046,7 @@ mod tests {
                 pool,
                 &market,
                 &item,
-                profile,
+                (profile, 0),
                 &params,
                 &hash,
                 at,

@@ -1873,6 +1873,7 @@ async fn partial_boundary_retries_each_frame() {
 fn profile_spec(profile_id: i64, version: &str, params: Value, analytics: Value) -> ProfileSpec<true> {
     let stored = json!({"enabled": true, "algorithmVersion": version, "params": params});
     ProfileSpec {
+        epoch: 0,
         profile_id: Some(profile_id),
         params: super::super::triangle_frames::decode_params::<true>(&stored)
             .unwrap()
@@ -1973,9 +1974,9 @@ async fn two_profiles_share_one_frame_read_and_publish_under_their_own_identity(
             .unwrap()
     };
     let specs = vec![
-        ProfileSpec { profile_id: Some(first), params: decode(), version: "1".into(),
+        ProfileSpec { profile_id: Some(first), epoch: 0, params: decode(), version: "1".into(),
             fixed_analytics: json!({"direction":"long","tpPct":4.0,"slPct":2.0,"timeShiftMinutes":0,"priceChangePct":null}) },
-        ProfileSpec { profile_id: Some(second), params: decode(), version: "1".into(),
+        ProfileSpec { profile_id: Some(second), epoch: 0, params: decode(), version: "1".into(),
             fixed_analytics: json!({"direction":"long","tpPct":6.0,"slPct":3.0,"timeShiftMinutes":0,"priceChangePct":null}) },
     ];
     let mut shared = Engine::with_detectors(pool.clone(), pool.clone(), "triangles_bullish", specs);
@@ -2058,5 +2059,48 @@ async fn two_profiles_share_one_frame_read_and_publish_under_their_own_identity(
     stale.recent.insert((0, 301), Vec::new());
     let err = shared.persist(&selected[..1], end, &mut stale, &current, &stop).await.unwrap_err();
     assert!(err.to_string().contains("params changed"), "{err}");
+    sqlx::query("update fixed_live_profiles set params=$2 where id=$1")
+        .bind(second).bind(&params).execute(pool).await.unwrap();
+    let analytics = &current[0]["fixedAnalytics"];
+    for (epoch, version, enabled) in [(1, "2", true), (2, "1", true), (3, "2", false), (4, "1", false)] {
+        use setups_db::fixed_profiles::{self, FixedProfileOutcome};
+        fixed_profiles::set_enabled(pool, "admin", first, enabled).await.unwrap();
+        let next = figure_settings(version, "recognition")["params"].clone();
+        let result = fixed_profiles::update(pool, "admin", first, None, version, &next, Some(analytics)).await.unwrap();
+        assert!(matches!(result, FixedProfileOutcome::Applied(_)));
+        assert_eq!(sqlx::query_as::<_, (bool,i64)>("select enabled,triangle_epoch from fixed_live_profiles where id=$1")
+            .bind(first).fetch_one(pool).await.unwrap(), (enabled, epoch));
+        let remaining: Vec<(i64,i64,i64)> = sqlx::query_as("select profile_id,generation,next_open from triangle_fixed_profile_checkpoints")
+            .fetch_all(pool).await.unwrap();
+        assert_eq!(remaining, vec![(second,2,end); 3]);
+        if !enabled {
+            fixed_profiles::set_enabled(pool, "admin", first, true).await.unwrap();
+        }
+        // Even after returning to identical V1 settings the old worker cannot write.
+        assert!(shared.current_stored_all().await.unwrap().is_none());
+        assert!(shared.persist(&selected, end, &mut BatchOutcome::default(), &current, &stop).await.is_err());
+        let mut spec = profile_spec(first, version, next, analytics.clone());
+        spec.epoch = epoch;
+        // Reuse the same market boundary so an old V1 plan cannot rely on time changing.
+        let floor = end - 300;
+        for restart in [false, true] {
+            let mut engine = Engine::with_detectors(pool.clone(), pool.clone(), "triangles_bullish", vec![spec.clone()]);
+            let stored = engine.current_stored_all().await.unwrap().unwrap();
+            let now = if restart { floor + 300 } else { floor };
+            engine.admit(&selected, now);
+            engine.admit_durable(&selected, now, &stored, &stop).await.unwrap();
+            assert_eq!(engine.detectors[0].states[&301].emit_from, floor);
+            if restart {
+                let frames = engine.frames(now).unwrap();
+                engine.refresh(&selected, &frames, now, &mut BTreeSet::new()).await.unwrap();
+                let mut pass = BatchOutcome::default();
+                for item in &selected { pass.recent.insert((0, item.id), Vec::new()); }
+                engine.persist(&selected, now, &mut pass, &stored, &stop).await.unwrap();
+                assert_eq!(engine.detectors[0].states[&301].committed_open, now);
+            }
+        }
+    }
+    assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups where fixed_profile_id=$1 and algorithm_version='1'")
+        .bind(first).fetch_one(pool).await.unwrap(), 3);
     db.close().await;
 }

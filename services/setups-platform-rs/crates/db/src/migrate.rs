@@ -56,6 +56,7 @@ const TELEGRAM_EDIT_FENCE: &str = "0060_telegram_edit_fence.sql";
 const PROFILES_FIXED_LIVE: &str = "0061_profiles_fixed_live.sql";
 pub(crate) const PROFILE_TELEGRAM_ROUTES: &str = "0062_profile_telegram_routes.sql";
 const FIXED_PROFILE_VERSIONS: &str = "0063_fixed_profile_versions.sql";
+const TRIANGLE_VERSION_EPOCH: &str = "0064_triangle_version_epoch.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -115,6 +116,7 @@ const MIGRATIONS: &[&str] = &[
     PROFILES_FIXED_LIVE,
     PROFILE_TELEGRAM_ROUTES,
     FIXED_PROFILE_VERSIONS,
+    TRIANGLE_VERSION_EPOCH,
 ];
 
 pub(crate) fn migration_source(name: &str) -> &'static str {
@@ -179,6 +181,7 @@ pub(crate) fn migration_source(name: &str) -> &'static str {
         PROFILES_FIXED_LIVE => include_str!("../migrations/0061_profiles_fixed_live.sql"),
         PROFILE_TELEGRAM_ROUTES => include_str!("../migrations/0062_profile_telegram_routes.sql"),
         FIXED_PROFILE_VERSIONS => include_str!("../migrations/0063_fixed_profile_versions.sql"),
+        TRIANGLE_VERSION_EPOCH => include_str!("../migrations/0064_triangle_version_epoch.sql"),
         TRIANGLE_BOUNDED_FRAME_CHECKPOINTS => include_str!(
             "../migrations/0056_triangle_bounded_frame_checkpoints.sql"
         ),
@@ -300,6 +303,9 @@ mod profiles_fixed_live_upgrade {
             .execute(&mut *tx)
             .await
             .unwrap();
+        sqlx::query("insert into triangle_fixed_checkpoints(algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open)
+            select 'triangles_bullish','1','bybit','S'||n,n,1800000000,repeat(md5(n::text),2)::bytea,1799990040 from generate_series(1,846) n")
+            .execute(&mut *tx).await.unwrap();
         let checkpoint = vec![7u8; 64];
         sqlx::query("insert into triangle_fixed_checkpoints(algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open) values('triangles_bullish','1','bybit','BTCUSDT',12,1800000000,$1,1799990040),('triangles_bullish','1','bybit','ETHUSDT',3,1800000060,$1,null)")
             .bind(&checkpoint)
@@ -355,7 +361,7 @@ mod profiles_fixed_live_upgrade {
 
         // Checkpoints move with generation/emit_from intact so the restart resumes without duplicate setups.
         let checkpoints: Vec<(i64, String, i64, i64, Option<i64>, i64)> = sqlx::query_as(
-            "select profile_id,instrument,generation,next_open,emit_from_open,octet_length(checkpoint)::bigint from triangle_fixed_profile_checkpoints order by instrument",
+            "select profile_id,instrument,generation,next_open,emit_from_open,octet_length(checkpoint)::bigint from triangle_fixed_profile_checkpoints where instrument in ('BTCUSDT','ETHUSDT') order by instrument",
         )
         .fetch_all(&pool)
         .await
@@ -371,7 +377,12 @@ mod profiles_fixed_live_upgrade {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(legacy, 2);
+        assert_eq!(legacy, 848);
+        let matching = async || sqlx::query_scalar::<_, i64>("select count(*) from triangle_fixed_profile_checkpoints p
+            join triangle_fixed_checkpoints c using(algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint)
+            where p.profile_id=$1 and p.emit_from_open is not distinct from c.emit_from_open")
+            .bind(profiles[0].0).fetch_one(&pool).await.unwrap();
+        assert_eq!(matching().await, 848);
 
         // Legacy setups keep their identity: the old conflict target still infers the partial unique index,
         // and a profile-owned setup may coexist with a legacy setup of the same figure.
@@ -395,6 +406,14 @@ mod profiles_fixed_live_upgrade {
             .await
             .unwrap();
         assert_eq!(setups, 3);
+        for (version, count) in [("1",848), ("2",0), ("1",0)] {
+            let result = crate::fixed_profiles::update(&pool, "admin", profiles[0].0, Some("Renamed"),
+                version, &profiles[0].4, Some(&analytics)).await.unwrap();
+            assert!(matches!(result, crate::fixed_profiles::FixedProfileOutcome::Applied(_)));
+            assert_eq!(matching().await, count);
+        }
+        assert_eq!(sqlx::query_scalar::<_,i64>("select fixed_profile_id from live_setups where id=$1")
+            .bind(profile_setup).fetch_one(&pool).await.unwrap(), profiles[0].0);
         pool.close().await;
         sqlx::query(&format!("drop database {name} with (force)"))
             .execute(&mut admin)
@@ -593,6 +612,7 @@ mod tests {
                 PROFILES_FIXED_LIVE,
                 PROFILE_TELEGRAM_ROUTES,
                 FIXED_PROFILE_VERSIONS,
+                TRIANGLE_VERSION_EPOCH,
             ]
         );
         let source = migration_source(RUN_NAMES);
