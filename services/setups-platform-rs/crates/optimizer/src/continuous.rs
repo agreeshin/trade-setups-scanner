@@ -1693,7 +1693,13 @@ pub fn recommendation_snapshot_for_selected(
     provenance: &Provenance,
     context: ContinuousContext,
 ) -> Result<AdaptiveRecommendationSnapshot, StudyError> {
-    validate_continuous_request(spec, context)?;
+    crate::validation::validate_request(spec, &default_parameter_descriptors(&spec.algorithm_id)?)?;
+    // Manual archives can observe outcomes beyond the signal interval.
+    if context.observation_cutoff < 0 || context.observation_cutoff % 60 != 0
+        || context.observation_cutoff > crate::validation::input_bounds_with_warmup(spec, 0)?.candles_to_unix
+    {
+        return Err(invalid("manual observation cutoff outside frozen candle bounds"));
+    }
     validate_analytics(analytics)?;
     if !cell.tp_pct.is_finite()
         || !cell.sl_pct.is_finite()

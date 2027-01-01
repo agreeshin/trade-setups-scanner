@@ -206,6 +206,66 @@ async fn migrate_claim_database(pool: &PgPool) {
     setups_db::migrate::ensure_migrations(pool).await.unwrap();
 }
 
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL with CREATEDB"]
+async fn manual_archive_metrics_reach_live_profile() {
+    use continuous::manual_profiles::{create, ManualProfileOutcome};
+    let (mut admin, name, pool) = claim_database().await;
+    migrate_claim_database(&pool).await;
+    sqlx::query("insert into adaptive_live_permissions(owner_id,algorithm_id,enabled) values('admin','price_volume_spike',true)
+        on conflict(owner_id,algorithm_id) do update set enabled=true").execute(&pool).await.unwrap();
+    let params = json!(setups_domain::SpikeParams::default());
+    for (mode, first, second) in [("mean",0.75,0.25),("forecast",1.25,0.75),("blend",1.0,0.5)] {
+        let spec = json!({"algorithmId":"price_volume_spike","algorithmVersion":"1.1.1","algorithmParams":params,
+            "analyticsParams":setups_optimizer::AnalyticsParams::default(),"seed":7,"direction":"short",
+            "instruments":[{"exchange":"bybit","category":"linear","symbol":"ABC"}],"fromUnix":0,"toUnix":86400,
+            "tpLevels":[2,3],"slLevels":[1],"trendMode":mode,"trendBlendLambda":0.5,"minClosedPerCell":1,"minSetupsPerDay":0});
+        let matrix: Vec<_> = [(2.0,0.75,1.25,first),(3.0,0.25,0.75,second)].into_iter().map(|(tp,m,f,r)|
+            setups_optimizer::MatrixCell { tp_pct:tp, sl_pct:1.0, risk_expectancy:Some(r), avg_move_pct:None,
+                mean_risk_expectancy:(mode!="mean").then_some(m), forecast_risk_expectancy:(mode=="blend").then_some(f),
+                closed_count:48, tp_count:28, sl_count:20, unclosed_count:0, no_data_count:0, price_change_filtered_count:0 }).collect();
+        let result = json!({"best":{"params":params,"trendMode":mode,"trendBlendLambda":0.5,"matrix":matrix,
+            "analytics":{"clusterEnabled":false,"timeShiftMinutes":3,"priceChangePct":0.25,"horizonMinutes":60},
+            "provenance":{"seed":7,"optimizerVersion":"fixture","snapshotHash":"test","capturedAt":"1970-01-02T00:00:00Z"}}});
+        let archive = async |tp:i32| {
+        let id:i64 = sqlx::query_scalar("insert into optimization_studies(algorithm_id,status,spec,progress,result,owner_id,execution_started_at)
+            values('price_volume_spike','completed',$1,'{}',$2,'admin',to_timestamp(86400)) returning id")
+            .bind(&spec).bind(&result).fetch_one(&pool).await.unwrap();
+        sqlx::query("insert into study_manual_original_outcomes(study_id,owner_id,study_identity,source_key,kernel,source,minutes,payload_sha256,payload_bytes)
+            select id,owner_id,identity,repeat('a',64),'original-manual-close-1',jsonb_build_object('ownerId',owner_id,'studyId',id,
+            'studyIdentity',identity,'analytics',result#>'{best,analytics}','provenance',result#>'{best,provenance}',
+            'fromUnix',0,'toUnix',86400,'observationCutoff',86520,'tpPct',$2::int,'slPct',1),'[]',repeat('b',64),2
+            from (select *,md5(spec::text||result::text) identity from optimization_studies where id=$1) s")
+            .bind(id).bind(tp).execute(&pool).await.unwrap();
+        id
+        };
+        assert!(matches!(create(&pool,"admin",archive(3).await).await.unwrap(),ManualProfileOutcome::Invalid("study_pair_mismatch")));
+        let id = archive(2).await;
+        match create(&pool,"admin",id).await.unwrap() {
+            ManualProfileOutcome::Created(_) => (),
+            ManualProfileOutcome::Invalid(reason) => panic!("{mode}: {reason}"),
+            _ => panic!("{mode}: not created"),
+        }
+        let slot = live::pending_adaptive_slots(&pool,"admin").await.unwrap().into_iter()
+            .find(|s| s.profile.study_id==id).unwrap().profile;
+        let live = LiveProfile::parse(&slot).unwrap();
+        let r = &live.recommendation;
+        assert_eq!(r["studyId"],id);
+        assert_eq!(r["provenance"]["observationCutoff"],86520);
+        assert_eq!((r["tpPct"].as_f64(),r["slPct"].as_f64()),(Some(2.0),Some(1.0)));
+        assert_eq!(r["rawR"],0.75);
+        assert_eq!(r["meanR"],0.5);
+        assert_eq!(r["robustScore"],(first+second)/2.0);
+        let forecast = &r["searchForecast"];
+        assert_eq!(forecast["cellR"].as_f64(),(mode!="mean").then_some(1.25));
+        assert_eq!(forecast["matrixR"].as_f64(),(mode!="mean").then_some(1.0));
+        assert_eq!(forecast["blend"]["cellR"].as_f64(),(mode=="blend").then_some(1.0));
+        assert_eq!(forecast["blend"]["matrixR"].as_f64(),(mode=="blend").then_some(0.75));
+    }
+    pool.close().await;
+    sqlx::query(&format!("drop database {name} with (force)")).execute(&mut admin).await.unwrap();
+}
+
 #[cfg(feature = "replay-test-support")]
 async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live::PendingAdaptiveSlot,
     lease: &live::WarmupLease, race: Option<(&str,bool)>, revise_signal: bool, batch: bool, expiry:live::TriangleExpiry) -> live::WarmupLease {

@@ -9,8 +9,8 @@ use setups_domain::parameter_metadata::{
     AdaptiveLivePath, algorithm_direction, algorithm_registration,
 };
 use setups_optimizer::{
-    AnalyticsParams, ContinuousContext, EffectiveAnalytics, Provenance, RobustCell, StudyRequest,
-    recommendation_snapshot_for_selected,
+    AnalyticsParams, ContinuousContext, EffectiveAnalytics, MatrixCell, Provenance, StudyRequest,
+    TrendMode, recommendation_snapshot_for_selected, select_robust_cell_for_mode,
 };
 use sqlx::{PgPool, Row};
 
@@ -134,11 +134,18 @@ pub async fn create(
             .clone()
             .ok_or_else(|| DbError::Json("manual study result missing".into()))?;
         let spec = study.spec.clone();
-        let to = spec
-            .get("toUnix")
-            .and_then(Value::as_i64)
-            .unwrap_or_else(|| Utc::now().timestamp());
-        (spec, result, to)
+        let cutoff: Option<i64> = sqlx::query_scalar(
+            "select (o.source->>'observationCutoff')::bigint from study_manual_original_outcomes o
+             join optimization_studies s on s.id=o.study_id and s.owner_id=o.owner_id
+             where s.id=$1 and s.owner_id=$2 and s.spec=$3 and s.result=$4
+               and o.source->'provenance'=s.result#>'{best,provenance}'
+               and o.source->'fromUnix'=s.spec->'fromUnix' and o.source->'toUnix'=s.spec->'toUnix'
+               and jsonb_typeof(o.source->'observationCutoff')='number' for share of o")
+            .bind(study_id).bind(owner).bind(&spec).bind(&result).fetch_optional(&mut *tx).await?;
+        let Some(cutoff) = cutoff else {
+            return Ok(ManualProfileOutcome::Invalid("study_archive_mismatch"));
+        };
+        (spec, result, cutoff)
     };
     let spec: StudyRequest = serde_json::from_value(spec_value.clone())
         .map_err(|_| DbError::Json("invalid study spec".into()))?;
@@ -169,8 +176,9 @@ pub async fn create(
             .ok_or_else(|| DbError::Json("study mean missing".into()))?;
         (result, mean, selected)
     } else {
-        let pair = manual_pair
-            .ok_or_else(|| DbError::Json("manual study pair missing".into()))?;
+        let Some(pair) = manual_pair else {
+            return Ok(ManualProfileOutcome::Invalid("study_pair_missing"));
+        };
         let best = result_value
             .get("best")
             .ok_or_else(|| DbError::Json("manual study best missing".into()))?;
@@ -186,66 +194,59 @@ pub async fn create(
             time_shift_minutes: analytics.time_shift_minutes,
             price_change_pct: analytics.price_change_pct,
         };
-        let matrix = best
-            .get("matrix")
-            .and_then(Value::as_array)
-            .ok_or_else(|| DbError::Json("manual study matrix missing".into()))?;
-        let cell = matrix
-            .iter()
-            .find(|cell| {
-                cell.get("tpPct").and_then(Value::as_f64) == Some(pair.tp_pct)
-                    && cell.get("slPct").and_then(Value::as_f64) == Some(pair.sl_pct)
-            })
-            .ok_or_else(|| DbError::Json("manual study matrix cell missing".into()))?;
-        let cell_r = pair
-            .forecast_r
-            .or_else(|| cell.get("forecastRiskExpectancy").and_then(Value::as_f64));
-        let robust = RobustCell {
-            tp_pct: pair.tp_pct,
-            sl_pct: pair.sl_pct,
-            raw_r: pair.mean_r,
-            mean_r: pair.mean_r,
-            robust_score: pair.mean_r,
-            forecast_r: cell_r,
-            forecast_matrix_r: cell_r,
-            blend_r: cell_r,
-            blend_matrix_r: cell_r,
+        let Ok(matrix) = serde_json::from_value::<Vec<MatrixCell>>(best["matrix"].clone()) else {
+            return Ok(ManualProfileOutcome::Invalid("study_matrix_invalid"));
         };
-        let mut provenance: Provenance = serde_json::from_value(
+        if matrix.iter().any(|cell| match spec.trend_mode {
+            TrendMode::Mean => cell.mean_risk_expectancy.is_some() || cell.forecast_risk_expectancy.is_some(),
+            TrendMode::Forecast => cell.mean_risk_expectancy.is_none()
+                || (spec.forecast.is_some() && cell.forecast_risk_expectancy.is_none())
+                || cell.forecast_risk_expectancy.is_some_and(|f| Some(f) != cell.risk_expectancy),
+            TrendMode::Blend => cell.mean_risk_expectancy.zip(cell.forecast_risk_expectancy)
+                .is_none_or(|(m,f)| Some(spec.trend_blend_lambda.combine(m,f)) != cell.risk_expectancy),
+        }) {
+            return Ok(ManualProfileOutcome::Invalid("study_matrix_metric_mismatch"));
+        }
+        let Ok(Some(robust)) = select_robust_cell_for_mode(&matrix, &spec.tp_levels, &spec.sl_levels,
+            spec.min_closed_per_cell, spec.trend_mode) else {
+            return Ok(ManualProfileOutcome::Invalid("study_matrix_invalid"));
+        };
+        // The archive owns the choice. Never silently substitute a different winner.
+        if (robust.tp_pct, robust.sl_pct, robust.raw_r, robust.forecast_r) !=
+            (pair.tp_pct, pair.sl_pct, pair.mean_r, pair.forecast_r)
+            || robust.blend_r.or(robust.forecast_r).or(Some(robust.raw_r)) != pair.decision_r {
+            return Ok(ManualProfileOutcome::Invalid("study_pair_mismatch"));
+        }
+        let provenance: Provenance = serde_json::from_value(
             best.get("provenance")
                 .cloned()
                 .ok_or_else(|| DbError::Json("manual study provenance missing".into()))?,
         )
         .map_err(|_| DbError::Json("manual study provenance invalid".into()))?;
-        provenance.seed = spec.seed;
+        if provenance.seed != spec.seed || best["forecast"] != json!(spec.forecast)
+            || best.get("trendMode").cloned().unwrap_or(json!("mean")) != json!(spec.trend_mode)
+            || (!best["observationCutoff"].is_null() && best["observationCutoff"] != observation_cutoff) {
+            return Ok(ManualProfileOutcome::Invalid("study_provenance_mismatch"));
+        }
         let context = ContinuousContext {
             observation_cutoff,
         };
-        let snapshot = recommendation_snapshot_for_selected(
+        let Ok(snapshot) = recommendation_snapshot_for_selected(
             &spec,
             &analytics_params,
             robust,
             &provenance,
             context,
-        )
-        .map_err(|error| DbError::Json(format!("manual study recommendation invalid: {error}")))?;
-        let selected = json!({
-            "tpPct": pair.tp_pct,
-            "slPct": pair.sl_pct,
-            "rawR": pair.mean_r,
-            "meanR": pair.mean_r,
-            "robustScore": pair.mean_r,
-            "forecastR": cell_r,
-            "forecastMatrixR": cell_r,
-            "blendR": cell_r,
-            "blendMatrixR": cell_r,
-        });
+        ) else {
+            return Ok(ManualProfileOutcome::Invalid("study_recommendation_invalid"));
+        };
+        let selected = json!(robust);
         let mut result = result_value;
         result["selectedCell"] = selected.clone();
-        result["meanExpectancy"] = json!(pair.mean_r);
+        result["meanExpectancy"] = json!(robust.mean_r);
         result["recommendation"] = serde_json::to_value(&snapshot)
             .map_err(|error| DbError::Json(error.to_string()))?;
-        (result, pair.mean_r, selected)
+        (result, robust.mean_r, selected)
     };
     if result_json.get("recommendation").is_none() {
         return Ok(ManualProfileOutcome::Invalid("study_recommendation_missing"));
