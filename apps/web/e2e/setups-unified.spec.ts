@@ -52,7 +52,7 @@ for (const viewport of [{ width: 2560, height: 1080 }, { width: 375, height: 812
       if (path === "/v1/setups/outcomes/refresh") return route.fulfill({ json: { snapshotId: 3, observedThroughUnix: boot - 60, processed: 2, computed: 0, updated: 0, nextCursor: null } });
       if (path === "/v1/setups/analytics/studies") return route.fulfill({ json: { studies: [{ studyId: 40, externalName: recommendation.externalName, setupCount: 2, generationId: 36, artifactId: null }] } });
       if (path === "/v1/setups/analytics") return route.fulfill({ json: { totals: { selected: 2, gatePassed: 2, closed: 2, meanR: 0.5 }, studies: [],
-        setups: rows.filter((row) => row.recommendation !== null).map((row) => ({ id: row.id, symbol: row.symbol, exchange: row.exchange, slotId: 1, studyId: 40,
+        setups: rows.filter((row) => row.recommendation !== null).map((row) => ({ id: row.id, symbol: row.symbol, exchange: row.exchange, category: row.category, slotId: 1, studyId: 40,
           direction: row.recommendation.direction, setupTimeUnix: row.closeTimeUnix, ...row.tradeOutcome })) } });
       if (path === "/v1/setups") {
         const q = (url.searchParams.get("q") ?? "").toLowerCase();
@@ -109,8 +109,8 @@ for (const viewport of [{ width: 2560, height: 1080 }, { width: 375, height: 812
     await expect(details).toBeFocused();
 
     await current.getByLabel("Инструмент, биржа или алгоритм", { exact: true }).fill("BTC_SHORT");
-    await expect(history.getByRole("cell", { name: "SAVED_WATCH", exact: true })).toHaveCount(0);
-    await expect(history.getByRole("cell", { name: "BTC_SHORT", exact: true })).toBeVisible();
+    await expect(history.getByRole("button", { name: "Открыть график SAVED_WATCH", exact: true })).toHaveCount(0);
+    await expect(history.getByRole("button", { name: "Открыть график BTC_SHORT", exact: true })).toBeVisible();
     const downloadPromise = page.waitForEvent("download");
     const exportLink = current.getByRole("link", { name: "Экспорт CSV (без фильтра)", exact: true });
     await expect(exportLink).toHaveAttribute("href", "/v1/export/setups.csv");
