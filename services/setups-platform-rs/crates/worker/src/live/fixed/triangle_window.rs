@@ -581,6 +581,7 @@ fn replace_missing(
 
 #[derive(Default)]
 struct BatchOutcome {
+    failed: HashSet<(usize, i64)>,
     recovered: Option<(i64, HashSet<i64>)>,
     /// (detector index, instrument id, setup)
     setups: Vec<(usize, i64, TriangleSetup)>,
@@ -631,7 +632,7 @@ struct Scan {
     evaluation_time: Option<Duration>,
     #[cfg(test)]
     stamp_time: Duration,
-    failed: HashSet<i64>,
+    failed: HashSet<(usize, i64)>,
     missing_floor: usize,
     live_boundary: bool,
     pass: Option<(i64, Instant)>,
@@ -780,7 +781,7 @@ struct Engine<const B: bool> {
     // Drop after states. CPU grants never cross an await.
     lease: Option<(crate::live::FixedMemory, u64)>,
     #[cfg(test)]
-    fail_evaluation: HashSet<i64>,
+    fail_evaluation: HashSet<(usize, i64)>,
     #[cfg(test)]
     observed: Option<tokio::sync::mpsc::Sender<(Vec<i64>, Vec<(i64, i64)>)>>,
     #[cfg(test)]
@@ -1343,12 +1344,13 @@ impl<const B: bool> Engine<B> {
         &self,
         detector_index: usize,
         selected: &[CatalogInstrument],
-        _outcome: &BatchOutcome,
+        outcome: &BatchOutcome,
     ) -> Vec<CatalogInstrument> {
         let detector = &self.detectors[detector_index];
         selected
             .iter()
-            .filter(|item| detector.states.contains_key(&item.id))
+            .filter(|item| detector.states.contains_key(&item.id)
+                && !outcome.failed.contains(&(detector_index, item.id)))
             .cloned()
             .collect()
     }
@@ -1715,8 +1717,10 @@ impl<const B: bool> Engine<B> {
         let mut absent = 0;
         let frames = self.frames(target);
         let error = error.or_else(|| frames.is_err().then_some("frames"));
+        let mut failures = 0;
         for id in self.admitted.keys() {
-            if self.scan.failed.contains(id) {
+            if self.scan.failed.contains(&(detector_index, *id)) {
+                failures += 1;
                 waiting.insert(id);
             }
             let Some(s) = self.states.get(id) else {
@@ -1749,7 +1753,7 @@ impl<const B: bool> Engine<B> {
         let blocked = self.scan.blocked;
         let missing_floor = self.scan.missing_floor + detector.missing_floor.len();
         let error = error.or_else(|| (absent > missing_floor && blocked.is_none()).then_some("missing checkpoint state"));
-        let errors = self.scan.failed.len() + missing_floor + usize::from(error.is_some());
+        let errors = failures + missing_floor + usize::from(error.is_some());
         let ready = if error.is_some() || blocked.is_some() { 0 } else { total - waiting.len() };
         let state = if error.is_some() || (errors > 0 && errors >= total) {
             "error"
@@ -1758,7 +1762,7 @@ impl<const B: bool> Engine<B> {
         } else if ready < total || total == 0 { "warming" } else { "ready" };
         let recovery = self.scan.recovery.is_some();
         let error = error.or_else(|| {
-            if !self.scan.failed.is_empty() {
+            if failures > 0 {
                 Some(if recovery { "recovery_evaluation" } else { "evaluation" })
             } else {
                 (missing_floor > 0).then_some("missing checkpoint emission floor")
@@ -1773,7 +1777,7 @@ impl<const B: bool> Engine<B> {
         serde_json::json!({
             "state":state,"running":true,"algorithmVersion":detector.version,"total":total,
             "ready":ready,"waiting":total-ready,"deferred":total-ready,"errors":errors,
-            "evaluationErrors":self.scan.failed.len(),"missingEmissionFloor":missing_floor,
+            "evaluationErrors":failures,"missingEmissionFloor":missing_floor,
             "waitingFrames":waiting_frames,"waitingByTimeframe":waiting_frames,"readyFrames":ready_frames,
             "pendingFrameCloses":gaps,"pendingInstruments":pending,"waitingReason":blocked.or_else(|| {
                 if gaps > 0 { Some("missing_frame") } else if pending > 0 { Some("recovery") }
@@ -2180,19 +2184,20 @@ impl<const B: bool> Engine<B> {
             let detectors = &self.detectors;
             // One read of the shared windows feeds every detector of the engine.
             let evaluate = || compute_batch(memory, &selected, |item| {
-                #[cfg(test)]
-                if self.fail_evaluation.contains(&item.id) {
-                    return Err(invalid("injected detector error"));
-                }
                 let windows = &states[&item.id].windows;
                 detectors
                     .iter()
-                    .map(|detector| {
+                    .enumerate()
+                    .map(|(_index, detector)| {
                         if detector.missing_floor.contains(&item.id) { return Ok(Vec::new()); }
+                        #[cfg(test)]
+                        if self.fail_evaluation.contains(&(_index, item.id)) {
+                            return Err(invalid("injected detector error"));
+                        }
                         let state = &detector.states[&item.id];
                         evaluate_instrument(&detector.params, windows, &target_closes[&item.id], state.emit_from)
                     })
-                    .collect::<Result<Vec<_>, _>>()
+                    .collect::<Vec<_>>()
             });
             let mut eval_start_ms = chrono::Utc::now().timestamp_millis();
             let mut eval_start = Instant::now();
@@ -2223,22 +2228,17 @@ impl<const B: bool> Engine<B> {
             let eval_time = eval_start.elapsed();
             self.scan.evaluation_time = (!selected.is_empty()).then_some(eval_time);
             self.scan.evaluation_started_ms = (!selected.is_empty()).then_some(eval_start_ms);
-            let mut outcome = BatchOutcome {
-                recovered: None,
-                setups: Vec::new(),
-                recent: HashMap::new(),
-                late: 0,
-            };
-            for (item, result) in selected.iter().zip(evaluated) {
-                let Ok(per_detector) = result else {
-                    self.scan.failed.insert(item.id);
-                    continue;
-                };
+            let mut outcome = BatchOutcome::default();
+            for (item, per_detector) in selected.iter().zip(evaluated) {
                 let id = item.id;
                 for (detector_index, (detector, setups)) in
                     self.detectors.iter().zip(per_detector).enumerate()
                 {
                     let Some(state) = detector.states.get(&id) else {
+                        continue;
+                    };
+                    let Ok(setups) = setups else {
+                        outcome.failed.insert((detector_index, id));
                         continue;
                     };
                     let now = chrono::Utc::now().timestamp();
@@ -2271,8 +2271,8 @@ impl<const B: bool> Engine<B> {
             }
             // Only successful evaluations stage recent, including those without setups.
             // Keep failed cursors untouched for retry and durable recovery.
-            selected.retain(|item| !self.scan.failed.contains(&item.id)
-                && self.detectors.iter().any(|d| d.states.contains_key(&item.id)));
+            self.scan.failed.clone_from(&outcome.failed);
+            selected.retain(|item| (0..self.detectors.len()).any(|i| outcome.recent.contains_key(&(i, item.id))));
             #[cfg(test)]
             let persist_start = Instant::now();
             let result = if selected.is_empty() {
@@ -2294,6 +2294,7 @@ impl<const B: bool> Engine<B> {
             }
             cpu_target = None;
             let committed: HashSet<_> = selected.iter().map(|item| item.id).collect();
+            let retry_ids: HashSet<_> = outcome.failed.iter().map(|&(_, id)| id).collect();
             missing.retain(|&(id, index, close)| {
                 let Some(state) = self.states.get(&id) else {
                     return true;
@@ -2305,7 +2306,7 @@ impl<const B: bool> Engine<B> {
                             .iter()
                             .any(|e| e.close_at == close && e.bar.is_some()))
             });
-            repaired.retain(|(id, _)| !committed.contains(id));
+            repaired.retain(|(id, _)| !committed.contains(id) || retry_ids.contains(id));
             retry_target = None;
             let deadline = polling.map_or(started + READINESS_MAX, |(_, deadline)| deadline);
             polling = ((!self.scan.failed.is_empty() || missing.iter().any(|(_, _, at)| *at == target)) && Instant::now() < deadline)

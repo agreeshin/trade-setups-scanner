@@ -74,6 +74,7 @@ async fn exercise<const B: bool>(pool: &PgPool) {
         expires_at: end + 3600,
     };
     let mut batch = BatchOutcome {
+        failed: HashSet::new(),
         recovered: None,
         setups: vec![(0, 2, setup)],
         recent: HashMap::from([((0, 2), vec![recent])]),
@@ -939,6 +940,7 @@ async fn recognition<const B: bool>(pool: &PgPool) {
             assert_eq!(slots.available_permits(), n);
         }
         let mut batch = BatchOutcome {
+            failed: HashSet::new(),
             recovered: None,
             setups: vec![(0, 1, signals[0].clone())],
             recent: HashMap::new(),
@@ -1335,13 +1337,13 @@ async fn missing_floor_isolated_through_rotation_and_recovery() {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16"]
 async fn live_detector_failure_isolated_across_restart() {
-    detector_failure_across_restart(false).await;
+    detector_failure_across_restart(false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16"]
 async fn recovery_yields_then_isolates_detector_failure() {
-    detector_failure_across_restart(true).await;
+    detector_failure_across_restart(true, false).await;
 }
 
 #[tokio::test]
@@ -1498,7 +1500,14 @@ async fn check_between_closes(late: bool) {
     assert_eq!(count, 0);
 }
 
-async fn detector_failure_across_restart(recovery: bool) {
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn shared_detector_failure_preserves_sibling_live_and_recovery() {
+    detector_failure_across_restart(false, true).await;
+    detector_failure_across_restart(true, true).await;
+}
+
+async fn detector_failure_across_restart(recovery: bool, shared: bool) {
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
     let pool = &db.pool;
@@ -1512,18 +1521,34 @@ async fn detector_failure_across_restart(recovery: bool) {
     let items: Vec<_> = (201..=202).map(|id| CatalogInstrument {
         id, exchange:"fixture".into(), category:"linear".into(), symbol:format!("T{id}"), status:"active".into()
     }).collect();
-    let fresh = || Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into(), None, serde_json::Value::Null);
+    let mut profiles = Vec::new();
+    if shared {
+        for tp in [4, 6] {
+            let plan = json!({"direction":"long","tpPct":tp,"slPct":2,"timeShiftMinutes":0,"priceChangePct":null});
+            let profile: i64 = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,fixed_analytics,enabled)
+                values('admin',$1,'2',$2,$3,true) returning id")
+                .bind(id).bind(&stored["params"]).bind(&plan).fetch_one(pool).await.unwrap();
+            profiles.push((profile, plan));
+        }
+    }
+    let fresh = || if shared {
+        Engine::with_detectors(pool.clone(), pool.clone(), id, profiles.iter()
+            .map(|(key, plan)| profile_spec(*key, "2", stored["params"].clone(), plan.clone())).collect())
+    } else {
+        Engine::new(pool.clone(), pool.clone(), params.clone(), id, "2".into(), None, serde_json::Value::Null)
+    };
     let mut engine = fresh();
     for event in figure_window::<true>(end, 12, engine.frames(end).unwrap()[0].bars.into()) {
         insert_event(pool, &event).await;
     }
     sqlx::query("insert into aggregated_candles select 202,timeframe,open_time_unix,end_time_unix,open,high,low,close,volume,real_minutes,expected_minutes,provenance from aggregated_candles").execute(pool).await.unwrap();
     engine.admit(&items, end-60);
-    engine.admit_durable(&items, end-60, std::slice::from_ref(&stored), &AtomicBool::new(false)).await.unwrap();
+    let current = engine.current_stored_all().await.unwrap().unwrap();
+    engine.admit_durable(&items, end-60, &current, &AtomicBool::new(false)).await.unwrap();
     for (failed, published) in [(vec![201,202],0), (vec![201],1), (vec![],2)] {
         let mut run = fresh();
         run.catalog = Some((Instant::now(), items.clone()));
-        run.fail_evaluation.extend(failed.iter().copied());
+        run.fail_evaluation.extend(failed.iter().map(|&id| (0, id)));
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         run.timed_scan = Some((if recovery { end + 60 } else { end }, Instant::now(), tx));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1552,7 +1577,18 @@ async fn detector_failure_across_restart(recovery: bool) {
             tokio::join!(run.run(market, stop.clone(), notify.clone(), &reserve), observe)
         }).await.unwrap();
         assert!(!result.unwrap());
-        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), published, "{status}");
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), published + if shared { 2 } else { 0 }, "{status}");
+        if shared {
+            let sibling = profiles[1].0;
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(distinct symbol) from live_setups where fixed_profile_id=$1")
+                .bind(sibling).fetch_one(pool).await.unwrap(), 2);
+            assert_eq!(sqlx::query_scalar::<_,i32>("select errors from fixed_live_profile_status where profile_id=$1")
+                .bind(sibling).fetch_one(pool).await.unwrap(), 0);
+            for key in [201,202] {
+                assert_eq!(run.detectors[1].states[&key].committed_open, end);
+                if failed.contains(&key) { assert_eq!(run.detectors[0].states[&key].generation, 1); }
+            }
+        }
         assert_eq!(status["errors"], failed.len());
         assert_eq!(status["evaluationErrors"], failed.len());
         assert_eq!(status["liveBoundaryMs"].is_null(), recovery);
@@ -1571,7 +1607,7 @@ async fn detector_failure_across_restart(recovery: bool) {
         }
         if recovery {
             assert_eq!(status["targetUnix"], end);
-            assert_eq!(status["lateSetups"], i64::from(published > 0));
+            assert_eq!(status["lateSetups"], if shared && published == 0 { 2 } else { i64::from(published > 0) });
         }
         for key in failed {
             assert_eq!(run.detectors[0].states[&key].committed_open, end-60);

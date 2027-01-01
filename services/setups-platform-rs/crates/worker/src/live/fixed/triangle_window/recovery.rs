@@ -267,18 +267,19 @@ impl<const B: bool> Engine<B> {
         let states = &history.states;
         let detectors = &history.detectors;
         let Some(results) = compute_batch(memory, &batch, |item| {
-            #[cfg(test)]
-            if self.fail_evaluation.contains(&item.id) {
-                return Err(invalid("injected recovery detector error"));
-            }
             let windows = &states[&item.id].windows;
             detectors
                 .iter()
-                .map(|detector| {
+                .enumerate()
+                .map(|(_index, detector)| {
                     let Some(state) = detector.states.get(&item.id) else { return Ok(Vec::new()); };
+                    #[cfg(test)]
+                    if self.fail_evaluation.contains(&(_index, item.id)) {
+                        return Err(invalid("injected recovery detector error"));
+                    }
                     evaluate_instrument(&detector.params, windows, &targets, state.emit_from)
                 })
-                .collect::<Result<Vec<_>, _>>()
+                .collect::<Vec<_>>()
         })? else {
             self.scan.blocked = Some("cpu");
             return Ok(());
@@ -286,16 +287,15 @@ impl<const B: bool> Engine<B> {
         let now = chrono::Utc::now().timestamp();
         let mut changed = Vec::new();
         for (item, per_detector) in batch.into_iter().zip(results) {
-            let Ok(per_detector) = per_detector else {
-                // Rotate past this key, but leave its durable cursor and pending ranges intact.
-                self.scan.failed.insert(item.id);
-                continue;
-            };
             let mut any_changed = false;
             for (detector_index, (detector, setups)) in
                 self.detectors.iter().zip(per_detector).enumerate()
             {
                 if detector.missing_floor.contains(&item.id) { continue; }
+                let Ok(setups) = setups else {
+                    outcome.failed.insert((detector_index, item.id));
+                    continue;
+                };
                 let s = &detector.states[&item.id];
                 let mut recent = s.recent.clone();
                 recent.retain(|entry| entry.expires_at >= now);
@@ -325,6 +325,7 @@ impl<const B: bool> Engine<B> {
                 changed.push(item);
             }
         }
+        self.scan.failed.clone_from(&outcome.failed);
         outcome.recovered = Some((at, incomplete));
         if !changed.is_empty() {
             self.persist(&changed, at, &mut outcome, stored, stop)
