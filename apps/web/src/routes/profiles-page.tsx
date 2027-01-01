@@ -12,19 +12,23 @@ import { fixedSummaryStatus, listProfileSummary, profilePageSize, type ProfileSu
 import { errorText } from "./platform-controls";
 import { effectiveTelegram, useTelegramRegistry } from "./telegram-channels";
 import { blockingReasonText, pendingErrorMessage } from "./continuous-study";
+import { useRouteActive } from "./route-active";
 
 export function ProfilesPage() {
+  const routeActive = useRouteActive();
   const [state, setState] = useState<PlatformState<{ profiles: ProfileSummary[]; total: number }>>({ kind: "loading" });
   const [offset, setOffset] = useState(0);
   const [filter, setFilter] = useState<"all" | "active">("all");
   const telegram = useTelegramRegistry(true);
   const [algorithms, setAlgorithms] = useState<PlatformState<{ algorithms: { id: string; name: string; externalName?: string }[] }>>({ kind: "loading" });
   useEffect(() => {
-    let cancelled = false;
-    void fetchPlatform<{ algorithms: { id: string; name: string; externalName?: string }[] }>("/v1/algorithms?scope=manual").then((result) => { if (!cancelled) setAlgorithms(result); });
-    return () => { cancelled = true; };
-  }, []);
+    if (!routeActive) return;
+    const request = new AbortController();
+    void fetchPlatform<{ algorithms: { id: string; name: string; externalName?: string }[] }>("/v1/algorithms?scope=manual", request.signal).then((result) => { if (!request.signal.aborted) setAlgorithms(result); });
+    return () => request.abort();
+  }, [routeActive]);
   useEffect(() => {
+    if (!routeActive) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let request: AbortController | undefined;
@@ -43,14 +47,16 @@ export function ProfilesPage() {
         const active = next.profiles.some((profile) => profile.kind === "fixed" ? profile.enabled : profile.desiredRunning);
         timer = setTimeout(() => { void load(); }, active ? 3000 : 15000);
       } catch (cause) {
-        if (!disposed && !current.signal.aborted) setState({ kind: "unreachable", detail: errorText(cause) });
+        if (disposed || current.signal.aborted) return;
+        setState({ kind: "unreachable", detail: errorText(cause) });
+        timer = setTimeout(() => { void load(); }, 15000);
       }
     }
     const visibility = () => { request?.abort(); clearTimeout(timer); if (document.visibilityState !== "hidden") void load(); };
     void load();
     document.addEventListener("visibilitychange", visibility);
     return () => { disposed = true; request?.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", visibility); };
-  }, [offset, filter]);
+  }, [routeActive, offset, filter]);
   const names = useMemo(() => new Map(algorithms.kind === "ready" ? algorithms.data.algorithms.map((algorithm) => [algorithm.id, algorithm.externalName ?? algorithm.name] as const) : []), [algorithms]);
   const profiles = state.kind === "ready" ? state.data.profiles : [];
   function changePage(next: number) {

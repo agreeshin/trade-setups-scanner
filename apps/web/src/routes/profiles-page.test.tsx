@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { RouteActiveContext } from "./route-active";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ProfileSummary } from "../lib/profiles-api";
 import { ProfilesPage } from "./profiles-page";
@@ -37,7 +38,30 @@ beforeEach(() => {
     return Promise.resolve(Response.json({}));
   }));
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it("pauses hidden routes and recovers from a network error without navigation", async () => {
+  vi.useFakeTimers();
+  const original = globalThis.fetch;
+  let calls = 0;
+  vi.stubGlobal("fetch", vi.fn((path: string) => {
+    if (path.startsWith("/v1/profiles?") && ++calls === 1) return Promise.reject(new Error("offline"));
+    return original(path);
+  }));
+  const page = (active: boolean) => <RouteActiveContext.Provider value={active}><ProfilesPage /></RouteActiveContext.Provider>;
+  const view = render(page(false));
+  expect(calls).toBe(0);
+  await act(async () => view.rerender(page(true)));
+  expect(screen.getByRole("alert")).toHaveTextContent("offline");
+  await act(() => vi.advanceTimersByTimeAsync(15000));
+  expect(rows()).toHaveLength(4);
+  expect(calls).toBe(2);
+  view.rerender(page(false));
+  await act(() => vi.advanceTimersByTimeAsync(30000));
+  expect(calls).toBe(2);
+  await act(async () => view.rerender(page(true)));
+  expect(calls).toBe(3);
+});
 
 const table = () => screen.getByRole("table", { name: "Сводные профили" });
 const rows = () => within(table()).getAllByRole("row").slice(1);

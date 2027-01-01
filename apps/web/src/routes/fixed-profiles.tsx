@@ -20,6 +20,7 @@ import {
 import { algorithmDisplayName, errorText, parseFixedAnalytics, type Algorithm } from "./platform-controls";
 import { AlgorithmParamFields, AnalyticsFields, defaultAnalytics, paramsDraft, versionDefaults, versionFields, type AnalyticsDraft } from "./algorithm-settings-fields";
 import { TriangleLatency, type DirectionalLiveStatus } from "./triangle-latency";
+import { useRouteActive } from "./route-active";
 import { effectiveTelegram, ProfileTelegramDialog, useTelegramRegistry, type ProfileTelegramTarget } from "./telegram-channels";
 
 function profileParams(profile: FixedProfile | null | undefined, algorithm: Algorithm, version: string): Record<string, string> {
@@ -30,6 +31,7 @@ export function FixedProfiles({ algorithm, selected, onSaved, telegram }: {
   algorithm: Algorithm; selected: boolean; onSaved: () => void; telegram?: ReturnType<typeof useTelegramRegistry> | undefined;
 }) {
   const toast = useToast();
+  const routeActive = useRouteActive();
   const [telegramTarget, setTelegramTarget] = useState<ProfileTelegramTarget | null>(null);
   const [profiles, setProfiles] = useState<FixedProfile[]>([]);
   const [loading, setLoading] = useState(true);
@@ -42,7 +44,7 @@ export function FixedProfiles({ algorithm, selected, onSaved, telegram }: {
   const refresh = useCallback(() => setRefreshRevision((value) => value + 1), []);
 
   useEffect(() => {
-    if (!selected) return;
+    if (!routeActive || !selected) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let request: AbortController | undefined;
@@ -57,7 +59,9 @@ export function FixedProfiles({ algorithm, selected, onSaved, telegram }: {
         setError(null);
         timer = setTimeout(() => { void load(); }, next.profiles.some((profile) => profile.enabled || profile.deleteRequested) ? 3000 : 15000);
       } catch (cause) {
-        if (!disposed && !current.signal.aborted) setError(errorText(cause));
+        if (disposed || current.signal.aborted) return;
+        setError(errorText(cause));
+        timer = setTimeout(() => { void load(); }, 15000);
       } finally {
         if (!disposed && !current.signal.aborted) setLoading(false);
       }
@@ -66,7 +70,7 @@ export function FixedProfiles({ algorithm, selected, onSaved, telegram }: {
     void load();
     document.addEventListener("visibilitychange", visibility);
     return () => { disposed = true; request?.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", visibility); };
-  }, [algorithm.id, selected, refreshRevision]);
+  }, [algorithm.id, selected, routeActive, refreshRevision]);
 
   async function toggle(profile: FixedProfile) {
     if (busyId !== null) return;

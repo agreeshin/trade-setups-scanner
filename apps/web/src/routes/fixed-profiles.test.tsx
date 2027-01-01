@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { RouteActiveContext } from "./route-active";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ToastProvider } from "../components/ui/toast";
@@ -62,7 +63,26 @@ beforeEach(() => {
     return json({});
   }));
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it("retries fixed profiles after an outage and cancels polling on route exit", async () => {
+  vi.useFakeTimers();
+  profiles = [profile(1)];
+  vi.mocked(fetch).mockRejectedValueOnce(new Error("offline"));
+  const page = (active: boolean) => <RouteActiveContext.Provider value={active}><ToastProvider>
+    <FixedProfiles algorithm={algorithm} selected onSaved={vi.fn()} />
+  </ToastProvider></RouteActiveContext.Provider>;
+  const mounted = render(page(true));
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await act(() => vi.advanceTimersByTimeAsync(15000));
+  expect(screen.getByText("Профиль 1")).toBeVisible();
+  mounted.rerender(page(false));
+  await act(() => vi.advanceTimersByTimeAsync(30000));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  await act(async () => mounted.rerender(page(true)));
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
 
 const view = () => render(<ToastProvider><FixedProfiles algorithm={algorithm} selected onSaved={vi.fn()} /></ToastProvider>);
 const row = (id: number) => within(screen.getByRole("table", { name: /Профили постоянного live/ })).getAllByRole("row")[id]!;
