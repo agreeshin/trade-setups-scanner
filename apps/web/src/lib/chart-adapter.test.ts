@@ -79,8 +79,28 @@ describe("live display updates are isolated from saved history and indicators", 
     const candle = (patch: Partial<ChartLiveCandle> = {}): ChartLiveCandle => ({ ...bar(60_000), closeAt: shiftBucket(60_000, tf, 1), confirmed: false, complete: false, ...patch });
     const send = (value: ChartLiveCandle) => { if (value.confirmed) savedCloseAt = Math.max(savedCloseAt, value.closeAt); sessions.at(-1)!.receive({ kind: "candle", instrumentId: 7, timeframe: tf, candle: value }); };
     const snapshot = () => sessions.at(-1)!.receive({ kind: "snapshot", instrumentId: 7, timeframe: tf, closedThrough: savedCloseAt, candles: [] });
-    return { sessions, candle, send, snapshot };
+    return { sessions, candle, send, snapshot, saveThrough: (at: number) => { savedCloseAt = at; } };
   }
+  it("retries a confirmed minute when saved history catches up without another live event", async () => {
+    const f = liveFixture("1m");
+    adapter.setIndicators([indicatorSetting("rsi-wilder")]);
+    await tick(0); f.snapshot(); await tick(300);
+    const closed = f.candle({ confirmed: true, complete: true });
+    engine.move(viewToLogical({ from: 59_040, to: closed.closeAt }, engine.candles.data()[0]!.time, "1m"));
+    await tick(300);
+    reads.length = 0;
+    f.sessions.at(-1)!.receive({ kind: "candle", instrumentId: 7, timeframe: "1m", candle: closed });
+    await tick(150);
+    const probes = () => reads.filter(({ url }) => new URL(url, "http://localhost").searchParams.get("limit") === "1");
+    const posts = () => reads.filter(({ init }) => init?.method === "POST");
+    expect(probes()).toHaveLength(1);
+    expect(posts()).toHaveLength(0);
+    f.saveThrough(closed.closeAt);
+    await tick(5000);
+    expect(probes()).toHaveLength(2);
+    expect(posts()).toHaveLength(1);
+    expect(JSON.parse(String(posts()[0]!.init?.body)).scope.asOf).toBe(closed.closeAt);
+  });
   it.each(["1m", "5m"] as const)("mutates exactly one %s candle/volume, confirms once and creates the next period only from a real event", async (tf) => {
     const f = liveFixture(tf); adapter.setIndicators([indicatorSetting("rsi-wilder")]); await tick(0); f.snapshot();
     const requests = reads.length; const first = f.candle(); f.send(first); f.send(f.candle({ close: "11.501", volume: "11" }));

@@ -131,6 +131,8 @@ export class ChartAdapter {
   /** A live close is only a candidate until a saved-history read confirms the horizon. */
   private horizonCandidate: number | undefined;
   private horizonPending = false;
+  private horizonRetry: ReturnType<typeof setTimeout> | undefined;
+  private horizonRetries = 0;
   private live: ChartLiveClient | undefined;
   private liveStatus: ChartLiveStatus = { kind: "paused" };
   private liveTail: number | undefined;
@@ -360,7 +362,12 @@ export class ChartAdapter {
     coverage.unknownRanges = mergeChartRanges(coverage.unknownRanges);
     return coverage;
   }
-  private stopLive(): void { this.live?.dispose(); this.live = undefined; this.liveTail = undefined; this.liveDeferred = false; this.liveStatus = { kind: "paused" }; this.horizonCandidate = undefined; this.horizonPending = false; }
+  private stopLive(): void { this.live?.dispose(); this.live = undefined; this.liveTail = undefined; this.liveDeferred = false; this.liveStatus = { kind: "paused" }; this.horizonCandidate = undefined; this.horizonPending = false; this.resetHorizonRetry(); }
+  private resetHorizonRetry(): void {
+    clearTimeout(this.horizonRetry);
+    this.horizonRetry = undefined;
+    this.horizonRetries = 0;
+  }
   private flushLive(): void { if (this.liveDeferred && this.live && !this.dragging && !this.wheelPending) { this.liveDeferred = false; this.reconcileLive(this.live.book.values()); } }
   private ensureLive(): void {
     if (!this.options.live || this.live || !this.initialized || !this.canLoad()) return;
@@ -375,6 +382,7 @@ export class ChartAdapter {
    * the retained indicator layers are never cleared or rebuilt. */
   private advanceHorizon(closeAt: number | undefined): void {
     if (closeAt === undefined || !Number.isFinite(closeAt) || closeAt <= 0 || closeAt <= (this.latestCloseAt ?? -1)) return;
+    if (closeAt > (this.horizonCandidate ?? 0)) this.resetHorizonRetry();
     this.horizonCandidate = Math.max(this.horizonCandidate ?? 0, closeAt);
     this.commitRange();
     if (!this.indicators.some((item) => item.visible)) return;
@@ -784,8 +792,18 @@ export class ChartAdapter {
         }
         if (controller.signal.aborted || !this.canLoad()) return;
         if (latest?.latestCloseAt !== undefined && latest.latestCloseAt > 0 && latest.latestCloseAt > (this.latestCloseAt ?? -1)) this.latestCloseAt = latest.latestCloseAt;
-        // A failed read keeps the candidate so that the next load retries the confirmation.
-        if (latest !== undefined && this.horizonCandidate === horizonCandidate) this.horizonCandidate = undefined;
+        // A successful history read can still lag the live close. Never displace navigation work.
+        if (latest !== undefined && horizonCandidate !== undefined && this.horizonCandidate === horizonCandidate) {
+          if ((this.latestCloseAt ?? -1) >= horizonCandidate) {
+            this.horizonCandidate = undefined;
+            this.resetHorizonRetry();
+          } else if (this.horizonRetry === undefined && this.horizonRetries < 4) {
+            this.horizonRetry = setTimeout(() => {
+              this.horizonRetry = undefined;
+              if (this.timer === undefined && !this.busy && !this.wheelPending && this.indicators.some(item => item.visible)) this.schedule(0, false);
+            }, 500 * 2 ** this.horizonRetries++);
+          }
+        }
         if (this.latestCloseAt === undefined) {
           this.indicatorStatus = latest === undefined ? { kind: "idle" } : { kind: "error", error: "Нет подтверждённого горизонта сохранённых минут для индикаторов." };
           return;
