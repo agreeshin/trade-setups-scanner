@@ -26,7 +26,7 @@ impl ProfileLimits {
         Ok(self)
     }
 }
-async fn limits_in(
+pub(super) async fn limits_in(
     tx: &mut Transaction<'_, Postgres>,
     owner: &str,
 ) -> Result<ProfileLimits, DbError> {

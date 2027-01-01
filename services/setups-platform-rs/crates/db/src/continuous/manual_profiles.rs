@@ -75,7 +75,6 @@ pub async fn create(
     if study.owner_id != owner || study.status != "completed" {
         return Ok(ManualProfileOutcome::NotFound);
     }
-    let limits = profiles::limits(pool, owner).await?;
     let manual_pair = if study.origin == "manual" {
         match optimization::manual_archived_pair(pool, &study).await {
             Ok(pair) => pair,
@@ -127,6 +126,7 @@ pub async fn create(
         ));
     }
 
+    let limits = profiles::limits_in(&mut tx, owner).await?;
     let total: i64 =
         sqlx::query_scalar("select count(*) from adaptive_profiles where owner_id=$1 and deleted_at is null")
             .bind(owner)
@@ -144,7 +144,12 @@ pub async fn create(
     .bind(owner)
     .fetch_one(&mut *tx)
     .await?;
-    let mut running = active < i64::from(limits.running_profiles);
+    if active >= i64::from(limits.running_profiles) {
+        return Ok(ManualProfileOutcome::Limited {
+            resource: "profile_running_limit",
+            limit: limits.running_profiles,
+        });
+    }
 
     let (spec_value, result_value, observation_cutoff) = if study.origin == "continuous" {
         let Some(generation_id) = study.continuous_generation_id else {
@@ -209,9 +214,7 @@ pub async fn create(
         return Ok(ManualProfileOutcome::Invalid("algorithm_live_not_supported"));
     }
     let native = profiles::is_native_adaptive(&algorithm_id);
-    if native && !profiles::native_activation::AUTHORITY_CUT_READY {
-        running = false;
-    }
+    let running = !native || profiles::native_activation::AUTHORITY_CUT_READY;
 
     let numeric = algorithm_registration(&algorithm_id).and_then(|entry| entry.numeric);
     let directional = algorithm_direction(&algorithm_id);
@@ -359,14 +362,7 @@ pub async fn create(
         .execute(&mut *tx)
         .await?;
 
-    let mut error = None;
-    if !running {
-        if active >= i64::from(limits.running_profiles) {
-            error = Some(json!({"code":"profile_running_limit","limit":limits.running_profiles}));
-        } else if native && !profiles::native_activation::AUTHORITY_CUT_READY {
-            error = Some(json!({"code":"native_activation_authority_cut_closed"}));
-        }
-    }
+    let error = (!running).then(|| json!({"code":"native_activation_authority_cut_closed"}));
     sqlx::query(
         "insert into adaptive_live_permissions(owner_id,algorithm_id,enabled) values($1,$2,false)
          on conflict(owner_id,algorithm_id) do nothing",

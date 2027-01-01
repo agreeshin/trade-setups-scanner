@@ -303,10 +303,31 @@ async fn manual_archive_metrics_reach_live_profile() {
         for source_id in [id,study] {
             assert!(history.studies.iter().find(|row| row.id==source_id).unwrap().manual_profile_eligible);
         }
+        let check_limit = algorithm == "price_volume_spike" && mode == "mean";
+        if check_limit {
+            sqlx::query("insert into adaptive_profile_limits(owner_id,total_profiles,running_profiles) values('admin',30,1)")
+                .execute(&pool).await.unwrap();
+            assert!(matches!(create(&pool,"admin",id).await.unwrap(), ManualProfileOutcome::Conflict(_)));
+            assert!(matches!(create(&pool,"admin",study).await.unwrap(),
+                ManualProfileOutcome::Limited { resource: "profile_running_limit", limit: 1 }));
+            assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("select (select count(*) from adaptive_profiles),
+                (select count(*) from continuous_slots where kind='manual_profile'),
+                (select count(*) from continuous_generations where kind='manual_profile')")
+                .fetch_one(&pool).await.unwrap(), (1,1,1));
+            sqlx::query("update adaptive_profile_limits set running_profiles=30 where owner_id='admin'")
+                .execute(&pool).await.unwrap();
+            continuous::profiles::set_permission(&pool,"admin",algorithm,false).await.unwrap();
+        }
         match create(&pool,"admin",study).await.unwrap() {
             ManualProfileOutcome::Created(_) => (),
             ManualProfileOutcome::Invalid(reason) => panic!("continuous {mode}: {reason}"),
             _ => panic!("continuous {mode}: not created"),
+        }
+        if check_limit {
+            assert!(sqlx::query_scalar::<_,bool>("select desired_running from adaptive_profiles where source_study_id=$1")
+                .bind(study).fetch_one(&pool).await.unwrap());
+            assert!(live::pending_adaptive_slots(&pool,"admin").await.unwrap().is_empty());
+            continuous::profiles::set_permission(&pool,"admin",algorithm,true).await.unwrap();
         }
         let mut pinned = live::pending_adaptive_slots(&pool,"admin").await.unwrap().into_iter()
             .find(|s| s.profile.study_id==study).unwrap().profile;
