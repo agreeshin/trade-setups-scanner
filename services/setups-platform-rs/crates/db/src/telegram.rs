@@ -1288,12 +1288,12 @@ mod tests {
     /// One admitted fixed/legacy setup of the fixture algorithm, enqueued the
     /// way the numeric fixed runtime does (profile id in the fence).
     async fn queue_profile_setup(pool: &PgPool, profile: Option<i64>, symbol: &str, now: i64) -> i32 {
-        let setup: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_profile_id) values('bybit','linear',$1,'price_volume_spike','1','{}',to_timestamp($2::bigint),to_timestamp($3::bigint),'100','{}',$4) returning id")
-            .bind(symbol).bind(now - 60).bind(now).bind(profile).fetch_one(pool).await.unwrap();
+        let setup: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_profile_id) values('bybit','linear',$1,'price_volume_spike',$5,'{}',to_timestamp($2::bigint),to_timestamp($3::bigint),'100','{}',$4) returning id")
+            .bind(symbol).bind(now - 60).bind(now).bind(profile).bind(setups_domain::SPIKE_ALGORITHM_VERSION).fetch_one(pool).await.unwrap();
         let mut tx = pool.begin().await.unwrap();
         let payload = json!({"instrument":{"exchange":"bybit","category":"linear","symbol":"X"},"raw":{},"recommendation":null});
         // The legacy scan carries the same fence shape without a profile id.
-        let fence = json!({"algorithmVersion":"1","params":{},"profileId":profile});
+        let fence = json!({"algorithmVersion":setups_domain::SPIKE_ALGORITHM_VERSION,"params":{},"profileId":profile});
         enqueue(&mut tx, Enqueue { setup_id: setup, owner_id: "admin", algorithm_id: "price_volume_spike", slot_id: None, generation_id: None, config_revision: None,
             fixed_config: Some(&fence), raw_close_unix: now, expires_at_unix: now + 3600, payload: &payload }).await.unwrap();
         tx.commit().await.unwrap();
@@ -1312,8 +1312,8 @@ mod tests {
         routes::set_route(pool, "admin", "price_volume_spike", &["a".into()], "immediate", &TelegramImageSettings::default()).await.unwrap();
 
         // One fixed profile and one manual (adaptive-table) profile of the same algorithm.
-        let fixed_id: i64 = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled) values('admin','price_volume_spike','1','{}',true) returning id")
-            .fetch_one(pool).await.unwrap();
+        let fixed_id: i64 = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled) values('admin','price_volume_spike',$1,'{}',true) returning id")
+            .bind(setups_domain::SPIKE_ALGORITHM_VERSION).fetch_one(pool).await.unwrap();
         sqlx::query("insert into adaptive_live_permissions(owner_id,algorithm_id,enabled) values('admin','price_volume_spike',true) on conflict do nothing").execute(pool).await.unwrap();
         sqlx::query("insert into continuous_owner_lanes(owner_id) values('admin') on conflict do nothing").execute(pool).await.unwrap();
         sqlx::query("insert into continuous_processes(owner_id,algorithm_id,config) values('admin','price_volume_spike','{}') on conflict do nothing").execute(pool).await.unwrap();

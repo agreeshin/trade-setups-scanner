@@ -55,7 +55,14 @@ CREATE TABLE fixed_live_profiles (
     owner_id text NOT NULL CHECK (length(owner_id) BETWEEN 1 AND 120),
     algorithm_id text NOT NULL CHECK (length(algorithm_id) BETWEEN 1 AND 120),
     label text CHECK (label IS NULL OR length(label) BETWEEN 1 AND 120),
-    algorithm_version text NOT NULL CHECK (algorithm_version IN ('1', '2')),
+    algorithm_version text NOT NULL CONSTRAINT fixed_live_profiles_algorithm_version_check CHECK (
+        CASE algorithm_id
+            WHEN 'price_volume_spike' THEN algorithm_version = '1.1.1'
+            WHEN 'price_drop_volume_spike' THEN algorithm_version = '1.1.1'
+            WHEN 'resistance_short' THEN algorithm_version = '1.0.0'
+            ELSE algorithm_version IN ('1', '2')
+        END
+    ),
     params jsonb NOT NULL CHECK (jsonb_typeof(params) = 'object' AND octet_length(params::text) <= 262144),
     fixed_analytics jsonb CHECK (fixed_analytics IS NULL OR jsonb_typeof(fixed_analytics) = 'object' AND octet_length(fixed_analytics::text) <= 4096),
     enabled boolean NOT NULL DEFAULT false,
@@ -134,23 +141,26 @@ DECLARE
     v_label text;
     v_number integer;
 BEGIN
-    -- One profile per currently enabled algorithm settings row. The first
-    -- triangle profile keeps the production bullish scan at the top of the list.
+    -- Legacy numeric scans used registry versions and only explicit false
+    -- stopped a configured scan. Never synthesize a missing settings row.
     FOR v_algorithm, v_version, v_params, v_analytics, v_enabled IN
         SELECT split_part(key, ':', 2),
-               coalesce(value->>'algorithmVersion', '1'),
-               value->'params',
-               value->'fixedAnalytics',
-               coalesce((value->>'enabled')::boolean, false)
+               CASE WHEN key IN ('algorithm:price_volume_spike', 'algorithm:price_drop_volume_spike') THEN '1.1.1'
+                    WHEN key = 'algorithm:resistance_short' THEN '1.0.0'
+                    ELSE coalesce(value->>'algorithmVersion', '1') END,
+               coalesce(nullif(value->'params', 'null'), '{}'),
+               nullif(value->'fixedAnalytics', 'null'),
+               CASE WHEN key IN ('algorithm:price_volume_spike', 'algorithm:price_drop_volume_spike')
+                    THEN coalesce(value->'enabled' = 'true', true)
+                    ELSE coalesce(value->'enabled' = 'true', false) END
         FROM settings
-        WHERE key ~ '^algorithm:[a-z_]+$'
-          AND value ? 'params'
-          AND jsonb_typeof(value->'params') = 'object'
+        WHERE (key IN ('algorithm:triangles_bullish', 'algorithm:triangles_bearish', 'algorithm:resistance_short')
+               AND jsonb_typeof(value->'params') = 'object')
+           OR (key IN ('algorithm:price_volume_spike', 'algorithm:price_drop_volume_spike')
+               AND (value ? 'enabled' OR jsonb_typeof(value->'params') = 'object')
+               AND coalesce(jsonb_typeof(value->'params'), 'null') IN ('object', 'null'))
         ORDER BY (split_part(key, ':', 2) <> 'triangles_bullish'), split_part(key, ':', 2)
     LOOP
-        IF v_version NOT IN ('1', '2') THEN
-            RAISE EXCEPTION 'unsupported fixed live algorithm version % for %', v_version, v_algorithm;
-        END IF;
         SELECT count(*) + 1 INTO v_number FROM fixed_live_profiles WHERE algorithm_id = v_algorithm;
         v_label := format('Профиль %s', v_number);
         INSERT INTO fixed_live_profiles(owner_id, algorithm_id, label, algorithm_version, params, fixed_analytics, enabled)

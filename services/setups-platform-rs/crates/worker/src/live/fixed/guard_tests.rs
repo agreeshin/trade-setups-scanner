@@ -570,15 +570,14 @@ async fn fixed_profiles_publish_only_their_own_closed_minute_after_shared_warmup
     let Some(db) = Database::new().await else {
         return;
     };
-    for mut algorithm in algorithms() {
+    let mut detectors = algorithms();
+    for algorithm in &mut detectors {
         match &mut algorithm.params {
             AlgorithmParams::Spike(p) => p.price_growth_pct = "6".into(),
             AlgorithmParams::SpikeDrop(p) => p.price_drop_pct = "6".into(),
         }
-        algorithm.stored = Some(Arc::new(json!({"enabled":true,"params":algorithm.params})));
-        enable_publication(&db, &algorithm).await;
     }
-    let profiles = active_live_algorithms(&db.pool).await.unwrap();
+    let profiles = db.start_profiles(&detectors).await;
     assert_eq!(profiles.len(), 2);
     let first = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 120;
     let origin = first - 2900 * 60;
@@ -628,6 +627,9 @@ async fn fixed_profiles_publish_only_their_own_closed_minute_after_shared_warmup
                 runtime.put(id, entry);
             }
             assert_eq!(saved_setups(&db.pool, &item.symbol, 0).await, expected);
+            let owner: Option<i64> = sqlx::query_scalar("select fixed_profile_id from live_setups where symbol=$1 and open_time=to_timestamp($2::bigint)")
+                .bind(&item.symbol).bind(open).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(owner, profile.profile_id);
             for profile in &profiles {
                 let cp = settings_get(&db.pool, &checkpoint_key(id, profile))
                     .await

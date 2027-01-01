@@ -97,7 +97,8 @@ async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, Wor
         }
         let params = (registration.decode)(params_value.clone())
             .map_err(|error| WorkerError::Source(format!("invalid fixed live params: {error}")))?;
-        let config_hash = live_config_hash(&algorithm_version, &params_value);
+        // JSONB reorders fields. Keep the detector's typed serialization used by legacy checkpoints.
+        let config_hash = live_config_hash(&algorithm_version, &serde_json::to_value(&params)?);
         let stored = json!({
             "params": params_value,
             "algorithmVersion": algorithm_version,

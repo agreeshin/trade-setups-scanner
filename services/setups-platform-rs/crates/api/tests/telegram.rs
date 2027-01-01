@@ -229,7 +229,7 @@ async fn telegram_profile_routes_require_existing_profile_and_return_registry() 
         let (app,_)=state(pool.clone(),true);let router=telegram_router(app);
         setups_db::telegram::routes::sync_channels(&pool,"admin",&json!([{"id":"c1","name":"Main","telegramTitle":"Main","maskedChatId":"***001","status":"ready","isDefault":false},{"id":"c2","name":"Alt","telegramTitle":"Alt","maskedChatId":"***002","status":"ready","isDefault":false}])).await.unwrap();
         setups_db::telegram::routes::set_route(&pool,"admin","price_volume_spike",&["c1".into()],"immediate",&setups_domain::telegram_chart::TelegramImageSettings::default()).await.unwrap();
-        let profile:i64=sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled) values('admin','price_volume_spike','1','{}',true) returning id").fetch_one(&pool).await.unwrap();
+        let profile:i64=sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled) values('admin','price_volume_spike',$1,'{}',true) returning id").bind(setups_domain::SPIKE_ALGORITHM_VERSION).fetch_one(&pool).await.unwrap();
         let (status,initial)=request(&router,"GET","/v1/telegram/channels",Value::Null).await;assert_eq!(status,StatusCode::OK);
         assert_eq!(initial["profileRoutes"],json!([]));
         assert_eq!(initial["channels"].as_array().unwrap().iter().find(|c|c["id"]=="c2").unwrap()["algorithmIds"],json!([]));
