@@ -441,7 +441,9 @@ pub async fn delete(
         })));
     }
     sqlx::query(
-        "update adaptive_profiles set desired_running=false,stop_pending=false,delete_requested=true,deleted_at=now(),updated_at=now() where id=$1 and owner_id=$2",
+        "update adaptive_profiles set desired_running=false,stop_pending=false,delete_requested=true,
+         archived_source_study_id=source_study_id,source_study_id=null,deleted_at=now(),updated_at=now()
+         where id=$1 and owner_id=$2",
     )
     .bind(profile_id)
     .bind(owner)

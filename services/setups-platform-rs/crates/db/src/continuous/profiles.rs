@@ -90,7 +90,11 @@ pub async fn set_permission(
 /// warmup and reconciling RAM. A GET never acknowledges a drain.
 pub async fn acknowledge_stops(pool: &PgPool, owner: &str) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
-    let ids:Vec<i64>=sqlx::query_scalar("update adaptive_profiles p set stop_pending=false,deleted_at=case when delete_requested then now() else deleted_at end,updated_at=now() where p.id in(select id from adaptive_profiles where owner_id=$1 and not desired_running and stop_pending order by id limit 100 for update skip locked) returning id")
+    let ids:Vec<i64>=sqlx::query_scalar("update adaptive_profiles p set stop_pending=false,
+        archived_source_study_id=case when delete_requested then source_study_id else archived_source_study_id end,
+        source_study_id=case when delete_requested then null else source_study_id end,
+        deleted_at=case when delete_requested then now() else deleted_at end,updated_at=now()
+        where p.id in(select id from adaptive_profiles where owner_id=$1 and not desired_running and stop_pending order by id limit 100 for update skip locked) returning id")
         .bind(owner).fetch_all(&mut *tx).await?;
     if !ids.is_empty() {
         sqlx::query(

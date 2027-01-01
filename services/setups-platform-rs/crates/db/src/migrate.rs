@@ -58,6 +58,7 @@ pub(crate) const PROFILE_TELEGRAM_ROUTES: &str = "0062_profile_telegram_routes.s
 const FIXED_PROFILE_VERSIONS: &str = "0063_fixed_profile_versions.sql";
 const TRIANGLE_VERSION_EPOCH: &str = "0064_triangle_version_epoch.sql";
 const FIXED_PROFILE_ARCHIVE: &str = "0065_fixed_profile_archive.sql";
+const MANUAL_PROFILE_ARCHIVE: &str = "0066_manual_profile_archive.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -119,6 +120,7 @@ const MIGRATIONS: &[&str] = &[
     FIXED_PROFILE_VERSIONS,
     TRIANGLE_VERSION_EPOCH,
     FIXED_PROFILE_ARCHIVE,
+    MANUAL_PROFILE_ARCHIVE,
 ];
 
 pub(crate) fn migration_source(name: &str) -> &'static str {
@@ -185,6 +187,7 @@ pub(crate) fn migration_source(name: &str) -> &'static str {
         FIXED_PROFILE_VERSIONS => include_str!("../migrations/0063_fixed_profile_versions.sql"),
         TRIANGLE_VERSION_EPOCH => include_str!("../migrations/0064_triangle_version_epoch.sql"),
         FIXED_PROFILE_ARCHIVE => include_str!("../migrations/0065_fixed_profile_archive.sql"),
+        MANUAL_PROFILE_ARCHIVE => include_str!("../migrations/0066_manual_profile_archive.sql"),
         TRIANGLE_BOUNDED_FRAME_CHECKPOINTS => include_str!(
             "../migrations/0056_triangle_bounded_frame_checkpoints.sql"
         ),
@@ -630,6 +633,7 @@ mod tests {
                 FIXED_PROFILE_VERSIONS,
                 TRIANGLE_VERSION_EPOCH,
                 FIXED_PROFILE_ARCHIVE,
+                MANUAL_PROFILE_ARCHIVE,
             ]
         );
         let source = migration_source(RUN_NAMES);

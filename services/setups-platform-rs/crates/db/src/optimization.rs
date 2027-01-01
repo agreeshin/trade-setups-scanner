@@ -563,7 +563,8 @@ pub async fn delete(pool: &PgPool, id: i64) -> Result<Option<DeleteStudyOutcome>
         return Ok(Some(DeleteStudyOutcome::Active));
     }
     if sqlx::query_scalar::<_, bool>(
-        "select exists(select 1 from continuous_generations where study_id=$1)",
+        "select exists(select 1 from continuous_generations where study_id=$1)
+         or exists(select 1 from adaptive_profiles where source_study_id=$1 and deleted_at is null)",
     )
     .bind(id)
     .fetch_one(&mut *tx)

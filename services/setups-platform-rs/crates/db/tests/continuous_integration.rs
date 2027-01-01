@@ -684,6 +684,38 @@ async fn n8_independent_lifecycle_research_stop_new_id_profile_play_grants_and_f
     }).await;
 }
 
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
+async fn manual_profile_releases_study_only_after_drain() {
+    use optimization::DeleteStudyOutcome::{Deleted, Referenced};
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        db::profiles::set_permission(&pool, OWNER, ALGORITHM, true).await.unwrap();
+        for running in [true, false] {
+            let source = study(&pool, OWNER, ALGORITHM, "completed", None, None).await;
+            let slot: i64 = sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day,kind,status)
+                values($1,$2,1,'manual_profile','stopped') returning id")
+                .bind(OWNER).bind(ALGORITHM).fetch_one(&pool).await.unwrap();
+            let g = generation(&pool, OWNER, ALGORITHM, slot, "completed").await;
+            sqlx::query("update continuous_generations set kind='manual_profile',accepted=true where id=$1")
+                .bind(g).execute(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,desired_running,accepted_generation_id,kind,source_study_id)
+                values($1,$2,$3,1,$4,$5,'manual',$6)")
+                .bind(slot).bind(OWNER).bind(ALGORITHM).bind(running).bind(g).bind(source).execute(&pool).await.unwrap();
+            assert_eq!(optimization::delete(&pool, source).await.unwrap(), Some(Referenced));
+            assert!(matches!(db::manual_profiles::delete(&pool, OWNER, slot).await.unwrap(), db::profiles::CommandOutcome::Applied(_)));
+            if running {
+                assert_eq!(optimization::delete(&pool, source).await.unwrap(), Some(Referenced));
+                db::profiles::acknowledge_stops(&pool, OWNER).await.unwrap();
+            }
+            assert_eq!(optimization::delete(&pool, source).await.unwrap(), Some(Deleted));
+            assert_eq!(sqlx::query_scalar::<_, i64>("select archived_source_study_id from adaptive_profiles
+                where id=$1 and deleted_at is not null and source_study_id is null and accepted_generation_id=$2")
+                .bind(slot).bind(g).fetch_one(&pool).await.unwrap(), source);
+        }
+    }).await;
+}
+
 async fn handoff(pool: &PgPool, slot: i64) -> i64 {
     let generation = generation(pool, OWNER, ALGORITHM, slot, "completed").await;
     let study = study(pool, OWNER, ALGORITHM, "completed", Some(generation), Some(slot)).await;
