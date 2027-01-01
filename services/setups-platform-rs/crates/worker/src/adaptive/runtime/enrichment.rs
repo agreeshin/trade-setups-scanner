@@ -321,7 +321,7 @@ pub(super) fn freeze(
     raw_signal_at: i64,
     artifact: Option<&ExpectancyArtifact>,
 ) -> Result<AdaptiveExpectancySnapshot, WorkerError> {
-    freeze_with_forecast(envelope, raw_signal_at, artifact, None)
+    freeze_with_forecast(envelope, raw_signal_at, artifact, None, None)
 }
 
 fn freeze_with_forecast(
@@ -329,6 +329,7 @@ fn freeze_with_forecast(
     raw_signal_at: i64,
     artifact: Option<&ExpectancyArtifact>,
     validated_forecast: Option<&MetricAvailability<f64>>,
+    manual_source: Option<(i64, i64)>,
 ) -> Result<AdaptiveExpectancySnapshot, WorkerError> {
     let snapshot = &envelope.snapshot;
     let settings = ExpectancyObjective::from_recommendation(snapshot)
@@ -388,9 +389,10 @@ fn freeze_with_forecast(
                 .map_err(|error| invalid(&error.to_string()))?,
         };
         let source = &artifact.source;
+        let (generation, slot) = manual_source.unwrap_or((envelope.generation_id, envelope.slot_id));
         if source.study_id != envelope.study_id.to_string()
-            || source.generation_id.as_deref() != Some(envelope.generation_id.to_string().as_str())
-            || source.profile_id.as_deref() != Some(envelope.slot_id.to_string().as_str())
+            || source.generation_id.as_deref() != Some(generation.to_string().as_str())
+            || source.profile_id.as_deref() != Some(slot.to_string().as_str())
             || source.provenance != *p
             || source.direction != snapshot.direction
             || source.tp_pct != snapshot.tp_pct
@@ -569,6 +571,7 @@ pub(super) fn attach(
                         setup.raw.close_time_unix,
                         Some(&artifact.artifact),
                         artifact.frozen_forecast.as_ref(),
+                        evidence.and_then(|e| e.manual_source),
                     )
                 })
                 .transpose()
@@ -612,6 +615,7 @@ pub(super) fn attach(
 /// Every OPTIONAL lookup failure degrades here. This function never executes or
 /// catches the authoritative setup/checkpoint/outbox CAS that follows it.
 pub(super) struct CapturedArtifact {
+    manual_source: Option<(i64, i64)>,
     original: ValidatedArtifact,
     preferred: Option<PreferredExpectancy>,
 }
@@ -710,6 +714,24 @@ pub(super) struct CapturedExpectancy {
 }
 
 pub(super) async fn load(pool: &PgPool, slot: &ActiveAdaptiveSlot) -> CapturedExpectancy {
+    if slot.manual {
+        let source = match setups_db::continuous::expectancy_source(pool, slot).await {
+            Ok(Some(source)) => source,
+            Ok(None) => return capture_result(Ok(None), slot),
+            Err(error) => return capture_result(Err(error), slot),
+        };
+        let mut research = slot.clone();
+        (research.generation_id, research.slot_id) = source;
+        let mut captured = load_source(pool, &research).await;
+        if let Some(artifact) = &mut captured.artifact {
+            artifact.manual_source = Some(source);
+        }
+        return captured;
+    }
+    load_source(pool, slot).await
+}
+
+async fn load_source(pool: &PgPool, slot: &ActiveAdaptiveSlot) -> CapturedExpectancy {
     let recipe = match saved_recipe(slot) {
         Ok(recipe) => recipe,
         Err(_) => {
@@ -836,6 +858,7 @@ fn decode_record(
     match decode_artifact(row, slot, None) {
         Some(original) => CapturedExpectancy {
             artifact: Some(CapturedArtifact {
+                manual_source: None,
                 original,
                 preferred: None,
             }),
@@ -864,6 +887,7 @@ fn decode_validated_record(
     match decode_artifact_fields(row.0, slot, None) {
         Some(artifact) => CapturedExpectancy {
             artifact: Some(CapturedArtifact {
+                manual_source: None,
                 original: ValidatedArtifact::from_validated(artifact),
                 preferred: None,
             }),
@@ -1023,6 +1047,7 @@ pub(super) mod tests {
 
     fn original(artifact: &ExpectancyArtifact) -> CapturedArtifact {
         CapturedArtifact {
+            manual_source: None,
             original: ValidatedArtifact::new(artifact.clone()).unwrap(),
             preferred: None,
         }
@@ -1461,6 +1486,7 @@ pub(super) mod tests {
         .unwrap();
         let expected = original.frozen_forecast.clone().unwrap();
         let captured = CapturedArtifact {
+            manual_source: None,
             original,
             preferred: None,
         };
@@ -2289,6 +2315,47 @@ pub(super) mod tests {
             assert_eq!(pending["studyPresentation"]["status"],"unavailable");
             assert_eq!(pending["studyPresentation"]["reason"],"study_presentation_png_corrupt");
             assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&pool).await.unwrap(),3);
+
+            // Retire the research slot before assigning its study to a manual copy.
+            sqlx::query("update continuous_slots set active_generation_id=null where id=$1").bind(slot.slot_id).execute(&pool).await.unwrap();
+            sqlx::query("with replacement as (insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,status,spec,accepted,execution_started_at,observation_cutoff)
+                select owner_id,algorithm_id,slot_id,config_revision,2,'completed',spec,true,now(),observation_cutoff from continuous_generations where id=$1 returning id,slot_id)
+                update adaptive_profiles p set accepted_generation_id=r.id from replacement r where p.id=r.slot_id").bind(slot.generation_id).execute(&pool).await.unwrap();
+            let mut copy = model_slot.clone();
+            copy.spec["algorithmVersion"]=json!(next.raw.algorithm_version);
+            copy.manual = true;
+            copy.slot_id = sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day,kind)
+                values('admin','price_volume_spike',1,'manual_profile') returning id").fetch_one(&pool).await.unwrap();
+            copy.generation_id = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,status,spec,result,execution_started_at,observation_cutoff,accepted,kind)
+                values('admin','price_volume_spike',$1,1,1,'completed',$2,$3,now(),$4,true,'manual_profile') returning id")
+                .bind(copy.slot_id).bind(&copy.spec).bind(&copy.result).bind(next.recommendation["provenance"]["observationCutoff"].as_i64().unwrap()).fetch_one(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id,kind,source_study_id,desired_running)
+                values($1,'admin','price_volume_spike',1,$2,'manual',$3,true)")
+                .bind(copy.slot_id).bind(copy.generation_id).bind(copy.study_id).execute(&pool).await.unwrap();
+            sqlx::query("update continuous_slots set active_generation_id=$2 where id=$1").bind(copy.slot_id).bind(copy.generation_id).execute(&pool).await.unwrap();
+            let mut wrong = copy.clone();
+            wrong.study_id += 1;
+            assert!(load(&pool,&wrong).await.artifact.is_none());
+            let mut signal = next.clone();
+            signal.recommendation.as_object_mut().unwrap().remove("expectancy");
+            signal.recommendation["slotId"]=json!(copy.slot_id);
+            signal.recommendation["generationId"]=json!(copy.generation_id);
+            let proof = load(&pool,&copy).await;
+            assert_eq!(proof.artifact_id,Some(ids[1]));
+            assert!(!attach(&copy,&instrument,&mut signal,proof.artifact.as_ref(),proof.artifact_id).unwrap());
+            let saved = &signal.recommendation["expectancy"];
+            assert_eq!(saved["forecastR"],next.recommendation["expectancy"]["forecastR"]);
+            assert_eq!(saved["generationId"],copy.generation_id);
+            assert_eq!(saved["slotId"],copy.slot_id);
+            let mut state = checkpoint(signal.raw.close_time_unix);
+            state.generation_id = copy.generation_id;
+            let pg = super::super::store::PgAdaptiveStore {pool:&pool,slot:&copy};
+            let fence = AdaptiveFence {generation_id:copy.generation_id,slot_id:copy.slot_id,config_revision:copy.config_revision,
+                owner_id:copy.owner_id.clone(),algorithm_id:copy.algorithm_id.clone()};
+            assert_eq!(pg.commit_page(&fence,&instrument,None,&state,&mut [signal]).await.unwrap().unwrap().len(),1);
+            let pinned:i64=sqlx::query_scalar("select expectancy_artifact_id from live_setups where adaptive_generation_id=$1")
+                .bind(copy.generation_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(pinned,ids[1]);
         }).catch_unwind().await;
         pool.close().await;
         sqlx::query(&format!("drop database {name} with (force)"))
