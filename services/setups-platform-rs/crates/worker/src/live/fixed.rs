@@ -730,6 +730,53 @@ impl Runtime {
         self.entries.insert(id, entry);
     }
 
+    async fn report_profiles(&self, pool: &PgPool, algorithms: &[LiveAlgorithm], failed: bool) -> Result<(), WorkerError> {
+        let now = chrono::Utc::now().timestamp();
+        let total = self.admitted_symbols;
+        let mut reports = Vec::new();
+        for (index, algorithm) in algorithms.iter().enumerate() {
+            let Some(id) = algorithm.profile_id else { continue };
+            let (mut ready, mut errors, mut stale, mut short) = (0usize, 0usize, 0usize, 0usize);
+            for entry in self.entries.values() {
+                if entry.error.is_some() {
+                    errors += 1;
+                } else if let Some(symbol) = entry.symbol.as_ref().filter(|s| s.caught_up) {
+                    let profile = symbol.profiles.get(index)
+                        .filter(|p| p.algorithm.profile_id == Some(id))
+                        .ok_or_else(|| invalid("fixed readiness owner mismatch"))?;
+                    if symbol.last_closed.is_none_or(|at| now - at > 120) { stale += 1; }
+                    else if profile.ready { ready += 1; }
+                    else { short += 1; }
+                }
+            }
+            let (state, reason) = if failed {
+                ready = 0;
+                errors = errors.max(1);
+                ("error", "scan_failed")
+            } else if total == 0 { ("waiting", "no_instruments") }
+            else if errors == total { ("error", "instrument_error") }
+            else if ready == total { ("ready", "") }
+            else {
+                let reason = if errors > 0 { "instrument_error" } else if stale > 0 { "waiting_tail" }
+                    else if short > 0 { "insufficient_history" } else { "warming" };
+                (if ready > 0 { "partial" } else if stale + short + errors == total { "waiting" } else { "warming" }, reason)
+            };
+            reports.push(json!({"id":id,"revision":algorithm.profile_updated,"state":state,"ready":ready,
+                "total":total,"errors":errors,"detail":{"state":state,"waitingReason":(!reason.is_empty()).then_some(reason),
+                "stale":stale,"insufficientHistory":short,"inFlight":total.saturating_sub(self.entries.len())}}));
+        }
+        if reports.is_empty() { return Ok(()); }
+        sqlx::query("insert into fixed_live_profile_status(profile_id,state,ready,total,waiting,errors,detail,last_scan_at,updated_at)
+            select p.id,r.state,r.ready,r.total,r.total-r.ready,r.errors,r.detail,now(),now()
+            from jsonb_to_recordset($1) r(id bigint,revision timestamptz,state text,ready int,total int,errors int,detail jsonb)
+            join fixed_live_profiles p on p.id=r.id and p.updated_at=r.revision
+            where p.enabled and not p.delete_requested and p.owner_id='admin' order by p.id for share of p
+            on conflict(profile_id) do update set state=excluded.state,ready=excluded.ready,total=excluded.total,
+            waiting=excluded.waiting,errors=excluded.errors,detail=excluded.detail,last_scan_at=now(),updated_at=now()")
+            .bind(Value::Array(reports)).execute(pool).await?;
+        Ok(())
+    }
+
     fn status(&self) -> Value {
         let states: Vec<Value> = self.entries.values().map(|entry| {
             let symbol = entry.symbol.as_ref();
@@ -1214,6 +1261,9 @@ async fn run_fixed(pool: &PgPool, client: &Arc<MarketDataClient>, stopped: &Arc<
                 }
             }
             let mut status = runtime.status();
+            if let Err(error) = runtime.report_profiles(pool, &algorithms, global_error.is_some()).await {
+                eprintln!("fixed numeric status failed: {error}");
+            }
             status["preparation"]=preparation.status();
             if global_error.is_some() {
                 status["lastError"] = serde_json::to_value(&global_error).unwrap_or(Value::Null);

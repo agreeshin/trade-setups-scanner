@@ -566,6 +566,50 @@ async fn delayed_final_publication_case(restart: bool) {
 }
 
 #[tokio::test]
+async fn numeric_readiness_tracks_each_baseline_and_rejects_old_scans() {
+    let Some(db) = Database::new().await else { return };
+    let pool = &db.pool;
+    let profiles = db.start_profiles(&algorithms()).await;
+    let id = profiles[0].profile_id.unwrap();
+    let status = async |index: usize| {
+        let list = setups_db::fixed_profiles::list(pool,"admin",None).await.unwrap();
+        list["profiles"].as_array().unwrap().iter().find(|p| p["id"] == profiles[index].profile_id.unwrap())
+            .unwrap()["status"].clone()
+    };
+    let now = chrono::Utc::now().timestamp().div_euclid(60)*60;
+    let fixture = Fixture::new(bars(now - 1500*60, 1500)).await;
+    let mut runtime = Runtime::default();
+    runtime.sync(vec![item(1)], &profiles, usize::MAX).unwrap();
+    let (key, mut entry) = runtime.take(true).unwrap();
+    runtime.report_profiles(pool, &profiles, false).await.unwrap();
+    assert_eq!(status(0).await["state"], "warming");
+    finish_work(&db, &fixture, &mut entry, &profiles).await;
+    runtime.put(key,entry);
+    runtime.report_profiles(pool, &profiles, false).await.unwrap();
+    assert_eq!(status(0).await["state"], "ready");
+    assert_eq!(status(1).await["detail"]["waitingReason"], "insufficient_history");
+    runtime.sync(vec![item(1),item(2)], &profiles, usize::MAX).unwrap();
+    runtime.report_profiles(pool, &profiles, false).await.unwrap();
+    let partial = status(0).await;
+    assert_eq!(partial["state"], "partial");
+    assert_eq!(partial["ready"], 1);
+    assert_eq!(partial["total"], 2);
+    for enabled in [false,true] {
+        setups_db::fixed_profiles::set_enabled(pool,"admin",id,enabled).await.unwrap();
+        runtime.report_profiles(pool, &profiles, false).await.unwrap();
+        assert!(status(0).await.is_null());
+    }
+    let current = active_live_algorithms(pool).await.unwrap();
+    runtime.report_profiles(pool, &current, true).await.unwrap();
+    assert_eq!(status(0).await["state"], "error");
+    settings_set(pool,"live",&json!({"enabled":false})).await.unwrap();
+    assert_eq!(status(0).await["detail"]["waitingReason"], "live_disabled");
+    settings_set(pool,"live",&json!({"enabled":true})).await.unwrap();
+    assert!(status(0).await.is_null());
+    db.close().await;
+}
+
+#[tokio::test]
 async fn identical_detectors_keep_separate_owners_plans_and_cooldowns() {
     let Some(db) = Database::new().await else { return };
     let pool = &db.pool;

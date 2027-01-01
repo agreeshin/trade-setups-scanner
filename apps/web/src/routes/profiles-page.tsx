@@ -84,6 +84,10 @@ function summaryStatus(profile: ProfileSummary): { label: string; variant: Badge
     if (!status) return { label: "Ожидание", variant: "warning", detail: <span>Статус ещё не получен.</span> };
     const detail = <span>Готовы {status.ready ?? 0} из {status.total ?? 0}; ожидают {status.waiting ?? 0}; ошибок {status.errors ?? 0}.{status.lastScanAt ? ` Последний проход: ${new Date(status.lastScanAt).toLocaleString()}.` : ""}</span>;
     if (status.state === "error") return { label: "Ошибка", variant: "danger", detail };
+    if (status.state === "waiting") {
+      const disabled = (status.detail as { waitingReason?: string } | null)?.waitingReason === "live_disabled";
+      return { label: disabled ? "Live выключен" : "Ожидание", variant: "warning", detail };
+    }
     if (status.state === "warming") return { label: `Прогрев ${status.ready ?? 0}/${status.total ?? 0}`, variant: "warning", detail };
     if ((status.ready ?? 0) < (status.total ?? 0) || status.state === "partial") return { label: `Активны ${status.ready ?? 0} из ${status.total ?? 0}`, variant: "warning", detail };
     if (status.state === "ready") return { label: "Активно", variant: "success", detail };

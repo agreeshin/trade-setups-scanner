@@ -38,6 +38,7 @@ struct LiveAlgorithm {
     checkpoint_suffix: String,
     stored: Option<Arc<Value>>,
     profile_id: Option<i64>,
+    profile_updated: Option<chrono::DateTime<chrono::Utc>>,
     fixed_analytics: Option<Value>,
 }
 
@@ -64,7 +65,9 @@ async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, Wor
     let mut algorithms = Vec::new();
     let rows = sqlx::query(
         "select id,algorithm_id,algorithm_version,params,fixed_analytics,p.updated_at,
-                s.detail->>'numericConfigError' as config_error from fixed_live_profiles p
+                s.detail->>'numericConfigError' as config_error,
+                s.updated_at < greatest(p.updated_at,(select updated_at from settings where key='live')) as stale_error
+         from fixed_live_profiles p
          left join fixed_live_profile_status s on s.profile_id=p.id
          where owner_id='admin' and enabled and not delete_requested
            and algorithm_id not in ('triangles_bullish','triangles_bearish')
@@ -94,7 +97,7 @@ async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, Wor
         })();
         let previous: Option<String> = row.try_get("config_error")?;
         let error = decoded.as_ref().err().copied();
-        if previous.as_deref() != error {
+        if previous.as_deref() != error || (error.is_some() && row.try_get::<Option<bool>, _>("stale_error")? == Some(true)) {
             let updated: chrono::DateTime<chrono::Utc> = row.try_get("updated_at")?;
             // Only touch our own diagnostic, and never apply a stale scan after an edit.
             let result = if let Some(code) = error {
@@ -125,6 +128,7 @@ async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, Wor
             checkpoint_suffix: format!("{checkpoint_suffix}:profile:{profile_id}"),
             stored: Some(Arc::new(stored)),
             profile_id: Some(profile_id),
+            profile_updated: Some(row.try_get("updated_at")?),
             fixed_analytics,
         });
     }

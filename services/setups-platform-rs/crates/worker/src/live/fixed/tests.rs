@@ -54,6 +54,7 @@ fn algorithms() -> Vec<LiveAlgorithm> {
         stored: Some(Arc::new(json!({"params":params}))),
         params,
         profile_id: None,
+        profile_updated: None,
         fixed_analytics: None,
     })
     .collect()
@@ -467,7 +468,7 @@ async fn real_btc_spike_fixed_worker_timing() {
     assert_eq!(format!("{:x}",Sha256::digest(&input)),"64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
     let rows:Vec<(i64,String,String,String,String)>=serde_json::from_slice(&input).unwrap();
     let params=AlgorithmParams::Spike(SpikeParams{price_growth_pct:"12".into(),window_minutes:5,baseline_long_days:1,baseline_short_days:1,volume_multiplier:"3".into(),cooldown_minutes:5,max_gap_percent:"1".into(),max_consecutive_gap_minutes:5,required_recent_minutes:10});
-    let algorithms=vec![LiveAlgorithm{config_hash:live_config_hash(params.algorithm_version(),&serde_json::to_value(&params).unwrap()),checkpoint_suffix:"".to_string(),stored:Some(Arc::new(json!({"params":params}))),params,profile_id:None,fixed_analytics:None}];
+    let algorithms=vec![LiveAlgorithm{config_hash:live_config_hash(params.algorithm_version(),&serde_json::to_value(&params).unwrap()),checkpoint_suffix:"".to_string(),stored:Some(Arc::new(json!({"params":params}))),params,profile_id:None,profile_updated:None,fixed_analytics:None}];
     settings_set(&db.pool,"live",&json!({"enabled":true})).await.unwrap();
     settings_set(&db.pool,"algorithm:price_volume_spike",algorithms[0].stored.as_ref().unwrap()).await.unwrap();
     let mut item=item(41);item.symbol="BTCUSDT".into();

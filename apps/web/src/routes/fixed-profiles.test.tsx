@@ -77,11 +77,13 @@ it("distinguishes stopped, waiting, warmup, partial, ready and error states and 
       publicationLatency: { samples: 3, invalid: 0, closeToCommitP95Ms: 1200, lastCloseToCommitMs: 900, lastBatchWriteMs: 40 } } }) }),
     profile(5, { status: status("ready", 848, 848) }),
     profile(6, { status: status("error", 3, 848, { errors: 2 }) }),
+    profile(7, { status: status("waiting", 0, 1, { detail: { state: "waiting", waitingReason: "insufficient_history" } }) }),
+    profile(8, { status: status("waiting", 0, 0, { detail: { state: "waiting", waitingReason: "live_disabled" } }) }),
   ];
   view();
   await screen.findByRole("table", { name: /Профили постоянного live/ });
-  const labels = [1, 2, 3, 4, 5, 6].map((id) => badge(row(id).querySelector("td:nth-child(4)")!).textContent);
-  expect(labels).toEqual(["Остановлен", "Ожидание", "Прогрев 10/848", "Активны 812 из 848", "Активно", "Ошибка"]);
+  const labels = [1, 2, 3, 4, 5, 6, 7, 8].map((id) => badge(row(id).querySelector("td:nth-child(4)")!).textContent);
+  expect(labels).toEqual(["Остановлен", "Ожидание", "Прогрев 10/848", "Активны 812 из 848", "Активно", "Ошибка", "Ожидание", "Live выключен"]);
   expect(badge(row(1).querySelector("td:nth-child(4)")!)).toHaveClass("text-muted-foreground");
   expect(badge(row(2).querySelector("td:nth-child(4)")!)).toHaveClass("text-warning");
   // Warmup is orange and distinct from "warmup finished, some instruments still waiting".

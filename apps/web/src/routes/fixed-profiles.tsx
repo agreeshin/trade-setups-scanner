@@ -170,6 +170,7 @@ function fixedStatus(profile: FixedProfile): { label: string; variant: BadgeVari
     {report && <TriangleLatency status={report} />}
   </div>;
   if (status.state === "error") return { label: "Ошибка", variant: "danger", detail: base };
+  if (status.state === "waiting") return { label: report?.waitingReason === "live_disabled" ? "Live выключен" : "Ожидание", variant: "warning", detail: base };
   if (status.state === "warming") return { label: `Прогрев ${status.ready}/${status.total}`, variant: "warning", detail: base };
   // Warmup finished, but some instruments still wait for data: show the share instead of claiming full readiness.
   if (status.ready < status.total || status.state === "partial") return { label: `Активны ${status.ready} из ${status.total}`, variant: "warning", detail: base };
@@ -178,6 +179,7 @@ function fixedStatus(profile: FixedProfile): { label: string; variant: BadgeVari
 }
 
 const reasonLabels: Record<string, string> = {
+  live_disabled: "Live выключен", warming: "Прогрев истории", instrument_error: "Ошибка обработки инструмента", scan_failed: "Ошибка сканирования",
   waiting_tail: "Ожидание свежих закрытых минут", insufficient_history: "Недостаточно истории", history_missing: "Отсутствует история",
   waiting_frames: "Ожидание прогрева окон", resource_wait: "Ожидание ресурсов сервера", no_instruments: "Нет инструментов",
 };

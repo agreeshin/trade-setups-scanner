@@ -64,9 +64,12 @@ pub async fn list(
     algorithm: Option<&str>,
 ) -> Result<Value, DbError> {
     let rows = sqlx::query(
-        r#"select p.*,s.state,s.ready,s.total,s.waiting,s.errors,s.detail,s.last_scan_at
+        r#"select p.*,s.state,s.ready,s.total,s.waiting,s.errors,s.detail,s.last_scan_at,
+                  s.updated_at as status_updated, coalesce(l.value->'enabled'='true'::jsonb,false) as live_enabled
            from fixed_live_profiles p
+           left join settings l on l.key='live'
            left join fixed_live_profile_status s on s.profile_id=p.id
+             and p.enabled and s.updated_at>=p.updated_at and s.updated_at>=l.updated_at
            where p.owner_id=$1 and ($2::text is null or p.algorithm_id=$2)
              and not p.delete_requested
            order by p.algorithm_id,p.id"#,
@@ -78,7 +81,11 @@ pub async fn list(
     let mut profiles = Vec::with_capacity(rows.len());
     for row in rows {
         let profile = row_profile(&row)?;
-        let status = row
+        let status = if profile.enabled && !row.try_get::<bool,_>("live_enabled")? {
+            Some(FixedProfileStatus { state:"waiting".into(),ready:0,total:0,waiting:0,errors:0,
+                detail:Some(json!({"state":"waiting","waitingReason":"live_disabled"})),
+                last_scan_at:None,updated_at:profile.updated_at })
+        } else { row
             .try_get::<Option<String>, _>("state")?
             .map(|state| {
                 Ok::<_, DbError>(FixedProfileStatus {
@@ -89,10 +96,10 @@ pub async fn list(
                     errors: row.try_get("errors")?,
                     detail: row.try_get("detail")?,
                     last_scan_at: row.try_get("last_scan_at")?,
-                    updated_at: row.try_get("updated_at")?,
+                    updated_at: row.try_get("status_updated")?,
                 })
             })
-            .transpose()?;
+            .transpose()? };
         profiles.push(json!({
             "id":profile.id,
             "algorithmId":profile.algorithm_id,
