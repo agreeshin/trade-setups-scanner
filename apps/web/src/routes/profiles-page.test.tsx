@@ -84,6 +84,27 @@ it("keeps issuing terms and readiness separate from a warming replacement", asyn
   expect(statusBadge(rows()[0]!)).toHaveTextContent("Активны 815 из 822");
 });
 
+it("distinguishes a failed replacement, failed startup, disabled live and missing readiness", async () => {
+  const original = globalThis.fetch;
+  const profiles = [
+    { ...summary[0], pendingStatus: "error", pendingError: { code: "init_failed", message: "Нет истории", debug: "hidden-field" } },
+    { ...summary[1], pendingStatus: "error", pendingGenerationId: null },
+    { ...summary[1], id: "manual-10", blockingReason: "global_live_disabled" },
+    { ...summary[2], status: { state: "ready", ready: 0, total: 0 } },
+  ];
+  vi.stubGlobal("fetch", vi.fn((path: string) => path.startsWith("/v1/profiles?")
+    ? Promise.resolve(Response.json({ total: profiles.length, profiles })) : original(path)));
+  render(<ProfilesPage />);
+  await screen.findByText("Активны 815 из 822 · Ошибка замены");
+  expect(screen.getByText("Ошибка")).toBeVisible();
+  expect(screen.getByText("Live выключен")).toBeVisible();
+  expect(screen.getByText("Ожидание")).toBeVisible();
+  fireEvent.mouseEnter(statusBadge(rows()[0]!));
+  const tooltip = await screen.findByRole("tooltip");
+  expect(tooltip).toHaveTextContent("Последняя ошибка: init_failed: Нет истории");
+  expect(tooltip).not.toHaveTextContent("hidden-field");
+});
+
 it("filters to running profiles only without offering any controls", async () => {
   render(<ProfilesPage />);
   await screen.findByRole("table", { name: "Сводные профили" });

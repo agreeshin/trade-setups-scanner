@@ -11,7 +11,7 @@ import { fetchPlatform, type PlatformState } from "../lib/platform-api";
 import { fixedSummaryStatus, listProfileSummary, profilePageSize, type ProfileSummary } from "../lib/profiles-api";
 import { errorText } from "./platform-controls";
 import { effectiveTelegram, useTelegramRegistry } from "./telegram-channels";
-import { blockingReasonText } from "./continuous-study";
+import { blockingReasonText, pendingErrorMessage } from "./continuous-study";
 
 export function ProfilesPage() {
   const [state, setState] = useState<PlatformState<{ profiles: ProfileSummary[]; total: number }>>({ kind: "loading" });
@@ -106,31 +106,44 @@ function summaryStatus(profile: ProfileSummary): { label: string; variant: Badge
     const status = fixedSummaryStatus(profile.status);
     if (!profile.enabled) return { label: "Остановлен", variant: "neutral", detail: <span>Профиль выключен.</span> };
     if (!status) return { label: "Ожидание", variant: "warning", detail: <span>Статус ещё не получен.</span> };
-    const detail = <span>Готовы {status.ready ?? 0} из {status.total ?? 0}; ожидают {status.waiting ?? 0}; ошибок {status.errors ?? 0}.{status.lastScanAt ? ` Последний проход: ${new Date(status.lastScanAt).toLocaleString()}.` : ""}</span>;
+    const report = status.detail as { waitingReason?: unknown; lastError?: unknown } | null;
+    const detail = <div className="grid gap-1">
+      <span>Готовы {status.ready ?? 0} из {status.total ?? 0}; ожидают {status.waiting ?? 0}; ошибок {status.errors ?? 0}.{status.lastScanAt ? ` Последний проход: ${new Date(status.lastScanAt).toLocaleString()}.` : ""}</span>
+      {typeof report?.waitingReason === "string" && report.waitingReason !== "live_disabled" && <span>Причина ожидания: {report.waitingReason.slice(0, 120)}</span>}
+      {report?.lastError != null && <span>Последняя ошибка: {pendingErrorMessage(report.lastError)}</span>}
+    </div>;
     if (status.state === "error") return { label: "Ошибка", variant: "danger", detail };
     if (status.state === "waiting") {
-      const disabled = (status.detail as { waitingReason?: string } | null)?.waitingReason === "live_disabled";
+      const disabled = report?.waitingReason === "live_disabled";
       return { label: disabled ? "Live выключен" : "Ожидание", variant: "warning", detail };
     }
     if (status.state === "warming") return { label: `Прогрев ${status.ready ?? 0}/${status.total ?? 0}`, variant: "warning", detail };
+    if (!status.ready) return { label: "Ожидание", variant: "warning", detail };
     if ((status.ready ?? 0) < (status.total ?? 0) || status.state === "partial") return { label: `Активны ${status.ready ?? 0} из ${status.total ?? 0}`, variant: "warning", detail };
     if (status.state === "ready") return { label: "Активно", variant: "success", detail };
     return { label: "Ожидание", variant: "warning", detail };
   }
   const summary = profile.liveReadinessSummary;
+  const failed = profile.pendingStatus === "error" || profile.status === "error" || profile.activeStatus === "error";
   const detail = <div className="grid gap-1">
     {profile.blockingReason && <span>{blockingReasonText(profile.blockingReason)}</span>}
+    {profile.pendingError != null && <span>{profile.pendingStatus === "waiting_resource" ? "Ожидание" : "Последняя ошибка"}: {pendingErrorMessage(profile.pendingError)}</span>}
     {summary && <span>Готовы {summary.readyInstruments} из {summary.totalInstruments}; ожидают {summary.waitingInstruments}.</span>}
     {summary?.waitingReasons?.map((entry, index) => <span key={index}>{entry.reason}: {entry.count}</span>)}
     {profile.meanExpectancy != null && <span>Среднее МО: {profile.meanExpectancy.toFixed(2)} R</span>}
     {profile.updatedAt && <span>Обновлено: {new Date(profile.updatedAt).toLocaleString()}</span>}
   </div>;
-  if (profile.activeStatus === "error") return { label: "Ошибка", variant: "danger", detail };
+  if (profile.status === "stopping") return { label: "Остановка", variant: "warning", detail };
+  if (!profile.desiredRunning) return { label: "Остановлен", variant: "neutral", detail };
+  if (profile.blockingReason) return { label: profile.blockingReason === "global_live_disabled" ? "Live выключен" : "Нет допуска", variant: "warning", detail };
   if (profile.activeStatus === "active") {
-    if (summary && summary.totalInstruments > 0 && summary.readyInstruments < summary.totalInstruments) return { label: `Активны ${summary.readyInstruments} из ${summary.totalInstruments}`, variant: "warning", detail };
+    const partial = summary && summary.readyInstruments < summary.totalInstruments;
+    const label = partial ? `Активны ${summary.readyInstruments} из ${summary.totalInstruments}` : "Активно";
+    if (failed) return { label: `${label} · Ошибка замены`, variant: "warning", detail };
+    if (partial) return { label, variant: "warning", detail };
     return { label: "Активно", variant: "success", detail };
   }
-  if (!profile.desiredRunning) return { label: "Остановлен", variant: "neutral", detail };
+  if (failed) return { label: "Ошибка", variant: "danger", detail };
   if (profile.pendingStatus === "warming") return { label: "Прогрев", variant: "warning", detail };
   return { label: "Ожидание", variant: "warning", detail };
 }

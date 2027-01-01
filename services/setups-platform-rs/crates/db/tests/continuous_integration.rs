@@ -835,6 +835,22 @@ async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_fa
         let (live,fixed,total)=db::profiles::summary_page(&pool,OWNER,100,50,false).await.unwrap();
         assert_eq!((live.len(),fixed.len(),total),(1,49,202));
         assert_eq!(live[0]["kind"],"manual");
+        let fixed_id = fixed[0]["id"].as_i64().unwrap();
+        let active_page = || db::profiles::summary_page(&pool,OWNER,0,50,true);
+        setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
+        setups_db::fixed_profiles::set_status(&pool,fixed_id,"partial",1,2,1,0,None).await.unwrap();
+        let (_,visible,_) = active_page().await.unwrap();
+        assert_eq!(visible.len(),1);
+        assert_eq!(visible[0]["id"],fixed_id);
+        for enabled in [false,true] {
+            setups_db::fixed_profiles::set_enabled(&pool,OWNER,fixed_id,enabled).await.unwrap();
+            assert!(active_page().await.unwrap().1.is_empty());
+        }
+        setups_db::fixed_profiles::set_status(&pool,fixed_id,"ready",2,2,0,0,None).await.unwrap();
+        assert_eq!(active_page().await.unwrap().1.len(),1);
+        setups_db::settings_set(&pool,"live",&json!({"enabled":false})).await.unwrap();
+        let (live,fixed,total) = active_page().await.unwrap();
+        assert!(live.is_empty() && fixed.is_empty() && total==0);
     }).await;
 }
 

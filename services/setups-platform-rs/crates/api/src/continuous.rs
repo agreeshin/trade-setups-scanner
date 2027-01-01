@@ -365,6 +365,7 @@ async fn profiles_summary(State(state):State<Arc<ContinuousState>>,headers:Heade
                 "status":item["status"],
                 "activeStatus":item["activeStatus"],
                 "pendingStatus":item["pendingStatus"],
+                "pendingError":item["pendingError"],
                 "pendingGenerationId":item["pendingGenerationId"],
                 "activeGenerationId":item["activeGenerationId"],
                 "blockingReason":item["blockingReason"],

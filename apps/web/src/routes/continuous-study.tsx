@@ -159,7 +159,7 @@ function SlotIncumbent({ slot, available }: { slot: ContinuousSlot; available: b
   </Tooltip>;
 }
 
-function pendingErrorMessage(value: unknown): string | null {
+export function pendingErrorMessage(value: unknown): string | null {
   if (value === undefined || value === null) return null;
   if (typeof value === "string" && value.trim()) return value.slice(0, 300);
   if (typeof value === "object" && !Array.isArray(value)) {

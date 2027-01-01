@@ -390,7 +390,7 @@ async fn page_in(tx: &mut Transaction<'_, Postgres>, owner: &str, algorithm: Opt
       'pendingAttempts',coalesce(n.live_init_attempts,c.live_init_attempts),
       'attemptLimit',coalesce(n.live_init_attempt_limit,c.live_init_attempt_limit),
       'initializationStatus',coalesce(n.live_init_status,c.live_init_status),
-      'inResearchQueue',s.enabled,'updatedAt',p.updated_at)
+      'inResearchQueue',s.enabled,'updatedAt',greatest(p.updated_at,s.updated_at))
       from adaptive_profiles p join adaptive_live_permissions a using(owner_id,algorithm_id)
       join continuous_slots s on s.id=p.id join continuous_generations c on c.id=p.accepted_generation_id
       left join continuous_generations g on g.id=s.active_generation_id

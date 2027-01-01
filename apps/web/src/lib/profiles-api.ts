@@ -62,6 +62,7 @@ export interface ProfileSummary {
   status?: string | FixedProfileStatus | null;
   activeStatus?: "active" | "inactive" | "error" | null;
   pendingStatus?: string | null;
+  pendingError?: unknown;
   pendingGenerationId?: number | null;
   pendingStudyId?: number | null;
   activeGenerationId?: number | null;
