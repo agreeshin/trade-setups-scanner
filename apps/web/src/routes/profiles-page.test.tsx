@@ -28,7 +28,10 @@ const registry = {
 
 beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn((path: string) => {
-    if (path === "/v1/profiles") return Promise.resolve(Response.json({ profiles: summary }));
+    if (path.startsWith("/v1/profiles?")) {
+      const profiles = path.endsWith("active=true") ? [summary[0], summary[2]] : summary;
+      return Promise.resolve(Response.json({ profiles, total: profiles.length }));
+    }
     if (path === "/v1/algorithms?scope=manual") return Promise.resolve(Response.json({ algorithms: [{ id: "triangles_bullish", name: "Бычьи треугольники", externalName: "Бычьи треугольники" }, { id: "triangles_bearish", name: "Медвежьи треугольники" }] }));
     if (path === "/v1/telegram/channels") return Promise.resolve(Response.json(registry));
     return Promise.resolve(Response.json({}));
@@ -74,9 +77,30 @@ it("filters to running profiles only without offering any controls", async () =>
   await screen.findByRole("table", { name: "Сводные профили" });
   expect(within(table()).queryByRole("button")).toBeNull();
   fireEvent.change(screen.getByRole("combobox", { name: "Фильтр профилей" }), { target: { value: "active" } });
-  expect(rows()).toHaveLength(3);
+  await screen.findByText("Профили: 1–2 из 2");
+  expect(rows()).toHaveLength(2);
+  expect(within(table()).queryByText("Прогрев")).toBeNull();
   expect(within(table()).queryByText("Остановлен")).toBeNull();
   expect(within(table()).queryByText("Профиль 2")).toBeNull();
+});
+
+it("loads the next server page and resets the offset when filtering", async () => {
+  const original = globalThis.fetch;
+  vi.stubGlobal("fetch", vi.fn((path: string) => {
+    if (path.endsWith("active=false")) {
+      const offset = Number(new URLSearchParams(path.split("?")[1]).get("offset"));
+      const profiles = Array.from({ length: offset ? 1 : 50 }, (_, i) => ({ ...summary[0], id: `adaptive-${offset+i}`, profileId: offset+i }));
+      return Promise.resolve(Response.json({ profiles, total: 51 }));
+    }
+    return original(path);
+  }));
+  render(<ProfilesPage />);
+  fireEvent.click(await screen.findByRole("button", { name: "Далее" }));
+  await screen.findByText("Профили: 51–51 из 51");
+  expect(rows()).toHaveLength(1);
+  fireEvent.change(screen.getByRole("combobox", { name: "Фильтр профилей" }), { target: { value: "active" } });
+  await screen.findByText("Профили: 1–2 из 2");
+  expect(vi.mocked(fetch).mock.calls.at(-1)?.[0]).toBe("/v1/profiles?offset=0&limit=50&active=true");
 });
 
 it("shows the effective Telegram route per profile: inherited, custom or not sent", async () => {

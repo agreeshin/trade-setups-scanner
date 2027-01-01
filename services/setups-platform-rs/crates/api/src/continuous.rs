@@ -12,7 +12,6 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use setups_db::continuous::{self as db, ADMIN_OWNER};
-use setups_db::fixed_profiles;
 use setups_domain::parameter_metadata::{AdaptiveLivePath, algorithm_registration, numeric_parameters};
 use setups_optimizer::{ContinuousContext, StudyRequest};
 use std::{
@@ -335,17 +334,21 @@ struct LivePermissionRequest {enabled:bool}
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 struct ManualProfileRequest {study_id:i64}
 
-async fn profiles_summary(State(state):State<Arc<ContinuousState>>,headers:HeaderMap)->Response {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SummaryQuery {offset:Option<i64>,limit:Option<i64>,active:Option<bool>}
+
+async fn profiles_summary(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,query:Result<Query<SummaryQuery>,QueryRejection>)->Response {
     if let Err(error)=guard_auth(&state.auth,&headers,false) {return error;}
-    let adaptive=match db::profiles::list(&state.pool,ADMIN_OWNER,None,0,100).await {
-        Ok(value)=>value,Err(error)=>return failure("profile summary",error),
-    };
-    let fixed=match fixed_profiles::list(&state.pool,ADMIN_OWNER,None).await {
+    let Ok(Query(query))=query else {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_query"}));};
+    let offset=query.offset.unwrap_or(0);
+    let limit=query.limit.unwrap_or(50);
+    if offset<0 || !(1..=100).contains(&limit) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_query"}));}
+    let (adaptive,fixed,total)=match db::profiles::summary_page(&state.pool,ADMIN_OWNER,offset,limit,query.active.unwrap_or(false)).await {
         Ok(value)=>value,Err(error)=>return failure("profile summary",error),
     };
     let mut profiles:Vec<Value>=Vec::new();
-    if let Some(items)=adaptive.get("profiles").and_then(Value::as_array) {
-        for item in items {
+    for item in adaptive {
             let kind=match item.get("kind").and_then(Value::as_str) {Some("manual")=>"manual",_=>"adaptive"};
             profiles.push(json!({
                 "id":format!("{kind}-{}",item["id"]),
@@ -367,10 +370,8 @@ async fn profiles_summary(State(state):State<Arc<ContinuousState>>,headers:Heade
                 "liveReadinessSummary":item["liveReadinessSummary"],
                 "updatedAt":item["updatedAt"],
             }));
-        }
     }
-    if let Some(items)=fixed.get("profiles").and_then(Value::as_array) {
-        for item in items {
+    for item in fixed {
             profiles.push(json!({
                 "id":format!("fixed-{}",item["id"]),
                 "kind":"fixed",
@@ -378,15 +379,13 @@ async fn profiles_summary(State(state):State<Arc<ContinuousState>>,headers:Heade
                 "algorithmId":item["algorithmId"],
                 "label":item["label"],
                 "algorithmVersion":item["algorithmVersion"],
-                "params":item["params"],
                 "fixedAnalytics":item["fixedAnalytics"],
                 "enabled":item["enabled"],
                 "status":item["status"],
                 "updatedAt":item["updatedAt"],
             }));
-        }
     }
-    response(StatusCode::OK,json!({"profiles":profiles}))
+    response(StatusCode::OK,json!({"profiles":profiles,"total":total,"offset":offset,"limit":limit}))
 }
 
 async fn manual_profile_create(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,body:String)->Response {

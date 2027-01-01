@@ -2,18 +2,20 @@ import { useEffect, useMemo, useState } from "react";
 import { Alert } from "../components/ui/alert";
 import { Badge, type BadgeVariant } from "../components/ui/badge";
 import { PageHeader } from "../components/ui/page-header";
+import { Pagination } from "../components/ui/pagination";
 import { Select } from "../components/ui/select";
 import { Spinner } from "../components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { Tooltip } from "../components/ui/tooltip";
 import { fetchPlatform, type PlatformState } from "../lib/platform-api";
-import { fixedSummaryStatus, listProfileSummary, type ProfileSummary } from "../lib/profiles-api";
+import { fixedSummaryStatus, listProfileSummary, profilePageSize, type ProfileSummary } from "../lib/profiles-api";
 import { errorText } from "./platform-controls";
 import { effectiveTelegram, useTelegramRegistry } from "./telegram-channels";
 import { blockingReasonText } from "./continuous-study";
 
 export function ProfilesPage() {
-  const [state, setState] = useState<PlatformState<{ profiles: ProfileSummary[] }>>({ kind: "loading" });
+  const [state, setState] = useState<PlatformState<{ profiles: ProfileSummary[]; total: number }>>({ kind: "loading" });
+  const [offset, setOffset] = useState(0);
   const [filter, setFilter] = useState<"all" | "active">("all");
   const telegram = useTelegramRegistry(true);
   const [algorithms, setAlgorithms] = useState<PlatformState<{ algorithms: { id: string; name: string; externalName?: string }[] }>>({ kind: "loading" });
@@ -31,8 +33,12 @@ export function ProfilesPage() {
       const current = new AbortController();
       request = current;
       try {
-        const next = await listProfileSummary(current.signal);
+        const next = await listProfileSummary(current.signal, offset, filter === "active");
         if (disposed || current.signal.aborted) return;
+        if (offset > 0 && offset >= next.total) {
+          setOffset(Math.max(0, Math.ceil(next.total / profilePageSize) - 1) * profilePageSize);
+          return;
+        }
         setState({ kind: "ready", data: next });
         const active = next.profiles.some((profile) => profile.kind === "fixed" ? profile.enabled : profile.desiredRunning);
         timer = setTimeout(() => { void load(); }, active ? 3000 : 15000);
@@ -44,13 +50,17 @@ export function ProfilesPage() {
     void load();
     document.addEventListener("visibilitychange", visibility);
     return () => { disposed = true; request?.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", visibility); };
-  }, []);
+  }, [offset, filter]);
   const names = useMemo(() => new Map(algorithms.kind === "ready" ? algorithms.data.algorithms.map((algorithm) => [algorithm.id, algorithm.externalName ?? algorithm.name] as const) : []), [algorithms]);
-  const profiles = state.kind === "ready" ? state.data.profiles.filter((profile) => filter === "all" || (profile.kind === "fixed" ? profile.enabled : profile.desiredRunning)) : [];
+  const profiles = state.kind === "ready" ? state.data.profiles : [];
+  function changePage(next: number) {
+    setState({ kind: "loading" });
+    setOffset(next);
+  }
   return <section aria-labelledby="profiles-heading" className="grid gap-4">
     <PageHeader id="profiles-heading" title="Профили" description="Сводная картина всех профилей, которые выпускают сетапы и передают их в Telegram. Колонка Telegram показывает эффективные адресата: унаследованные от алгоритма, собственные или «Не отправляется». Страница только отображает статусы; управление остаётся на странице «Алгоритмы»." />
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <Select aria-label="Фильтр профилей" value={filter} onChange={(event) => setFilter(event.target.value === "active" ? "active" : "all")}>
+      <Select aria-label="Фильтр профилей" value={filter} onChange={(event) => { changePage(0); setFilter(event.target.value === "active" ? "active" : "all"); }}>
         <option value="all">Все профили</option>
         <option value="active">Активные</option>
       </Select>
@@ -73,6 +83,9 @@ export function ProfilesPage() {
           </TableRow>;
         })}</TableBody>
       </Table></div>}
+      <Pagination label="Страницы профилей" page={offset / profilePageSize + 1} pages={Math.ceil(state.data.total / profilePageSize)}
+        summary={`Профили: ${profiles.length ? offset + 1 : 0}–${offset + profiles.length} из ${state.data.total}`}
+        onPrev={() => changePage(offset - profilePageSize)} onNext={() => changePage(offset + profilePageSize)} />
     </>}
   </section>;
 }

@@ -141,7 +141,7 @@ export const setFixedProfileEnabled = (id: number, enabled: boolean, signal: Abo
 export const deleteFixedProfile = (id: number, signal: AbortSignal) =>
   request<{ id: number; status: string }>(`/v1/fixed-profiles/${id}`, signal, "DELETE");
 
-export async function listProfileSummary(signal: AbortSignal): Promise<{ profiles: ProfileSummary[] }> {
-  const result = await request<{ profiles?: ProfileSummary[] }>("/v1/profiles", signal);
-  return { profiles: Array.isArray(result.profiles) ? result.profiles : [] };
+export const profilePageSize = 50;
+export function listProfileSummary(signal: AbortSignal, offset: number, active: boolean) {
+  return request<{ profiles: ProfileSummary[]; total: number }>(`/v1/profiles?offset=${offset}&limit=${profilePageSize}&active=${active}`, signal);
 }

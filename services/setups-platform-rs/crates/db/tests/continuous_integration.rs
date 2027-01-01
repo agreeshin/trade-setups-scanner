@@ -800,6 +800,30 @@ async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_fa
                 assert_eq!(legacy["profiles"][0]["selectedCell"], old_cell);
             }
         }
+        sqlx::query("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled)
+            select $1,$2,'1.1.1',jsonb_build_object('windowMinutes',i),true from generate_series(1,101) i")
+            .bind(OWNER).bind(ALGORITHM).execute(&pool).await.unwrap();
+        let (live,fixed,total)=db::profiles::summary_page(&pool,OWNER,0,100,false).await.unwrap();
+        assert_eq!((live.len(),fixed.len(),total),(3,97,104));
+        assert!(fixed.iter().all(|p|p.get("params").is_none()));
+        let (live,tail,total)=db::profiles::summary_page(&pool,OWNER,100,100,false).await.unwrap();
+        assert_eq!((live.len(),tail.len(),total),(0,4,104));
+        assert!(fixed[96]["id"].as_i64().unwrap()<tail[0]["id"].as_i64().unwrap());
+        let (_,fixed,_)=db::profiles::summary_page(&pool,OWNER,0,100,true).await.unwrap();
+        assert!(fixed.is_empty(),"enabled alone does not mean ready");
+        for _ in 0..98 {
+            let source = study(&pool, OWNER, ALGORITHM, "completed", None, None).await;
+            let slot:i64=sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day,kind,status)
+                values($1,$2,1,'manual_profile','stopped') returning id")
+                .bind(OWNER).bind(ALGORITHM).fetch_one(&pool).await.unwrap();
+            let g=generation(&pool,OWNER,ALGORITHM,slot,"completed").await;
+            sqlx::query("update continuous_generations set kind='manual_profile',accepted=true where id=$1").bind(g).execute(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,desired_running,accepted_generation_id,kind,source_study_id)
+                values($1,$2,$3,1,false,$4,'manual',$5)").bind(slot).bind(OWNER).bind(ALGORITHM).bind(g).bind(source).execute(&pool).await.unwrap();
+        }
+        let (live,fixed,total)=db::profiles::summary_page(&pool,OWNER,100,50,false).await.unwrap();
+        assert_eq!((live.len(),fixed.len(),total),(1,49,202));
+        assert_eq!(live[0]["kind"],"manual");
     }).await;
 }
 
