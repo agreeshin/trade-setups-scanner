@@ -349,6 +349,12 @@ async fn manual_archive_metrics_reach_live_profile() {
             if mode == "mean" {
                 use continuous::readmission::{grant, LiveReadmissionOutcome, LiveReadmissionRequest};
                 let anchor = 60 * 86400;
+                use setups_db::telegram;
+                telegram::set_config(&pool,0,true,"https://relay.example").await.unwrap();
+                telegram::routes::sync_channels(&pool,"admin",&json!([{"id":"fixture","name":"Test",
+                    "telegramTitle":"Test","maskedChatId":"***","status":"ready","isDefault":false}])).await.unwrap();
+                telegram::routes::set_route(&pool,"admin",algorithm,&["fixture".into()],"immediate",&Default::default()).await.unwrap();
+                let at = chrono::Utc::now().timestamp().div_euclid(60)*60;
                 for original in [&slot, &pinned] {
                     let candidate = live::pending_adaptive_slots(&pool,"admin").await.unwrap().into_iter()
                         .find(|s| s.profile.generation_id == original.generation_id).unwrap();
@@ -380,7 +386,40 @@ async fn manual_archive_metrics_reach_live_profile() {
                     let lease = live::claim_pending_warmup_at(&pool,&restored,"manual-restored",anchor+3600).await.unwrap().unwrap();
                     assert_eq!(lease.attempt, 4);
                     assert_eq!(lease.initialization, origin.unwrap());
-                    assert!(live::release_pending_warmup(&pool,&lease).await.unwrap());
+                    assert!(live::report_warmup(&pool,&lease,"ready",Some(at-60),None).await.unwrap());
+                    let key = "bybit/linear/ABC";
+                    let checkpoint = AdaptiveCheckpoint { generation_id: original.generation_id, next_open_unix: at-60,
+                        last_raw_open_unix: None, last_raw_cluster_time: None };
+                    assert!(live::promote_pending(&pool,&lease,None,
+                        &[live::CheckpointExpectation { instrument_key:key.into(), checkpoint:None }],at-60,
+                        &[live::InitialAdaptiveCheckpoint { instrument_key:key.into(), state:json!(checkpoint) }]).await.unwrap());
+                    let active = continuous::active_adaptive_slots(&pool,"admin").await.unwrap().into_iter()
+                        .find(|s| s.slot_id==original.slot_id).unwrap();
+                    let profile = LiveProfile::parse(&active).unwrap();
+                    let instrument = AdaptiveInstrument { exchange:"bybit".into(),category:"linear".into(),symbol:"ABC".into() };
+                    let raw = setups_domain::SpikeSetup { algorithm_id:algorithm.into(),algorithm_version:version.into(),
+                        open_time_unix:at-60,close_time_unix:at,close_price:"100".into(),params:profile.params,details:None };
+                    let mut recommendation = (*profile.recommendation).clone();
+                    recommendation["rawSignalAt"] = json!(at);
+                    recommendation["recommendedEntryAt"] = json!(at+recommendation["timeShiftMinutes"].as_i64().unwrap()*60);
+                    let mut rows = [AdaptiveSetup { identity:adaptive_setup_identity(&profile.fence,&instrument,at),raw:raw.clone(),recommendation }];
+                    let next = AdaptiveCheckpoint { generation_id:original.generation_id,next_open_unix:at,
+                        last_raw_open_unix:Some(at-60),last_raw_cluster_time:Some(at) };
+                    let store = PgAdaptiveStore {pool:&pool,slot:&active};
+                    assert_eq!(store.commit_page(&profile.fence,&instrument,Some(&checkpoint),&next,&mut rows).await.unwrap().unwrap().len(),1);
+                    let (saved,payload):(Value,Value) = sqlx::query_as("select l.recommendation,o.payload from live_setups l
+                        join telegram_delivery_outbox o on o.setup_id=l.id where l.adaptive_slot_id=$1 and l.adaptive_generation_id=$2")
+                        .bind(original.slot_id).bind(original.generation_id).fetch_one(&pool).await.unwrap();
+                    assert_eq!(saved,payload["recommendation"]);
+                    assert_eq!(saved["studyId"],original.study_id);
+                    assert_eq!(saved["recommendedEntryAt"],at+180);
+                    for field in ["tpPct","slPct","rawR","meanR","provenance"] {
+                        assert_eq!(saved[field],original.result["recommendation"][field]);
+                    }
+                    let caption = crate::adaptive::recommendation_current_telegram_caption(&instrument,&raw,&saved,&payload["studyPresentation"]).unwrap();
+                    assert!(caption.text.contains("TP = 2%, SL = 1%"));
+                    assert!(caption.text.contains(&format!("Исследование №{} от 02.01.1970",original.study_id)));
+                    assert!(caption.text.contains(&chrono::DateTime::from_timestamp(at+180,0).unwrap().format("%H:%M:%S UTC").to_string()));
                 }
             }
             pinned.manual = false;

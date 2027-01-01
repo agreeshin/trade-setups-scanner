@@ -2270,7 +2270,8 @@ pub(super) mod tests {
                 .bind(slot.study_id).fetch_one(&pool).await.unwrap();
             let recommendation: setups_domain::AdaptiveRecommendationSnapshot=serde_json::from_value(first[0].recommendation.clone()).unwrap();
             let objective=ExpectancyObjective::from_recommendation(&recommendation).unwrap();
-            let snapshot=json!({"revision":1,"source":"initial","sourceRevision":null,"observationCutoff":recommendation.provenance.observation_cutoff,
+            let snapshot=json!({"revision":1,"studyId":slot.study_id,"generationId":slot.generation_id,
+                "source":"initial","sourceRevision":null,"observationCutoff":recommendation.provenance.observation_cutoff,
                 "tpPct":recommendation.tp_pct,"slPct":recommendation.sl_pct,"objective":objective,"originalSnapshotHash":recommendation.provenance.snapshot_hash});
             sqlx::query("insert into study_current_presentations(study_id,owner_id,source_identity,snapshot,numerical,png,png_sha256) values($1,'admin',$2,$3,'{}',$4,$5)")
                 .bind(slot.study_id).bind(identity).bind(snapshot).bind(b"corrupt optional png".as_slice()).bind("0".repeat(64)).execute(&pool).await.unwrap();
