@@ -222,7 +222,7 @@ pub async fn commit_fixed_profile_setup(
     symbol: &str,
     setup: &setups_domain::SpikeSetup,
     profile_id: i64,
-    fixed_analytics: &Value,
+    fixed_analytics: Option<&Value>,
 ) -> Result<Option<i64>, DbError> {
     let key = format!("{exchange}/{category}/{symbol}");
     if key.len() > 400
@@ -242,9 +242,12 @@ pub async fn commit_fixed_profile_setup(
         .map_err(|error| DbError::Json(error.to_string()))?;
     let mut tx = pool.begin().await?;
     let profile = sqlx::query(
-        "select params,algorithm_version,enabled,delete_requested from fixed_live_profiles where id=$1 and owner_id='admin' for share",
+        "select params,algorithm_version,enabled,delete_requested from fixed_live_profiles
+         where id=$1 and owner_id='admin' and algorithm_id=$2 and fixed_analytics is not distinct from $3 for share",
     )
     .bind(profile_id)
+    .bind(&setup.algorithm_id)
+    .bind(fixed_analytics)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(profile) = profile else {
@@ -291,7 +294,7 @@ pub async fn commit_fixed_profile_setup(
     let params = serde_json::to_value(&setup.params).map_err(crate::json_error)?;
     let fixed = setups_domain::parameter_metadata::fixed_analytics(
         &setup.algorithm_id,
-        Some(fixed_analytics),
+        fixed_analytics,
     )
     .map_err(|e| DbError::Json(e.into()))?;
     let id: Option<i32> = sqlx::query_scalar(

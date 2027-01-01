@@ -566,6 +566,72 @@ async fn delayed_final_publication_case(restart: bool) {
 }
 
 #[tokio::test]
+async fn identical_detectors_keep_separate_owners_plans_and_cooldowns() {
+    let Some(db) = Database::new().await else { return };
+    let pool = &db.pool;
+    let mut detector = algorithms().remove(0);
+    let AlgorithmParams::Spike(p) = &mut detector.params else { unreachable!() };
+    p.price_growth_pct = "6".into();
+    settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+    settings_set(pool, "notifications", &json!({"maxAgeSeconds":3600})).await.unwrap();
+    let plan = |tp| json!({"direction":"long","tpPct":tp,"slPct":2,"timeShiftMinutes":0,"priceChangePct":null});
+    let create = async |analytics: Option<Value>| sqlx::query_scalar::<_,i64>(
+        "insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,fixed_analytics,enabled)
+         values('admin',$1,$2,$3,$4,true) returning id")
+        .bind(detector.params.algorithm_id()).bind(detector.params.algorithm_version())
+        .bind(json!(detector.params)).bind(analytics).fetch_one(pool).await.unwrap();
+    let a = create(Some(plan(4))).await;
+    let b = create(Some(plan(6))).await;
+    let watch = create(None).await;
+    let first = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 120;
+    let origin = first - 1500 * 60;
+    let fixture = Fixture::new(bars(origin, 1500)).await;
+    let item = item(1);
+    let mut runtime = Runtime::default();
+    let profiles = active_live_algorithms(pool).await.unwrap();
+    runtime.sync(vec![item.clone()], &profiles, usize::MAX).unwrap();
+    let (id, mut entry) = runtime.take(true).unwrap();
+    finish_work(&db, &fixture, &mut entry, &profiles).await;
+    runtime.put(id, entry);
+    sqlx::query("update fixed_live_profiles set fixed_analytics=$2 where id=$1")
+        .bind(b).bind(plan(8)).execute(pool).await.unwrap();
+    let profiles = active_live_algorithms(pool).await.unwrap();
+    runtime.sync(vec![item.clone()], &profiles, usize::MAX).unwrap();
+    assert!(runtime.entries[&id].symbol.is_some());
+    let mut bar = bars(first, 1).remove(0);
+    bar.close = "110".into();
+    fixture.feed.lock().unwrap().insert(bar);
+    let source = ArrayCandleSource::new(fixture.feed.lock().unwrap().bars.clone());
+    let replay = replay_run(ReplayRunOptions { source:&source, from_unix:first, to_unix:first+60,
+        params:Some(detector.params.clone()), last_setup_unix:None, warmup_unix:Some(origin), cancel:None }).await.unwrap();
+    assert_eq!(replay.setups.len(), 1);
+    let signal = &replay.setups[0];
+    assert_eq!(setups_db::continuous::outbox::commit_fixed_profile_setup(pool, &item.exchange,
+        &item.category, &item.symbol, signal, b, Some(&plan(6))).await.unwrap(), None);
+    assert!(saved_setups(pool, &item.symbol, 0).await.is_empty());
+    runtime.entries.get_mut(&id).unwrap().next_poll = Instant::now();
+    prefetch(&mut runtime, &fixture.client, &AtomicBool::new(false)).await.unwrap();
+    let (_, mut entry) = runtime.take(false).unwrap();
+    finish_work(&db, &fixture, &mut entry, &profiles).await;
+    runtime.put(id, entry);
+    assert_eq!(saved_setups(pool, &item.symbol, 0).await, vec![comparable_setup(signal); 3]);
+    let owners: Vec<(i64,Option<f64>)> = sqlx::query_as("select s.fixed_profile_id,(s.fixed_recommendation->>'tpPct')::float8
+        from live_setups s join adaptive_notification_outbox o on o.setup_id=s.id
+        where o.fixed_config->'profileId'=to_jsonb(s.fixed_profile_id) and o.payload->'fixedRecommendation'=s.fixed_recommendation
+        order by s.fixed_profile_id").fetch_all(pool).await.unwrap();
+    assert_eq!(owners, [(a,Some(4.0)),(b,Some(8.0)),(watch,None)]);
+    setups_db::fixed_profiles::set_enabled(pool, "admin", watch, false).await.unwrap();
+    let replacement = create(Some(plan(10))).await;
+    let profiles = active_live_algorithms(pool).await.unwrap();
+    runtime.sync(vec![item.clone()], &profiles, usize::MAX).unwrap();
+    assert!(runtime.entries[&id].symbol.is_none());
+    let loaded = Symbol::load(pool, &item, &profiles, first+120, first+120).await.unwrap();
+    assert_eq!(loaded.profiles.iter().map(|p| (p.algorithm.profile_id.unwrap(), p.previous_setup)).collect::<Vec<_>>(),
+        [(a,Some(first)),(b,Some(first)),(replacement,None)]);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn fixed_profiles_publish_only_their_own_closed_minute_after_shared_warmup() {
     let Some(db) = Database::new().await else {
         return;

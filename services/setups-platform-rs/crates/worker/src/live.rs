@@ -185,6 +185,7 @@ pub async fn live_scan_once<S: CandleSource>(
             params.algorithm_id(),
             params.algorithm_version(),
             &params_value,
+            None,
         )
         .await?;
         let run = replay_run(ReplayRunOptions {

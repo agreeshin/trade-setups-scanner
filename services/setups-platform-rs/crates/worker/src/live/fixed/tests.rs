@@ -650,6 +650,7 @@ async fn postgres_fixed_batch_rolls_back_errors_stop_config_and_checkpoint_confl
                 profile.algorithm.params.algorithm_id(),
                 profile.algorithm.params.algorithm_version(),
                 &serde_json::to_value(&profile.algorithm.params).unwrap(),
+                profile.algorithm.profile_id,
             )
             .await
             .unwrap(),

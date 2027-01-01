@@ -184,6 +184,7 @@ impl Symbol {
                 algorithm.params.algorithm_id(),
                 algorithm.params.algorithm_version(),
                 &serde_json::to_value(&algorithm.params)?,
+                algorithm.profile_id,
             )
             .await?;
             profiles.push(Profile {
@@ -459,9 +460,7 @@ async fn persist(
             .ok_or_else(|| invalid("fixed live setup profile index missing"))?;
         // None is deliberately NOT treated as proof of current permission: the
         // post-write settings/checkpoint fence below still has to succeed.
-        if let (Some(profile_id), Some(fixed_analytics)) =
-            (profile.algorithm.profile_id, profile.algorithm.fixed_analytics.as_ref())
-        {
+        if let Some(profile_id) = profile.algorithm.profile_id {
             setups_db::continuous::outbox::commit_fixed_profile_setup(
                 pool,
                 &item.exchange,
@@ -469,7 +468,7 @@ async fn persist(
                 &item.symbol,
                 setup,
                 profile_id,
-                fixed_analytics,
+                profile.algorithm.fixed_analytics.as_ref(),
             )
             .await?;
         } else {
@@ -606,7 +605,7 @@ struct Runtime {
     entries: HashMap<i64, Entry>,
     ready: VecDeque<i64>,
     cold: VecDeque<i64>,
-    signature: Option<String>,
+    signature: Option<Vec<(Option<i64>, String)>>,
     admitted_symbols: usize,
     admitted_history_bytes: usize,
 }
@@ -636,10 +635,9 @@ impl Runtime {
         }
         let signature = algorithms
             .iter()
-            .map(|a| a.config_hash.as_str())
-            .collect::<Vec<_>>()
-            .join("/");
-        if self.signature.as_deref() != Some(&signature) {
+            .map(|a| (a.profile_id, a.config_hash.clone()))
+            .collect::<Vec<_>>();
+        if self.signature.as_ref() != Some(&signature) {
             self.clear();
             self.signature = Some(signature);
         }
@@ -685,16 +683,13 @@ impl Runtime {
         }
         // Names/metadata do not alter rolling arithmetic and must not cause an
         // 820-symbol baseline rewarm. Refresh their cheap persistence fences.
-        for profile in self
+        for symbol in self
             .entries
             .values_mut()
             .filter_map(|e| e.symbol.as_mut())
-            .flat_map(|s| &mut s.profiles)
         {
-            if let Some(algorithm) = algorithms
-                .iter()
-                .find(|a| a.config_hash == profile.algorithm.config_hash)
-            {
+            // The ordered owner/hash signature above invalidates any membership change.
+            for (profile, algorithm) in symbol.profiles.iter_mut().zip(algorithms) {
                 profile.algorithm = algorithm.clone();
             }
         }
@@ -999,6 +994,7 @@ async fn work(
                     profile.algorithm.params.algorithm_id(),
                     profile.algorithm.params.algorithm_version(),
                     &serde_json::to_value(&profile.algorithm.params)?,
+                    profile.algorithm.profile_id,
                 )
                 .await?,
             );
@@ -1167,7 +1163,7 @@ async fn run_fixed(pool: &PgPool, client: &Arc<MarketDataClient>, stopped: &Arc<
                     let next_plan = json!([
                         next_algorithms
                             .iter()
-                            .map(|a| json!([a.config_hash, a.stored.as_deref().unwrap_or(&json!({}))]))
+                            .map(|a| json!([a.profile_id, a.config_hash, a.stored.as_deref()]))
                             .collect::<Vec<_>>(),
                         instruments
                     ])
