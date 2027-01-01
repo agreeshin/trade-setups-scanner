@@ -882,6 +882,13 @@ pub(crate) struct Enqueue<'a> {
     pub expires_at_unix: i64,
     pub payload: &'a Value,
 }
+/// A fixed direction alone is informational, even with a saved entry shift.
+pub fn confirmation_terms(payload: &Value) -> Option<&Value> {
+    payload.get("recommendation").filter(|r| !r.is_null()).or_else(|| {
+        payload.get("fixedRecommendation").filter(|r| r["tpPct"].is_number() && r["slPct"].is_number())
+    })
+}
+
 pub(crate) async fn enqueue(
     tx: &mut Transaction<'_, Postgres>,
     source: Enqueue<'_>,
@@ -919,8 +926,9 @@ pub(crate) async fn enqueue(
     let Some((_,_,_))=channels.first() else{return Ok(())};
     if sqlx::query_scalar::<_,bool>("select exists(select from telegram_outcomes where setup_id=$1) or exists(select from telegram_delivery_outbox where setup_id=$1)").bind(source.setup_id).fetch_one(&mut **tx).await? {return Ok(())}
     let mut payload=source.payload.clone();
-    let waiting=mode=="confirmed" && !payload["recommendation"].is_null();
-    let shift=if waiting {payload["recommendation"]["timeShiftMinutes"].as_i64().filter(|v|(0..=43200).contains(v)).ok_or_else(||DbError::Json("invalid Telegram entry shift".into()))?*60} else {0};
+    let terms=confirmation_terms(source.payload).filter(|_| mode=="confirmed");
+    let waiting=terms.is_some();
+    let shift=if let Some(plan)=terms {plan["timeShiftMinutes"].as_i64().filter(|v|(0..=43200).contains(v)).ok_or_else(||DbError::Json("invalid Telegram entry shift".into()))?*60} else {0};
     let target=source.raw_close_unix+shift;
     let expiry=source.expires_at_unix+shift;
     if payload["chartPresentation"]==crate::study_presentation::PRESENTATION && !payload["recommendation"].is_null() {
@@ -939,8 +947,8 @@ pub(crate) async fn enqueue(
     sqlx::query("insert into telegram_outcomes(setup_id,owner_id,channel_id,name,delivery_id,expires_at,status) select id,$2,$3,$4,$5,to_timestamp($6),case when $7 then 'waiting' else telegram_delivery_status end from live_setups where id=$1")
         .bind(source.setup_id).bind(source.owner_id).bind(channel).bind(name).bind(delivery).bind(expiry as f64).bind(inserted && waiting).execute(&mut **tx).await?;
     }
-    if admitted && waiting {
-        sqlx::query("insert into telegram_confirmation(setup_id,target,needs_price) values($1,$2,$3)").bind(source.setup_id).bind(target).bind(!payload["recommendation"]["priceChangePct"].is_null()).execute(&mut **tx).await?;
+    if admitted && let Some(plan)=terms {
+        sqlx::query("insert into telegram_confirmation(setup_id,target,needs_price) values($1,$2,$3)").bind(source.setup_id).bind(target).bind(!plan["priceChangePct"].is_null()).execute(&mut **tx).await?;
     }
     sqlx::query("select telegram_summary($1)").bind(source.setup_id).execute(&mut **tx).await?;
     Ok(())
@@ -1296,10 +1304,14 @@ mod tests {
     /// One admitted fixed/legacy setup of the fixture algorithm, enqueued the
     /// way the numeric fixed runtime does (profile id in the fence).
     async fn queue_profile_setup(pool: &PgPool, profile: Option<i64>, symbol: &str, now: i64) -> i32 {
+        queue_with_terms(pool,profile,symbol,now,json!({"direction":"short","tpPct":null,"slPct":null,"timeShiftMinutes":15,"priceChangePct":0})).await
+    }
+
+    async fn queue_with_terms(pool: &PgPool, profile: Option<i64>, symbol: &str, now: i64, fixed: Value) -> i32 {
         let setup: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,fixed_profile_id) values('bybit','linear',$1,'price_volume_spike',$5,'{}',to_timestamp($2::bigint),to_timestamp($3::bigint),'100','{}',$4) returning id")
             .bind(symbol).bind(now - 60).bind(now).bind(profile).bind(setups_domain::SPIKE_ALGORITHM_VERSION).fetch_one(pool).await.unwrap();
         let mut tx = pool.begin().await.unwrap();
-        let payload = json!({"instrument":{"exchange":"bybit","category":"linear","symbol":"X"},"raw":{},"recommendation":null});
+        let payload = json!({"instrument":{"exchange":"bybit","category":"linear","symbol":"X"},"raw":{},"recommendation":null,"fixedRecommendation":fixed});
         // The legacy scan carries the same fence shape without a profile id.
         let fence = json!({"algorithmVersion":setups_domain::SPIKE_ALGORITHM_VERSION,"params":{},"profileId":profile});
         enqueue(&mut tx, Enqueue { setup_id: setup, owner_id: "admin", algorithm_id: "price_volume_spike", slot_id: None, generation_id: None, config_revision: None,
@@ -1368,6 +1380,13 @@ mod tests {
         assert_eq!(routes::image_settings_for(pool, "admin", "price_volume_spike", None, Some(fixed_id)).await.unwrap(), custom);
         assert_eq!(routes::image_settings(pool, "admin", "price_volume_spike").await.unwrap(), TelegramImageSettings::default(), "algorithm route untouched");
         let overridden_fixed = queue_profile_setup(pool, Some(fixed_id), "FIXED2", now).await;
+        let planned = queue_with_terms(pool,Some(fixed_id),"PLANNED",now,json!({"direction":"short","tpPct":10,"slPct":2,"timeShiftMinutes":3,"priceChangePct":0})).await;
+        let timing:(i64,bool,i64,i64)=sqlx::query_as("select c.target,c.needs_price,extract(epoch from o.not_before)::bigint,extract(epoch from o.expires_at)::bigint from telegram_confirmation c join telegram_delivery_outbox o using(setup_id) where c.setup_id=$1")
+            .bind(planned).fetch_one(pool).await.unwrap();
+        assert_eq!(timing,(now+180,true,now+180,now+3780));
+        assert_eq!(status(planned).fetch_one(pool).await.unwrap(),"pending");
+        assert_eq!(sqlx::query_scalar::<_,String>("select status from telegram_outcomes where setup_id=$1").bind(planned).fetch_one(pool).await.unwrap(),"waiting");
+        let due = queue_with_terms(pool,Some(fixed_id),"DUE",now-180,json!({"direction":"short","tpPct":10,"slPct":2,"timeShiftMinutes":3,"priceChangePct":null})).await;
         assert_eq!(channels(overridden_fixed).fetch_one(pool).await.unwrap(), vec![Some("b".into())]);
         assert!(!sqlx::query_scalar::<_, bool>("select telegram_route_allows('admin','price_volume_spike',null,$1,'a')").bind(fixed_id).fetch_one(pool).await.unwrap());
 
@@ -1379,7 +1398,14 @@ mod tests {
 
         // Permission of a fixed-profile job follows the profile row, not the legacy settings row.
         let jobs = claim(pool, "route-worker", 10).await.unwrap();
+        assert!(!jobs.iter().any(|j|j.setup_id==i64::from(planned)));
+        let ready = jobs.iter().find(|j|j.setup_id==i64::from(due)).unwrap();
+        assert!(ready.waiting && ready.target==Some(now));
+        assert!(!permitted(pool,"route-worker",ready).await.unwrap());
+        assert!(confirm(pool,"route-worker",ready,Some(true)).await.unwrap());
+        assert!(permitted(pool,"route-worker",ready).await.unwrap());
         let job = jobs.iter().find(|job| job.setup_id == i64::from(overridden_fixed)).expect("claimed override job");
+        assert!(!job.waiting && job.target.is_none());
         assert_eq!(job.fixed_profile_id, Some(fixed_id));
         assert!(permitted(pool, "route-worker", job).await.unwrap());
         sqlx::query("update fixed_live_profiles set enabled=false where id=$1").bind(fixed_id).execute(pool).await.unwrap();

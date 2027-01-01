@@ -551,6 +551,18 @@ fn confirmed_triangle_replaces_entry_time_with_immediately_and_keeps_study_foote
     v2::validate_entities(&content.text, &content.entities).unwrap();
 }
 
+#[tokio::test]
+async fn confirmed_fixed_uses_saved_price_gate_without_fetching_the_next_minute() {
+    let market = setups_mdclient::MarketDataClient::new("http://127.0.0.1:1", "test");
+    let mut job = fixed_job(86_340);
+    job.target = Some(job.raw_close_unix);
+    for (gate,passed) in [(Some(0),true),(Some(1),false),(None,true)] {
+        job.payload["fixedRecommendation"] = serde_json::json!({"direction":"short","tpPct":10,"slPct":2,
+            "timeShiftMinutes":0,"priceChangePct":gate});
+        assert_eq!(addressed::check(&job,&market).await,Some(passed));
+    }
+}
+
 #[test]
 fn fixed_message_uses_frozen_terms_and_preserves_planless_watch() {
     let mut job = fixed_job(86_340);
@@ -569,6 +581,11 @@ fn fixed_message_uses_frozen_terms_and_preserves_planless_watch() {
         assert!(text.contains("TP = 20%, SL = 4% (от фактической цены входа)"));
         assert_eq!(text.contains("Заходить в сделку"), gate.is_some());
         assert!(text.contains(expected), "{text}");
+        let mut content = presentation(&text,None);
+        addressed::confirmed(&mut content,db::confirmation_terms(&job.payload).unwrap()).unwrap();
+        assert!(content.text.contains("Рекомендуемое время входа: сразу"));
+        assert!(content.text.contains("TP = 20%, SL = 4%"));
+        assert!(!content.text.contains("Заходить в сделку") && !content.text.contains("+15 мин"));
         assert!(!["Исследование", "матожидание", "Прогноз", "WATCH"].iter().any(|s| text.contains(s)));
     }
     job.payload["fixedRecommendation"]["slPct"] = serde_json::Value::Null;
