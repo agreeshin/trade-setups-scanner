@@ -1556,6 +1556,8 @@ fn validate_fixed_profile(
         if let Some(error) = validate_algorithm_params(&decoded) {
             return Err(error.to_string());
         }
+        setups_detector::shared::SharedProfile::validate_fixed(&decoded)
+            .map_err(|_| "invalid_params".to_owned())?;
         let normalized = serde_json::to_value(decoded).map_err(|_| "invalid_params".to_owned())?;
         let analytics = parameter_metadata::fixed_analytics(algorithm_id, analytics)
             .map_err(|_| "invalid_analytics".to_owned())?;

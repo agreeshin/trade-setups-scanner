@@ -577,7 +577,19 @@ async fn fixed_profiles_publish_only_their_own_closed_minute_after_shared_warmup
             AlgorithmParams::SpikeDrop(p) => p.price_drop_pct = "6".into(),
         }
     }
-    let profiles = db.start_profiles(&detectors).await;
+    let healthy = db.start_profiles(&detectors).await;
+    let bad: Vec<i64> = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,fixed_analytics,enabled) values
+        ('admin','price_volume_spike','1.1.1','{}',null,true),
+        ('admin','price_volume_spike','1.1.1',jsonb_set($1,'{volumeMultiplier}','\"broken\"'),null,true),
+        ('admin','price_volume_spike','1.1.1',$1,'{\"direction\":\"long\",\"tpPct\":3}',true),
+        ('admin','unknown_fixture','1','{}',null,true) returning id")
+        .bind(json!(setups_domain::SpikeParams::default())).fetch_all(&db.pool).await.unwrap();
+    let profiles = active_live_algorithms(&db.pool).await.unwrap();
+    assert_eq!(profiles.iter().map(|p| p.profile_id).collect::<Vec<_>>(),
+        healthy.iter().map(|p| p.profile_id).collect::<Vec<_>>());
+    let errors = async || sqlx::query_scalar::<_,String>("select detail->>'lastError' from fixed_live_profile_status where state='error' order by profile_id")
+        .fetch_all(&db.pool).await.unwrap();
+    assert_eq!(errors().await, ["invalid_params","invalid_params","invalid_analytics","unknown_algorithm"]);
     assert_eq!(profiles.len(), 2);
     let first = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 120;
     let origin = first - 2900 * 60;
@@ -642,6 +654,12 @@ async fn fixed_profiles_publish_only_their_own_closed_minute_after_shared_warmup
             assert_eq!(jobs, expected.len() as i64);
         }
     }
+    sqlx::query("update fixed_live_profiles set params=$2,updated_at=now() where id=$1")
+        .bind(bad[0]).bind(json!(setups_domain::SpikeParams::default())).execute(&db.pool).await.unwrap();
+    let repaired = active_live_algorithms(&db.pool).await.unwrap();
+    assert_eq!(repaired.len(), 3);
+    assert_eq!(repaired[2].profile_id, Some(bad[0]));
+    assert_eq!(errors().await, ["invalid_params","invalid_analytics","unknown_algorithm"]);
     runtime.clear();
     db.close().await;
 }

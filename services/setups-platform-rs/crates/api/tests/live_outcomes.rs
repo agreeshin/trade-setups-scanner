@@ -247,6 +247,9 @@ async fn fixed_profiles_http_identity_and_native_guard() {
             json!({"algorithmId":"price_drop_volume_spike","algorithmVersion":"1.1.1","params":setups_domain::SpikeDropParams::default()}),
         ];
         for (index, body) in bodies.iter().enumerate() {
+            let mut invalid = body.clone();
+            invalid["params"]["volumeMultiplier"] = json!("broken");
+            assert_eq!(request(&app,"POST",base,invalid).await.0, StatusCode::BAD_REQUEST);
             let (status, created) = request(&app,"POST",base,body.clone()).await;
             assert_eq!(status, StatusCode::CREATED, "{created}");
             assert_eq!(created["enabled"], false);

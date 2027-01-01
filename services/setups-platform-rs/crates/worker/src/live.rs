@@ -63,7 +63,9 @@ async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, Wor
     }
     let mut algorithms = Vec::new();
     let rows = sqlx::query(
-        "select id,algorithm_id,algorithm_version,params,fixed_analytics from fixed_live_profiles
+        "select id,algorithm_id,algorithm_version,params,fixed_analytics,p.updated_at,
+                s.detail->>'numericConfigError' as config_error from fixed_live_profiles p
+         left join fixed_live_profile_status s on s.profile_id=p.id
          where owner_id='admin' and enabled and not delete_requested
            and algorithm_id not in ('triangles_bullish','triangles_bearish')
          order by id",
@@ -76,27 +78,40 @@ async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, Wor
         let algorithm_version: String = row.try_get("algorithm_version")?;
         let params_value: Value = row.try_get("params")?;
         let fixed_analytics: Option<Value> = row.try_get("fixed_analytics")?;
-        let Some(live) = ALGORITHMS
-            .iter()
-            .find(|entry| entry.identity.algorithm_id == algorithm_id)
-        else {
-            return Err(WorkerError::Source(format!(
-                "fixed live algorithm is not registered: {algorithm_id}"
-            )));
-        };
-        let FixedLivePath::Numeric { checkpoint_suffix } = live.fixed else {
-            continue;
-        };
-        let registration = live.numeric.ok_or_else(|| {
-            WorkerError::Source(format!("fixed live algorithm is not registered: {algorithm_id}"))
-        })?;
-        if registration.version != algorithm_version {
-            return Err(WorkerError::Source(format!(
-                "fixed live algorithm version mismatch: {algorithm_id}"
-            )));
+        let decoded = (|| {
+            let live = ALGORITHMS.iter().find(|entry| entry.identity.algorithm_id == algorithm_id)
+                .ok_or("unknown_algorithm")?;
+            let FixedLivePath::Numeric { checkpoint_suffix } = live.fixed else {
+                return Err("native_live_unavailable");
+            };
+            let registration = live.numeric.ok_or("unknown_algorithm")?;
+            if registration.version != algorithm_version { return Err("invalid_algorithm_version"); }
+            let params = (registration.decode)(params_value.clone()).map_err(|_| "invalid_params")?;
+            setups_detector::shared::SharedProfile::validate_fixed(&params).map_err(|_| "invalid_params")?;
+            setups_domain::parameter_metadata::fixed_analytics(&algorithm_id, fixed_analytics.as_ref())
+                .map_err(|_| "invalid_analytics")?;
+            Ok((params, checkpoint_suffix))
+        })();
+        let previous: Option<String> = row.try_get("config_error")?;
+        let error = decoded.as_ref().err().copied();
+        if previous.as_deref() != error {
+            let updated: chrono::DateTime<chrono::Utc> = row.try_get("updated_at")?;
+            // Only touch our own diagnostic, and never apply a stale scan after an edit.
+            let result = if let Some(code) = error {
+                sqlx::query("insert into fixed_live_profile_status(profile_id,state,ready,total,waiting,errors,detail,last_scan_at,updated_at)
+                    select id,'error',0,0,0,1,$3,now(),now() from fixed_live_profiles
+                    where id=$1 and updated_at=$2 and enabled and not delete_requested for share
+                    on conflict(profile_id) do update set state='error',ready=0,total=0,waiting=0,errors=1,
+                    detail=excluded.detail,last_scan_at=now(),updated_at=now()")
+                    .bind(profile_id).bind(updated).bind(json!({"lastError":code,"numericConfigError":code})).execute(pool).await
+            } else {
+                sqlx::query("delete from fixed_live_profile_status s using fixed_live_profiles p
+                    where s.profile_id=p.id and p.id=$1 and p.updated_at=$2 and s.detail ? 'numericConfigError'")
+                    .bind(profile_id).bind(updated).execute(pool).await
+            };
+            if let Err(e) = result { eprintln!("numeric profile {profile_id} status failed: {e}"); }
         }
-        let params = (registration.decode)(params_value.clone())
-            .map_err(|error| WorkerError::Source(format!("invalid fixed live params: {error}")))?;
+        let Ok((params, checkpoint_suffix)) = decoded else { continue };
         // JSONB reorders fields. Keep the detector's typed serialization used by legacy checkpoints.
         let config_hash = live_config_hash(&algorithm_version, &serde_json::to_value(&params)?);
         let stored = json!({

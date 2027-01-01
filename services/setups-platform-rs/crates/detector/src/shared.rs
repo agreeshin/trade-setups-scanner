@@ -307,7 +307,7 @@ pub struct ProfileRetention {
 }
 
 impl SharedProfile {
-    pub fn new(params: AlgorithmParams, identity: HistoryIdentity, start: HistoryPosition, last_raw_open_unix: Option<i64>) -> Result<Self, SharedDetectorError> {
+    fn config(params: AlgorithmParams) -> Result<ProfileConfig, SharedDetectorError> {
         let long = params.baseline_long_days() as usize * 1440;
         let short = params.baseline_short_days() as usize * 1440;
         let window = params.window_minutes() as usize;
@@ -332,6 +332,22 @@ impl SharedProfile {
             price_denominator: 100i128.checked_mul(10i128.pow(bound.scale)).ok_or(DecimalError::Overflow("price denominator"))?,
             multiplier: multiplier.int, multiplier_denominator: 10i128.pow(multiplier.scale), price_drop, params,
         };
+        Ok(config)
+    }
+
+    pub fn validate_fixed(params: &AlgorithmParams) -> Result<(), SharedDetectorError> {
+        let config = Self::config(params.clone())?;
+        let price_max = if config.price_drop { 100.0 } else { 1000.0 };
+        if config.window >= config.short || params.cooldown_minutes() > 10080
+            || !params.price_pct().parse::<f64>().is_ok_and(|v| v <= price_max)
+            || !params.volume_multiplier().parse::<f64>().is_ok_and(|v| (0.000001..=1000.0).contains(&v)) {
+            return Err(SharedDetectorError::Invalid("invalid fixed profile parameters"));
+        }
+        Ok(())
+    }
+
+    pub fn new(params: AlgorithmParams, identity: HistoryIdentity, start: HistoryPosition, last_raw_open_unix: Option<i64>) -> Result<Self, SharedDetectorError> {
+        let config = Self::config(params)?;
         Ok(Self { config: Arc::new(config), identity, start, previous: None, series_start: None,
             length: 0, missing: 0, last_missing: None, sum_window: ZERO, sum_short: ZERO,
             sum_long: ZERO, last_setup_time: last_raw_open_unix })
