@@ -1682,7 +1682,8 @@ pub async fn rollback_triangle_advance(pool: &PgPool, fence: &WarmupLease, profi
     Ok(saved)
 }
 
-fn validate_triangle_objective(p: &ActiveAdaptiveSlot, r: &setups_domain::AdaptiveRecommendationSnapshot) -> Result<(),DbError> {
+pub(super) fn validate_triangle_objective(request: &Value, best: &Value, cell: &Value, manual: bool,
+    r: &setups_domain::AdaptiveRecommendationSnapshot) -> Result<(),DbError> {
     use setups_domain::{expectancy::ExpectancyObjective,forecast::ForecastRecipe,trend::{TrendMode,TrendBendDays,TrendBlendLambda}};
     #[derive(serde::Deserialize)]
     #[serde(rename_all="camelCase")]
@@ -1694,11 +1695,9 @@ fn validate_triangle_objective(p: &ActiveAdaptiveSlot, r: &setups_domain::Adapti
         #[serde(default)] min_forecast_expectancy: f64,
     }
     let invalid = || DbError::Json("inconsistent triangle objective".into());
-    let best = &p.result["best"];
-    let spec = Objective::deserialize(&p.spec).map_err(crate::json_error)?;
+    let spec = Objective::deserialize(request).map_err(crate::json_error)?;
     let winner = Objective::deserialize(best).map_err(crate::json_error)?;
     let objective = ExpectancyObjective::from_recommendation(r).map_err(|_| invalid())?;
-    let cell = &p.selected_cell;
     let search = r.search_forecast;
     let blend = search.and_then(|s| s.blend);
     let matches = |key: &str, expected: Option<f64>| match expected {
@@ -1719,7 +1718,7 @@ fn validate_triangle_objective(p: &ActiveAdaptiveSlot, r: &setups_domain::Adapti
     }
     if let Some(s) = search {
         let score = blend.map_or(s.matrix_r,|b| b.matrix_r);
-        if score <= spec.min_forecast_expectancy || best["score"].as_f64()!=Some(score)
+        if (!manual && score <= spec.min_forecast_expectancy) || best["score"].as_f64()!=Some(score)
             || best["meanScore"].as_f64()!=Some(r.mean_r) || best["support"]["score"].as_f64()!=Some(score)
             || blend.is_some_and(|b| b.lambda.combine(r.raw_r,s.cell_r)!=b.cell_r) {
             return Err(invalid());
@@ -1777,7 +1776,7 @@ fn triangle_recommendation(p: &ActiveAdaptiveSlot, old: &ActiveTriangleCheckpoin
         || old.gap_minutes != r.cluster_gap_minutes || (r.cluster_enabled && p.spec["setupMaturity"].as_f64()!=Some(0.0)) {
         return Err(DbError::Json("inconsistent or unsupported triangle recommendation".into()));
     }
-    validate_triangle_objective(p,&r)?;
+    validate_triangle_objective(&p.spec, &p.result["best"], cell, p.manual, &r)?;
     let entry = close.checked_add(r.time_shift_minutes*60).ok_or_else(|| DbError::Json("triangle entry overflow".into()))?;
     let mut value = serde_json::to_value(r).map_err(crate::json_error)?;
     value["params"] = p.params.clone();

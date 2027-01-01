@@ -213,24 +213,32 @@ async fn manual_archive_metrics_reach_live_profile() {
     use continuous::manual_profiles::{create, ManualProfileOutcome};
     let (mut admin, name, pool) = claim_database().await;
     migrate_claim_database(&pool).await;
-    sqlx::query("insert into adaptive_live_permissions(owner_id,algorithm_id,enabled) values('admin','price_volume_spike',true)
-        on conflict(owner_id,algorithm_id) do update set enabled=true").execute(&pool).await.unwrap();
-    let params = json!(setups_domain::SpikeParams::default());
+    sqlx::query("insert into settings(key,value) values('live','{\"enabled\":true}') on conflict(key) do update set value=excluded.value")
+        .execute(&pool).await.unwrap();
+    use setups_domain::triangles::{DirectionalTrianglesParams, GeometryTrianglesParams};
+    for (algorithm, version, direction, params) in [
+        ("price_volume_spike", "1.1.1", "short", json!(setups_domain::SpikeParams::default())),
+        ("triangles_bullish", "1", "long", json!(DirectionalTrianglesParams::<true>::default())),
+        ("triangles_bearish", "2", "short", json!(GeometryTrianglesParams::<false>::default())),
+    ] {
+    continuous::profiles::set_permission(&pool,"admin",algorithm,true).await.unwrap();
     for (mode, first, second) in [("mean",0.75,0.25),("forecast",1.25,0.75),("blend",1.0,0.5)] {
-        let spec = json!({"algorithmId":"price_volume_spike","algorithmVersion":"1.1.1","algorithmParams":params,
-            "analyticsParams":setups_optimizer::AnalyticsParams::default(),"seed":7,"direction":"short",
+        let spec = json!({"algorithmId":algorithm,"algorithmVersion":version,"algorithmParams":params,
+            "analyticsParams":setups_optimizer::AnalyticsParams::default(),"seed":7,"direction":direction,
             "instruments":[{"exchange":"bybit","category":"linear","symbol":"ABC"}],"fromUnix":0,"toUnix":86400,
             "tpLevels":[2,3],"slLevels":[1],"trendMode":mode,"trendBlendLambda":0.5,"minClosedPerCell":1,"minSetupsPerDay":0});
         let matrix: Vec<_> = [(2.0,0.75,1.25,first),(3.0,0.25,0.75,second)].into_iter().map(|(tp,m,f,r)|
             setups_optimizer::MatrixCell { tp_pct:tp, sl_pct:1.0, risk_expectancy:Some(r), avg_move_pct:None,
                 mean_risk_expectancy:(mode!="mean").then_some(m), forecast_risk_expectancy:(mode=="blend").then_some(f),
                 closed_count:48, tp_count:28, sl_count:20, unclosed_count:0, no_data_count:0, price_change_filtered_count:0 }).collect();
-        let result = json!({"best":{"params":params,"trendMode":mode,"trendBlendLambda":0.5,"matrix":matrix,
+        let score = (first+second)/2.0;
+        let result = json!({"best":{"params":params,"trendMode":mode,"trendBlendLambda":if mode=="blend" {0.5} else {0.7},"matrix":matrix,
+            "score":score,"support":{"score":score},"meanScore":(mode!="mean").then_some(0.5),
             "analytics":{"clusterEnabled":false,"timeShiftMinutes":3,"priceChangePct":0.25,"horizonMinutes":60},
             "provenance":{"seed":7,"optimizerVersion":"fixture","snapshotHash":"test","capturedAt":"1970-01-02T00:00:00Z"}}});
         let archive = async |tp:i32| {
         let id:i64 = sqlx::query_scalar("insert into optimization_studies(algorithm_id,status,spec,progress,result,owner_id,execution_started_at)
-            values('price_volume_spike','completed',$1,'{}',$2,'admin',to_timestamp(86400)) returning id")
+            values($1::jsonb->>'algorithmId','completed',$1,'{}',$2,'admin',to_timestamp(86400)) returning id")
             .bind(&spec).bind(&result).fetch_one(&pool).await.unwrap();
         sqlx::query("insert into study_manual_original_outcomes(study_id,owner_id,study_identity,source_key,kernel,source,minutes,payload_sha256,payload_bytes)
             select id,owner_id,identity,repeat('a',64),'original-manual-close-1',jsonb_build_object('ownerId',owner_id,'studyId',id,
@@ -249,9 +257,16 @@ async fn manual_archive_metrics_reach_live_profile() {
         }
         let slot = live::pending_adaptive_slots(&pool,"admin").await.unwrap().into_iter()
             .find(|s| s.profile.study_id==id).unwrap().profile;
-        let live = LiveProfile::parse(&slot).unwrap();
-        let r = &live.recommendation;
-        assert_eq!(r["studyId"],id);
+        let live;
+        let r = if algorithm=="price_volume_spike" {
+            live = LiveProfile::parse(&slot).unwrap();
+            assert_eq!(live.recommendation["studyId"],id);
+            live.recommendation.as_ref()
+        } else {
+            assert!(live::directional_warmup_supported(&slot));
+            assert_eq!(slot.params,params);
+            &slot.result["recommendation"]
+        };
         assert_eq!(r["provenance"]["observationCutoff"],86520);
         assert_eq!((r["tpPct"].as_f64(),r["slPct"].as_f64()),(Some(2.0),Some(1.0)));
         assert_eq!(r["rawR"],0.75);
@@ -267,13 +282,13 @@ async fn manual_archive_metrics_reach_live_profile() {
         let mut spec = spec.clone();
         spec["minForecastExpectancy"] = json!(2.0);
         let research:i64 = sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day)
-            values('admin','price_volume_spike',0) on conflict(owner_id,algorithm_id,min_setups_per_day) where kind='research'
-            do update set enabled=false returning id").fetch_one(&pool).await.unwrap();
+            values('admin',$1,0) on conflict(owner_id,algorithm_id,min_setups_per_day) where kind='research'
+            do update set enabled=false returning id").bind(algorithm).fetch_one(&pool).await.unwrap();
         let generation:i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,status,spec,execution_started_at,observation_cutoff,result,accepted)
-            values('admin','price_volume_spike',$1,1,1,'completed',$2,to_timestamp(86400),86400,$3,false) returning id")
+            values('admin',$2::jsonb->>'algorithmId',$1,1,1,'completed',$2,to_timestamp(86400),86400,$3,false) returning id")
             .bind(research).bind(&spec).bind(&source).fetch_one(&pool).await.unwrap();
         let study:i64 = sqlx::query_scalar("insert into optimization_studies(algorithm_id,status,spec,progress,result,owner_id,origin,continuous_generation_id,continuous_slot_id)
-            values('price_volume_spike','completed',$1,'{}',$2,'admin','continuous',$3,$4) returning id")
+            values($1::jsonb->>'algorithmId','completed',$1,'{}',$2,'admin','continuous',$3,$4) returning id")
             .bind(&spec).bind(&result).bind(generation).bind(research).fetch_one(&pool).await.unwrap();
         sqlx::query("update continuous_generations set study_id=$2 where id=$1").bind(generation).bind(study).execute(&pool).await.unwrap();
         sqlx::query("update continuous_generations set result=jsonb_set(result,'{meanExpectancy}','0.75') where id=$1")
@@ -291,11 +306,26 @@ async fn manual_archive_metrics_reach_live_profile() {
             .find(|s| s.profile.study_id==study).unwrap().profile;
         assert!(pinned.manual);
         assert_eq!(pinned.selected_cell,slot.selected_cell);
-        assert_eq!(LiveProfile::parse(&pinned).unwrap().recommendation["provenance"]["observationCutoff"],86400);
-        pinned.manual = false;
-        assert_eq!(LiveProfile::parse(&pinned).is_ok(),mode=="mean");
+        assert_eq!(pinned.result["recommendation"]["provenance"]["observationCutoff"],86400);
+        if algorithm=="price_volume_spike" {
+            LiveProfile::parse(&pinned).unwrap();
+            pinned.manual = false;
+            assert_eq!(LiveProfile::parse(&pinned).is_ok(),mode=="mean");
+        } else {
+            assert!(live::directional_warmup_supported(&pinned));
+            assert_eq!(pinned.params,params);
+            let pending = live::pending_adaptive_slots(&pool,"admin").await.unwrap();
+            for source_id in [id,study] {
+                let candidate = pending.iter().find(|s| s.profile.study_id==source_id).unwrap();
+                let lease = live::claim_directional_warmup_at(&pool,candidate,"manual-triangle",90000)
+                    .await.unwrap().expect("manual triangle warmup");
+                assert_eq!(lease.generation_id,candidate.profile.generation_id);
+                assert!(live::release_pending_warmup(&pool,&lease).await.unwrap());
+            }
+        }
         assert!(!sqlx::query_scalar::<_,bool>("select accepted from continuous_generations where id=$1")
             .bind(generation).fetch_one(&pool).await.unwrap());
+    }
     }
     pool.close().await;
     sqlx::query(&format!("drop database {name} with (force)")).execute(&mut admin).await.unwrap();

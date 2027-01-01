@@ -126,8 +126,9 @@ pub async fn create(
             return Ok(ManualProfileOutcome::Invalid("study_generation_missing"));
         };
         let accepted = row.try_get::<Option<bool>, _>("accepted")?;
-        if accepted.is_none() || (accepted == Some(false)
-            && !algorithm_registration(study.spec["algorithmId"].as_str().unwrap_or_default())
+        let id = study.spec["algorithmId"].as_str().unwrap_or_default();
+        if accepted.is_none() || (accepted == Some(false) && algorithm_direction(id).is_none()
+            && !algorithm_registration(id)
                 .is_some_and(|entry| entry.numeric.is_some())
         ) {
             return Ok(ManualProfileOutcome::Invalid("study_generation_not_accepted"));
@@ -174,7 +175,8 @@ pub async fn create(
     }
 
     let numeric = algorithm_registration(&algorithm_id).and_then(|entry| entry.numeric);
-    let (result_json, mean_expectancy, selected_cell) = if study.origin == "continuous" && numeric.is_none() {
+    let directional = algorithm_direction(&algorithm_id);
+    let (result_json, mean_expectancy, selected_cell) = if study.origin == "continuous" && numeric.is_none() && directional.is_none() {
         let result = result_value;
         let selected = result
             .get("selectedCell")
@@ -198,6 +200,23 @@ pub async fn create(
             return Ok(ManualProfileOutcome::Invalid("study_pair_missing"));
         };
         let best = &result_value["best"];
+        if let Some(direction) = directional {
+            use setups_domain::{RecommendationDirection, triangles::VersionedTrianglesParams};
+            let version = &spec.algorithm_version;
+            let winner = best["params"].clone();
+            let valid = match direction {
+                RecommendationDirection::Long => VersionedTrianglesParams::<true>::decode(&algorithm_id, version, winner).is_ok(),
+                RecommendationDirection::Short => VersionedTrianglesParams::<false>::decode(&algorithm_id, version, winner).is_ok(),
+            };
+            if !valid || json!(direction) != spec_value["direction"]
+                || setups_domain::parameter_metadata::directional_warmup_registration(&algorithm_id, version).is_none() {
+                return Ok(ManualProfileOutcome::Invalid("study_params_invalid"));
+            }
+            if super::live::triangle_gap(&best["analytics"]).is_err()
+                || (best["analytics"]["clusterEnabled"] == true && spec.setup_maturity != 0.0) {
+                return Ok(ManualProfileOutcome::Invalid("study_analytics_invalid"));
+            }
+        }
         if let Some(module) = numeric {
             let Ok(params) = (module.decode)(best["params"].clone()) else {
                 return Ok(ManualProfileOutcome::Invalid("study_params_invalid"));
@@ -265,6 +284,11 @@ pub async fn create(
             return Ok(ManualProfileOutcome::Invalid("study_recommendation_invalid"));
         };
         let selected = json!(robust);
+        if directional.is_some() && (provenance.snapshot_hash.is_empty() || provenance.optimizer_version.is_empty()
+            || provenance.captured_at.is_empty() || super::live::validate_triangle_objective(
+                &spec_value, best, &selected, true, &snapshot).is_err()) {
+            return Ok(ManualProfileOutcome::Invalid("study_recommendation_invalid"));
+        }
         if continuous && (result_value["selectedCell"] != selected
             || result_value["meanExpectancy"].as_f64() != Some(robust.mean_r)
             || (!result_value["recommendation"].is_null() && result_value["recommendation"] != json!(snapshot))) {
