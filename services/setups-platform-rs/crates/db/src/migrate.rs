@@ -407,7 +407,7 @@ mod profiles_fixed_live_upgrade {
             .unwrap();
         assert_eq!(setups, 3);
         for (version, count) in [("1",848), ("2",0), ("1",0)] {
-            let result = crate::fixed_profiles::update(&pool, "admin", profiles[0].0, Some("Renamed"),
+            let result = crate::fixed_profiles::update(&pool, "admin", profiles[0].0, &profiles[0].1, Some("Renamed"),
                 version, &profiles[0].4, Some(&analytics)).await.unwrap();
             assert!(matches!(result, crate::fixed_profiles::FixedProfileOutcome::Applied(_)));
             assert_eq!(matching().await, count);

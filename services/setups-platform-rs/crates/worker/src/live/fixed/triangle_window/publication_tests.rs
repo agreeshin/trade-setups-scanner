@@ -2118,7 +2118,7 @@ async fn two_profiles_share_one_frame_read_and_publish_under_their_own_identity(
         use setups_db::fixed_profiles::{self, FixedProfileOutcome};
         fixed_profiles::set_enabled(pool, "admin", first, enabled).await.unwrap();
         let next = figure_settings(version, "recognition")["params"].clone();
-        let result = fixed_profiles::update(pool, "admin", first, None, version, &next, Some(analytics)).await.unwrap();
+        let result = fixed_profiles::update(pool, "admin", first, "triangles_bullish", None, version, &next, Some(analytics)).await.unwrap();
         assert!(matches!(result, FixedProfileOutcome::Applied(_)));
         assert_eq!(sqlx::query_as::<_, (bool,i64)>("select enabled,triangle_epoch from fixed_live_profiles where id=$1")
             .bind(first).fetch_one(pool).await.unwrap(), (enabled, epoch));

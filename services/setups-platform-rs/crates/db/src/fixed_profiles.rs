@@ -168,6 +168,7 @@ pub async fn update(
     pool: &PgPool,
     owner: &str,
     id: i64,
+    algorithm_id: &str,
     label: Option<&str>,
     algorithm_version: &str,
     params: &Value,
@@ -176,11 +177,13 @@ pub async fn update(
     if label.is_some_and(|label| label.trim().is_empty() || label.chars().count() > 120 || label.chars().any(char::is_control)) {
         return Ok(FixedProfileOutcome::Invalid("invalid_profile_label"));
     }
-    let result = sqlx::query(
+    let result = sqlx::query_scalar::<_, Value>(
         r#"update fixed_live_profiles set label=coalesce($3,label),algorithm_version=$4,params=$5,
              fixed_analytics=$6,updated_at=now()
-           where id=$1 and owner_id=$2 and not delete_requested
-           returning id"#,
+           where id=$1 and owner_id=$2 and not delete_requested and algorithm_id=$7
+           returning jsonb_build_object('id',id,'algorithmId',algorithm_id,'label',label,
+             'algorithmVersion',algorithm_version,'params',params,'fixedAnalytics',fixed_analytics,
+             'enabled',enabled,'createdAt',created_at,'updatedAt',updated_at)"#,
     )
     .bind(id)
     .bind(owner)
@@ -188,27 +191,22 @@ pub async fn update(
     .bind(algorithm_version)
     .bind(params)
     .bind(fixed_analytics)
+    .bind(algorithm_id)
     .fetch_optional(pool)
     .await;
     match result {
-        Ok(Some(_)) => {}
-        Ok(None) => return Ok(FixedProfileOutcome::NotFound),
-        Err(error) if is_unique_violation(&error) => {
-            return Ok(FixedProfileOutcome::Conflict("profile_duplicate"));
+        Ok(Some(value)) => Ok(FixedProfileOutcome::Applied(value)),
+        Ok(None) => {
+            let exists: bool = sqlx::query_scalar("select exists(select from fixed_live_profiles where id=$1 and owner_id=$2 and not delete_requested)")
+                .bind(id).bind(owner).fetch_one(pool).await?;
+            Ok(if exists { FixedProfileOutcome::Invalid("profile_algorithm_mismatch") }
+               else { FixedProfileOutcome::NotFound })
         }
-        Err(error) => return Err(error.into()),
+        Err(error) if is_unique_violation(&error) => {
+            Ok(FixedProfileOutcome::Conflict("profile_duplicate"))
+        }
+        Err(error) => Err(error.into()),
     }
-    let value = sqlx::query_scalar::<_, Value>(
-        "select jsonb_build_object('id',p.id,'algorithmId',p.algorithm_id,'label',p.label,
-            'algorithmVersion',p.algorithm_version,'params',p.params,'fixedAnalytics',p.fixed_analytics,
-            'enabled',p.enabled,'createdAt',p.created_at,'updatedAt',p.updated_at)
-         from fixed_live_profiles p where p.id=$1 and p.owner_id=$2",
-    )
-    .bind(id)
-    .bind(owner)
-    .fetch_one(pool)
-    .await?;
-    Ok(FixedProfileOutcome::Applied(value))
 }
 
 pub async fn set_enabled(
@@ -218,7 +216,8 @@ pub async fn set_enabled(
     enabled: bool,
 ) -> Result<FixedProfileOutcome, DbError> {
     let result = sqlx::query(
-        "update fixed_live_profiles set enabled=$3,updated_at=now() where id=$1 and owner_id=$2 and not delete_requested returning id",
+        "update fixed_live_profiles set enabled=$3,updated_at=now() where id=$1 and owner_id=$2 and not delete_requested
+         and (not $3 or algorithm_id <> 'resistance_short') returning id",
     )
     .bind(id)
     .bind(owner)
@@ -226,6 +225,10 @@ pub async fn set_enabled(
     .fetch_optional(pool)
     .await?;
     if result.is_none() {
+        if enabled && sqlx::query_scalar::<_,bool>("select exists(select from fixed_live_profiles where id=$1 and owner_id=$2 and not delete_requested and algorithm_id='resistance_short')")
+            .bind(id).bind(owner).fetch_one(pool).await? {
+            return Ok(FixedProfileOutcome::Invalid("native_live_unavailable"));
+        }
         return Ok(FixedProfileOutcome::NotFound);
     }
     Ok(FixedProfileOutcome::Applied(json!({"id":id,"enabled":enabled})))

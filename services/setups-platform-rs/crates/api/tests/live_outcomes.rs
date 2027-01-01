@@ -234,6 +234,57 @@ async fn request(app: &Router, method: &str, uri: &str, body: Value) -> (StatusC
 
 #[tokio::test]
 #[ignore = "requires isolated local PostgreSQL with CREATEDB"]
+async fn fixed_profiles_http_identity_and_native_guard() {
+    use setups_api::controls::{ControlsState, controls_router};
+    isolated(|pool| async move {
+        let app = controls_router(Arc::new(ControlsState {
+            pool: pool.clone(), auth: Arc::new(SessionAuth::new(&["fixture-key".into()])),
+            market_url: "http://127.0.0.1:1".into(), market_key: "unused".into(),
+        }));
+        let base = "/v1/fixed-profiles";
+        let bodies = [
+            json!({"algorithmId":"price_volume_spike","algorithmVersion":"1.1.1","params":setups_domain::SpikeParams::default()}),
+            json!({"algorithmId":"price_drop_volume_spike","algorithmVersion":"1.1.1","params":setups_domain::SpikeDropParams::default()}),
+        ];
+        for (index, body) in bodies.iter().enumerate() {
+            let (status, created) = request(&app,"POST",base,body.clone()).await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            assert_eq!(created["enabled"], false);
+            let path = format!("{base}/{}", created["id"]);
+            assert_eq!(request(&app,"POST",base,body.clone()).await.0, StatusCode::CONFLICT);
+            assert_eq!(request(&app,"POST",&format!("{path}/start"),Value::Null).await.0, StatusCode::OK);
+            let mut edit = body.clone();
+            edit["params"]["windowMinutes"] = json!(7);
+            let (status, saved) = request(&app,"PUT",&path,edit.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{saved}");
+            assert_eq!(saved["params"],edit["params"]);
+            assert_eq!(saved["enabled"],true);
+            let before = request(&app,"GET",base,Value::Null).await;
+            assert_eq!(before.0, StatusCode::OK);
+            let (status, error) = request(&app,"PUT",&path,bodies[1-index].clone()).await;
+            assert_eq!(status,StatusCode::BAD_REQUEST);
+            assert_eq!(error["error"],"profile_algorithm_mismatch");
+            assert_eq!(request(&app,"GET",base,Value::Null).await, before);
+            for key in ["id","algorithmId","params","fixedAnalytics"] {
+                assert_eq!(before.1["profiles"][0][key],saved[key],"{key}");
+            }
+            assert_eq!(request(&app,"POST",&format!("{path}/stop"),Value::Null).await.0,StatusCode::OK);
+            assert_eq!(request(&app,"DELETE",&path,Value::Null).await.0,StatusCode::OK);
+            assert_eq!(request(&app,"PUT",&path,edit).await.0,StatusCode::NOT_FOUND);
+        }
+        let native = json!({"algorithmId":"resistance_short","algorithmVersion":"1.0.0","params":{}});
+        assert_eq!(request(&app,"POST",base,native).await.1["error"],"native_live_unavailable");
+        let id:i64 = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params) values('admin','resistance_short','1.0.0','{}') returning id")
+            .fetch_one(&pool).await.unwrap();
+        let (status, error) = request(&app,"POST",&format!("{base}/{id}/start"),Value::Null).await;
+        assert_eq!(status,StatusCode::BAD_REQUEST);
+        assert_eq!(error["error"],"native_live_unavailable");
+        assert_eq!(request(&app,"GET",base,Value::Null).await.1["profiles"][0]["enabled"],false);
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated local PostgreSQL with CREATEDB"]
 async fn fixed_analytics_round_trip_all_algorithms() {
     use setups_api::controls::{ControlsState, controls_router};
 

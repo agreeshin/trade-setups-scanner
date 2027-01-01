@@ -422,9 +422,9 @@ fn catalog_live_support(id: &str) -> Value {
         return json!({"fixed":true,"adaptive":true});
     }
     let registration = parameter_metadata::algorithm_registration(id);
-    // Executor support is independent of settings and permission to start live.
+    // The native adapter is not yet available to the fixed profile runtime.
     json!({
-        "fixed": registration.is_some_and(|entry| matches!(entry.fixed, FixedLivePath::Numeric { .. } | FixedLivePath::Native)),
+        "fixed": registration.is_some_and(|entry| matches!(entry.fixed, FixedLivePath::Numeric { .. })),
         "adaptive": registration.is_some_and(|entry| matches!(entry.adaptive, AdaptiveLivePath::Numeric | AdaptiveLivePath::Native)),
     })
 }
@@ -1531,16 +1531,6 @@ fn validate_fixed_profile(
     params: &Value,
     analytics: Option<&Value>,
 ) -> Result<(Value, Value), String> {
-    let supported = parameter_metadata::algorithm_direction(algorithm_id).is_some()
-        || parameter_metadata::algorithm_registration(algorithm_id).is_some_and(|entry| {
-            matches!(
-                entry.fixed,
-                FixedLivePath::Numeric { .. } | FixedLivePath::Native
-            )
-        });
-    if !supported {
-        return Err("unknown_algorithm".into());
-    }
     if parameter_metadata::algorithm_direction(algorithm_id).is_some() {
         let schema = parameter_metadata::algorithm_description(algorithm_id, version)
             .ok_or_else(|| "invalid_algorithm_version".to_owned())?;
@@ -1552,6 +1542,11 @@ fn validate_fixed_profile(
             .map_err(|_| "invalid_analytics".to_owned())?;
         return Ok((normalized, analytics));
     } else {
+        match parameter_metadata::algorithm_registration(algorithm_id).map(|entry| &entry.fixed) {
+            Some(FixedLivePath::Numeric { .. }) => {}
+            Some(FixedLivePath::Native) => return Err("native_live_unavailable".into()),
+            _ => return Err("unknown_algorithm".into()),
+        }
         let registration = numeric_parameters(algorithm_id).ok_or_else(|| "unknown_algorithm".to_owned())?;
         if registration.version != version {
             return Err("invalid_algorithm_version".into());
@@ -1667,6 +1662,7 @@ async fn update_fixed_profile(
         &state.pool,
         "admin",
         id,
+        &body.algorithm_id,
         body.label.as_deref(),
         &body.algorithm_version,
         &params,
@@ -1698,6 +1694,7 @@ async fn start_fixed_profile(
     }
     match fixed_profiles::set_enabled(&state.pool, "admin", id, true).await {
         Ok(fixed_profiles::FixedProfileOutcome::Applied(value)) => Json(value).into_response(),
+        Ok(fixed_profiles::FixedProfileOutcome::Invalid(code)) => error_response(StatusCode::BAD_REQUEST, code),
         Ok(_) => error_response(StatusCode::NOT_FOUND, "profile_not_found"),
         Err(_) => internal_error(),
     }
@@ -2199,7 +2196,7 @@ mod tests {
             (SPIKE_DROP_ALGORITHM_ID, true),
             (RESISTANCE_SHORT_ALGORITHM_ID, false),
         ] {
-            assert_eq!(catalog_live_support(id), json!({"fixed":true,"adaptive":true}));
+            assert_eq!(catalog_live_support(id), json!({"fixed":id != RESISTANCE_SHORT_ALGORITHM_ID,"adaptive":true}));
             assert_eq!(algorithm_dto(id, None)["enabled"], default_enabled);
             assert_eq!(algorithm_dto(id, Some(json!({"enabled":false})))["enabled"], false);
         }
