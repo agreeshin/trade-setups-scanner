@@ -1404,6 +1404,18 @@ mod tests {
         assert!(!permitted(pool,"route-worker",ready).await.unwrap());
         assert!(confirm(pool,"route-worker",ready,Some(true)).await.unwrap());
         assert!(permitted(pool,"route-worker",ready).await.unwrap());
+        assert!(enqueue_edit(pool,EditEnqueue {
+            settings_revision:ready.settings_revision,setup_id:due,original_delivery_id:&ready.delivery_id,
+            delivery_id:"edit:fixed",channel_id:"b",message_id:42,original_body_hash:&"0".repeat(64),
+            text:"fixed caption",entities:&json!([]),payload:&ready.payload,settings:&custom,
+            algorithm_id:&ready.algorithm_id,owner_id:&ready.owner_id,endpoint_url:&ready.endpoint_url,
+            slot_id:None,fixed_profile_id:ready.fixed_profile_id,generation_id:None,config_revision:None,
+            fixed_config:ready.fixed_config.as_ref(),raw_close_unix:ready.raw_close_unix,expires_at_unix:ready.expires_at_unix,
+        }).await.unwrap());
+        assert!(finish(pool,"route-worker",ready,TelegramOutcome::Sent).await.unwrap());
+        let edit=claim_edit(pool,"route-edit",1).await.unwrap().pop().unwrap();
+        assert_eq!(edit.fixed_profile_id,Some(fixed_id));
+        assert!(permitted_edit(pool,"route-edit",&edit).await.unwrap());
         let job = jobs.iter().find(|job| job.setup_id == i64::from(overridden_fixed)).expect("claimed override job");
         assert!(!job.waiting && job.target.is_none());
         assert_eq!(job.fixed_profile_id, Some(fixed_id));
@@ -1415,6 +1427,11 @@ mod tests {
         // "Do not send": new setups stay in the feed with no queue row; pending rows are cancelled by the same pass.
         routes::set_profile_route(pool, "admin", "fixed", fixed_id, &["b".into()], "immediate", &custom, false).await.unwrap();
         // The cancel pass retires the pending row; the outcome records why.
+        assert!(!renew_edit(pool,"route-edit",&edit).await.unwrap());
+        assert_eq!(status(due).fetch_one(pool).await.unwrap(),"sent");
+        assert_eq!(sqlx::query_scalar::<_,String>("select status from telegram_outcomes where setup_id=$1").bind(planned).fetch_one(pool).await.unwrap(),"cancelled");
+        assert!(channels(planned).fetch_one(pool).await.unwrap().is_empty());
+        assert!(!sqlx::query_scalar::<_,bool>("select exists(select from telegram_confirmation where setup_id=$1)").bind(planned).fetch_one(pool).await.unwrap());
         assert_eq!(status(overridden_fixed).fetch_one(pool).await.unwrap(), "disabled");
         assert_eq!(sqlx::query_scalar::<_, String>("select status from telegram_outcomes where setup_id=$1").bind(overridden_fixed).fetch_one(pool).await.unwrap(), "cancelled");
         let muted = queue_profile_setup(pool, Some(fixed_id), "FIXED3", now).await;
@@ -1457,6 +1474,42 @@ mod tests {
         let next = queue_profile_setup(pool,Some(fresh),"FIXED4",now).await;
         assert_eq!(channels(next).fetch_one(pool).await.unwrap(),vec![Some("a".into())]);
 
+        // Both study-backed kinds must route actual queue rows, not just settings previews.
+        let adaptive_id:i64=sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values('admin','price_volume_spike',1) returning id").fetch_one(pool).await.unwrap();
+        let adaptive_generation:i64=sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,execution_started_at,observation_cutoff,spec,status) values('admin','price_volume_spike',$1,1,1,now(),0,'{}','completed') returning id")
+            .bind(adaptive_id).fetch_one(pool).await.unwrap();
+        sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,desired_running,accepted_generation_id) values($1,'admin','price_volume_spike',1,true,$2)")
+            .bind(adaptive_id).bind(adaptive_generation).execute(pool).await.unwrap();
+        for (kind,slot,generation) in [("adaptive",adaptive_id,adaptive_generation),("manual",manual_id,generation)] {
+            routes::delete_profile_route(pool,"admin",kind,slot).await.unwrap();
+            let queue=async |symbol:&str| {
+                let mut tx=pool.begin().await.unwrap();
+                let plan=json!({"direction":"short","timeShiftMinutes":10,"tpPct":2,"slPct":1,"priceChangePct":null});
+                let setup:i32=sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,adaptive_slot_id,adaptive_generation_id,recommendation)
+                    values('bybit','linear',$1,'price_volume_spike',$2,'{}',to_timestamp($3::bigint),to_timestamp($4::bigint),'100','{}',$5,$6,$7) returning id")
+                    .bind(symbol).bind(setups_domain::SPIKE_ALGORITHM_VERSION).bind(now-60).bind(now).bind(slot).bind(generation).bind(&plan).fetch_one(&mut *tx).await.unwrap();
+                enqueue(&mut tx,Enqueue {setup_id:setup,owner_id:"admin",algorithm_id:"price_volume_spike",slot_id:Some(slot),generation_id:Some(generation),
+                    config_revision:Some(1),fixed_config:None,raw_close_unix:now,expires_at_unix:now+3600,payload:&json!({"recommendation":plan})}).await.unwrap();
+                tx.commit().await.unwrap();
+                setup
+            };
+            let inherited=queue("INHERIT").await;
+            assert_eq!(channels(inherited).fetch_one(pool).await.unwrap(),vec![Some("a".into())]);
+            routes::set_profile_route(pool,"admin",kind,slot,&["b".into()],"confirmed",&custom,true).await.unwrap();
+            assert_eq!(status(inherited).fetch_one(pool).await.unwrap(),"disabled");
+            let delayed=queue("DELAY").await;
+            assert_eq!(channels(delayed).fetch_one(pool).await.unwrap(),vec![Some("b".into())]);
+            assert_eq!(sqlx::query_scalar::<_,i64>("select target from telegram_confirmation where setup_id=$1").bind(delayed).fetch_one(pool).await.unwrap(),now+600);
+            routes::set_profile_route(pool,"admin",kind,slot,&["b".into()],"confirmed",&custom,false).await.unwrap();
+            assert!(channels(delayed).fetch_one(pool).await.unwrap().is_empty());
+            let muted=queue("MUTED").await;
+            assert_eq!(status(muted).fetch_one(pool).await.unwrap(),"disabled");
+            assert!(channels(muted).fetch_one(pool).await.unwrap().is_empty());
+            routes::delete_profile_route(pool,"admin",kind,slot).await.unwrap();
+            assert_eq!(channels(queue("RESTORED").await).fetch_one(pool).await.unwrap(),vec![Some("a".into())]);
+            assert_eq!(channels(next).fetch_one(pool).await.unwrap(),vec![Some("a".into())]);
+        }
+        routes::set_profile_route(pool,"admin","manual",manual_id,&["a".into(),"b".into()],"immediate",&custom,true).await.unwrap();
         // Removing a channel from the registry prunes profile routes like algorithm routes.
         routes::sync_channels(pool, "admin", &json!([{"id":"a","name":"Alpha","telegramTitle":"Alpha","maskedChatId":"***001","status":"ready","isDefault":false}])).await.unwrap();
         let pruned: Vec<String> = sqlx::query_scalar("select unnest(channel_ids) from profile_telegram_routes where live_profile_id=$1").bind(manual_id).fetch_all(pool).await.unwrap();
