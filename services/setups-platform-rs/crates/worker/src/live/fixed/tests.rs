@@ -159,7 +159,7 @@ async fn two_profiles_match_reference_replay_through_eviction_gaps_and_retries()
         assert!(pages < 100);
     }
     let mut expected = Vec::new();
-    for algorithm in &algorithms {
+    for (profile_index, algorithm) in algorithms.iter().enumerate() {
         let run = replay_run(ReplayRunOptions {
             source: &source,
             from_unix: emit,
@@ -171,15 +171,15 @@ async fn two_profiles_match_reference_replay_through_eviction_gaps_and_retries()
         })
         .await
         .unwrap();
-        expected.extend(run.setups);
+        expected.extend(run.setups.into_iter().map(|setup| (profile_index, setup)));
     }
-    actual.sort_by_key(|s| (s.1.algorithm_id.clone(), s.1.open_time_unix));
-    expected.sort_by_key(|s| (s.algorithm_id.clone(), s.open_time_unix));
+    actual.sort_by_key(|(index, setup)| (*index, setup.open_time_unix));
+    expected.sort_by_key(|(index, setup)| (*index, setup.open_time_unix));
     assert!(!expected.is_empty());
     assert_eq!(
         serde_json::to_value(actual).unwrap(),
         serde_json::to_value(expected).unwrap(),
-        "exact raw close strings, decimal details, cooldown, and export times"
+        "profile ownership, exact raw close strings, decimal details, cooldown, and export times"
     );
     assert_eq!(symbol.query(now).after_unix, Some(now - 60));
     assert!(
