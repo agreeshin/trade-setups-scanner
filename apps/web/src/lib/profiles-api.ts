@@ -63,6 +63,7 @@ export interface ProfileSummary {
   activeStatus?: "active" | "inactive" | "error" | null;
   pendingStatus?: string | null;
   pendingGenerationId?: number | null;
+  pendingStudyId?: number | null;
   activeGenerationId?: number | null;
   blockingReason?: string | null;
   liveReadinessSummary?: {

@@ -759,6 +759,8 @@ async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_fa
             let candidate = generation(&pool, OWNER, id, slot, "completed").await;
             let old_cell = json!({"tpPct":14,"slPct":4});
             let new_cell = json!({"tpPct":8,"slPct":2});
+            let old_study = study(&pool, OWNER, id, "completed", Some(active), Some(slot)).await;
+            let new_study = study(&pool, OWNER, id, "completed", Some(candidate), Some(slot)).await;
             for (g, mean, cell) in [(active, 0.21, &old_cell), (candidate, 0.35, &new_cell)] {
                 let result = if id == NATIVE {
                     json!({"format":"resistance-continuous-v1","analytics":{"winner":{
@@ -766,8 +768,8 @@ async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_fa
                 } else {
                     json!({"meanExpectancy":mean,"selectedCell":cell})
                 };
-                sqlx::query("update continuous_generations set accepted=true,result=$2 where id=$1")
-                    .bind(g).bind(result).execute(&pool).await.unwrap();
+                sqlx::query("update continuous_generations set accepted=true,result=$2,study_id=$3 where id=$1")
+                    .bind(g).bind(result).bind(if g==active {old_study} else {new_study}).execute(&pool).await.unwrap();
             }
             // Read-only projection fixture: no native permission or activation command.
             sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")
@@ -781,6 +783,10 @@ async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_fa
             assert_eq!(row["activeGenerationId"], Value::Null);
             assert_eq!(row["meanExpectancy"], 0.35, "{id}");
             assert_eq!(row["selectedCell"], new_cell, "{id}");
+            let summary = || db::profiles::summary_page(&pool, OWNER, 0, 100, false);
+            let (rows,_,_) = summary().await.unwrap();
+            let initial = rows.iter().find(|r| r["id"]==slot).unwrap();
+            assert_eq!(initial["source"],json!({"studyId":new_study,"generationId":candidate}));
 
             sqlx::query("update continuous_slots set active_generation_id=$2 where id=$1")
                 .bind(slot).bind(active).execute(&pool).await.unwrap();
@@ -788,6 +794,11 @@ async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_fa
             let row = &during["profiles"][0];
             assert_eq!(row["activeGenerationId"], active);
             assert_eq!(row["pendingGenerationId"], candidate);
+            let (rows,_,_) = summary().await.unwrap();
+            let current = rows.iter().find(|r| r["id"]==slot).unwrap();
+            assert_eq!(current["source"],json!({"studyId":old_study,"generationId":active}));
+            assert_eq!(current["pendingStudyId"],new_study);
+            assert_eq!(current["selectedCell"],old_cell);
             assert_eq!(row["meanExpectancy"], 0.21, "{id}");
             assert_eq!(row["selectedCell"], old_cell, "{id}");
             if id == NATIVE {

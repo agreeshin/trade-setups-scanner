@@ -76,8 +76,8 @@ export function ProfilesPage() {
           return <TableRow key={profile.id}>
             <TableCell>{names.get(profile.algorithmId) ?? profile.algorithmId}</TableCell>
             <TableCell><Badge variant={profile.kind === "fixed" ? "info" : profile.kind === "manual" ? "warning" : "success"}>{profile.kind === "fixed" ? "Постоянные параметры" : profile.kind === "manual" ? "Ручной" : "Адаптивный"}</Badge></TableCell>
-            <TableCell>{profile.kind === "fixed" ? `${profile.label ?? "Профиль"} · v${profile.algorithmVersion ?? "1"}` : profile.source?.studyId != null ? `Исследование #${profile.source.studyId}` : `Поколение #${profile.source?.generationId ?? "—"}`}</TableCell>
-            <TableCell>{profile.kind === "fixed" ? `${profile.fixedAnalytics?.direction.toUpperCase() ?? "—"} · TP ${profile.fixedAnalytics?.tpPct ?? "—"}% / SL ${profile.fixedAnalytics?.slPct ?? "—"}%` : profile.selectedCell ? `${profile.direction?.toUpperCase() ?? ""} · TP ${profile.selectedCell.tpPct}% / SL ${profile.selectedCell.slPct}% · ${profile.selectedCell.rawR.toFixed(2)} R` : "—"}</TableCell>
+            <TableCell>{profileSource(profile)}</TableCell>
+            <TableCell>{profile.kind === "fixed" ? `${profile.fixedAnalytics?.direction.toUpperCase() ?? "—"} · TP ${profile.fixedAnalytics?.tpPct ?? "—"}% / SL ${profile.fixedAnalytics?.slPct ?? "—"}%` : profile.selectedCell ? `${profile.direction?.toUpperCase() ?? ""} · TP ${profile.selectedCell.tpPct}% / SL ${profile.selectedCell.slPct}%${profile.selectedCell.rawR != null ? ` · ${profile.selectedCell.rawR.toFixed(2)} R` : ""}` : "—"}</TableCell>
             <TableCell><Tooltip content={<div className="grid gap-1"><span className="font-medium">{status.label}</span>{status.detail}</div>}><Badge variant={status.variant}>{status.label}</Badge></Tooltip></TableCell>
             <TableCell>{effectiveTelegram(telegram.data, profile.algorithmId, profile.kind, profile.profileId).text}</TableCell>
           </TableRow>;
@@ -88,6 +88,17 @@ export function ProfilesPage() {
         onPrev={() => changePage(offset - profilePageSize)} onNext={() => changePage(offset + profilePageSize)} />
     </>}
   </section>;
+}
+
+function profileSource(profile: ProfileSummary) {
+  if (profile.kind === "fixed") return `${profile.label ?? "Профиль"} · v${profile.algorithmVersion ?? "1"}`;
+  const source = profile.source?.studyId != null ? `Исследование #${profile.source.studyId}` : `Поколение #${profile.source?.generationId ?? "—"}`;
+  if (profile.pendingGenerationId == null || profile.activeGenerationId == null || profile.pendingGenerationId === profile.activeGenerationId) return source;
+  const pending = profile.pendingStudyId != null ? `исследование #${profile.pendingStudyId}` : `поколение #${profile.pendingGenerationId}`;
+  return <div className="grid gap-1">
+    <span>{profile.activeStatus === "active" ? "Выдаёт: " : ""}{source}</span>
+    <span className="text-muted-foreground">{profile.pendingStatus === "warming" ? "Прогревается" : "Замена"}: {pending}</span>
+  </div>;
 }
 
 function summaryStatus(profile: ProfileSummary): { label: string; variant: BadgeVariant; detail: React.ReactNode } {
@@ -115,11 +126,11 @@ function summaryStatus(profile: ProfileSummary): { label: string; variant: Badge
     {profile.updatedAt && <span>Обновлено: {new Date(profile.updatedAt).toLocaleString()}</span>}
   </div>;
   if (profile.activeStatus === "error") return { label: "Ошибка", variant: "danger", detail };
-  if (profile.pendingStatus === "warming") return { label: "Прогрев", variant: "warning", detail };
   if (profile.activeStatus === "active") {
     if (summary && summary.totalInstruments > 0 && summary.readyInstruments < summary.totalInstruments) return { label: `Активны ${summary.readyInstruments} из ${summary.totalInstruments}`, variant: "warning", detail };
     return { label: "Активно", variant: "success", detail };
   }
   if (!profile.desiredRunning) return { label: "Остановлен", variant: "neutral", detail };
+  if (profile.pendingStatus === "warming") return { label: "Прогрев", variant: "warning", detail };
   return { label: "Ожидание", variant: "warning", detail };
 }

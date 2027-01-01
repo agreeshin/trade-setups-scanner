@@ -380,7 +380,7 @@ async fn page_in(tx: &mut Transaction<'_, Postgres>, owner: &str, algorithm: Opt
       'error',p.error,'adaptiveEnabled',a.enabled,'liveWatermark',s.live_watermark,
       'liveInitialization',g.live_initialization,'readiness',coalesce(g.live_readiness,'[]'::jsonb),
       '_spec',jsonb_build_object('instruments',g.spec->'instruments'),'readinessFrontier',s.readiness_frontier,
-      'direction',coalesce(g.spec->'direction',c.spec->'direction'),
+      'direction',case when g.id is not null then g.spec->'direction' else c.spec->'direction' end,
       'blockingReason',case when not a.enabled then 'adaptive_permission_disabled' when not exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb) then 'global_live_disabled' when p.algorithm_id=any($5::text[]) and not $6::boolean then 'native_activation_authority_cut_closed' else null end,
       'studyId',coalesce(c.study_id,p.source_study_id),'activeStudyId',coalesce(g.study_id,p.source_study_id),'pendingStudyId',coalesce(n.study_id,p.source_study_id),
       'meanExpectancy',case when c.algorithm_id = any($5::text[]) then (case when g.id is not null then g.result else c.result end#>>'{analytics,winner,mean_score}')::double precision else case when g.id is not null then coalesce((g.result->>'meanExpectancy')::double precision,s.mean_expectancy) else (c.result->>'meanExpectancy')::double precision end end,
@@ -432,7 +432,15 @@ pub async fn summary_page(pool: &PgPool, owner: &str, offset: i64, limit: i64, a
         join continuous_slots s on s.id=p.id where p.owner_id=$1 and p.deleted_at is null
         and (not $2 or (p.desired_running and a.enabled and s.active_generation_id is not null and exists(select from settings where key='live' and value->'enabled'='true'::jsonb)))")
         .bind(owner).bind(active).fetch_one(&mut *tx).await?;
-    let rows = page_in(&mut tx,owner,None,offset,limit,active).await?;
+    let mut rows = page_in(&mut tx,owner,None,offset,limit,active).await?;
+    // Match the source to the same generation as selectedCell and meanExpectancy.
+    for row in &mut rows {
+        row["source"] = if row["activeGenerationId"].is_number() {
+            json!({"studyId":row["activeStudyId"],"generationId":row["activeGenerationId"]})
+        } else {
+            json!({"studyId":row["studyId"],"generationId":row["acceptedGenerationId"]})
+        };
+    }
     // Both halves share one snapshot, including pages crossing the kind boundary.
     let (fixed_count,fixed):(i64,Value)=sqlx::query_as("with eligible as materialized (
         select p.id,p.algorithm_id,p.label,p.algorithm_version,p.fixed_analytics,p.enabled,p.updated_at,

@@ -72,6 +72,18 @@ it("combines adaptive, manual and constant-parameter profiles with short informa
   expect(within(await screen.findByRole("tooltip")).getByText(/Готовы 812 из 848; ожидают 36; ошибок 0\./)).toBeVisible();
 });
 
+it("keeps issuing terms and readiness separate from a warming replacement", async () => {
+  const original = globalThis.fetch;
+  vi.stubGlobal("fetch", vi.fn((path: string) => path.startsWith("/v1/profiles?")
+    ? Promise.resolve(Response.json({ total: 1, profiles: [{ ...summary[0], activeGenerationId: 21, pendingGenerationId: 22, pendingStudyId: 18, pendingStatus: "warming" }] }))
+    : original(path)));
+  render(<ProfilesPage />);
+  await screen.findByText("Выдаёт: Исследование #17");
+  expect(screen.getByText("Прогревается: исследование #18")).toBeVisible();
+  expect(screen.getByText("LONG · TP 14% / SL 4% · 0.32 R")).toBeVisible();
+  expect(statusBadge(rows()[0]!)).toHaveTextContent("Активны 815 из 822");
+});
+
 it("filters to running profiles only without offering any controls", async () => {
   render(<ProfilesPage />);
   await screen.findByRole("table", { name: "Сводные профили" });
