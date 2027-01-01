@@ -1904,7 +1904,7 @@ impl<const B: bool> Engine<B> {
                 if requests.is_empty() {
                     let gaps = self.fresh_gaps(&missing, &frames, target);
                     if !gaps.is_empty() {
-                        request_after = Instant::now() + STATUS_POLL;
+                        request_after = Instant::now() + READINESS_POLL;
                         requests.spawn(recovery::request_uncovered(self.market.clone(), market.clone(), gaps, fresh_after.clone()));
                     }
                 }

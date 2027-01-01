@@ -1529,6 +1529,16 @@ async fn detector_failure_across_restart(recovery: bool) {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16, physical 30s readiness window"]
 async fn physical_polling_then_recovery() {
+    check_polling_then_recovery(false).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn fresh_pending_retries_during_history_backoff() {
+    check_polling_then_recovery(true).await;
+}
+
+async fn check_polling_then_recovery(late: bool) {
     use axum::{Json, Router, routing::get};
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
@@ -1550,6 +1560,24 @@ async fn physical_polling_then_recovery() {
     let stop = Arc::new(AtomicBool::new(false));
     engine.admit(std::slice::from_ref(&item), end-60);
     engine.admit_durable(&[item.clone()], end-60, &stored, &stop).await.unwrap();
+    if late {
+        engine.lease = Some((Box::new(|| Some(Box::new(()))), 1));
+        let items = [item];
+        let mut after = (0, 0);
+        for _ in 0..2 {
+            engine.recover(&items, end, &stored, &stop, &mut after).await.unwrap();
+        }
+        let resume = engine.recovery_resume.unwrap();
+        assert_eq!(engine.states[&201].pending, [(end, end)]);
+        insert_event(pool, &last).await;
+        engine.recover(&items, end, &stored, &stop, &mut after).await.unwrap();
+        assert!(resume > Instant::now());
+        assert_eq!(engine.recovery_resume, Some(resume));
+        assert!(engine.states[&201].pending.is_empty());
+        assert_eq!(sqlx::query_scalar::<_, Value>("select details from live_setups").fetch_all(pool).await.unwrap(), vec![json!(expected[0])]);
+        db.close().await;
+        return;
+    }
     let app = Router::new().route("/v1/instruments", get(move || {
         let body = json!({"instruments":[item]});
         async move { Json(body) }

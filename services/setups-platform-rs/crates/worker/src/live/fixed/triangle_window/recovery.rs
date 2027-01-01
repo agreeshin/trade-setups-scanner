@@ -306,11 +306,13 @@ impl<const B: bool> Engine<B> {
         stop: &AtomicBool,
         after: &mut (i64, i64),
     ) -> Result<(), WorkerError> {
-        if self
-            .recovery_resume
-            .is_some_and(|until| Instant::now() < until)
-        {
+        // Keep the historical backoff, but don't spend a fresh signal's TTL on it.
+        let fresh_only = self.recovery_resume.is_some_and(|until| Instant::now() < until);
+        if fresh_only && !self.boundary(minute)? {
             return Ok(());
+        }
+        if !fresh_only && self.recovery_resume.take().is_some() {
+            *after = (0, 0);
         }
         let mut at = i64::MAX;
         for item in items {
@@ -318,6 +320,13 @@ impl<const B: bool> Engine<B> {
                 continue;
             };
             let lower = (after.0 + if item.id > after.1 { 0 } else { 60 }).max(s.emit_from + 60);
+            if fresh_only {
+                if lower <= minute && s.pending.last().is_some_and(|&(a, b)| a <= minute && minute <= b) {
+                    at = minute;
+                    break;
+                }
+                continue;
+            }
             at = at.min(next(&self.params, lower.max(s.committed_open + 60))?);
             for &(a, b) in &s.pending {
                 let candidate = next(&self.params, lower.max(a))?;
@@ -328,7 +337,7 @@ impl<const B: bool> Engine<B> {
             }
         }
         if at > minute {
-            if after.0 != 0 {
+            if !fresh_only && after.0 != 0 {
                 self.recovery_resume = Some(Instant::now() + Duration::from_secs(60));
             }
             *after = (0, 0);
@@ -340,7 +349,7 @@ impl<const B: bool> Engine<B> {
                 (at, i.id) > *after
                     && self.states.get(&i.id).is_some_and(|s| {
                         at > s.emit_from
-                            && (at > s.committed_open
+                            && ((!fresh_only && at > s.committed_open)
                                 || s.pending.iter().any(|&(a, b)| a <= at && at <= b))
                     })
             })
