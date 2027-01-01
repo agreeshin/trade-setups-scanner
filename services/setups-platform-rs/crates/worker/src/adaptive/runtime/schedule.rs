@@ -3,8 +3,8 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct ColdSchedule {
-    ready: usize,
-    waiting: usize,
+    ready: Option<String>,
+    waiting: Option<String>,
     turn: u8,
 }
 impl ColdSchedule {
@@ -23,20 +23,19 @@ impl ColdSchedule {
             } else {
                 (&waiting, &ready, &mut self.waiting, &mut self.ready)
             };
-            let next = take_next(first, first_cursor, &selected)
-                .or_else(|| take_next(second, second_cursor, &selected));
+            let next = take_next(plans, first, first_cursor, &selected)
+                .or_else(|| take_next(plans, second, second_cursor, &selected));
             if let Some(index) = next { selected.push(index); }
         }
         selected
     }
 }
-fn take_next(indices: &[usize], cursor: &mut usize, selected: &[usize]) -> Option<usize> {
-    for _ in 0..indices.len() {
-        let index = indices[*cursor % indices.len()];
-        *cursor = (*cursor + 1) % indices.len();
-        if !selected.contains(&index) { return Some(index); }
-    }
-    None
+fn take_next(plans: &[SymbolPlan], indices: &[usize], cursor: &mut Option<String>, selected: &[usize]) -> Option<usize> {
+    // cold_plans is ordered by epoch. Completed plans can disappear between waves.
+    let start = cursor.as_ref().map_or(0, |key| indices.partition_point(|&i| &plans[i].epoch <= key));
+    let &index = indices[start..].iter().chain(&indices[..start]).find(|i| !selected.contains(i))?;
+    *cursor = Some(plans[index].epoch.clone());
+    Some(index)
 }
 
 #[cfg(test)]
@@ -48,9 +47,19 @@ mod tests {
         (0..822).map(|index| {
             let mut spec = f.spec.clone();
             spec.waiting = index < 810;
-            SymbolPlan { epoch: index.to_string(), instrument: f.instrument.clone(),
+            SymbolPlan { epoch: format!("{index:03}"), instrument: f.instrument.clone(),
                 catalog_id: index, specs: vec![spec], slots: BTreeMap::new() }
         }).collect()
+    }
+    #[test]
+    fn completed_neighbor_does_not_skip_the_last_ready_plan() {
+        let mut plans = plans();
+        plans.truncate(814);
+        let mut schedule = ColdSchedule::default();
+        assert_eq!(schedule.select(&plans, 4), [810, 811, 812, 0]);
+        plans.remove(811);
+        let ids = schedule.select(&plans, 4).into_iter().map(|i| plans[i].catalog_id).collect::<Vec<_>>();
+        assert_eq!(ids, [813, 810, 812, 1]);
     }
     #[test]
     fn restart_prioritizes_durable_ready_and_reserves_waiting_progress_across_single_page_turns() {
