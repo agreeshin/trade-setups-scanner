@@ -1581,11 +1581,6 @@ async fn list_fixed_profiles(
     }) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_algorithm_id");
     }
-    // Rows deleted while no runtime polled them disappear from disk once any
-    // in-flight pass is certainly over; the list itself already hides them.
-    if let Err(error) = fixed_profiles::purge_stale_deleted(&state.pool, "admin").await {
-        eprintln!("fixed profile stale purge failed: {error}");
-    }
     match fixed_profiles::list(&state.pool, "admin", query.algorithm_id.as_deref()).await {
         Ok(value) => Json(value).into_response(),
         Err(_) => internal_error(),

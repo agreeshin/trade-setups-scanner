@@ -471,7 +471,7 @@ fn job(row: sqlx::postgres::PgRow) -> Result<TelegramJob, DbError> {
         request_body: row.try_get("request_body")?,
     })
 }
-async fn lock_budget(tx: &mut Transaction<'_, Postgres>) -> Result<(), DbError> {
+pub(crate) async fn lock_budget(tx: &mut Transaction<'_, Postgres>) -> Result<(), DbError> {
     sqlx::query("select id from telegram_delivery_budget where id=1 for update")
         .fetch_one(&mut **tx)
         .await?;
@@ -1053,6 +1053,13 @@ pub async fn enqueue_edit(pool: &PgPool, source: EditEnqueue<'_>) -> Result<bool
         return Err(DbError::Json("invalid Telegram edit enqueue".into()));
     }
     let settings = serde_json::to_value(source.settings).map_err(crate::json_error)?;
+    let mut tx = pool.begin().await?;
+    if let Some(id) = source.fixed_profile_id {
+        if sqlx::query("select id from fixed_live_profiles where id=$1 and owner_id=$2 and not delete_requested for share")
+            .bind(id).bind(source.owner_id).fetch_optional(&mut *tx).await?.is_none() {
+            return Ok(false);
+        }
+    }
     let inserted = sqlx::query("insert into telegram_edit_outbox(setup_id,delivery_id,original_delivery_id,channel_id,message_id,original_body_hash,text,entities,payload,settings,algorithm_id,owner_id,endpoint_url,slot_id,fixed_profile_id,generation_id,config_revision,fixed_config,raw_close_unix,expires_at,settings_revision) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$21,$15,$16,$17,$18,to_timestamp($19),$20)")
         .bind(source.setup_id).bind(source.delivery_id).bind(source.original_delivery_id).bind(source.channel_id)
         .bind(source.message_id).bind(source.original_body_hash).bind(source.text).bind(source.entities)
@@ -1060,7 +1067,8 @@ pub async fn enqueue_edit(pool: &PgPool, source: EditEnqueue<'_>) -> Result<bool
         .bind(source.slot_id).bind(source.generation_id).bind(source.config_revision).bind(source.fixed_config)
         .bind(source.raw_close_unix).bind(source.expires_at_unix as f64)
         .bind(source.settings_revision).bind(source.fixed_profile_id)
-        .execute(pool).await?.rows_affected() == 1;
+        .execute(&mut *tx).await?.rows_affected() == 1;
+    tx.commit().await?;
     Ok(inserted)
 }
 
@@ -1396,6 +1404,32 @@ mod tests {
         let after = routes::settings(pool, "admin").await.unwrap();
         assert_eq!(after["profileRoutes"].as_array().unwrap().len(), 1, "only the manual override remains");
         assert_eq!(after["profileRoutes"][0]["kind"], "manual");
+
+        // Same signal, different owners and channels. Recreating the second profile must inherit again.
+        let sibling: i64 = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled,fixed_analytics)
+            select owner_id,algorithm_id,algorithm_version,params,true,'{\"direction\":\"long\"}' from fixed_live_profiles where id=$1 returning id")
+            .bind(fixed_id).fetch_one(pool).await.unwrap();
+        routes::set_profile_route(pool,"admin","fixed",sibling,&["b".into()],"immediate",&custom,true).await.unwrap();
+        let second = queue_profile_setup(pool,Some(sibling),"FIXED4",now).await;
+        assert_eq!(channels(second).fetch_one(pool).await.unwrap(),vec![Some("b".into())]);
+        for id in [fixed_id,sibling] {
+            crate::fixed_profiles::delete(pool,"admin",id).await.unwrap();
+        }
+        assert_eq!(crate::fixed_profiles::purge_deleted(pool,"admin").await.unwrap(),2);
+        assert_eq!(crate::fixed_profiles::purge_deleted(pool,"admin").await.unwrap(),0);
+        for (setup,id) in [(reverted,fixed_id),(second,sibling)] {
+            assert_eq!(status(setup).fetch_one(pool).await.unwrap(),"disabled");
+            assert_eq!(sqlx::query_scalar::<_,i64>("select fixed_profile_id from live_setups where id=$1").bind(setup).fetch_one(pool).await.unwrap(),id);
+            assert!(channels(setup).fetch_one(pool).await.unwrap().is_empty());
+        }
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from profile_telegram_routes where fixed_profile_id is not null").fetch_one(pool).await.unwrap(),0);
+        assert_eq!(status(legacy).fetch_one(pool).await.unwrap(),"pending");
+        let fresh: i64 = sqlx::query_scalar("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled,fixed_analytics)
+            select owner_id,algorithm_id,algorithm_version,params,true,fixed_analytics from fixed_live_profiles where id=$1 returning id")
+            .bind(sibling).fetch_one(pool).await.unwrap();
+        assert_ne!(fresh,sibling);
+        let next = queue_profile_setup(pool,Some(fresh),"FIXED4",now).await;
+        assert_eq!(channels(next).fetch_one(pool).await.unwrap(),vec![Some("a".into())]);
 
         // Removing a channel from the registry prunes profile routes like algorithm routes.
         routes::sync_channels(pool, "admin", &json!([{"id":"a","name":"Alpha","telegramTitle":"Alpha","maskedChatId":"***001","status":"ready","isDefault":false}])).await.unwrap();

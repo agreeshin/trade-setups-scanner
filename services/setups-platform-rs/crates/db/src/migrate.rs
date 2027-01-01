@@ -57,6 +57,7 @@ const PROFILES_FIXED_LIVE: &str = "0061_profiles_fixed_live.sql";
 pub(crate) const PROFILE_TELEGRAM_ROUTES: &str = "0062_profile_telegram_routes.sql";
 const FIXED_PROFILE_VERSIONS: &str = "0063_fixed_profile_versions.sql";
 const TRIANGLE_VERSION_EPOCH: &str = "0064_triangle_version_epoch.sql";
+const FIXED_PROFILE_ARCHIVE: &str = "0065_fixed_profile_archive.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -117,6 +118,7 @@ const MIGRATIONS: &[&str] = &[
     PROFILE_TELEGRAM_ROUTES,
     FIXED_PROFILE_VERSIONS,
     TRIANGLE_VERSION_EPOCH,
+    FIXED_PROFILE_ARCHIVE,
 ];
 
 pub(crate) fn migration_source(name: &str) -> &'static str {
@@ -182,6 +184,7 @@ pub(crate) fn migration_source(name: &str) -> &'static str {
         PROFILE_TELEGRAM_ROUTES => include_str!("../migrations/0062_profile_telegram_routes.sql"),
         FIXED_PROFILE_VERSIONS => include_str!("../migrations/0063_fixed_profile_versions.sql"),
         TRIANGLE_VERSION_EPOCH => include_str!("../migrations/0064_triangle_version_epoch.sql"),
+        FIXED_PROFILE_ARCHIVE => include_str!("../migrations/0065_fixed_profile_archive.sql"),
         TRIANGLE_BOUNDED_FRAME_CHECKPOINTS => include_str!(
             "../migrations/0056_triangle_bounded_frame_checkpoints.sql"
         ),
@@ -414,6 +417,16 @@ mod profiles_fixed_live_upgrade {
         }
         assert_eq!(sqlx::query_scalar::<_,i64>("select fixed_profile_id from live_setups where id=$1")
             .bind(profile_setup).fetch_one(&pool).await.unwrap(), profiles[0].0);
+        sqlx::query("insert into triangle_fixed_profile_checkpoints(profile_id,algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open)
+            values($1,'triangles_bullish','1','bybit','BTCUSDT',1,1800000000,repeat('a',64)::bytea,1800000000)")
+            .bind(profiles[0].0).execute(&pool).await.unwrap();
+        crate::fixed_profiles::delete(&pool,"admin",profiles[0].0).await.unwrap();
+        crate::fixed_profiles::purge_deleted(&pool,"admin").await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_fixed_profile_checkpoints where profile_id=$1")
+            .bind(profiles[0].0).fetch_one(&pool).await.unwrap(),0);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select fixed_profile_id from live_setups where id=$1")
+            .bind(profile_setup).fetch_one(&pool).await.unwrap(), profiles[0].0);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&pool).await.unwrap(),3);
         pool.close().await;
         sqlx::query(&format!("drop database {name} with (force)"))
             .execute(&mut admin)
@@ -497,6 +510,9 @@ mod profile_telegram_routes_upgrade {
             sqlx::query("insert into profile_telegram_routes(owner_id,fixed_profile_id,channel_ids,mode,enabled) values('admin',$1,array['c'],'immediate',true)").bind(profile).execute(&pool).await.unwrap();
             let allowed: i64 = sqlx::query_scalar("select count(*) from telegram_allowed_edits e join telegram_edit_outbox o on o.id=e.id where o.fixed_profile_id=$1").bind(profile).fetch_one(&pool).await.unwrap();
             assert_eq!(allowed, 1);
+            crate::fixed_profiles::delete(&pool,"admin",profile).await.unwrap();
+            assert_eq!(sqlx::query_scalar::<_,i32>("select setup_id from telegram_edit_outbox").fetch_all(&pool).await.unwrap(),[legacy]);
+            assert_eq!(sqlx::query_scalar::<_,i32>("select setup_id from telegram_delivery_outbox").fetch_all(&pool).await.unwrap(),[legacy]);
         }
         pool.close().await;
         sqlx::query(&format!("drop database {name} with (force)")).execute(&mut admin).await.unwrap();
@@ -613,6 +629,7 @@ mod tests {
                 PROFILE_TELEGRAM_ROUTES,
                 FIXED_PROFILE_VERSIONS,
                 TRIANGLE_VERSION_EPOCH,
+                FIXED_PROFILE_ARCHIVE,
             ]
         );
         let source = migration_source(RUN_NAMES);

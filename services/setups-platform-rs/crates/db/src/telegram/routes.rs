@@ -133,7 +133,7 @@ async fn profile_algorithm_in(tx:&mut Transaction<'_,Postgres>,owner:&str,kind:&
     Ok(match kind {
         "adaptive"|"manual"=>sqlx::query_scalar("select algorithm_id from adaptive_profiles where id=$1 and owner_id=$2 and kind=$3 and deleted_at is null")
             .bind(id).bind(owner).bind(kind).fetch_optional(&mut **tx).await?,
-        "fixed"=>sqlx::query_scalar("select algorithm_id from fixed_live_profiles where id=$1 and owner_id=$2 and not delete_requested")
+        "fixed"=>sqlx::query_scalar("select algorithm_id from fixed_live_profiles where id=$1 and owner_id=$2 and not delete_requested for share")
             .bind(id).bind(owner).fetch_optional(&mut **tx).await?,
         _=>return Ok(None),
     })
@@ -144,10 +144,10 @@ async fn profile_algorithm_in(tx:&mut Transaction<'_,Postgres>,owner:&str,kind:&
 /// channel selection and image settings are kept for a later re-enable.
 pub async fn set_profile_route(pool:&PgPool,owner:&str,kind:&str,profile_id:i64,channel_ids:&[String],mode:&str,image:&TelegramImageSettings,enabled:bool)->Result<ProfileRouteOutcome,DbError>{
     let mut tx=pool.begin().await?;
-    lock_budget(&mut tx).await?;
     let Some(algorithm)=profile_algorithm_in(&mut tx,owner,kind,profile_id).await? else{
         return Ok(ProfileRouteOutcome::NotFound);
     };
+    lock_budget(&mut tx).await?;
     if !matches!(mode,"immediate"|"confirmed") || channel_ids.len()>128 ||
         chart::validate_image_settings(&algorithm,image).is_err() ||
         sqlx::query_scalar::<_,i64>("select count(distinct c->>'id') from telegram_registry,lateral jsonb_array_elements(channels) c where owner_id=$1 and c->>'id'=any($2)").bind(owner).bind(channel_ids).fetch_one(&mut *tx).await?!=channel_ids.len() as i64 {
@@ -179,10 +179,10 @@ pub async fn set_profile_route(pool:&PgPool,owner:&str,kind:&str,profile_id:i64,
 /// against the inherited route by the same cancel pass as any route change.
 pub async fn delete_profile_route(pool:&PgPool,owner:&str,kind:&str,profile_id:i64)->Result<ProfileRouteOutcome,DbError>{
     let mut tx=pool.begin().await?;
-    lock_budget(&mut tx).await?;
     let Some(_)=profile_algorithm_in(&mut tx,owner,kind,profile_id).await? else{
         return Ok(ProfileRouteOutcome::NotFound);
     };
+    lock_budget(&mut tx).await?;
     let removed=if kind=="fixed" {
         sqlx::query("delete from profile_telegram_routes where owner_id=$1 and fixed_profile_id=$2").bind(owner).bind(profile_id).execute(&mut *tx).await?.rows_affected()
     } else {

@@ -246,56 +246,70 @@ pub async fn delete(
     owner: &str,
     id: i64,
 ) -> Result<FixedProfileOutcome, DbError> {
+    let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        "select enabled,delete_requested from fixed_live_profiles where id=$1 and owner_id=$2",
+        "select enabled from fixed_live_profiles where id=$1 and owner_id=$2 and not delete_requested for update",
     )
     .bind(id)
     .bind(owner)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {
         return Ok(FixedProfileOutcome::NotFound);
     };
     let enabled: bool = row.try_get("enabled")?;
-    if enabled {
-        sqlx::query(
-            "update fixed_live_profiles set enabled=false,delete_requested=true,updated_at=now() where id=$1 and owner_id=$2",
-        )
+    sqlx::query("update fixed_live_profiles set enabled=false,delete_requested=true,updated_at=now() where id=$1")
         .bind(id)
-        .bind(owner)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    if enabled {
+        tx.commit().await?;
         return Ok(FixedProfileOutcome::Applied(json!({"id":id,"status":"stopping"})));
     }
-    sqlx::query("delete from fixed_live_profiles where id=$1 and owner_id=$2")
-        .bind(id)
-        .bind(owner)
-        .execute(pool)
-        .await?;
+    archive(&mut tx, &[id]).await?;
+    tx.commit().await?;
     Ok(FixedProfileOutcome::Applied(json!({"id":id,"status":"deleted"})))
 }
 
-/// Called by the fixed runtime after it has dropped a stopped profile from its
-/// in-memory plan. The row fence prevents any late commit from the old plan.
+/// Profile writers hold FOR SHARE through commit. Locking the stopped rows
+/// drains prior writes and prevents a stale plan from restoring checkpoints.
 pub async fn purge_deleted(pool: &PgPool, owner: &str) -> Result<u64, DbError> {
-    Ok(sqlx::query("delete from fixed_live_profiles where owner_id=$1 and delete_requested and not enabled")
-        .bind(owner)
-        .execute(pool)
-        .await?
-        .rows_affected())
+    let mut tx = pool.begin().await?;
+    let ids: Vec<i64> = sqlx::query_scalar("select id from fixed_live_profiles where owner_id=$1
+        and delete_requested and not enabled and archived_at is null order by id limit 32 for update skip locked")
+        .bind(owner).fetch_all(&mut *tx).await?;
+    if !ids.is_empty() { archive(&mut tx, &ids).await?; }
+    tx.commit().await?;
+    Ok(ids.len() as u64)
 }
 
-/// Safety net for profiles deleted while no runtime was polling them (global live
-/// off, worker down): any in-flight pass has long finished after this horizon.
-pub async fn purge_stale_deleted(pool: &PgPool, owner: &str) -> Result<u64, DbError> {
-    Ok(sqlx::query(
-        "delete from fixed_live_profiles where owner_id=$1 and delete_requested and not enabled
-         and updated_at < now() - interval '2 minutes'",
-    )
-    .bind(owner)
-    .execute(pool)
-    .await?
-    .rows_affected())
+async fn archive(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, ids: &[i64]) -> Result<(), DbError> {
+    // Match queue consumers: lock accounting before deleting jobs with budget triggers.
+    sqlx::query("select id from adaptive_notification_budget where id=1 for update")
+        .execute(&mut **tx).await?;
+    for statement in [
+        "delete from triangle_fixed_profile_checkpoints where profile_id=any($1)",
+        "delete from fixed_live_profile_status where profile_id=any($1)",
+        "delete from settings where key like 'live-checkpoint:%' and
+            substring(key from '^live-checkpoint:[0-9]+(?::price_drop_volume_spike)?:profile:([0-9]+)$')=any($1::bigint[]::text[])",
+        "with retired as (delete from adaptive_notification_outbox o using live_setups s
+            where o.setup_id=s.id and s.fixed_profile_id=any($1) returning o.setup_id)
+         update live_setups set notification_delivery_status='skipped', notification_delivery_updated_at=now()
+            where id in (select setup_id from retired) and notification_delivery_status='pending'",
+    ] {
+        sqlx::query(statement).bind(ids).execute(&mut **tx).await?;
+    }
+    crate::telegram::lock_budget(tx).await?;
+    for statement in [
+        "update telegram_delivery_outbox set cancelled=true where fixed_profile_id=any($1)",
+        "delete from telegram_delivery_outbox where fixed_profile_id=any($1) and (not sending or lease_until<=now())",
+        "delete from telegram_edit_outbox where fixed_profile_id=any($1)",
+        "delete from profile_telegram_routes where fixed_profile_id=any($1)",
+        "update fixed_live_profiles set archived_at=now() where id=any($1)",
+    ] {
+        sqlx::query(statement).bind(ids).execute(&mut **tx).await?;
+    }
+    Ok(())
 }
 
 pub async fn set_status(

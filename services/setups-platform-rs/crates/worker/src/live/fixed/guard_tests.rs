@@ -672,6 +672,17 @@ async fn identical_detectors_keep_separate_owners_plans_and_cooldowns() {
     let loaded = Symbol::load(pool, &item, &profiles, first+120, first+120).await.unwrap();
     assert_eq!(loaded.profiles.iter().map(|p| (p.algorithm.profile_id.unwrap(), p.previous_setup)).collect::<Vec<_>>(),
         [(a,Some(first)),(b,Some(first)),(replacement,None)]);
+    let key = checkpoint_key(id, &loaded.profiles[0].algorithm);
+    assert!(settings_get(pool,&key).await.unwrap().is_some());
+    setups_db::fixed_profiles::delete(pool,"admin",watch).await.unwrap();
+    setups_db::fixed_profiles::delete(pool,"admin",a).await.unwrap();
+    assert_eq!(setups_db::fixed_profiles::purge_deleted(pool,"admin").await.unwrap(),1);
+    assert!(settings_get(pool,&key).await.unwrap().is_none());
+    assert!(settings_get(pool,&checkpoint_key(id,&profiles[1])).await.unwrap().is_some());
+    assert_eq!(sqlx::query_scalar::<_,i64>("select s.fixed_profile_id from live_setups s join adaptive_notification_outbox o on o.setup_id=s.id")
+        .fetch_all(pool).await.unwrap(),[b]);
+    assert_eq!(sqlx::query_scalar::<_,i64>("select fixed_profile_id from live_setups order by fixed_profile_id")
+        .fetch_all(pool).await.unwrap(),[a,b,watch]);
     db.close().await;
 }
 
