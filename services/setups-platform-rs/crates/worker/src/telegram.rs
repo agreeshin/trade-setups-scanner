@@ -1092,7 +1092,7 @@ fn saved_current_png(job:&TelegramJob)->Result<Option<Vec<u8>>,&'static str> {
     if current["status"]!="available" {return Err("png_unavailable");}
     let snapshot=&current["snapshot"];
     if snapshot["studyId"]!=job.payload["recommendation"]["studyId"]
-        || snapshot["generationId"].as_i64()!=job.generation_id
+        || setups_db::study_presentation::delivery_generation(current)!=job.generation_id
         || snapshot["observationCutoff"].as_i64().zip(job.payload["recommendation"]["provenance"]["observationCutoff"].as_i64()).is_none_or(|(c,original)|c<original)
         || snapshot["revision"].as_i64().is_none_or(|r|r<=0) {return Err("png_identity_mismatch");}
     let encoded=current["pngBase64"].as_str().ok_or("png_unavailable")?;

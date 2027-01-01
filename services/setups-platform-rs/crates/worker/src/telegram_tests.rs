@@ -715,6 +715,17 @@ async fn current_admission_dispatch_owns_matching_png_and_caption_without_db_or_
     assert_ne!(saved_presentation_with_lane(&pool,&later, None, None, None).await.unwrap().text,message.text);
     let repeated=render_v2_message(&job,now+1,saved_presentation_with_lane(&pool,&job, None, None, None).await.unwrap(),true).unwrap();
     assert_eq!(repeated.body,admitted);
+    for source in [json!(null), json!(71)] {
+        let mut manual = job.clone();
+        manual.payload["studyPresentation"]["snapshot"]["generationId"] = source;
+        manual.payload["studyPresentation"]["manualGenerationId"] = json!(3);
+        let copied = saved_presentation_with_lane(&pool,&manual,None,None,None).await.unwrap();
+        assert_eq!(copied.png.as_ref(), Some(&png));
+        assert_eq!(copied.text, message.text);
+        manual.payload["studyPresentation"]["manualGenerationId"] = json!(4);
+        let stale = saved_presentation_with_lane(&pool,&manual,None,None,None).await.unwrap();
+        assert!(stale.png.is_none() && !stale.text.contains("матожидания торговли"));
+    }
     let mut corrupt=job.clone();corrupt.payload["studyPresentation"]["pngSha256"]=json!("0".repeat(64));
     let fallback=saved_presentation_with_lane(&pool,&corrupt, None, None, None).await.unwrap();assert!(fallback.png.is_none());assert_eq!(fallback.unavailable_reason,Some("png_hash_mismatch"));
     let body=render_v2_message(&corrupt,now,fallback,true).unwrap();assert!(v2::RelayMessage::parse(&body.body,now).unwrap().attachment.is_none());
