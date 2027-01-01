@@ -64,38 +64,51 @@ const price = (value: number | null | undefined) => value === null || value === 
 export function SetupHistoryTable({ filter, revision = 0 }: { filter: SetupHistoryFilter | null; revision?: number }) {
   const active = useRouteActive();
   const identity = filter === null ? "" : JSON.stringify(filter);
-  const [paging, setPaging] = useState<{ identity: string; offset: number; snapshotId?: number }>({ identity, offset: 0 });
-  const offset = paging.identity === identity ? paging.offset : 0;
-  const snapshotId = paging.identity === identity ? paging.snapshotId : undefined;
+  const [request, setRequest] = useState<{ identity: string; offset: number; fresh?: boolean }>({ identity, offset: 0 });
   const [state, setState] = useState<{ page: SetupHistoryPage; identity: string; offset: number; readAt: number } | null>(null);
   const [settled, setSettled] = useState<{ key: string; error: string | null } | null>(null);
   const [selection, setSelection] = useState<{ id: number; symbol: string } | null>(null);
   const [chartTarget, setChartTarget] = useState<SetupChartNavigationTarget | null>(null);
   const container = useRef<HTMLDivElement>(null);
-  const pinnedSnapshot = useRef<{ identity: string; id: number } | null>(null);
-  const requestKey = JSON.stringify([identity, offset, snapshotId, revision]);
+  const confirmed = useRef<{ identity: string; id: number; offset: number } | null>(null);
+  const completedRefresh = useRef<typeof request | null>(null);
+  const requestKey = JSON.stringify([identity, request, revision]);
   const busy = active && identity !== "" && settled?.key !== requestKey;
   const error = settled?.key === requestKey ? settled.error : null;
   useEffect(() => {
     if (!active || identity === "") return;
     const current = JSON.parse(identity) as SetupHistoryFilter;
     const controller = new AbortController();
-    const pinned = snapshotId ?? (pinnedSnapshot.current?.identity === identity ? pinnedSnapshot.current.id : undefined);
+    const previous = confirmed.current?.identity === identity ? confirmed.current : null;
+    const fresh = request.identity === identity && request.fresh && completedRefresh.current !== request;
+    const offset = fresh ? 0 : request.identity === identity && !request.fresh ? request.offset : previous?.offset ?? 0;
+    const pinned = fresh ? undefined : previous?.id;
     void fetchSetupHistory(current, offset, pinned, controller.signal).then((page) => {
       if (!controller.signal.aborted) {
-        pinnedSnapshot.current = { identity, id: page.snapshotId };
+        confirmed.current = { identity, id: page.snapshotId, offset };
+        if (fresh) completedRefresh.current = request;
         setState({ page, identity, offset, readAt: Date.now() / 1000 });
         setSettled({ key: requestKey, error: null });
       }
-    }).catch((cause) => { if (!controller.signal.aborted) setSettled({ key: requestKey, error: errorText(cause) }); });
+    }).catch((cause) => {
+      if (controller.signal.aborted) return;
+      if (fresh) completedRefresh.current = request;
+      setSettled({ key: requestKey, error: errorText(cause) });
+    });
     return () => controller.abort();
-  }, [identity, offset, snapshotId, revision, active, requestKey]);
+  }, [identity, request, revision, active, requestKey]);
   const page = state?.page;
-  const stale = state !== null && (state.identity !== identity || state.offset !== offset);
-  const go = (next: number) => { if (page !== undefined && !stale && !busy) setPaging({ identity, offset: next, snapshotId: page.snapshotId }); };
+  const stale = state !== null && (state.identity !== identity || (request.identity === identity && !request.fresh && state.offset !== request.offset));
+  const go = (next: number) => { if (page !== undefined && !stale && !busy) setRequest({ identity, offset: next }); };
   const restoreFocus = () => (document.getElementById(`setup-details-${selection?.id}`) ?? container.current)?.focus();
   return <div ref={container} role="region" aria-label="История сохранённых сетапов" tabIndex={-1} className="grid min-w-0 gap-2">
-    <h3 className="text-sm font-semibold">Сетапы{page !== undefined && <span className="font-normal text-muted-foreground"> · Найдено: {page.total}</span>}</h3>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="text-sm font-semibold">Сетапы{page !== undefined && <span className="font-normal text-muted-foreground"> · Найдено: {page.total}</span>}</h3>
+      <Button type="button" variant="outline" size="sm" disabled={!active || !identity || busy} onClick={() => {
+        setSettled(null);
+        setRequest({ identity, offset: 0, fresh: true });
+      }}>Обновить список</Button>
+    </div>
     <p className="text-xs text-muted-foreground">Полная сохранённая история в пределах фильтров. WATCH и записи без пригодных рекомендованных условий доступны здесь, но не входят в численное матожидание.</p>
     {busy && <p role="status">Загрузка истории…{page !== undefined ? " Показан предыдущий подтверждённый список." : ""}</p>}
     {error !== null && <p role="alert">История недоступна: {error}{page !== undefined ? " Показан последний подтверждённый список." : ""}</p>}

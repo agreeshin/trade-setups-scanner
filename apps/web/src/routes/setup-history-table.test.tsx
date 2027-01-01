@@ -44,6 +44,23 @@ it("keeps WATCH/null outcomes visible and pins paging and route-return reads to 
   expect(params.get("snapshotId")).toBe("90"); expect(params.get("offset")).toBe("25");
 });
 
+it("keeps the previous page on refresh failure and pins the new first page after retry", async () => {
+  const view = render(<SetupHistoryTable filter={filter} />); await settle();
+  fireEvent.click(screen.getByRole("button", { name: "Далее" })); await settle();
+  const refresh = screen.getByRole("button", { name: "Обновить список" });
+  history = () => json({}, 503);
+  fireEvent.click(refresh); await settle();
+  expect(screen.getByRole("alert")).toHaveTextContent("последний подтверждённый список");
+  expect(screen.getByText("WATCH2")).toBeInTheDocument();
+  history = () => json({ setups: [row(91)], total: 61, offset: 0, limit: 25, snapshotId: 91 });
+  fireEvent.click(refresh); await settle();
+  expect(calls).toHaveLength(4);
+  expect(calls.slice(2).map(call => call.path)).toEqual([calls[0]!.path, calls[0]!.path]);
+  expect(screen.getByText("WATCH91")).toBeInTheDocument();
+  view.rerender(<SetupHistoryTable filter={filter} revision={1} />); await settle();
+  expect(new URL(calls.at(-1)!.path, "http://fixture").searchParams.get("snapshotId")).toBe("91");
+});
+
 it("keeps fixed plans, WATCH and adaptive studies separate in the same history page", async () => {
   const fixedRecommendation = { direction: "long", tpPct: 30, slPct: 10, timeShiftMinutes: 90, priceChangePct: 0 };
   const outcome = { status: "unclosed", entryTimeUnix: 180, entryPrice: 100, gateThreshold: null, tpPrice: 70, slPrice: 110,
