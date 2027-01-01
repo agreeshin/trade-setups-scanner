@@ -38,7 +38,11 @@ pub async fn create(
     }
     let limits = profiles::limits(pool, owner).await?;
     let manual_pair = if study.origin == "manual" {
-        optimization::manual_archived_pair(pool, &study).await?
+        match optimization::manual_archived_pair(pool, &study).await {
+            Ok(pair) => pair,
+            Err(DbError::Json(_)) => return Ok(ManualProfileOutcome::Invalid("study_archive_mismatch")),
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
@@ -46,7 +50,7 @@ pub async fn create(
     let mut tx = pool.begin().await?;
     owner_lock(&mut tx, owner).await?;
     let status: Option<String> =
-        sqlx::query_scalar("select status from optimization_studies where id=$1 and owner_id=$2 for share")
+        sqlx::query_scalar("select status from optimization_studies where id=$1 and owner_id=$2 and algorithm_id=spec->>'algorithmId' for share")
             .bind(study_id)
             .bind(owner)
             .fetch_optional(&mut *tx)
@@ -108,7 +112,10 @@ pub async fn create(
             return Ok(ManualProfileOutcome::Invalid("study_generation_missing"));
         };
         let row = sqlx::query(
-            "select spec,result,observation_cutoff,accepted,status from continuous_generations where id=$1 and owner_id=$2 and study_id=$3",
+            "select g.spec,g.result,g.observation_cutoff,g.accepted from continuous_generations g
+             join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id and s.owner_id=g.owner_id
+             where g.id=$1 and g.owner_id=$2 and g.study_id=$3 and g.kind='research' and g.status='completed'
+               and g.algorithm_id=s.algorithm_id and g.spec=s.spec and g.result->'best'=s.result->'best' for share of g",
         )
         .bind(generation_id)
         .bind(owner)
@@ -118,9 +125,11 @@ pub async fn create(
         let Some(row) = row else {
             return Ok(ManualProfileOutcome::Invalid("study_generation_missing"));
         };
-        if row.try_get::<Option<bool>, _>("accepted")? != Some(true)
-            || row.try_get::<String, _>("status")? != "completed"
-        {
+        let accepted = row.try_get::<Option<bool>, _>("accepted")?;
+        if accepted.is_none() || (accepted == Some(false)
+            && !algorithm_registration(study.spec["algorithmId"].as_str().unwrap_or_default())
+                .is_some_and(|entry| entry.numeric.is_some())
+        ) {
             return Ok(ManualProfileOutcome::Invalid("study_generation_not_accepted"));
         }
         (
@@ -129,10 +138,9 @@ pub async fn create(
             row.try_get::<i64, _>("observation_cutoff")?,
         )
     } else {
-        let result = study
-            .result
-            .clone()
-            .ok_or_else(|| DbError::Json("manual study result missing".into()))?;
+        let Some(result) = study.result.clone() else {
+            return Ok(ManualProfileOutcome::Invalid("study_result_missing"));
+        };
         let spec = study.spec.clone();
         let cutoff: Option<i64> = sqlx::query_scalar(
             "select (o.source->>'observationCutoff')::bigint from study_manual_original_outcomes o
@@ -147,8 +155,9 @@ pub async fn create(
         };
         (spec, result, cutoff)
     };
-    let spec: StudyRequest = serde_json::from_value(spec_value.clone())
-        .map_err(|_| DbError::Json("invalid study spec".into()))?;
+    let Ok(spec) = serde_json::from_value::<StudyRequest>(spec_value.clone()) else {
+        return Ok(ManualProfileOutcome::Invalid("study_spec_invalid"));
+    };
     let algorithm_id = spec.algorithm_id.clone();
     let supported = algorithm_registration(&algorithm_id).is_some_and(|entry| {
         matches!(
@@ -164,7 +173,8 @@ pub async fn create(
         running = false;
     }
 
-    let (result_json, mean_expectancy, selected_cell) = if study.origin == "continuous" {
+    let numeric = algorithm_registration(&algorithm_id).and_then(|entry| entry.numeric);
+    let (result_json, mean_expectancy, selected_cell) = if study.origin == "continuous" && numeric.is_none() {
         let result = result_value;
         let selected = result
             .get("selectedCell")
@@ -176,18 +186,34 @@ pub async fn create(
             .ok_or_else(|| DbError::Json("study mean missing".into()))?;
         (result, mean, selected)
     } else {
-        let Some(pair) = manual_pair else {
+        let continuous = study.origin == "continuous";
+        let pair = if continuous {
+            match optimization::saved_recommended_pair(&result_value, &spec_value) {
+                Ok(pair) => pair,
+                Err(DbError::Json(_)) => return Ok(ManualProfileOutcome::Invalid("study_pair_mismatch")),
+                Err(error) => return Err(error),
+            }
+        } else { manual_pair };
+        let Some(pair) = pair else {
             return Ok(ManualProfileOutcome::Invalid("study_pair_missing"));
         };
-        let best = result_value
-            .get("best")
-            .ok_or_else(|| DbError::Json("manual study best missing".into()))?;
-        let analytics_value = best
-            .get("analytics")
-            .cloned()
-            .ok_or_else(|| DbError::Json("manual study analytics missing".into()))?;
-        let analytics: EffectiveAnalytics = serde_json::from_value(analytics_value.clone())
-            .map_err(|_| DbError::Json("manual study analytics invalid".into()))?;
+        let best = &result_value["best"];
+        if let Some(module) = numeric {
+            let Ok(params) = (module.decode)(best["params"].clone()) else {
+                return Ok(ManualProfileOutcome::Invalid("study_params_invalid"));
+            };
+            if module.version != spec.algorithm_version || json!(params) != best["params"]
+                || setups_detector::shared::SharedProfile::validate_fixed(&params).is_err()
+                || best["partial"] == true || spec.instruments.len() > 1000 {
+                return Ok(ManualProfileOutcome::Invalid("study_params_invalid"));
+            }
+        }
+        let Ok(analytics) = serde_json::from_value::<EffectiveAnalytics>(best["analytics"].clone()) else {
+            return Ok(ManualProfileOutcome::Invalid("study_analytics_invalid"));
+        };
+        if analytics.cluster_enabled && analytics.cluster_gap_minutes.is_none() {
+            return Ok(ManualProfileOutcome::Invalid("study_analytics_invalid"));
+        }
         let analytics_params = AnalyticsParams {
             cluster_enabled: analytics.cluster_enabled,
             cluster_gap_minutes: analytics.cluster_gap_minutes.unwrap_or(480),
@@ -217,12 +243,9 @@ pub async fn create(
             || robust.blend_r.or(robust.forecast_r).or(Some(robust.raw_r)) != pair.decision_r {
             return Ok(ManualProfileOutcome::Invalid("study_pair_mismatch"));
         }
-        let provenance: Provenance = serde_json::from_value(
-            best.get("provenance")
-                .cloned()
-                .ok_or_else(|| DbError::Json("manual study provenance missing".into()))?,
-        )
-        .map_err(|_| DbError::Json("manual study provenance invalid".into()))?;
+        let Ok(provenance) = serde_json::from_value::<Provenance>(best["provenance"].clone()) else {
+            return Ok(ManualProfileOutcome::Invalid("study_provenance_mismatch"));
+        };
         if provenance.seed != spec.seed || best["forecast"] != json!(spec.forecast)
             || best.get("trendMode").cloned().unwrap_or(json!("mean")) != json!(spec.trend_mode)
             || (!best["observationCutoff"].is_null() && best["observationCutoff"] != observation_cutoff) {
@@ -237,10 +260,16 @@ pub async fn create(
             robust,
             &provenance,
             context,
+            continuous,
         ) else {
             return Ok(ManualProfileOutcome::Invalid("study_recommendation_invalid"));
         };
         let selected = json!(robust);
+        if continuous && (result_value["selectedCell"] != selected
+            || result_value["meanExpectancy"].as_f64() != Some(robust.mean_r)
+            || (!result_value["recommendation"].is_null() && result_value["recommendation"] != json!(snapshot))) {
+            return Ok(ManualProfileOutcome::Invalid("study_recommendation_mismatch"));
+        }
         let mut result = result_value;
         result["selectedCell"] = selected.clone();
         result["meanExpectancy"] = json!(robust.mean_r);

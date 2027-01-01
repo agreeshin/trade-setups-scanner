@@ -226,7 +226,8 @@ pub async fn pending_adaptive_slots(
     pool: &PgPool,
     owner: &str,
 ) -> Result<Vec<PendingAdaptiveSlot>, DbError> {
-    let rows = sqlx::query("select s.id slot_id,s.owner_id,s.algorithm_id,s.min_setups_per_day::double precision frequency,s.active_generation_id,s.pending_status,s.readiness_frontier,g.id generation_id,coalesce(g.study_id,p.source_study_id) study_id,p.config_revision,g.spec,g.result,g.live_initialization,g.live_readiness,g.result#>'{best,params}' params,g.result#>'{best,analytics}' analytics,g.result->'selectedCell' selected_cell,(g.result->>'meanExpectancy')::double precision mean_expectancy,g.spec->>'direction' direction,n.value->>'externalName' external_name from continuous_slots s join continuous_generations g on g.id=s.pending_generation_id join adaptive_live_controls p on p.id=s.id left join settings n on n.key='algorithm:'||s.algorithm_id where s.owner_id=$1 and s.algorithm_id <> all($2::text[]) and p.desired_running and p.config->'adaptiveEnabled'='true'::jsonb and g.accepted=true and g.status='completed' and g.live_init_status is distinct from 'exhausted' and g.live_init_status is distinct from 'superseded' order by s.id limit 257")
+    let rows = sqlx::query("select g.kind='manual_profile' and s.kind='manual_profile' and p.source_study_id is not null as manual,
+        s.id slot_id,s.owner_id,s.algorithm_id,s.min_setups_per_day::double precision frequency,s.active_generation_id,s.pending_status,s.readiness_frontier,g.id generation_id,coalesce(g.study_id,p.source_study_id) study_id,p.config_revision,g.spec,g.result,g.live_initialization,g.live_readiness,g.result#>'{best,params}' params,g.result#>'{best,analytics}' analytics,g.result->'selectedCell' selected_cell,(g.result->>'meanExpectancy')::double precision mean_expectancy,g.spec->>'direction' direction,n.value->>'externalName' external_name from continuous_slots s join continuous_generations g on g.id=s.pending_generation_id join adaptive_live_controls p on p.id=s.id left join settings n on n.key='algorithm:'||s.algorithm_id where s.owner_id=$1 and s.algorithm_id <> all($2::text[]) and p.desired_running and p.config->'adaptiveEnabled'='true'::jsonb and g.accepted=true and g.status='completed' and g.live_init_status is distinct from 'exhausted' and g.live_init_status is distinct from 'superseded' order by s.id limit 257")
         .bind(owner).bind(native_adaptive_ids()).fetch_all(pool).await?;
     if rows.len() > 256 {
         return Err(DbError::Json(
@@ -240,6 +241,7 @@ pub async fn pending_adaptive_slots(
                 warmup_status: r.try_get("pending_status")?,
                 readiness_frontier: r.try_get("readiness_frontier")?,
                 profile: ActiveAdaptiveSlot {
+                    manual: r.try_get("manual")?,
                     owner_id: r.try_get("owner_id")?,
                     algorithm_id: r.try_get("algorithm_id")?,
                     slot_id: r.try_get("slot_id")?,
@@ -3673,6 +3675,7 @@ mod tests {
             let id = GeometryTrianglesParams::<B>::IDENTITY.algorithm_id;
             let direction = if B { "long" } else { "short" };
             let mut p = ActiveAdaptiveSlot {
+                manual: false,
                 owner_id:"fixture".into(), algorithm_id:id.into(), slot_id:1, generation_id:2, study_id:3,
                 config_revision:1, min_setups_per_day:1., direction:direction.into(),
                 spec:json!({"algorithmId":id,"algorithmVersion":"2","direction":direction}),
@@ -3732,6 +3735,7 @@ mod tests {
             (DirectionalTrianglesParams::<false>::IDENTITY, "short"),
         ] {
             let mut p = ActiveAdaptiveSlot {
+                manual: false,
                 owner_id: "fixture".into(), algorithm_id: identity.algorithm_id.into(),
                 slot_id: 1, generation_id: 2, study_id: 3, config_revision: 1,
                 min_setups_per_day: 1.0, direction: direction.into(),
@@ -3768,6 +3772,7 @@ mod tests {
             assert!(directional_initialization_at(&p, 3600).is_err());
         }
         let legacy = ActiveAdaptiveSlot {
+            manual: false,
             owner_id: "fixture".into(), algorithm_id: "triangles".into(),
             slot_id: 1, generation_id: 2, study_id: 3, config_revision: 1,
             min_setups_per_day: 1.0, direction: "long".into(),
@@ -3787,6 +3792,7 @@ mod tests {
         let saved = LiveInitialization { version: 1, anchor_close_unix: 1200,
             detector_from_open_unix: 0, emit_from_close_unix: 1260 };
         let mut p = ActiveAdaptiveSlot {
+            manual: false,
             owner_id: "fixture".into(), algorithm_id: identity.algorithm_id.into(),
             slot_id: 1, generation_id: 2, study_id: 3, config_revision: 1,
             min_setups_per_day: 1.0, direction: "long".into(),

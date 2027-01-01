@@ -1203,6 +1203,7 @@ pub(super) mod tests {
             symbol: "SKYUSDT".into(),
         };
         let slot = ActiveAdaptiveSlot {
+            manual: false,
             owner_id: envelope.owner_id.clone(),
             algorithm_id: params.algorithm_id().into(),
             slot_id: 7,

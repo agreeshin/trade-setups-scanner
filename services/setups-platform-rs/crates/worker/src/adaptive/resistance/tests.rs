@@ -284,6 +284,7 @@ fn slot_record(
     result: Value,
 ) -> ActiveAdaptiveSlot {
     ActiveAdaptiveSlot {
+        manual: false,
         owner_id: "admin".into(),
         algorithm_id: ALGORITHM.into(),
         slot_id: slot,

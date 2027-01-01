@@ -191,6 +191,7 @@ pub async fn slot_projections(pool: &PgPool, owner: &str) -> Result<SlotProjecti
         }
         let (live_initialization, live_readiness) = live::decode_live_metadata(&row)?;
         let slot = ActiveAdaptiveSlot {
+            manual: false,
             owner_id: row.try_get("owner_id")?,
             algorithm_id: row.try_get("algorithm_id")?,
             slot_id,

@@ -165,6 +165,7 @@ mod tests {
         let store=LostReply(pg,AtomicUsize::new(0));
         assert_eq!(persist(&store).await.unwrap(),Outcome::Adopt);assert_eq!(store.1.load(Ordering::SeqCst),1);
         let profile=ActiveAdaptiveSlot {owner_id:"admin".into(),algorithm_id:"price_volume_spike".into(),slot_id:slot,
+            manual:false,
             generation_id:generations[1],study_id:0,config_revision:1,min_setups_per_day:0.0,spec:json!({}),result:json!({}),
             params:json!({}),analytics:json!({}),selected_cell:json!({}),mean_expectancy:0.21,direction:"short".into(),external_name:"fixture".into(),
             live_initialization:Some(lease.initialization.clone()),live_readiness:Vec::new()};

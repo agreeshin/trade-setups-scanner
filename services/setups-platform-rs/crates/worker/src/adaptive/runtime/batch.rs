@@ -311,6 +311,7 @@ mod tests {
     }
     fn slot(spec:&ProfileSpec)->Arc<ActiveAdaptiveSlot> {
         Arc::new(ActiveAdaptiveSlot {owner_id:spec.fence.owner_id.clone(),algorithm_id:spec.fence.algorithm_id.clone(),
+            manual:false,
             slot_id:spec.fence.slot_id,generation_id:spec.fence.generation_id,study_id:1,config_revision:spec.fence.config_revision,
             min_setups_per_day:1.0,spec:json!({}),result:json!({}),params:json!({}),analytics:json!({}),selected_cell:json!({}),
             mean_expectancy:1.0,direction:"long".into(),external_name:"fixture".into(),live_initialization:None,live_readiness:Vec::new()})

@@ -2021,6 +2021,7 @@ async fn observed_admission_regression(
     use serde_json::json;
     use setups_db::continuous as live;
     let profile = live::ActiveAdaptiveSlot {
+        manual: false,
         owner_id: legacy.owner_id.clone(),
         algorithm_id: legacy.algorithm_id.clone(),
         slot_id: identity.slot_id,
