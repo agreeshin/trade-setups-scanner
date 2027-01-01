@@ -229,8 +229,9 @@ export function parseIndicatorCatalog(raw: unknown): IndicatorCatalog {
   }
   return { schemaVersion: 1, definitions, limits: { maxInstances: raw.limits.maxInstances, maxViewportBuckets: raw.limits.maxViewportBuckets } };
 }
-export async function getIndicatorCatalog(signal: AbortSignal): Promise<IndicatorCatalog> {
-  const response = await apiFetch("/v1/chart/indicators?triangleVersion=2", { signal });
+export async function getIndicatorCatalog(signal: AbortSignal, triangleVersion: 1 | 2 = 2): Promise<IndicatorCatalog> {
+  if (triangleVersion !== 1 && triangleVersion !== 2) throw new Error("Неподдерживаемая версия треугольников.");
+  const response = await apiFetch(`/v1/chart/indicators?triangleVersion=${triangleVersion}`, { signal });
   signal.throwIfAborted();
   if (!response.ok) return httpError(response);
   return parseIndicatorCatalog(await boundedJson(response, 128 * 1024));

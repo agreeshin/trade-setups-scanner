@@ -1358,7 +1358,7 @@ for (const [name, score, warming] of [["Бычьи", 88], ["Медвежьи", 0
   await page.goto("/chart"); await pricePane(page);
   await page.getByRole("button", { name: "Индикаторы", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Индикаторы" });
-  await dialog.getByRole("button", { name: `Добавить ${name} треугольники` }).click();
+  await dialog.getByRole("button", { name: `Добавить ${name} треугольники ${score !== undefined ? "v2" : "v1"}` }).click();
   await expect(page.getByLabel("Состояние индикаторов")).toContainText(`${name} треугольники: ${warming ? "прогрев 13/48" : "готов"}`);
   await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
   if (warming) await expect(page.getByLabel("Состояние индикаторов")).toBeVisible();
@@ -1385,7 +1385,7 @@ test("directional triangles restore independent layers and visibility after relo
   await open.click();
   await expect(dialog.getByRole("button", { name: "Добавить Треугольники", exact: true })).toHaveCount(0);
   for (const name of ["Бычьи треугольники", "Медвежьи треугольники"]) {
-    await dialog.getByRole("button", { name: `Добавить ${name}` }).click();
+    await dialog.getByRole("button", { name: `Добавить ${name} v1` }).click();
     await expect(page.getByLabel("Состояние индикаторов")).toContainText(`${name}: готов`);
   }
   await expect.poll(() => fixture.workspace().indicators.length).toBe(2);

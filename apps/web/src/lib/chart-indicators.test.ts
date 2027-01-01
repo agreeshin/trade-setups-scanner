@@ -1,9 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, imbalanceComputation, pivotComputation, rsiComputation, triangleComputation } from "../../test/chart-indicator-fixture";
+import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, geometryCatalog, imbalanceComputation, pivotComputation, rsiComputation, triangleComputation } from "../../test/chart-indicator-fixture";
 import { IMBALANCE_TIMEFRAMES, MAX_INDICATOR_ITEMS, computationKey, createChartIndicator, getIndicatorCatalog, imbalanceSegmentKey, parseIndicatorCatalog, parseIndicatorResponse, requestChartIndicators, type IndicatorScope } from "./chart-indicators";
 const scope: IndicatorScope = { instrumentId: 7, timeframe: "1m", from: 60_000, to: 72_000, asOf: 73_200 };
 afterEach(() => vi.unstubAllGlobals());
 describe("server-only indicator wire", () => {
+  it("requests each triangle catalog version explicitly", async () => {
+    const fetch = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>((url) => Promise.resolve(new Response(JSON.stringify(url.endsWith("?triangleVersion=1") ? chartIndicatorCatalogFixture : geometryCatalog))));
+    vi.stubGlobal("fetch", fetch);
+    const v1 = await getIndicatorCatalog(new AbortController().signal, 1);
+    const v2 = await getIndicatorCatalog(new AbortController().signal, 2);
+    expect(fetch).toHaveBeenCalledWith("/v1/chart/indicators?triangleVersion=1", expect.anything());
+    expect(fetch).toHaveBeenCalledWith("/v1/chart/indicators?triangleVersion=2", expect.anything());
+    expect(v1.definitions.find(d => d.id === "triangles_bullish")!.version).toBe(1);
+    expect(v2.definitions.find(d => d.id === "triangles_bullish")!.version).toBe(2);
+  });
   it("keeps directional identities, ordered periods and server geometry separate from legacy", () => {
     const catalog = parseIndicatorCatalog(chartIndicatorCatalogFixture);
     const pair = (["triangles_bullish", "triangles_bearish"] as const).map(id => {
