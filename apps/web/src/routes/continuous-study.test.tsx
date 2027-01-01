@@ -1526,12 +1526,17 @@ it("changes only live permission during running research without revision change
 });
 
 it("creates a manual profile from a completed study row and reports a duplicate as a top toast", async () => {
-  studies = [{ ...study(17, "manual", "completed"), recommendedPair: { tpPct: 4, slPct: 2, meanR: 0.3, forecastR: 0.4, decisionR: 0.35, adaptiveAccepted: null } },
+  const pair = { tpPct: 4, slPct: 2, meanR: 0.3, forecastR: 0.4, decisionR: 0.35, adaptiveAccepted: null };
+  studies = [{ ...study(17, "manual", "completed"), manualProfileEligible: true, recommendedPair: pair },
+    { ...study(19, "manual", "completed"), manualProfileEligible: false, recommendedPair: pair },
+    { ...study(20, "continuous", "completed"), manualProfileEligible: true, recommendedPair: { ...pair, adaptiveAccepted: false } },
     { ...study(18, "manual", "queued"), recommendedPair: null }];
   standaloneProfiles = [];
   render(<ToastProvider><AlgorithmsPage /></ToastProvider>);
-  const create = await screen.findByRole("button", { name: "Создать профиль из исследования 17" });
+  const create = await screen.findByRole("button", { name: "Создать профиль из исследования 17" }, { timeout: 5000 });
   expect(screen.getByRole("button", { name: "Создать профиль из исследования 18" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Создать профиль из исследования 19" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Создать профиль из исследования 20" })).toBeEnabled();
   expect(screen.getByText(/Ручных профилей пока нет/)).toBeInTheDocument();
   await userEvent.click(create);
   expect(requests.find((request) => request.path === "/v1/adaptive-profiles/manual")).toMatchObject({ method: "POST", body: { studyId: 17 } });

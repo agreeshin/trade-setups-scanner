@@ -291,6 +291,8 @@ async fn manual_archive_list_and_detail_keep_the_frozen_pair_separate_from_forec
             assert_eq!(status, StatusCode::OK, "{id}: {detail}");
             assert!(detail["result"].get("selectedCell").is_none());
             assert_eq!(detail["result"]["best"]["analytics"], json!({"timeShiftMinutes":shift,"priceChangePct":gate}));
+            // A historical pair remains visible even without a complete live recipe.
+            assert_eq!(listed(id)["manualProfileEligible"], false);
             for record in [listed(id), &detail] {
                 assert_eq!(record["spec"]["direction"], direction);
                 assert_eq!(record["forecastBest"], forecast, "{id}");

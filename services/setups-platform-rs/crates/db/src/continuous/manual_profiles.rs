@@ -22,6 +22,45 @@ pub enum ManualProfileOutcome {
     Limited { resource: &'static str, limit: i32 },
 }
 
+// Shared by the compact history projection and creation. Only creation loads the matrix.
+pub(crate) fn check_winner(spec: &StudyRequest, best: &Value) -> Result<EffectiveAnalytics, &'static str> {
+    let id = &spec.algorithm_id;
+    if best["partial"] == true || !best["params"].is_object() || spec.instruments.is_empty() {
+        return Err("study_params_invalid");
+    }
+    if let Some(direction) = algorithm_direction(id) {
+        use setups_domain::{RecommendationDirection, triangles::VersionedTrianglesParams};
+        let version = &spec.algorithm_version;
+        let winner = best["params"].clone();
+        let valid = match direction {
+            RecommendationDirection::Long => VersionedTrianglesParams::<true>::decode(id, version, winner).is_ok(),
+            RecommendationDirection::Short => VersionedTrianglesParams::<false>::decode(id, version, winner).is_ok(),
+        };
+        if !valid || json!(direction) != json!(spec.direction)
+            || setups_domain::parameter_metadata::directional_warmup_registration(id, version).is_none() {
+            return Err("study_params_invalid");
+        }
+        if super::live::triangle_gap(&best["analytics"]).is_err()
+            || (best["analytics"]["clusterEnabled"] == true && spec.setup_maturity != 0.0) {
+            return Err("study_analytics_invalid");
+        }
+    } else if let Some(module) = algorithm_registration(id).and_then(|entry| entry.numeric) {
+        let params = (module.decode)(best["params"].clone()).map_err(|_| "study_params_invalid")?;
+        if module.version != spec.algorithm_version || json!(params) != best["params"]
+            || setups_detector::shared::SharedProfile::validate_fixed(&params).is_err() || spec.instruments.len() > 1000 {
+            return Err("study_params_invalid");
+        }
+    } else {
+        return Err("algorithm_live_not_supported");
+    }
+    let analytics: EffectiveAnalytics = serde_json::from_value(best["analytics"].clone())
+        .map_err(|_| "study_analytics_invalid")?;
+    if analytics.cluster_enabled && analytics.cluster_gap_minutes.is_none() {
+        return Err("study_analytics_invalid");
+    }
+    Ok(analytics)
+}
+
 /// Create a live profile pinned to one completed study. The study's saved
 /// result is copied into a synthetic completed generation so the adaptive
 /// runtime can warm it without re-running research/replay/analytics.
@@ -200,39 +239,10 @@ pub async fn create(
             return Ok(ManualProfileOutcome::Invalid("study_pair_missing"));
         };
         let best = &result_value["best"];
-        if let Some(direction) = directional {
-            use setups_domain::{RecommendationDirection, triangles::VersionedTrianglesParams};
-            let version = &spec.algorithm_version;
-            let winner = best["params"].clone();
-            let valid = match direction {
-                RecommendationDirection::Long => VersionedTrianglesParams::<true>::decode(&algorithm_id, version, winner).is_ok(),
-                RecommendationDirection::Short => VersionedTrianglesParams::<false>::decode(&algorithm_id, version, winner).is_ok(),
-            };
-            if !valid || json!(direction) != spec_value["direction"]
-                || setups_domain::parameter_metadata::directional_warmup_registration(&algorithm_id, version).is_none() {
-                return Ok(ManualProfileOutcome::Invalid("study_params_invalid"));
-            }
-            if super::live::triangle_gap(&best["analytics"]).is_err()
-                || (best["analytics"]["clusterEnabled"] == true && spec.setup_maturity != 0.0) {
-                return Ok(ManualProfileOutcome::Invalid("study_analytics_invalid"));
-            }
-        }
-        if let Some(module) = numeric {
-            let Ok(params) = (module.decode)(best["params"].clone()) else {
-                return Ok(ManualProfileOutcome::Invalid("study_params_invalid"));
-            };
-            if module.version != spec.algorithm_version || json!(params) != best["params"]
-                || setups_detector::shared::SharedProfile::validate_fixed(&params).is_err()
-                || best["partial"] == true || spec.instruments.len() > 1000 {
-                return Ok(ManualProfileOutcome::Invalid("study_params_invalid"));
-            }
-        }
-        let Ok(analytics) = serde_json::from_value::<EffectiveAnalytics>(best["analytics"].clone()) else {
-            return Ok(ManualProfileOutcome::Invalid("study_analytics_invalid"));
+        let analytics = match check_winner(&spec, best) {
+            Ok(value) => value,
+            Err(reason) => return Ok(ManualProfileOutcome::Invalid(reason)),
         };
-        if analytics.cluster_enabled && analytics.cluster_gap_minutes.is_none() {
-            return Ok(ManualProfileOutcome::Invalid("study_analytics_invalid"));
-        }
         let analytics_params = AnalyticsParams {
             cluster_enabled: analytics.cluster_enabled,
             cluster_gap_minutes: analytics.cluster_gap_minutes.unwrap_or(480),

@@ -294,9 +294,15 @@ async fn manual_archive_metrics_reach_live_profile() {
         sqlx::query("update continuous_generations set result=jsonb_set(result,'{meanExpectancy}','0.75') where id=$1")
             .bind(generation).execute(&pool).await.unwrap();
         assert!(matches!(create(&pool,"admin",study).await.unwrap(),ManualProfileOutcome::Invalid("study_recommendation_mismatch")));
+        let history = setups_db::optimization::list(&pool,Some(algorithm),20,0).await.unwrap();
+        assert!(!history.studies.iter().find(|row| row.id==study).unwrap().manual_profile_eligible);
         assert!(!sqlx::query_scalar::<_,bool>("select exists(select from adaptive_profiles where source_study_id=$1)")
             .bind(study).fetch_one(&pool).await.unwrap());
         sqlx::query("update continuous_generations set result=$2 where id=$1").bind(generation).bind(&source).execute(&pool).await.unwrap();
+        let history = setups_db::optimization::list(&pool,Some(algorithm),20,0).await.unwrap();
+        for source_id in [id,study] {
+            assert!(history.studies.iter().find(|row| row.id==source_id).unwrap().manual_profile_eligible);
+        }
         match create(&pool,"admin",study).await.unwrap() {
             ManualProfileOutcome::Created(_) => (),
             ManualProfileOutcome::Invalid(reason) => panic!("continuous {mode}: {reason}"),

@@ -60,6 +60,9 @@ function OptimizationHistoryRow({ study, latest, controller, busy, instanceId, o
   const presentationId = `${instanceId}-study-${study.id}-png`;
   const presentation = study.currentPresentation;
   const pair = study.recommendedPair;
+  const profileReason = study.status !== "completed" ? "Профиль можно создать только из завершённого исследования"
+    : !pair ? "У исследования нет пригодной выбранной пары TP/SL"
+    : !study.manualProfileEligible ? "Сохранённый результат не подходит для ручного live-профиля" : null;
   const unavailableReason = presentation?.status === "unavailable" ? presentation.reason : "сохранённый снимок отсутствует";
   return <TableRow>
     <TableCell><div className="grid justify-items-start gap-1"><Button id={`${instanceId}-study-${study.id}`} type="button" variant="outline" size="sm" aria-label={`Результат исследования ${study.id}`} onClick={() => onSelect(study.id, `${instanceId}-study-${study.id}`, isContinuousStudy(study))}>#{study.id}</Button><StudyStatusBadge study={actionStudy} /></div></TableCell>
@@ -78,9 +81,9 @@ function OptimizationHistoryRow({ study, latest, controller, busy, instanceId, o
       : <><Button type="button" variant="outline" size="sm" disabled aria-label={`График PNG исследования ${study.id} недоступен`} aria-describedby={`${presentationId}-reason`} title={unavailableReason}>Недоступен</Button><span id={`${presentationId}-reason`} className="sr-only">{unavailableReason}</span></>}</TableCell>
     <TableCell className="w-px whitespace-nowrap pr-0"><div className="flex items-center gap-1">
       {onCreateProfile && <Button type="button" variant="outline" size="sm"
-        disabled={busy || creatingProfile || study.status !== "completed" || !study.recommendedPair}
+        disabled={busy || creatingProfile || profileReason !== null}
         aria-label={`Создать профиль из исследования ${study.id}`}
-        title={study.status !== "completed" ? "Профиль можно создать только из завершённого исследования" : !study.recommendedPair ? "У исследования нет пригодной выбранной пары TP/SL" : "Создать профиль из исследования"}
+        title={profileReason ?? "Создать профиль из исследования"}
         onClick={() => onCreateProfile(study)}><UserPlus /></Button>}
       <StudyActualRefreshButton studyId={study.id} action={actual} />
       <ManualStudyActions study={actionStudy} controller={controller} compact />
