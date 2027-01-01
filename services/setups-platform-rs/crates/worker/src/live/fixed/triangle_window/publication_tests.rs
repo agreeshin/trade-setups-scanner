@@ -420,6 +420,14 @@ async fn shared_market_848_batch_default_v1() {
     batch_market(20, true, Some(json!({"enabled":true,"algorithmVersion":"1","params":{}}))).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "isolated PostgreSQL 16, V1 profile publication under load"]
+async fn shared_market_848_profile_signals_v1() {
+    let mut stored = figure_settings("1", "recognition");
+    stored["params"]["timeframes"] = json!(["5m", "15m", "30m", "1h", "4h"]);
+    batch_market(20, true, Some(stored)).await;
+}
+
 fn htf_groups(frames: &[TriangleWarmupFrame], end: i64, at: i64) -> [VecDeque<TriangleFrameEvent>; 4] {
     std::array::from_fn(|group| {
         let mut events = Vec::new();
@@ -493,7 +501,16 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
     let long = decode_params::<true>(&input.stored).unwrap().unwrap();
     let short = decode_params::<false>(&input.stored).unwrap().unwrap();
     let ids = [long.identity().algorithm_id, short.identity().algorithm_id];
-    for id in ids { setups_db::settings_set(pool, &format!("algorithm:{id}"), &input.stored).await.unwrap(); }
+    let mut profiles = [None; 2];
+    for (i, id) in ids.into_iter().enumerate() {
+        if input.stored["algorithmVersion"] == "1" && input.stored["params"]["signalMode"] == "recognition" {
+            profiles[i] = Some(sqlx::query_scalar::<_, i64>("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled)
+                values('admin',$1,'1',$2,true) returning id")
+                .bind(id).bind(&input.stored["params"]).fetch_one(pool).await.unwrap());
+        } else {
+            setups_db::settings_set(pool, &format!("algorithm:{id}"), &input.stored).await.unwrap();
+        }
+    }
     let end = input.end;
     let floor = end - 60;
     let bytes = window_bytes(&long, floor, input.items.len()).unwrap() + window_bytes(&short, floor, input.items.len()).unwrap();
@@ -520,9 +537,9 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
         let (long, short) = (long.clone(), short.clone());
         tokio::spawn(ROUTE_TIME.scope(clock.clone(), async move {
             if bullish {
-                Engine::new(pool.clone(), pool, long, ids[i], version.into(), None, serde_json::Value::Null).run(client, stop, wake, &reserve).await
+                Engine::new(pool.clone(), pool, long, ids[i], version.into(), profiles[i], Value::Null).run(client, stop, wake, &reserve).await
             } else {
-                Engine::new(pool.clone(), pool, short, ids[i], version.into(), None, serde_json::Value::Null).run(client, stop, wake, &reserve).await
+                Engine::new(pool.clone(), pool, short, ids[i], version.into(), profiles[i], Value::Null).run(client, stop, wake, &reserve).await
             }
         }))
     });
@@ -578,10 +595,12 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
                 }
             }
         }
-        for id in ids {
-            let committed: i64 = sqlx::query_scalar("select count(*) from triangle_fixed_checkpoints
-                where algorithm_id=$1 and algorithm_version=$4 and emit_from_open=$2 and next_open=$3")
-                .bind(id).bind(floor).bind(at).bind(version).fetch_one(pool).await.unwrap();
+        for (i,id) in ids.into_iter().enumerate() {
+            let committed: i64 = sqlx::query_scalar("select count(*) from (
+                select instrument from triangle_fixed_checkpoints where $5::bigint is null and algorithm_id=$1 and algorithm_version=$4 and emit_from_open=$2 and next_open=$3
+                union all select instrument from triangle_fixed_profile_checkpoints where profile_id=$5 and algorithm_id=$1 and algorithm_version=$4 and emit_from_open=$2 and next_open=$3
+                ) c")
+                .bind(id).bind(floor).bind(at).bind(version).bind(profiles[i]).fetch_one(pool).await.unwrap();
             assert_eq!(committed, 848);
         }
         if at == floor {
@@ -599,8 +618,9 @@ async fn batch_joint(pool: &PgPool, input: &Market848, client: Arc<MarketDataCli
     assert_eq!(Arc::strong_count(&budget), 1);
     if v1 { assert!(budget.try_reserve_memory(bytes + extra).is_some()); }
     for (i,id) in ids.iter().enumerate() {
-        let count: i64 = sqlx::query_scalar("select count(*) from live_setups where algorithm_id=$1").bind(id).fetch_one(pool).await.unwrap();
+        let count: i64 = sqlx::query_scalar("select count(*) from live_setups where algorithm_id=$1 and fixed_profile_id is not distinct from $2").bind(id).bind(profiles[i]).fetch_one(pool).await.unwrap();
         assert_eq!(count, verified[i]);
+        if profiles[i].is_some() { assert!(count > 0, "{id} did not publish"); }
         if !v1 { assert!(count > 212); }
     }
     times.sort_unstable();
