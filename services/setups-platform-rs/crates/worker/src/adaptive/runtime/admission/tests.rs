@@ -346,6 +346,43 @@ async fn manual_archive_metrics_reach_live_profile() {
         assert_eq!(pinned.result["recommendation"]["provenance"]["observationCutoff"],86400);
         if algorithm=="price_volume_spike" {
             LiveProfile::parse(&pinned).unwrap();
+            if mode == "mean" {
+                use continuous::readmission::{grant, LiveReadmissionOutcome, LiveReadmissionRequest};
+                let anchor = 60 * 86400;
+                for original in [&slot, &pinned] {
+                    let candidate = live::pending_adaptive_slots(&pool,"admin").await.unwrap().into_iter()
+                        .find(|s| s.profile.generation_id == original.generation_id).unwrap();
+                    let mut origin = None;
+                    for attempt in 1..=3 {
+                        sqlx::query("update continuous_generations set live_init_next_attempt_at=null where id=$1")
+                            .bind(original.generation_id).execute(&pool).await.unwrap();
+                        let lease = live::claim_pending_warmup_at(&pool,&candidate,"manual-retry",anchor)
+                            .await.unwrap().unwrap();
+                        assert_eq!(lease.attempt, attempt);
+                        origin.get_or_insert(lease.initialization.clone());
+                        assert!(live::report_warmup_failure(&pool,&lease,&json!({"code":"fixture"}),true).await.unwrap());
+                    }
+                    let request = LiveReadmissionRequest {
+                        expected_generation_id: original.generation_id,
+                        expected_config_revision: original.config_revision,
+                        request_id: format!("manual-readmission-{}", original.slot_id),
+                    };
+                    for duplicate in [false, true] {
+                        let outcome = grant(&pool,"admin",algorithm,original.slot_id,&request).await.unwrap();
+                        let LiveReadmissionOutcome::Granted(receipt) = outcome else { panic!("{outcome:?}") };
+                        assert_eq!((receipt.duplicate, receipt.attempts_before, receipt.attempt_limit), (duplicate,3,6));
+                    }
+                    let restored = live::pending_adaptive_slots(&pool,"admin").await.unwrap().into_iter()
+                        .find(|s| s.profile.generation_id == original.generation_id).unwrap();
+                    assert!(restored.profile.manual);
+                    assert_eq!(restored.profile.study_id, original.study_id);
+                    assert_eq!(restored.profile.result, original.result);
+                    let lease = live::claim_pending_warmup_at(&pool,&restored,"manual-restored",anchor+3600).await.unwrap().unwrap();
+                    assert_eq!(lease.attempt, 4);
+                    assert_eq!(lease.initialization, origin.unwrap());
+                    assert!(live::release_pending_warmup(&pool,&lease).await.unwrap());
+                }
+            }
             pinned.manual = false;
             assert_eq!(LiveProfile::parse(&pinned).is_ok(),mode=="mean");
         } else {

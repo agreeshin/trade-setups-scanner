@@ -59,6 +59,7 @@ const FIXED_PROFILE_VERSIONS: &str = "0063_fixed_profile_versions.sql";
 const TRIANGLE_VERSION_EPOCH: &str = "0064_triangle_version_epoch.sql";
 const FIXED_PROFILE_ARCHIVE: &str = "0065_fixed_profile_archive.sql";
 const MANUAL_PROFILE_ARCHIVE: &str = "0066_manual_profile_archive.sql";
+const LIVE_READMISSION_SLOT: &str = "0067_live_readmission_slot.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -121,6 +122,7 @@ const MIGRATIONS: &[&str] = &[
     TRIANGLE_VERSION_EPOCH,
     FIXED_PROFILE_ARCHIVE,
     MANUAL_PROFILE_ARCHIVE,
+    LIVE_READMISSION_SLOT,
 ];
 
 pub(crate) fn migration_source(name: &str) -> &'static str {
@@ -188,6 +190,7 @@ pub(crate) fn migration_source(name: &str) -> &'static str {
         TRIANGLE_VERSION_EPOCH => include_str!("../migrations/0064_triangle_version_epoch.sql"),
         FIXED_PROFILE_ARCHIVE => include_str!("../migrations/0065_fixed_profile_archive.sql"),
         MANUAL_PROFILE_ARCHIVE => include_str!("../migrations/0066_manual_profile_archive.sql"),
+        LIVE_READMISSION_SLOT => include_str!("../migrations/0067_live_readmission_slot.sql"),
         TRIANGLE_BOUNDED_FRAME_CHECKPOINTS => include_str!(
             "../migrations/0056_triangle_bounded_frame_checkpoints.sql"
         ),
@@ -634,6 +637,7 @@ mod tests {
                 TRIANGLE_VERSION_EPOCH,
                 FIXED_PROFILE_ARCHIVE,
                 MANUAL_PROFILE_ARCHIVE,
+                LIVE_READMISSION_SLOT,
             ]
         );
         let source = migration_source(RUN_NAMES);
