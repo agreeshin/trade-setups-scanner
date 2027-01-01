@@ -300,7 +300,8 @@ pub async fn set_status(
 ) -> Result<(), DbError> {
     sqlx::query(
         r#"insert into fixed_live_profile_status(profile_id,state,ready,total,waiting,errors,detail,last_scan_at,updated_at)
-           values($1,$2,$3,$4,$5,$6,$7,now(),now())
+           select id,$2,$3,$4,$5,$6,$7,now(),now() from fixed_live_profiles
+           where id=$1 and enabled and not delete_requested for share
            on conflict(profile_id) do update set state=excluded.state,ready=excluded.ready,
              total=excluded.total,waiting=excluded.waiting,errors=excluded.errors,
              detail=excluded.detail,last_scan_at=excluded.last_scan_at,updated_at=excluded.updated_at"#,

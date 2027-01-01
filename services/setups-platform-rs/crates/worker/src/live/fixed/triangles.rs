@@ -1923,7 +1923,7 @@ mod tests {
                             status[index] = setups_db::settings_get(pool, &format!("live-directional-status:{id}"))
                                 .await.unwrap().unwrap_or_default();
                         }
-                        let checkpoints = sqlx::query("select instrument,algorithm_id,emit_from_open,next_open from triangle_fixed_checkpoints order by instrument,algorithm_id")
+                        let checkpoints = sqlx::query("select instrument,algorithm_id,emit_from_open,next_open from triangle_fixed_profile_checkpoints order by instrument,algorithm_id")
                             .fetch_all(pool).await.unwrap().into_iter().map(|row| {
                                 use sqlx::Row;
                                 json!({"instrument":row.get::<String,_>(0),"algorithm":row.get::<String,_>(1),
@@ -1936,6 +1936,10 @@ mod tests {
             let valid = json!({"enabled":true,"params":{"signalMode":"recognition","timeframes":["1m"],
                 "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
                 "breakoutAtr":0.0,"minCompressionPct":20.0,"maxBars":11,"maxPoleBars":1}});
+            let start = async |pool: &PgPool, id: &str, params: &serde_json::Value| {
+                sqlx::query("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,enabled)
+                    values('admin',$1,'1',$2,true)").bind(id).bind(params).execute(pool).await.unwrap();
+            };
             {
                 let db = database().await;
                 let pool = &db.pool;
@@ -1943,8 +1947,7 @@ mod tests {
                 setups_db::settings_set(pool, "instrument-list:live", &json!({"configured":true})).await.unwrap();
                 sqlx::query("insert into instrument_lists(list_type,exchange_code,category,symbol) values('live','fixture','linear','DOWN')")
                     .execute(pool).await.unwrap();
-                setups_db::settings_set(pool, "algorithm:triangles_bullish", &valid).await.unwrap();
-                setups_db::settings_set(pool, "algorithm:triangles_bearish", &json!({"enabled":false})).await.unwrap();
+                start(pool, "triangles_bullish", &valid["params"]).await;
                 let stopped = Arc::new(AtomicBool::new(false));
                 let notify = Arc::new(tokio::sync::Notify::new());
                 let now = Arc::new(std::sync::atomic::AtomicI64::new(660));
@@ -1961,7 +1964,7 @@ mod tests {
                             && (cutoff < 720 || s[1]["targetUnix"] == cutoff)
                     }).await;
                     let rows = sqlx::query_as::<_,(String,String,i64,i64)>("select instrument,algorithm_id,emit_from_open,next_open
-                        from triangle_fixed_checkpoints order by instrument,algorithm_id desc").fetch_all(pool).await.unwrap();
+                        from triangle_fixed_profile_checkpoints order by instrument,algorithm_id desc").fetch_all(pool).await.unwrap();
                     let mut expected = vec![("linear:DOWN".to_owned(),"triangles_bullish".to_owned(),660,cutoff)];
                     if cutoff >= 720 { expected.push(("linear:DOWN".into(),"triangles_bearish".into(),720,cutoff)); }
                     if cutoff >= 780 {
@@ -1972,7 +1975,7 @@ mod tests {
                     assert_eq!(rows, expected);
                     assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 0);
                     match cutoff {
-                        660 => setups_db::settings_set(pool, "algorithm:triangles_bearish", &valid).await.unwrap(),
+                        660 => start(pool, "triangles_bearish", &valid["params"]).await,
                         720 => setups_db::settings_set(pool, "instrument-list:live", &json!({"configured":false})).await.unwrap(),
                         840 => stopped.store(true, Ordering::SeqCst),
                         _ => (),
@@ -2006,17 +2009,23 @@ mod tests {
                     #[cfg(feature = "replay-test-support")]
                     if api_settings && !mixed {
                         setups_api::save_directional_fixed_settings(pool, id, valid["params"].clone()).await;
+                        let saved = setups_db::settings_get(pool, &format!("algorithm:{id}")).await.unwrap().unwrap();
+                        start(pool, id, &saved["params"]).await;
                         continue;
                     }
-                    setups_db::settings_set(pool, &format!("algorithm:{id}"), &valid).await.unwrap();
+                    start(pool, id, &valid["params"]).await;
                 }
+                let mut numeric_keys = Vec::new();
                 if mixed {
                     let params = setups_domain::AlgorithmParams::Spike(setups_domain::SpikeParams {
                         baseline_long_days:1, baseline_short_days:1, window_minutes:1, price_growth_pct:"0".into(),
                         volume_multiplier:"3".into(), cooldown_minutes:3, max_gap_percent:"2".into(),
                         required_recent_minutes:0, ..Default::default()
                     });
-                    setups_db::settings_set(pool, "algorithm:price_volume_spike", &json!({"enabled":true,"params":params})).await.unwrap();
+                    sqlx::query("insert into fixed_live_profiles(owner_id,algorithm_id,algorithm_version,params,fixed_analytics,enabled)
+                        values('admin',$1,$2,$3,$4,true)").bind(params.algorithm_id()).bind(params.algorithm_version())
+                        .bind(json!(params)).bind(setups_domain::parameter_metadata::fixed_analytics(params.algorithm_id(), None).unwrap())
+                        .execute(pool).await.unwrap();
                     let algorithms = crate::live::active_live_algorithms(pool).await.unwrap();
                     assert_eq!(algorithms.len(), 1);
                     for id in [1,2] {
@@ -2024,6 +2033,7 @@ mod tests {
                         setups_db::settings_set(pool, &key, &json!({"configHash":algorithms[0].config_hash,
                             "nextUnix":numeric_start,"warmupFromUnix":origin,
                             "consumedThroughUnix":numeric_start,"reconstructionSeedOpenUnix":null})).await.unwrap();
+                        numeric_keys.push(key);
                     }
                 }
                 let reserve = budget.fixed_reserve();
@@ -2066,8 +2076,7 @@ mod tests {
                         return;
                     }
                     if mixed {
-                        for id in [1,2] {
-                            let key = format!("live-checkpoint:{id}");
+                        for key in &numeric_keys {
                             let wait = async {
                                 loop {
                                     if let Some(cp) = setups_db::settings_get(pool, &key).await.unwrap()
@@ -2099,14 +2108,14 @@ mod tests {
                                 }
                                 && (round == 0 || status["lastScanAt"] != previous[index]["lastScanAt"])
                         })).await;
-                        let heads = sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
+                        let heads = sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_profile_checkpoints")
                             .fetch_all(pool).await.unwrap();
                         assert_eq!(heads, [(open_at, if round == 0 { open_at } else { recovered }); 4]);
                         let rows = sqlx::query_as::<_,(i32,String,String,String,i64,i64,sqlx::types::Json<TriangleSetup>)>(
                             "select id,exchange_code || '/' || category || '/' || symbol,algorithm_id,algorithm_version,
                              extract(epoch from open_time)::bigint,extract(epoch from close_time)::bigint,details
                              from live_setups where algorithm_id <> 'price_volume_spike' and adaptive_slot_id is null
-                             and adaptive_generation_id is null order by symbol desc").fetch_all(pool).await.unwrap();
+                             and adaptive_generation_id is null and fixed_profile_id is not null order by symbol desc").fetch_all(pool).await.unwrap();
                         if !mixed {
                             assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), rows.len() as i64);
                         }
@@ -2131,7 +2140,7 @@ mod tests {
                             }
                             // A repeated notification at the same close must not publish or advance.
                             tokio::time::sleep(Duration::from_millis(50)).await;
-                            assert_eq!(sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
+                            assert_eq!(sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_profile_checkpoints")
                                 .fetch_all(pool).await.unwrap(), heads);
                             let mut denied = wait_directional(pool, |s| {
                                 s.iter().all(|status| status["targetUnix"] == open_at && status["total"] == 2)
@@ -2150,7 +2159,7 @@ mod tests {
                                         && status["errors"] == 0
                                         && status["lastScanAt"] != denied[index]["lastScanAt"]
                                 })).await;
-                                assert_eq!(sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
+                                assert_eq!(sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_profile_checkpoints")
                                     .fetch_all(pool).await.unwrap(), heads);
                                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups where algorithm_id <> 'price_volume_spike'").fetch_one(pool).await.unwrap(), 0);
                                 drop(holder);
@@ -2170,8 +2179,7 @@ mod tests {
                         }
                         if mixed && round > 0 {
                             let target = if round == 1 { numeric_end } else { numeric_end + 60 };
-                            for id in [1,2] {
-                                let key = format!("live-checkpoint:{id}");
+                            for key in &numeric_keys {
                                 let wait = async {
                                     loop {
                                         let cp = setups_db::settings_get(pool, &key).await.unwrap().unwrap();
@@ -2229,7 +2237,7 @@ mod tests {
                 assert_eq!(setups_db::settings_get(pool, "live-status").await.unwrap().unwrap(),
                     json!({"running":false,"lastScanAt":null,"lastError":null}));
                 if recovery.is_none() {
-                    assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from triangle_fixed_checkpoints),
+                    assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from triangle_fixed_profile_checkpoints),
                         (select count(*) from live_setups)").fetch_one(pool).await.unwrap(), (0,0));
                 }
                 assert_eq!(budget.try_acquire(slots, 1 << 30, 0).unwrap().threads(), slots);
@@ -2260,8 +2268,7 @@ mod tests {
                         wait_directional(pool, |s| s.iter().all(|status| {
                             status["targetUnix"] == target && status["ready"] == 2 && status["errors"] == 0
                         })).await;
-                        for id in [1,2] {
-                            let key = format!("live-checkpoint:{id}");
+                        for key in &numeric_keys {
                             loop {
                                 let cp = setups_db::settings_get(pool, &key).await.unwrap().unwrap();
                                 assert_eq!(cp["warmupFromUnix"], origin);
@@ -2277,7 +2284,7 @@ mod tests {
                             assert_eq!(tail_reads.lock().unwrap().iter()
                                 .any(|&read| read == (id,target-60)), target > restored);
                         }
-                        assert_eq!(sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
+                        assert_eq!(sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_profile_checkpoints")
                             .fetch_all(pool).await.unwrap(), [(open_at,target); 4]);
                         assert_eq!(sqlx::query_scalar::<_,i32>("select id from live_setups order by id")
                             .fetch_all(pool).await.unwrap(), ids);

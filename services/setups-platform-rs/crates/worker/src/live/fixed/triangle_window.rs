@@ -356,7 +356,11 @@ fn timeframe_seconds(name: &str) -> Result<i64, WorkerError> {
     }
 }
 
-/// HTTP owns raw minutes and calendar buckets for the entire direction.
+pub(super) fn batch_supported<const B: bool>(params: &VersionedTrianglesParams<B>) -> bool {
+    params.indicator_params().timeframes.iter().all(|tf| tf != "1m" && timeframe_seconds(tf).is_ok())
+}
+
+/// HTTP owns raw minutes and calendar buckets for this group only.
 pub(crate) fn stored_timeframes_supported(stored: &Value) -> bool {
     stored
         .get("params")
@@ -861,9 +865,10 @@ impl<const B: bool> Engine<B> {
         if let Some(profile_id) = detector.profile_id {
             let row = sqlx::query(
                 "select params,algorithm_version,fixed_analytics,enabled,delete_requested
-                 from fixed_live_profiles where id=$1 and owner_id='admin' for share",
+                 from fixed_live_profiles where id=$1 and owner_id='admin' and algorithm_id=$2 for share",
             )
             .bind(profile_id)
+            .bind(self.algorithm_id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(|e| invalid(e.to_string()))?;
@@ -1438,7 +1443,7 @@ impl<const B: bool> Engine<B> {
                 serde_json::to_value(&detector.params).map_err(|e| WorkerError::Json(e.to_string()))?;
             let fixed = setups_domain::parameter_metadata::fixed_analytics(
                 self.algorithm_id,
-                current.get("fixedAnalytics"),
+                current.get("fixedAnalytics").filter(|v| !v.is_null()),
             )
             .map_err(invalid)?;
             let id: Option<i32> = if let Some(profile_id) = detector.profile_id {
@@ -1947,7 +1952,7 @@ impl<const B: bool> Engine<B> {
                     if stopped.load(Ordering::SeqCst) { return Ok(false); }
                     self.scan.blocked = Some("memory");
                     self.report(target, started, None).await;
-                    if !self.has_window_checkpoint(&selected).await? {
+                    if self.detectors[0].profile_id.is_none() && !self.has_window_checkpoint(&selected).await? {
                         return Ok(true);
                     }
                     // HTTP cannot restore window pending ranges. Retry from durable
@@ -2324,7 +2329,7 @@ impl<const B: bool> ProfileSpec<B> {
 /// Profiles of equal frame geometry share one engine (one HTF read, one window
 /// set per instrument); the remaining groups run side by side and yield to
 /// each other through the common resource reservation.
-fn group_by_frame<const B: bool>(profiles: Vec<ProfileSpec<B>>) -> Vec<Vec<ProfileSpec<B>>> {
+pub(super) fn group_by_frame<const B: bool>(profiles: Vec<ProfileSpec<B>>) -> Vec<Vec<ProfileSpec<B>>> {
     let mut groups: Vec<((String, Vec<String>, usize, usize, u32, u32, u32), Vec<ProfileSpec<B>>)> = Vec::new();
     for profile in profiles {
         let signature = profile.frame_signature();
@@ -2344,74 +2349,14 @@ pub(crate) async fn run_side_batched<const B: bool>(
     notify: Arc<Notify>,
     profiles: Vec<ProfileSpec<B>>,
     reserve: &crate::live::FixedReserve,
-) -> Result<bool, WorkerError> {
-    let groups = group_by_frame(profiles);
-    if groups.len() == 1 {
-        let algorithm_id =
-            setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
-        let mut engine = Engine::with_detectors(pool, market_data, algorithm_id, groups.into_iter().next().expect("one group"));
-        let result = engine.run(market, stopped, notify, reserve).await;
-        if result.is_err() && let Some((target, started)) = engine.scan.pass {
-            engine.report(target, started, Some("batch")).await;
-        }
-        return result;
+) -> Result<(), WorkerError> {
+    let algorithm_id = setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+    let mut engine = Engine::with_detectors(pool, market_data, algorithm_id, profiles);
+    let result = engine.run(market, stopped, notify, reserve).await;
+    if result.is_err() && let Some((target, started)) = engine.scan.pass {
+        engine.report(target, started, Some("batch")).await;
     }
-    let local_stop = Arc::new(AtomicBool::new(false));
-    let global = stopped.clone();
-    let watcher_stop = local_stop.clone();
-    let watcher = tokio::spawn(async move {
-        while !global.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        watcher_stop.store(true, Ordering::SeqCst);
-    });
-    let mut tasks = tokio::task::JoinSet::new();
-    for group in groups {
-        let pool = pool.clone();
-        let market_data = market_data.clone();
-        let market = market.clone();
-        let stopped = local_stop.clone();
-        let notify = notify.clone();
-        let reserve = reserve.clone();
-        tasks.spawn(async move {
-            let algorithm_id =
-                setups_domain::triangles::DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
-            let mut engine = Engine::with_detectors(pool, market_data, algorithm_id, group);
-            let result = engine.run(market, stopped, notify, &reserve).await;
-            if result.is_err() && let Some((target, started)) = engine.scan.pass {
-                engine.report(target, started, Some("batch")).await;
-            }
-            result
-        });
-    }
-    let mut keep = true;
-    while let Some(result) = tasks.join_next().await {
-        match result {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => {
-                keep = false;
-                local_stop.store(true, Ordering::SeqCst);
-                tasks.abort_all();
-                break;
-            }
-            Ok(Err(error)) => {
-                eprintln!("triangle frame group failed: {error}");
-                keep = false;
-                local_stop.store(true, Ordering::SeqCst);
-                tasks.abort_all();
-                break;
-            }
-            Err(error) => {
-                eprintln!("triangle frame group task panicked: {error}");
-                keep = false;
-                local_stop.store(true, Ordering::SeqCst);
-                tasks.abort_all();
-                break;
-            }
-        }
-    }
-    watcher.abort();
-    Ok(keep)
+    result.map(|_| ())
 }
 
 #[cfg(test)]
@@ -2557,6 +2502,7 @@ mod tests {
                     }
                     let params=super::super::triangle_frames::decode_params::<B>(&stored).unwrap().unwrap();
                     assert_eq!(stored_timeframes_supported(&stored),batch);
+                    assert_eq!(batch_supported(&params),batch);
                     if frames[0]=="1M" {
                         let feb=1_706_745_600;
                         let march=feb+29*86400;
