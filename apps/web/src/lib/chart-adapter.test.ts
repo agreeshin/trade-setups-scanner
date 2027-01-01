@@ -81,6 +81,23 @@ describe("live display updates are isolated from saved history and indicators", 
     const snapshot = () => sessions.at(-1)!.receive({ kind: "snapshot", instrumentId: 7, timeframe: tf, closedThrough: savedCloseAt, candles: [] });
     return { sessions, candle, send, snapshot, saveThrough: (at: number) => { savedCloseAt = at; } };
   }
+  it.each(["active", "inactive", "disposed"])("bounds stale history retries when the chart is %s", async (state) => {
+    const f = liveFixture("1m");
+    adapter.setIndicators([indicatorSetting("rsi-wilder")]);
+    await tick(0); f.snapshot(); await tick(300);
+    reads.length = 0;
+    const candle = f.candle({ confirmed: true, complete: true });
+    f.sessions.at(-1)!.receive({ kind: "candle", instrumentId: 7, timeframe: "1m", candle });
+    await tick(150);
+    const probes = () => reads.filter(({ url }) => new URL(url, "http://localhost").searchParams.get("limit") === "1");
+    expect(probes()).toHaveLength(1);
+    if (state === "inactive") adapter.setActive(false);
+    if (state === "disposed") adapter.dispose();
+    if (state !== "active") expect(vi.getTimerCount()).toBe(0);
+    await tick(15_000);
+    expect(probes()).toHaveLength(state === "active" ? 5 : 1);
+    expect(reads.some(({ init }) => init?.method === "POST")).toBe(false);
+  });
   it("retries a confirmed minute when saved history catches up without another live event", async () => {
     const f = liveFixture("1m");
     adapter.setIndicators([indicatorSetting("rsi-wilder")]);
