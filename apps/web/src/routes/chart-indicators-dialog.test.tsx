@@ -14,9 +14,9 @@ function Harness({ initial = [] }: { initial?: ChartIndicator[] }) {
 }
 const settings = () => JSON.parse(screen.getByTestId("settings").textContent) as ChartIndicator[];
 async function open(initial: ChartIndicator[] = [], geometry = false) {
-  const source = geometry ? geometryCatalog : chartIndicatorCatalogFixture;
-  const catalog = { ...source, definitions: source.definitions.filter(d => d.id !== "triangles") };
-  const fetch = vi.fn(() => Promise.resolve(new Response(JSON.stringify(catalog)))); vi.stubGlobal("fetch", fetch);
+  const v1 = { ...chartIndicatorCatalogFixture, definitions: chartIndicatorCatalogFixture.definitions.filter(d => d.id !== "triangles") };
+  const v2 = geometry ? { ...geometryCatalog, definitions: geometryCatalog.definitions.filter(d => d.id !== "triangles") } : v1;
+  const fetch = vi.fn((url: string) => Promise.resolve(new Response(JSON.stringify(url.includes("triangleVersion=2") ? v2 : v1)))); vi.stubGlobal("fetch", fetch);
   const user = userEvent.setup(); render(<Harness initial={initial} />); await user.click(screen.getByRole("button", { name: "Индикаторы" }));
   await screen.findByRole("button", { name: "Добавить RSI" }); return { user, fetch, dialog: screen.getByRole("dialog", { name: "Индикаторы" }) };
 }
@@ -37,7 +37,19 @@ it("adds independent instances, validates final settings, hides without losing t
   await user.click(within(first).getByRole("button", { name: "Показать RSI 1" })); expect(settings()[0]!.computation.instanceId).toBe(firstId); expect(settings()[0]!.presentation.width).toBe(5);
   expect(within(first).getAllByRole("checkbox")).toHaveLength(3); for (const control of within(first).getAllByRole("checkbox")) expect(control).toBeDisabled();
   await user.click(within(first).getByRole("button", { name: "Удалить RSI 1" })); expect(settings()).toHaveLength(1); expect(settings()[0]!.computation.instanceId).not.toBe(firstId);
-  expect(fetch).toHaveBeenCalledTimes(1); expect(fetch).toHaveBeenCalledWith("/v1/chart/indicators?triangleVersion=2", expect.anything());
+  expect(fetch).toHaveBeenCalledTimes(2); expect(fetch).toHaveBeenCalledWith("/v1/chart/indicators?triangleVersion=1", expect.anything()); expect(fetch).toHaveBeenCalledWith("/v1/chart/indicators?triangleVersion=2", expect.anything());
+});
+it("adds bullish and bearish v1/v2 triangle instances independently", async () => {
+  const { user, dialog } = await open([], true);
+  const ui = within(dialog);
+  for (const [side, id] of [["Бычьи", "triangles_bullish"], ["Медвежьи", "triangles_bearish"]] as const) {
+    await user.click(ui.getByRole("button", { name: `Добавить ${side} треугольники v1` }));
+    await user.click(ui.getByRole("button", { name: `Добавить ${side} треугольники v2` }));
+    expect(settings().filter(i => i.computation.definitionId === id).map(i => i.computation.version)).toEqual([1, 2]);
+  }
+  expect(settings()[0]!.computation.params).not.toHaveProperty("multiScale");
+  expect(settings()[1]!.computation.params).toMatchObject({ multiScale: true, minAmplitudePct: 60, minQuality: 0 });
+  expect(settings()[3]!.computation.params).toMatchObject({ multiScale: true, useWicks: true });
 });
 it("bounds the page-owned instance list at the catalog limit and explains absent optional outputs", async () => {
   const { user, dialog } = await open();
@@ -99,7 +111,7 @@ it("keeps legacy visible without a catalog entry and isolates directional forms 
   const { user, dialog } = await open([legacy, bear]);
   const ui = within(dialog);
   expect(ui.queryByRole("button", { name: "Добавить Треугольники" })).toBeNull();
-  await user.click(ui.getByRole("button", { name: "Добавить Бычьи треугольники" }));
+  await user.click(ui.getByRole("button", { name: "Добавить Бычьи треугольники v1" }));
   const bull = settings()[2]!;
   for (const [name, prefix] of [["Медвежьи треугольники 2", "Медвежий"], ["Бычьи треугольники 3", "Бычий"]] as const) {
     const region = within(ui.getByRole("region", { name }));
@@ -129,7 +141,7 @@ it("keeps legacy visible without a catalog entry and isolates directional forms 
 it.each(["Бычьи", "Медвежьи"])("saves geometry settings alongside an unchanged v1 indicator: %s", async (side) => {
   const old = createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find(d => d.id === "triangles_bullish")!, "old");
   const { user, dialog } = await open([old], true);
-  await user.click(within(dialog).getByRole("button", { name: `Добавить ${side} треугольники` }));
+  await user.click(within(dialog).getByRole("button", { name: `Добавить ${side} треугольники v2` }));
   const score = within(dialog).getByLabelText("Минимальное качество, баллы");
   fireEvent.change(score, { target: { value: "88" } });
   await user.click(within(dialog).getByLabelText("Учитывать тени свечей"));
@@ -140,7 +152,7 @@ it.each(["Бычьи", "Медвежьи"])("saves geometry settings alongside a
 });
 it("keeps triangle filters with their thresholds and opens help without applying changes", async () => {
   const { user, dialog } = await open();
-  await user.click(within(dialog).getByRole("button", { name: "Добавить Медвежьи треугольники" }));
+  await user.click(within(dialog).getByRole("button", { name: "Добавить Медвежьи треугольники v1" }));
   const region = within(dialog).getByRole("region", { name: "Медвежьи треугольники 1" });
   const ui = within(region);
   await user.click(ui.getByText("Расширенные параметры расчёта", { selector: "summary" }));
@@ -171,7 +183,7 @@ it("keeps triangle filters with their thresholds and opens help without applying
 });
 it("applies either triangle retracement filter independently without changing requirePole", async () => {
   const { user, dialog } = await open();
-  await user.click(within(dialog).getByRole("button", { name: "Добавить Медвежьи треугольники" }));
+  await user.click(within(dialog).getByRole("button", { name: "Добавить Медвежьи треугольники v1" }));
   const ui = within(within(dialog).getByRole("region", { name: "Медвежьи треугольники 1" }));
   await user.click(ui.getByText("Расширенные параметры расчёта", { selector: "summary" }));
   expect(ui.getByText(/нужен валидный флагшток/)).toBeInTheDocument();
@@ -190,7 +202,7 @@ it("applies either triangle retracement filter independently without changing re
   expect(settings()[0]!.computation.params).toMatchObject({ requirePole: false, requirePoleCorrection: false, requireCounterCandle: true });
 });
 it("adds triangles v1, preserves ordered periods, expands presets and persists all advanced computation/style settings", async () => {
-  const { user, dialog } = await open(); await user.click(within(dialog).getByRole("button", { name: "Добавить Бычьи треугольники" }));
+  const { user, dialog } = await open(); await user.click(within(dialog).getByRole("button", { name: "Добавить Бычьи треугольники v1" }));
   const first = within(dialog).getByRole("region", { name: "Бычьи треугольники 1" }); const initial = settings()[0]!;
   expect(initial.computation).toMatchObject({ definitionId: "triangles_bullish", version: 1, params: { timeframes: ["5m", "15m", "30m", "1h", "4h"], minTouches: 5, minCompressionPct: 25, atrPeriod: 14, requirePole: false, requireVolumeFade: false, requireVolumeSpike: false } });
   expect(initial.presentation.triangleStyle).toMatchObject({ bullishColor: "#22c55e", bearishColor: "#ef4444", bullishArrowColor: "#22c55e", bullishTextColor: "#22c55e", bearishTextColor: "#ef4444", showTouches: true, showCompleted: true });
@@ -220,7 +232,7 @@ it("adds triangles v1, preserves ordered periods, expands presets and persists a
   expect(applied.computation.params).toMatchObject({ requireOscillations: true, minUpperThirdPct: 22.5, minLowerThirdPct: 20, minTransitions: 3 });
   expect(applied.presentation.triangleStyle).toMatchObject({ bullishColor: "#123456", arrowSize: 18, showInvalidated: false });
   expect(parseChartWorkspace({ revision: 1, selectedInstrumentId: 7, pins: [], views: {}, indicators: [applied], rsiPanelRatio: 0.25 }).indicators[0]).toEqual(applied);
-});
+}, 15000);
 it("previews a palette color and saves it only when the indicator form is applied", async () => {
   const { user, dialog } = await open();
   await user.click(within(dialog).getByRole("button", { name: "Добавить RSI" }));

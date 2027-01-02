@@ -12,13 +12,28 @@ import { Select } from "../components/ui/select";
 import { indicatorParameterLabel } from "../lib/algorithm-parameters";
 import { triangleHints, triangleParameterGroups } from "../lib/triangle-parameter-groups";
 import { isTriangleComputation, isTriangleId, triangleBooleanKeys, type TriangleId } from "../lib/chart-indicators";
-import { IMBALANCE_STYLE_KEYS, IMBALANCE_TIMEFRAMES, MAX_CHART_INDICATORS, TRIANGLE_BOOLEAN_KEYS, TRIANGLE_NUMBER_KEYS, TRIANGLE_TIMEFRAMES, createChartIndicator, defaultImbalanceStyles, defaultTriangleStyle, getIndicatorCatalog, indicatorColor, indicatorName, validImbalanceStyles, validImbalanceTimeframes, validTriangleParams, validTriangleStyle, type ChartIndicator, type ImbalanceStyles, type IndicatorCatalog, type IndicatorDefinition, type IndicatorLineStyle, type IndicatorParameter } from "../lib/chart-indicators";
+import { IMBALANCE_STYLE_KEYS, IMBALANCE_TIMEFRAMES, MAX_CHART_INDICATORS, TRIANGLE_BOOLEAN_KEYS, TRIANGLE_NUMBER_KEYS, TRIANGLE_TIMEFRAMES, createChartIndicator, defaultImbalanceStyles, defaultTriangleStyle, getIndicatorCatalog, indicatorColor, indicatorName, validImbalanceStyles, validImbalanceTimeframes, validTriangleParams, validTriangleStyle, type ChartIndicator, type ImbalanceStyles, type IndicatorCatalog, type IndicatorDefinition, type IndicatorId, type IndicatorLineStyle, type IndicatorParameter } from "../lib/chart-indicators";
 import type { ChartTimeframe } from "../lib/chart-api";
 import { randomRequestId } from "../lib/utils";
 import { useRouteActive } from "./route-active";
 
 const pivotTimeframes = [[1, "1m"], [2, "2m"], [5, "5m"], [10, "10m"], [15, "15m"], [30, "30m"], [60, "1h"], [120, "2h"], [240, "4h"], [1440, "1d"]] as const;
 const imbalanceStyleLabels = { bearishOpen: "Медвежьи открытые", bullishOpen: "Бычьи открытые", bearishFilled: "Медвежьи закрытые", bullishFilled: "Бычьи закрытые" };
+interface IndicatorCatalogs { v1: IndicatorCatalog; v2: IndicatorCatalog }
+const addButtons = [
+  { key: "pivot-high-ray", id: "pivot-high-ray", version: undefined, label: indicatorName("pivot-high-ray") },
+  { key: "rsi-wilder", id: "rsi-wilder", version: undefined, label: indicatorName("rsi-wilder") },
+  { key: "rsi-divergence", id: "rsi-divergence", version: undefined, label: indicatorName("rsi-divergence") },
+  { key: "imbalance", id: "imbalance", version: undefined, label: indicatorName("imbalance") },
+  { key: "triangles_bullish-v1", id: "triangles_bullish", version: 1, label: `${indicatorName("triangles_bullish")} v1` },
+  { key: "triangles_bullish-v2", id: "triangles_bullish", version: 2, label: `${indicatorName("triangles_bullish")} v2` },
+  { key: "triangles_bearish-v1", id: "triangles_bearish", version: 1, label: `${indicatorName("triangles_bearish")} v1` },
+  { key: "triangles_bearish-v2", id: "triangles_bearish", version: 2, label: `${indicatorName("triangles_bearish")} v2` },
+] as const;
+function catalogDefinition(catalogs: IndicatorCatalogs | null, id: IndicatorId, version?: 1 | 2): IndicatorDefinition | undefined {
+  const catalog = version === 1 ? catalogs?.v1 : catalogs?.v2;
+  return catalog?.definitions.find((item) => item.id === id && (version === undefined || item.version === version));
+}
 
 function ImbalanceSettings({ indicator, definition, name, onChange }: { indicator: ChartIndicator; definition: IndicatorDefinition | undefined; name: string; onChange: (indicator: ChartIndicator) => void }) {
   const [error, setError] = useState<string | null>(null);
@@ -240,31 +255,31 @@ function IndicatorSettings({ indicator, index, definition, onChange, onRemove }:
 export function ChartIndicatorsDialog({ indicators, onChange, timeframe }: { indicators: ChartIndicator[]; onChange: (indicators: ChartIndicator[]) => void; timeframe: ChartTimeframe }) {
   const active = useRouteActive();
   const [open, setOpen] = useState(false);
-  const [catalog, setCatalog] = useState<IndicatorCatalog | null>(null);
-  const cached = useRef<IndicatorCatalog | null>(null);
+  const [catalogs, setCatalogs] = useState<IndicatorCatalogs | null>(null);
+  const cached = useRef<IndicatorCatalogs | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     if (!open || !active || cached.current) return;
     const controller = new AbortController();
-    void getIndicatorCatalog(controller.signal).then((value) => {
-      if (!controller.signal.aborted) { cached.current = value; setCatalog(value); setError(null); }
+    void Promise.all([getIndicatorCatalog(controller.signal, 1), getIndicatorCatalog(controller.signal, 2)]).then(([v1, v2]) => {
+      if (!controller.signal.aborted) { const value = { v1, v2 }; cached.current = value; setCatalogs(value); setError(null); }
     }, (failure: unknown) => { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Каталог индикаторов недоступен."); });
     return () => controller.abort();
   }, [open, active, retry]);
-  const maximum = Math.min(MAX_CHART_INDICATORS, catalog?.limits.maxInstances ?? MAX_CHART_INDICATORS);
+  const maximum = Math.min(MAX_CHART_INDICATORS, catalogs?.v2.limits.maxInstances ?? MAX_CHART_INDICATORS);
   return <Dialog open={open && active} onOpenChange={setOpen}>
     <DialogTrigger asChild><Button variant="ghost" size="sm" className="h-8 gap-1 px-2 text-xs" aria-label="Индикаторы"><SlidersHorizontal className="size-3.5" aria-hidden="true" />Индикаторы{indicators.length > 0 ? ` (${indicators.length})` : ""}</Button></DialogTrigger>
     <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-xl">
       <DialogHeader><DialogTitle>Индикаторы</DialogTitle><DialogDescription>Общие для всех инструментов. Сохраняются в вашем рабочем месте; скрытие оставляет валидные настройки.</DialogDescription></DialogHeader>
-      {error ? <Alert role="alert" variant="destructive">{error}<Button variant="outline" size="sm" onClick={() => { setError(null); setRetry((value) => value + 1); }}>Повторить каталог</Button></Alert> : !catalog ? <p role="status">Загрузка каталога…</p> : null}
-      <div className="flex flex-wrap gap-2">{(["pivot-high-ray", "rsi-wilder", "rsi-divergence", "imbalance", "triangles_bullish", "triangles_bearish"] as const).map((id) => {
-        const definition = catalog?.definitions.find((item) => item.id === id);
+      {error ? <Alert role="alert" variant="destructive">{error}<Button variant="outline" size="sm" onClick={() => { setError(null); setRetry((value) => value + 1); }}>Повторить каталог</Button></Alert> : !catalogs ? <p role="status">Загрузка каталога…</p> : null}
+      <div className="flex flex-wrap gap-2">{addButtons.map(({ key, id, version, label }) => {
+        const definition = catalogDefinition(catalogs, id, version);
         const supported = definition?.input.chartTimeframes.includes(timeframe) && definition.outputs.some((output) => output.name === (id === "pivot-high-ray" ? "rays" : id === "rsi-divergence" ? "zones" : id === "imbalance" ? "imbalance-segments" : isTriangleId(id) ? "triangles" : "rsi") && output.availability === "implemented");
-        return <div key={id}><Button variant="outline" size="sm" disabled={!definition || !supported || indicators.length >= maximum} onClick={() => { if (definition && indicators.length < maximum) onChange([...indicators, createChartIndicator(definition, randomRequestId())]); }}>Добавить {indicatorName(id)}</Button>{catalog && (!definition || !supported) && <p className="max-w-52 text-xs text-muted-foreground">Версия v1 или таймфрейм {timeframe} недоступны.</p>}</div>;
+        return <div key={key}><Button variant="outline" size="sm" disabled={!definition || !supported || indicators.length >= maximum} onClick={() => { if (definition && indicators.length < maximum) onChange([...indicators, createChartIndicator(definition, randomRequestId())]); }}>Добавить {label}</Button>{catalogs && (!definition || !supported) && <p className="max-w-52 text-xs text-muted-foreground">Версия {version ? `v${version}` : "индикатора"} или таймфрейм {timeframe} недоступны.</p>}</div>;
       })}</div>
       {indicators.length >= maximum && <p role="status" className="text-xs text-muted-foreground">Лимит {maximum} экземпляров, включая скрытые.</p>}
-      {indicators.map((indicator, index) => <IndicatorSettings key={indicator.computation.instanceId} indicator={indicator} index={index} definition={catalog?.definitions.find((item) => item.id === indicator.computation.definitionId)} onChange={(next) => onChange(indicators.map((item) => item.computation.instanceId === next.computation.instanceId ? next : item))} onRemove={() => onChange(indicators.filter((item) => item.computation.instanceId !== indicator.computation.instanceId))} />)}
+      {indicators.map((indicator, index) => <IndicatorSettings key={indicator.computation.instanceId} indicator={indicator} index={index} definition={isTriangleComputation(indicator.computation) ? catalogDefinition(catalogs, indicator.computation.definitionId, indicator.computation.version) : catalogDefinition(catalogs, indicator.computation.definitionId)} onChange={(next) => onChange(indicators.map((item) => item.computation.instanceId === next.computation.instanceId ? next : item))} onRemove={() => onChange(indicators.filter((item) => item.computation.instanceId !== indicator.computation.instanceId))} />)}
     </DialogContent>
   </Dialog>;
 }
