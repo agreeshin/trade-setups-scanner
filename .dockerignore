@@ -3,3 +3,13 @@
 infra/prod/secrets/
 infra/telegram-relay/secrets/
 infra/telegram-relay/state/
+
+# Build contexts must stay small: local caches, backups and artifacts are never baked into images.
+.git/
+.backups/
+docs/
+**/target/
+**/node_modules/
+apps/web/dist/
+apps/web/test-results/
+apps/web/playwright-report/
