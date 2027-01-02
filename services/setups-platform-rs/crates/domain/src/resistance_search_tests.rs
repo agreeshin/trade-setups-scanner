@@ -394,9 +394,14 @@ fn old_numeric_metadata_shape_and_wire_order_are_untouched() {
             {"key":"requiredRecentMinutes","label":"Последние минуты без пропусков","type":"integer","min":0,"max":1440,"unit":"мин","optimization":{"enabledByDefault":false,"values":[5,10,30]}}
         ]);
         let actual = crate::algorithm_fields(id).unwrap();
-        assert_eq!(actual, expected);
+        let mut without_descriptions = actual.clone();
+        for field in without_descriptions.as_array_mut().unwrap() {
+            assert!(field["description"].as_str().is_some_and(|text| !text.is_empty()), "{id}");
+            field.as_object_mut().unwrap().remove("description");
+        }
+        assert_eq!(without_descriptions, expected);
         assert_eq!(
-            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&without_descriptions).unwrap(),
             serde_json::to_vec(&expected).unwrap()
         );
     }

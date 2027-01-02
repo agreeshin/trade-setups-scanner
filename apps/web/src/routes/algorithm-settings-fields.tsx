@@ -71,8 +71,9 @@ export function AlgorithmParamFields({ algorithm, fields, params, onChange }: {
   const byKey = new Map(fields.map((field) => [field.key, field]));
   const render = (field: ParameterField) => {
     const label = algorithmParameterDisplayLabel(field);
-    return <Field key={field.key} label={label}>{control => triangles && field.type === "boolean"
-      ? <TriangleFlag field={field} label={label} value={params[field.key] ?? ""} onChange={(value) => onChange(field.key, value)} />
+    const flag = triangles && field.type === "boolean";
+    return <Field key={field.key} label={label} hint={flag ? undefined : field.description}>{control => flag
+      ? <TriangleFlag field={field} label={label} value={params[field.key] ?? ""} hint={field.description} onChange={(value) => onChange(field.key, value)} />
       : <ParameterInput {...control} field={field} label={label} numeric value={params[field.key] ?? ""} onChange={(value) => onChange(field.key, value)} />}</Field>;
   };
   return <>
@@ -97,11 +98,11 @@ export function AnalyticsFields({ algorithm, analytics, disabled, onChange, lege
       const direction = (algorithm.studyDirections ?? []).find((side) => side === event.target.value);
       if (direction) onChange({ direction });
     }}>{(algorithm.studyDirections ?? ["short", "long"] as const).map((side) => <option key={side} value={side}>{side.toUpperCase()}</option>)}</Select>}</Field>}
-    <Field label="Сдвиг входа, мин" hint="От 0 до 43 200 минут после сигнала.">{control => <Input {...control} type="number" step="any" value={analytics.timeShiftMinutes} onChange={(event) => onChange({ timeShiftMinutes: event.target.value })} />}</Field>
-    {(["tpPct", "slPct"] as const).map(key => <Field key={key} label={key === "tpPct" ? "TP, %" : "SL, %"} hint="Больше 0 и не более 100%.">{control => <Input {...control} type="number" step="any" value={analytics[key]} onChange={(event) => onChange({ [key]: event.target.value })} />}</Field>)}
+    <Field label="Сдвиг входа, мин" hint="Через сколько минут после сигнала открывать сделку: от 0 до 43 200 минут.">{control => <Input {...control} type="number" step="any" value={analytics.timeShiftMinutes} onChange={(event) => onChange({ timeShiftMinutes: event.target.value })} />}</Field>
+    {(["tpPct", "slPct"] as const).map(key => <Field key={key} label={key === "tpPct" ? "TP, %" : "SL, %"} hint="На сколько процентов цена должна измениться в вашу пользу: больше 0 и не более 100%.">{control => <Input {...control} type="number" step="any" value={analytics[key]} onChange={(event) => onChange({ [key]: event.target.value })} />}</Field>)}
     <label className="flex items-center gap-2 text-sm sm:col-span-2"><Checkbox disabled={disabled} checked={analytics.priceChangePct !== null} onCheckedChange={(checked) => onChange({ priceChangePct: checked === true ? "0" : null })} />Учитывать смещение цены</label>
     {analytics.priceChangePct !== null && <>
-      <Field label="Смещение цены, %" hint="От −100 до 1000%.">{control => <Input {...control} type="number" step="any" value={analytics.priceChangePct ?? ""} onChange={(event) => onChange({ priceChangePct: event.target.value })} />}</Field>
+      <Field label="Смещение цены, %" hint="Допустимое смещение цены при входе: от −100 до 1000%.">{control => <Input {...control} type="number" step="any" value={analytics.priceChangePct ?? ""} onChange={(event) => onChange({ priceChangePct: event.target.value })} />}</Field>
       <p className="text-sm text-muted-foreground">В момент входа цена должна быть {analytics.direction === "short" ? "не ниже цены сигнала плюс указанный процент (SHORT)" : "не выше цены сигнала минус указанный процент (LONG)"}; иначе сделка не открывается.</p>
     </>}
   </fieldset>;

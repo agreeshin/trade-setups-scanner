@@ -315,7 +315,7 @@ function StudyDetailsDialog({ studyId, fields, meta, onClose }: { studyId: numbe
           <div><dt className="text-muted-foreground">Лучший score</dt><dd className="tabular-nums">{score === null ? "—" : formatSignedR(score)}</dd></div>
           <div><dt className="text-muted-foreground">Рекомендованная пара исследования</dt><dd className="tabular-nums">{pair == null ? "Не сохранено" : `TP ${pair.tpPct}% / SL ${pair.slPct}%`}</dd></div>
         </dl>
-        {best?.partial && <p className="text-sm text-muted-foreground">Частичный итог остановленного исследования.</p>}
+        {best?.partial && <p className="text-sm text-muted-foreground">Лучший из частично проверенных вариантов.</p>}
         <div>
           <h4 className="font-medium">Полные параметры алгоритма</h4>
           {best === null
@@ -703,6 +703,8 @@ export function SetupsAnalyticsPanel({ initialLoad, refreshControl, outcomesRevi
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [modelRequest, modelKey, active]);
   const projection = modelState?.key === modelKey ? modelState.value : null;
+  const wins = result?.setups.filter((setup) => setup.status === "tp").length ?? 0;
+  const winRate = result && result.totals.closed > 0 ? (wins / result.totals.closed) * 100 : null;
   const modelError = modelRequest?.error ?? (modelState?.key === modelKey ? modelState.error : null)
     ?? (projection?.availability.status === "unavailable" ? projection.availability.reason : null);
   const modelLabel = shared.settings?.trendMode === "mean" ? "Модель M · среднее"
@@ -777,6 +779,13 @@ export function SetupsAnalyticsPanel({ initialLoad, refreshControl, outcomesRevi
             <p className="text-sm">{modelLabel}</p>
             <p data-testid="setups-model-summary" className="text-2xl font-semibold tabular-nums">{formatRisk(projection?.availability.status === "available" ? projection.decisionR : null)}</p>
             {projection !== null && <p className="text-xs">На {localTime(projection.nowUnix)} · фактическое M не изменяется</p>}
+          </div>
+          <div>
+            <p className="text-sm text-muted-foreground">Винрейт закрытых сделок</p>
+            {winRate === null
+              ? <p data-testid="setups-analytics-winrate" className="text-sm text-muted-foreground">нет закрытых сделок</p>
+              : <p data-testid="setups-analytics-winrate" className="text-2xl font-semibold tabular-nums">{winRate.toFixed(1)}%</p>}
+            <p className="text-xs text-muted-foreground">прибыльных: {wins} из {result.totals.closed}</p>
           </div>
           <div className="flex flex-col items-start gap-1">
             <span className="text-xs text-muted-foreground">Прошли гейт / выбрано</span>

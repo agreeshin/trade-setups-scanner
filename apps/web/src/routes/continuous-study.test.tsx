@@ -264,7 +264,7 @@ it("locates the existing mean gate in optimized expectancy and retains its defau
   const mean = expectation.getByLabelText("Минимальное среднее матожидание, R");
   expect(dialog.getAllByLabelText("Минимальное среднее матожидание, R")).toHaveLength(1);
   expect(mean).toHaveValue(0.15); expect(mean).toBeEnabled(); expect(mean).toHaveAttribute("step", "any");
-  expect(mean).toHaveAccessibleDescription(/score >= minMeanExpectancy/);
+  expect(mean).toHaveAccessibleDescription(/Минимальный средний результат всей матрицы/);
   expect(expectation.getByLabelText("Минимальный прогноз матрицы, R")).toHaveValue(0);
   fireEvent.change(mean, { target: { value: "-0.125" } }); fireEvent.blur(mean);
   await waitFor(() => expect(drafts.future).toMatchObject({ continuous: { minMeanExpectancy: "-0.125" } }));
@@ -278,7 +278,7 @@ it("locates the existing mean gate in optimized expectancy and retains its defau
   for (const mode of ["Прогноз", "Смесь среднего и прогноза"]) {
     fireEvent.click(expectation.getByRole("button", { name: mode }));
     expect(restored).toBeDisabled(); expect(restored).toHaveValue(-0.125);
-    expect(restored).toHaveAccessibleDescription(/score > minForecastExpectancy/);
+    expect(restored).toHaveAccessibleDescription(/Минимальный прогноз всей матрицы/);
   }
   fireEvent.click(expectation.getByRole("button", { name: "Среднее" }));
   expect(restored).toBeEnabled(); expect(restored).toHaveValue(-0.125);
@@ -301,7 +301,7 @@ it("saves and restores forecast settings and separates the forward gate from the
   fireEvent.change(dialog.getByLabelText("Перегиб на N дней"), { target: { value: "30" } });
   expect(dialog.getByLabelText("Минимальное среднее матожидание, R")).toHaveValue(0.15);
   expect(dialog.getByLabelText("Минимальное среднее матожидание, R")).toBeDisabled();
-  expect(dialog.getByLabelText("Минимальное среднее матожидание, R")).toHaveAccessibleDescription(/score > minForecastExpectancy/);
+  expect(dialog.getByLabelText("Минимальное среднее матожидание, R")).toHaveAccessibleDescription(/Минимальный прогноз всей матрицы/);
   expect(dialog.getByLabelText("Минимальный прогноз матрицы, R")).toHaveValue(0);
   fireEvent.click(dialog.getByRole("button", { name: "Сохранить параметры" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -351,7 +351,7 @@ it("reopens saved continuous blend settings without a draft and restores the non
   expect(dialog.getByLabelText("Доля прогноза λ")).toHaveValue(0.6);
   expect(dialog.getByLabelText("Минимальный прогноз матрицы, R")).toHaveValue(0.25);
   expect(dialog.getByLabelText("Минимальное среднее матожидание, R")).toBeDisabled();
-  expect(dialog.getByLabelText("Минимальное среднее матожидание, R")).toHaveAccessibleDescription(/score > minForecastExpectancy/);
+  expect(dialog.getByLabelText("Минимальное среднее матожидание, R")).toHaveAccessibleDescription(/Минимальный прогноз всей матрицы/);
   await userEvent.click(dialog.getByRole("button", { name: "Закрыть" }));
   drafts = {};
   dialog = await configure();
@@ -939,8 +939,8 @@ it("explicitly retries an exhausted same-study recovery via its distinct recover
   await waitFor(() => expect(retry).toBeEnabled());
   expect(screen.getByRole("button", { name: "Остановить непрерывное исследование" })).toBeEnabled();
   fireEvent.mouseEnter(screen.getByRole("button", { name: "О повторе восстановления" }));
-  expect(screen.getByText(/Повтор восстановления сохраняет тот же ID/)).toHaveTextContent("сохранённый вход и исходный абсолютный дедлайн, без нового окна");
-  expect(screen.getByText(/Повтор восстановления сохраняет тот же ID/)).toHaveTextContent("возобновление допуска обслуживания его не сбрасывает");
+  expect(screen.getByText(/Повтор восстановления продолжает то же исследование/)).toHaveTextContent("с теми же входом и дедлайном");
+  expect(screen.getByText(/Повтор восстановления продолжает то же исследование/)).toHaveTextContent("возобновление после обслуживания его не сбрасывает");
   expect(requests.filter((request) => request.method !== "GET")).toHaveLength(0);
   await userEvent.click(retry);
   await waitFor(() => expect(requests.filter((request) => request.method !== "GET")).toEqual([
@@ -1101,7 +1101,7 @@ it("separates successful research, incumbent live and the warming candidate with
   expect(candidate.querySelector('[data-slot="badge"]')).toHaveClass("text-info");
   expect(candidate).not.toHaveTextContent("Готов к переключению");
   fireEvent.mouseEnter(screen.getByRole("button", { name: "О профилях алгоритма" }));
-  expect(screen.getByRole("tooltip")).toHaveTextContent("без повторной проверки исторического результата");
+  expect(screen.getByRole("tooltip")).toHaveTextContent("без повторной проверки прошлого результата");
   expect(screen.queryByText("Адаптивные сигналы этого профиля не формируются.")).not.toBeInTheDocument();
   expect(table.getByText("SHORT · TP 14% / SL 4% · 0.32 R")).toBeInTheDocument();
   expect(requests).toHaveLength(0);

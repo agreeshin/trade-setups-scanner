@@ -23,126 +23,334 @@ use Kind::*;
 
 // Only independent bounds belong here. Cross-field constraints are checked on
 // the complete candidate by TriangleParams::validate, never against defaults.
-const FIELDS: &[(&str, &str, &str, Kind)] = &[
-    ("signalMode", "Режим выдачи сигнала", "", Mode),
-    ("timeframes", "Таймфреймы в порядке приоритета", "", Frames),
-    ("bullish", "Бычьи фигуры", "", Flag),
-    ("bearish", "Медвежьи фигуры", "", Flag),
-    ("bullishAscending", "Бычьи восходящие", "", Flag),
-    ("bullishDescending", "Бычьи нисходящие", "", Flag),
-    ("bullishSymmetrical", "Бычьи симметричные", "", Flag),
-    ("bearishAscending", "Медвежьи восходящие", "", Flag),
-    ("bearishDescending", "Медвежьи нисходящие", "", Flag),
-    ("bearishSymmetrical", "Медвежьи симметричные", "", Flag),
-    ("requirePole", "Требовать флагшток", "", Flag),
+const FIELDS: &[(&str, &str, &str, &str, Kind)] = &[
+    (
+        "signalMode",
+        "Режим выдачи сигнала",
+        "",
+        "Определяет, в какой момент выдавать сигнал: сразу при распознавании фигуры, после подтверждённого пробоя или после возврата к пробитой границе.",
+        Mode,
+    ),
+    (
+        "timeframes",
+        "Таймфреймы в порядке приоритета",
+        "",
+        "Периоды графика, на которых ищется фигура. Первый — главный; остальные добавляют подтверждающие масштабы.",
+        Frames,
+    ),
+    (
+        "bullish",
+        "Бычьи фигуры",
+        "",
+        "Искать фигуры, после которых ожидается рост цены.",
+        Flag,
+    ),
+    (
+        "bearish",
+        "Медвежьи фигуры",
+        "",
+        "Искать фигуры, после которых ожидается снижение цены.",
+        Flag,
+    ),
+    (
+        "bullishAscending",
+        "Бычьи восходящие",
+        "",
+        "Учитывать бычьи фигуры с растущими минимумами и почти ровной верхней границей.",
+        Flag,
+    ),
+    (
+        "bullishDescending",
+        "Бычьи нисходящие",
+        "",
+        "Учитывать бычьи фигуры со снижающимися максимумами и почти ровной нижней границей.",
+        Flag,
+    ),
+    (
+        "bullishSymmetrical",
+        "Бычьи симметричные",
+        "",
+        "Учитывать бычьи фигуры, у которых верхняя граница снижается, а нижняя растёт.",
+        Flag,
+    ),
+    (
+        "bearishAscending",
+        "Медвежьи восходящие",
+        "",
+        "Учитывать медвежьи фигуры с растущими минимумами и почти ровной верхней границей.",
+        Flag,
+    ),
+    (
+        "bearishDescending",
+        "Медвежьи нисходящие",
+        "",
+        "Учитывать медвежьи фигуры со снижающимися максимумами и почти ровной нижней границей.",
+        Flag,
+    ),
+    (
+        "bearishSymmetrical",
+        "Медвежьи симметричные",
+        "",
+        "Учитывать медвежьи фигуры, у которых верхняя граница снижается, а нижняя растёт.",
+        Flag,
+    ),
+    (
+        "requirePole",
+        "Требовать флагшток",
+        "",
+        "Требовать перед фигурой сильное движение цены, которое подтверждает импульс.",
+        Flag,
+    ),
     (
         "requirePoleCorrection",
         "Ограничить глубину коррекции флагштока",
         "",
+        "Отсекать фигуры, где откат от импульса оказался слишком глубоким.",
         Flag,
     ),
     (
         "maxPoleCorrectionPct",
         "Максимальная глубина коррекции флагштока",
         "%",
+        "Наибольший допустимый откат от края импульса до начала фигуры, в процентах от высоты импульса.",
         Decimal(100),
     ),
     (
         "requireCounterCandle",
         "Ограничить откат одной свечой",
         "",
+        "Отсекать фигуры, где одна свеча откатилась против импульса слишком сильно.",
         Flag,
     ),
     (
         "maxCounterCandlePct",
         "Максимальный откат одной свечой",
         "%",
+        "Наибольший допустимый откат одной свечой, в процентах от высоты импульса.",
         Decimal(100),
     ),
     (
         "minPoleRatio",
         "Минимальное отношение импульса к высоте",
         "×",
+        "Во сколько раз импульс должен быть сильнее высоты фигуры.",
         Decimal(10000),
     ),
     (
         "maxPoleBars",
         "Максимальная длина флагштока",
         "свечей",
+        "Наибольшее число свечей, за которое должен уложиться импульс перед фигурой.",
         Integer(1, 2048),
     ),
     (
         "atrPeriod",
         "Период ATR",
         "свечей",
+        "Число свечей для расчёта средней волатильности. Чем больше период, тем плавнее адаптация к изменчивости рынка.",
         Integer(1, setups_indicators::MAX_WINDOW),
     ),
-    ("leftBars", "Опор слева", "свечей", Integer(1, 256)),
-    ("rightBars", "Опор справа", "свечей", Integer(1, 256)),
-    ("minWaveAtr", "Минимальная волна", "ATR", Decimal(10000)),
-    ("minBars", "Минимальная длина", "свечей", Integer(1, 2048)),
-    ("maxBars", "Максимальная длина", "свечей", Integer(1, 2048)),
-    ("minHeightAtr", "Минимальная высота", "ATR", Decimal(10000)),
-    ("touchAtr", "Допуск касания", "ATR", Decimal(10000)),
-    ("minTouches", "Минимум касаний", "", Integer(4, 512)),
-    ("minCompressionPct", "Минимальное сжатие", "%", Decimal(100)),
-    ("flatPct", "Горизонтальность", "%", Decimal(100)),
-    ("minInsidePct", "Закрытий внутри", "%", Decimal(100)),
-    ("requireOscillations", "Требовать колебания", "", Flag),
+    (
+        "leftBars",
+        "Опор слева",
+        "свечей",
+        "Сколько свечей слева должна превышать вершина или впадина, чтобы считаться экстремумом.",
+        Integer(1, 256),
+    ),
+    (
+        "rightBars",
+        "Опор справа",
+        "свечей",
+        "Сколько свечей справа должна превышать вершина или впадина, чтобы считаться экстремумом.",
+        Integer(1, 256),
+    ),
+    (
+        "minWaveAtr",
+        "Минимальная волна",
+        "ATR",
+        "Наименьший размер колебания цены, который учитывается при поиске фигуры; измеряется в единицах средней волатильности.",
+        Decimal(10000),
+    ),
+    (
+        "minBars",
+        "Минимальная длина",
+        "свечей",
+        "Минимальное число свечей, которое должна занимать фигура.",
+        Integer(1, 2048),
+    ),
+    (
+        "maxBars",
+        "Максимальная длина",
+        "свечей",
+        "Максимальное число свечей, которое может занимать фигура.",
+        Integer(1, 2048),
+    ),
+    (
+        "minHeightAtr",
+        "Минимальная высота",
+        "ATR",
+        "Минимальная высота фигуры в единицах средней волатильности.",
+        Decimal(10000),
+    ),
+    (
+        "touchAtr",
+        "Допуск касания",
+        "ATR",
+        "Насколько близко цена должна подойти к границе фигуры, чтобы касание засчиталось.",
+        Decimal(10000),
+    ),
+    (
+        "minTouches",
+        "Минимум касаний",
+        "",
+        "Сколько раз цена должна коснуться границ фигуры.",
+        Integer(4, 512),
+    ),
+    (
+        "minCompressionPct",
+        "Минимальное сжатие",
+        "%",
+        "Насколько фигура должна сужаться к своему концу.",
+        Decimal(100),
+    ),
+    (
+        "flatPct",
+        "Горизонтальность",
+        "%",
+        "Насколько ровной должна быть граница фигуры, чтобы считаться горизонтальной.",
+        Decimal(100),
+    ),
+    (
+        "minInsidePct",
+        "Закрытий внутри",
+        "%",
+        "Какая доля свечей должна закрыться внутри фигуры.",
+        Decimal(100),
+    ),
+    (
+        "requireOscillations",
+        "Требовать колебания",
+        "",
+        "Проверять, что цена действительно колеблется внутри фигуры, а не идёт одним движением.",
+        Flag,
+    ),
     (
         "minUpperThirdPct",
         "Минимальная доля в верхней трети",
         "%",
+        "Какая доля свечей должна побывать в верхней трети фигуры.",
         Decimal(100),
     ),
     (
         "minLowerThirdPct",
         "Минимальная доля в нижней трети",
         "%",
+        "Какая доля свечей должна побывать в нижней трети фигуры.",
         Decimal(100),
     ),
     (
         "minTransitions",
         "Минимум переходов между третями",
         "",
+        "Сколько раз цена должна перейти между верхней и нижней третями фигуры.",
         Integer(0, 511),
     ),
     (
         "gapLeftMinutes",
         "Отступ слева",
         "мин",
+        "Сколько минут истории нужно перед фигурой для её проверки.",
         Integer(0, u32::MAX),
     ),
     (
         "gapRightMinutes",
         "Отступ справа",
         "мин",
+        "Сколько минут истории нужно после фигуры для её проверки.",
         Integer(0, u32::MAX),
     ),
-    ("breakoutAtr", "Запас пробоя", "ATR", Decimal(10000)),
+    (
+        "breakoutAtr",
+        "Запас пробоя",
+        "ATR",
+        "Насколько цена должна выйти за границу фигуры, чтобы пробой считался подтверждённым.",
+        Decimal(10000),
+    ),
     (
         "breakoutBars",
         "Закрытий для пробоя",
         "свечей",
+        "Сколько свечей должно закрыться за границей фигуры для подтверждения пробоя.",
         Integer(1, 2048),
     ),
-    ("requireVolumeFade", "Требовать затухание объёма", "", Flag),
+    (
+        "requireVolumeFade",
+        "Требовать затухание объёма",
+        "",
+        "Требовать снижения объёма торгов по мере формирования фигуры.",
+        Flag,
+    ),
     (
         "requireVolumeSpike",
         "Требовать всплеск объёма при пробое",
         "",
+        "Требовать заметного роста объёма при пробое границы.",
         Flag,
     ),
-    ("volumeMultiplier", "Множитель объёма", "×", Decimal(10000)),
+    (
+        "volumeMultiplier",
+        "Множитель объёма",
+        "×",
+        "Во сколько раз объём при пробое должен превышать обычный объём.",
+        Decimal(10000),
+    ),
 ];
 
-const GEOMETRY_FIELDS: &[(&str, &str, &str, Kind)] = &[
-    ("multiScale", "Поиск на нескольких масштабах", "", Flag),
-    ("useWicks", "Учитывать тени свечей", "", Flag),
-    ("minAmplitudePct", "Минимальная амплитуда", "%", Integer(1, 100)),
-    ("minWaveTransitions", "Минимум переходов между границами", "", Integer(0, 511)),
-    ("minQuality", "Минимальное качество", "баллов", Integer(0, 100)),
+const GEOMETRY_FIELDS: &[(&str, &str, &str, &str, Kind)] = &[
+    (
+        "multiScale",
+        "Поиск на нескольких масштабах",
+        "",
+        "Искать фигуры одновременно на нескольких таймфреймах и объединять подтверждения.",
+        Flag,
+    ),
+    (
+        "useWicks",
+        "Учитывать тени свечей",
+        "",
+        "Учитывать тени свечей при определении границ и экстремумов.",
+        Flag,
+    ),
+    (
+        "minAmplitudePct",
+        "Минимальная амплитуда",
+        "%",
+        "Минимальный размах цены внутри фигуры, в процентах.",
+        Integer(1, 100),
+    ),
+    (
+        "minWaveTransitions",
+        "Минимум переходов между границами",
+        "",
+        "Сколько раз цена должна перейти между границами фигуры.",
+        Integer(0, 511),
+    ),
+    (
+        "minQuality",
+        "Минимальное качество",
+        "баллов",
+        "Минимальный балл формы и импульса, при котором фигура допускается.",
+        Integer(0, 100),
+    ),
 ];
+
+pub fn parameter_description(key: &str) -> Option<&'static str> {
+    FIELDS
+        .iter()
+        .chain(GEOMETRY_FIELDS)
+        .find(|field| field.0 == key)
+        .map(|field| field.3)
+}
 
 pub fn triangles_fields() -> Value {
     fields(json!(TrianglesParams::default()))
@@ -190,7 +398,7 @@ impl<const B: bool> DirectionalTrianglesParams<B> {
 }
 
 fn fields(defaults: Value) -> Value {
-    Value::Array(FIELDS.iter().chain(GEOMETRY_FIELDS).filter(|f| defaults.get(f.0).is_some()).map(|&(key,label,unit,kind)| {
+    Value::Array(FIELDS.iter().chain(GEOMETRY_FIELDS).filter(|f| defaults.get(f.0).is_some()).map(|&(key,label,unit,description,kind)| {
         let mut field = match kind {
             Mode => json!({"type":"enum","wireType":"string","options":[SignalMode::Recognition,SignalMode::Breakout,SignalMode::Retest],
                 "optionLabels":["Распознавание","Подтверждённый пробой","Ретест"]}),
@@ -210,18 +418,19 @@ fn fields(defaults: Value) -> Value {
         field["pointer"] = json!(format!("/{key}"));
         field["label"] = json!(label);
         field["unit"] = json!(unit);
+        field["description"] = json!(description);
         field["default"] = default.clone();
         field["optimization"] = json!({"enabledByDefault":false,"values":values,"maxChoices":MAX_COORDINATE_CHOICES});
         field
     }).collect())
 }
 
-fn kind(key: &str, extra: &[(&str, &str, &str, Kind)]) -> Result<Kind, &'static str> {
+fn kind(key: &str, extra: &[(&str, &str, &str, &str, Kind)]) -> Result<Kind, &'static str> {
     FIELDS
         .iter()
         .chain(extra)
         .find(|f| f.0 == key)
-        .map(|f| f.3)
+        .map(|f| f.4)
         .ok_or("unknown_triangle_coordinate")
 }
 
@@ -266,7 +475,7 @@ impl TriangleSearchDomains {
         Self::normalize_axes(axes, &[])
     }
 
-    fn normalize_axes(mut axes: BTreeMap<String, Vec<Value>>, extra: &[(&str, &str, &str, Kind)]) -> Result<Self, &'static str> {
+    fn normalize_axes(mut axes: BTreeMap<String, Vec<Value>>, extra: &[(&str, &str, &str, &str, Kind)]) -> Result<Self, &'static str> {
         for (key, values) in &mut axes {
             let kind = kind(key, extra)?;
             if !(1..=MAX_COORDINATE_CHOICES).contains(&values.len()) {
@@ -586,7 +795,7 @@ mod tests {
     #[test]
     fn overflowing_product_still_supports_direct_access() {
         let mut axes = BTreeMap::new();
-        for &(key, _, _, kind) in FIELDS {
+        for &(key, _, _, _, kind) in FIELDS {
             let start = match kind {
                 Integer(min, _) => min,
                 Decimal(_) => 0,

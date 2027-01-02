@@ -144,7 +144,7 @@ function RunResults({ id, isBatch, revision, onRefresh }: { id: number; isBatch:
   }
   return <section aria-labelledby="run-results-heading">
     <Card className="grid gap-3">
-      <SectionHeader id="run-results-heading" title="Сетапы и качество данных" actions={<><Button variant="outline" size="sm" onClick={onRefresh}>Обновить</Button><Button variant="outline" size="sm" disabled={downloading} onClick={() => { void exportCsv(); }}>{downloading ? "Подготовка CSV…" : "Скачать CSV запуска"}</Button><InfoNote>CSV содержит все результаты запуска, не только текущую страницу. Большой файл потребует времени и памяти браузера.</InfoNote></>} />
+      <SectionHeader id="run-results-heading" title="Сетапы и качество данных" actions={<><Button variant="outline" size="sm" onClick={onRefresh}>Обновить</Button><Button variant="outline" size="sm" disabled={downloading} onClick={() => { void exportCsv(); }}>{downloading ? "Подготовка CSV…" : "Скачать CSV запуска"}</Button><InfoNote>CSV содержит все результаты запуска, а не только текущую страницу. Большой файл может потребовать времени и памяти.</InfoNote></>} />
       {error && <Alert variant="destructive" role="alert">{error}</Alert>}
       <RunResultPage key={offset} id={id} isBatch={isBatch} offset={offset} revision={revision} onPage={setOffset} qualityPanel={qualityPanel} onQualityPanel={setQualityPanel} />
     </Card>
@@ -434,7 +434,7 @@ export function RunsPage() {
         {algorithms.kind === "unreachable" && <Alert variant="destructive" role="alert">Алгоритмы недоступны ({algorithms.detail})</Alert>}
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-sm text-muted-foreground">{selectedAlgorithm
-            ? `Параметры запуска: ${describeRunSettings(selectedAlgorithm, currentRunSettings ?? defaultRunSettings(selectedAlgorithm))}.`
+            ? `Источник параметров: ${describeRunSettings(selectedAlgorithm, currentRunSettings ?? defaultRunSettings(selectedAlgorithm))}.`
             : "Параметры запуска выбираются для каждого алгоритма отдельно и запоминаются."}</p>
           <Button type="button" variant="outline" size="sm" disabled={!selectedAlgorithm || busy} onClick={() => { setSettingsError(null); setSettingsOpen(true); }}><SettingsIcon />Настроить алгоритм</Button>
         </div>
@@ -449,7 +449,7 @@ export function RunsPage() {
           <Field label="Начало">{(control) => <Input type="datetime-local" required disabled={!ready || busy} value={form.from} onChange={(event) => changeForm({ ...form, from: utcMidnightOnDateChange(form.from, event.target.value) })} {...control} />}</Field>
           <Field label="Конец">{(control) => <Input type="datetime-local" required disabled={!ready || busy} value={form.to} onChange={(event) => changeForm({ ...form, to: endOfRangeDateChange(form.to, event.target.value) })} {...control} />}</Field>
         </div>
-        <InfoNote>Локальное время: {localTimezoneLabel()}. В API передаются Unix-секунды.</InfoNote>
+        <InfoNote>Время вводится в вашем часовом поясе: {localTimezoneLabel()}.</InfoNote>
         {error && <Alert variant="destructive" role="alert">{error}</Alert>}
         {message && <Alert variant="success" role="status">{message}</Alert>}
         <div className="flex flex-wrap gap-2"><Button type="submit" disabled={busy || checking || !ready || algorithms.kind !== "ready"}>{checking ? "Проверка…" : "Проверить данные"}</Button><Button type="button" variant="outline" disabled={busy || checking || !ready} onClick={() => { void saveForm(); }}>Сохранить форму</Button></div>

@@ -12,10 +12,10 @@ export type SearchField = ParameterField;
 export interface DomainDraft { baseline: string; search: boolean; values: string }
 export type DomainDrafts = Record<string, DomainDraft>;
 export const ANALYTICS_SEARCH_FIELDS: SearchField[] = [
-  { key: "clusterEnabled", label: "Кластеризация", type: "boolean", min: 0, max: 1, unit: "", optimization: { enabledByDefault: true, values: [false, true] } },
-  { key: "clusterGapMinutes", label: "Разрыв кластера, мин", type: "integer", min: 1, max: 10080, unit: "мин", optimization: { enabledByDefault: true, values: [240, 480] } },
-  { key: "timeShiftMinutes", label: "Time-shift, мин", type: "integer", min: 0, max: 43200, unit: "мин", optimization: { enabledByDefault: true, values: [0, 5] } },
-  { key: "priceChangePct", label: "Гейт цены, %", type: "nullable", min: -100, max: 1000, unit: "%", optimization: { enabledByDefault: true, values: [null, 0, 1] } },
+  { key: "clusterEnabled", label: "Кластеризация", type: "boolean", min: 0, max: 1, unit: "", description: "Объединять соседние сигналы одной монеты в группы и брать один сетап из каждой.", optimization: { enabledByDefault: true, values: [false, true] } },
+  { key: "clusterGapMinutes", label: "Разрыв кластера, мин", type: "integer", min: 1, max: 10080, unit: "мин", description: "Максимальный разрыв между сигналами, при котором они считаются одной группой.", optimization: { enabledByDefault: true, values: [240, 480] } },
+  { key: "timeShiftMinutes", label: "Time-shift, мин", type: "integer", min: 0, max: 43200, unit: "мин", description: "Через сколько минут после сигнала открывать сделку.", optimization: { enabledByDefault: true, values: [0, 5] } },
+  { key: "priceChangePct", label: "Гейт цены, %", type: "nullable", min: -100, max: 1000, unit: "%", description: "Требуемое смещение цены при входе. Пустое значение отключает условие.", optimization: { enabledByDefault: true, values: [null, 0, 1] } },
 ];
 export const ANALYTICS_BASELINE: OptimizationAnalytics = { clusterEnabled: true, clusterGapMinutes: 480, timeShiftMinutes: 0, priceChangePct: null };
 export const DEFAULT_AXIS = "4, 6, 8, 10, 12, 14, 16, 18, 20";

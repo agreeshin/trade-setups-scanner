@@ -75,9 +75,9 @@ it("fills the run settings from a saved fixed profile without persisting the pic
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   expect(writes()).toEqual([expect.objectContaining({ path: "/v1/settings/ui", method: "PUT", body: { value: {
     replayAlgorithms: { price_volume_spike: { version: "1.1.1", params: { priceGrowthPct: "17", windowMinutes: "3" },
-      analytics: { direction: "short", tpPct: "6", slPct: "3", timeShiftMinutes: "10", priceChangePct: "-2" } } } } } })]);
+      analytics: { direction: "short", tpPct: "6", slPct: "3", timeShiftMinutes: "10", priceChangePct: "-2" }, source: "ручных настроек" } } } } })]);
   await screen.findByText("Настройки запуска алгоритма сохранены.");
-  expect(screen.getByText(/Параметры запуска: V1\.1\.1 · Рост цены \(%\): 17 · Окно \(мин\): 3/)).toBeInTheDocument();
+  expect(screen.getByText("Источник параметров: На основе ручных настроек.")).toBeInTheDocument();
   // The picker is a one-shot source: it is empty again on reopen while the edited values remain.
   await userEvent.click(screen.getByRole("button", { name: "Настроить алгоритм" }));
   const reopened = within(await screen.findByRole("dialog", { name: "Настройки запуска · Рост цены и объёма" }));
@@ -91,7 +91,9 @@ it("sends the edited version and parameters to preflight and persists them on la
   fireEvent.change(dialog.getByLabelText("Рост цены (%)"), { target: { value: "15" } });
   await userEvent.click(dialog.getByRole("button", { name: "Закрыть без сохранения" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  await userEvent.click(screen.getByRole("button", { name: "Выбрать инструменты" }));
   expect(screen.getByRole("checkbox", { name: "BTCUSDT (Trading)" })).toBeChecked();
+  await userEvent.click(screen.getByRole("button", { name: "Закрыть" }));
   fireEvent.change(screen.getByLabelText("Начало"), { target: { value: "2026-10-10T12:00" } });
   fireEvent.change(screen.getByLabelText("Конец"), { target: { value: "2026-10-11T13:00" } });
   await userEvent.click(screen.getByRole("button", { name: "Проверить данные" }));
@@ -110,7 +112,7 @@ it("restores the last launched settings on load and migrates a legacy v2 geometr
   render(<MemoryRouter><RunsPage /></MemoryRouter>);
   await waitFor(() => expect(screen.getByRole("button", { name: "Проверить данные" })).toBeEnabled());
   fireEvent.change(screen.getByRole("combobox", { name: "Алгоритм" }), { target: { value: algorithm.id } });
-  expect(screen.getByText(/Параметры запуска: V1\.1\.1 · Рост цены \(%\): 8 · Окно \(мин\): 7/)).toBeInTheDocument();
+  expect(screen.getByText("Источник параметров: На основе стандартных настроек алгоритма.")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Настроить алгоритм" }));
   const dialog = within(await screen.findByRole("dialog", { name: "Настройки запуска · Рост цены и объёма" }));
   expect(dialog.getByLabelText("Рост цены (%)")).toHaveValue(8);

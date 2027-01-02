@@ -44,7 +44,7 @@ export function BackupSettings() {
         <Field label="Файл backup">{(control) => <Input type="file" accept=".tsb,application/octet-stream" onChange={(event) => setFile(event.target.files?.[0] ?? null)} {...control} />}</Field>
         <Field label={<>Введите <code className="text-xs">{expected}</code></>}>{(control) => <Input value={confirmation} autoComplete="off" onChange={(event) => setConfirmation(event.target.value)} {...control} />}</Field>
         {message && <Alert variant="info" role="status">{message}</Alert>}
-        <div className="flex items-center gap-2"><Button type="submit" disabled={busy || !file || confirmation !== expected}>{busy ? "Проверка…" : "Проверить и подготовить restore"}</Button><InfoNote>Upload проверяет scope, checksum, совместимость и место. Автоматического restart нет.</InfoNote></div>
+        <div className="flex items-center gap-2"><Button type="submit" disabled={busy || !file || confirmation !== expected}>{busy ? "Проверка…" : "Проверить и подготовить restore"}</Button><InfoNote>Проверка подтвердит, что файл подходит для восстановления и на диске достаточно места. Сервис перезапускается отдельно, не автоматически.</InfoNote></div>
       </form>
     </div>
   </section>;

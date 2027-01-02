@@ -152,8 +152,8 @@ export function TelegramRelaySettingsSection({ active }: { active: boolean }) {
 
   return <section aria-labelledby="telegram-relay-heading" className="grid gap-3">
     <div className="flex flex-wrap items-center gap-2"><SectionHeader id="telegram-relay-heading" title="Telegram relay" />
-    <InfoNote>Полный Chat ID хранит только посредник. Токен бота и ключ подписи не вводятся в браузере.</InfoNote>
-    <InfoNote label="О проверке и доставке Telegram">Проверка соединения не публикует сообщений. Права и тест проверяются отдельно для каждого канала. Отправляются только новые live-сетапы, не история и не replay.</InfoNote></div>
+    <InfoNote>Полный адрес канала хранится только на сервере-посреднике. Токен бота и ключ подписи в браузер не вводятся.</InfoNote>
+    <InfoNote label="О проверке и доставке Telegram">Проверка соединения не отправляет сообщений. Права и тест проверяются отдельно для каждого канала. В Telegram уходят только новые live-сетапы, а не история и не обычные расчёты.</InfoNote></div>
     <form onSubmit={save} className="grid gap-3" aria-label="Настройки Telegram relay">
       <label className="flex items-center gap-2 text-sm"><Checkbox disabled={!draft || busy !== null} checked={draft?.enabled ?? false} onCheckedChange={(checked) => update({ enabled: checked === true })} />Включить Telegram</label>
       <Field label="HTTPS-адрес Telegram relay" error={inputError} hint="Рекомендуется домен. Допустим публичный IP с действительным TLS-сертификатом для этого IP. Только HTTPS origin без пути и параметров; публичность адреса и сертификат проверяет сервер.">

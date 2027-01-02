@@ -1,7 +1,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "./dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "./dialog";
 
 afterEach(cleanup);
 
@@ -19,13 +19,24 @@ describe("Dialog", () => {
     await userEvent.click(screen.getByRole("button", { name: "Показать список" }));
     expect(screen.getByRole("dialog", { name: "Проверенные наборы" })).toBeVisible();
     expect(screen.getByText("тело списка")).toBeVisible();
-    expect(document.querySelector('[data-slot="dialog-content"]')).not.toHaveClass("overflow-hidden", "max-h-[85dvh]", "fixed");
+    expect(document.querySelector('[data-slot="dialog-content"]')).toHaveClass("overflow-y-auto", "overscroll-contain");
+    expect(document.querySelector('[data-slot="dialog-content"]')).not.toHaveClass("fixed");
     const overlay = document.querySelector('[data-slot="dialog-overlay"]');
     expect(overlay?.className).toContain("backdrop-blur-[1.5px]");
-    expect(overlay).toHaveClass("overflow-y-auto", "[scrollbar-width:none]");
+    expect(overlay).toHaveClass("overflow-hidden");
     expect(overlay).toContainElement(screen.getByRole("dialog"));
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "Проверенные наборы" })).not.toBeInTheDocument();
+  });
+
+  it("keeps the header fixed while the dialog content scrolls", () => {
+    render(<Dialog open><DialogContent>
+      <DialogHeader><DialogTitle>Длинный список</DialogTitle><DialogDescription>Описание</DialogDescription></DialogHeader>
+      <p>тело списка</p>
+    </DialogContent></Dialog>);
+    expect(screen.getByRole("dialog", { name: "Длинный список" })).toBeVisible();
+    expect(document.querySelector('[data-slot="dialog-header"]')).toHaveClass("sticky", "top-0");
+    expect(document.querySelector('[data-slot="dialog-content"]')).toHaveClass("overflow-y-auto", "overscroll-contain");
   });
 
   it("closes via the explicit close button", async () => {

@@ -28,14 +28,14 @@ export function AnalyticsTrendControls({ mode, bend, onModeChange, onBendChange,
         <Button type="button" variant={mode === "forecast" ? "default" : "outline"} aria-pressed={mode === "forecast"} onClick={() => onModeChange("forecast")}>{recipeEnabled ? "Прогноз" : "Прогноз по тренду"}</Button>
         {onBlendModeChange && <Button type="button" variant={mode === "blend" ? "default" : "outline"} aria-pressed={mode === "blend"} onClick={onBlendModeChange}>{scope === "shared" ? "Смесь" : "Смесь среднего и прогноза"}</Button>}
       </div>
-      {showRecipe && <Field label="Метод прогноза" className="w-64 max-w-full" hint={forecast === undefined ? "Метод не был сохранён: используется прежний тренд, без подстановки нового default." : scope !== "study" ? "Общие настройки представления Analytics и Сетапов; запечатанные исследования не меняются." : "Фиксированный рецепт исследования, не поисковая координата."}>
+      {showRecipe && <Field label="Метод прогноза" className="w-64 max-w-full" hint={forecast === undefined ? "Метод не сохранён, поэтому используется прежний тренд." : scope !== "study" ? "Общие настройки отображения «Аналитики» и «Сетапов»; сохранённые исследования не меняются." : "Настройка закреплена за исследованием и не подбирается."}>
         {(control) => <Select {...control} value={forecast?.method ?? "trend"} onChange={(event) => onForecastChange?.(event.target.value === "decayed_probability" ? initialForecastRecipeDraft() : { method: scope !== "study" && event.target.value === "trend_sum_r" ? "trend_sum_r" : "trend", version: 1, bendDays: bend })}>
           <option value="decayed_probability">Вероятность TP с памятью</option>
           <option value="trend">{scope === "shared" ? "Тренд дневной суммы R (прежний)" : "Тренд среднего по дням"}</option>
           {scope !== "study" && <option value="trend_sum_r">Тренд сумм в рисках</option>}
         </Select>}
       </Field>}
-      {showRecipe && probability && <Field label="Память модели H, дней" className="w-64 max-w-full" hint="Период полураспада веса UTC-когорт. Конечное число больше 0.">
+      {showRecipe && probability && <Field label="Память модели H, дней" className="w-64 max-w-full" hint="Как быстро старые сделки теряют вес. Чем больше число, тем дольше учитывается история.">
         {(control) => <Input {...control} type="number" min={0} step="any" value={probability.halfLifeDays} onChange={(event) => onForecastChange?.({ ...probability, halfLifeDays: event.target.value })} />}
       </Field>}
       {showBend && <Field label="Перегиб на N дней" className="w-48">
@@ -48,17 +48,17 @@ export function AnalyticsTrendControls({ mode, bend, onModeChange, onBendChange,
           <option value="7">7 дней</option><option value="14">14 дней</option><option value="30">30 дней</option><option value="linear">∞ — прямая</option>
         </Select>}
       </Field>}
-      {mode === "blend" && onBlendLambdaChange && <Field label="Доля прогноза λ" hint="0.05–0.95, шаг 0.01. Default 0.7: 30% среднего / 70% прогноза." className="w-64">
+      {mode === "blend" && onBlendLambdaChange && <Field label="Доля прогноза λ" hint="Доля прогноза в смешанной оценке: от 0.05 до 0.95. По умолчанию 0.7 — 30% среднего и 70% прогноза." className="w-64">
         {(control) => <Input {...control} type="number" min={0.05} max={0.95} step={0.01} value={blendLambda} onChange={(event) => onBlendLambdaChange(event.target.value)} />}
       </Field>}
     </div>
     {showRecipe && probability && <Collapsible className="grid gap-2">
       <CollapsibleTrigger type="button" className="group text-sm">{scope === "analytics" && <svg aria-hidden="true" data-testid="model-disclosure-triangle" viewBox="0 0 12 12" className="size-3 shrink-0 fill-current transition-transform group-data-[state=open]:rotate-90"><path d="M 3 1 L 10 6 L 3 11 Z" /></svg>}Расширенные настройки модели</CollapsibleTrigger>
       <CollapsibleContent className="grid gap-3 sm:grid-cols-2">
-        <Field label="Сила prior κ" hint="Конечное число больше 0. Сила регуляризации, не число реально закрытых сделок.">
+        <Field label="Сила prior κ" hint="Сила сглаживания оценки. Больше 0; это не число закрытых сделок.">
           {(control) => <Input {...control} type="number" min={0} step="any" value={probability.kappa} onChange={(event) => onForecastChange?.({ ...probability, kappa: event.target.value })} />}
         </Field>
-        <Field label="Политика prior" hint="Явно эвристический gross-break-even anchor для своей TP/SL-пары. Не независимая историческая база.">
+        <Field label="Политика prior" hint="Опорная точка безубыточности для выбранной пары TP/SL. Это ориентир, а не отдельная историческая база.">
           {(control) => <Select {...control} value={probability.priorPolicy} onChange={() => onForecastChange?.({ ...probability, priorPolicy: "gross_break_even" })}>
             <option value="gross_break_even">Gross-break-even (эвристический)</option>
           </Select>}

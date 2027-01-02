@@ -81,7 +81,7 @@ function QualityIntervals({ id, offset, revision, onPage }: { id: number; offset
   if (!state.data.available) return <p>Интервалы качества не сохранены или исходный расчёт удалён. Если сводка качества сохранена, она продолжает описывать исходный расчёт.</p>;
   return <div className="mt-3 grid gap-3">
     <div className="overflow-x-auto"><Table>
-      <caption className="text-left"><span className="inline-flex items-center gap-2">Интервалы оценки и пропусков<InfoNote>Интервалы [начало, конец): правая граница не включена. Время: {localTimezoneLabel()}. Пригодные интервалы могут содержать допускаемые настройками пропуски входного окна.</InfoNote></span></caption>
+      <caption className="text-left"><span className="inline-flex items-center gap-2">Интервалы оценки и пропусков<InfoNote>Интервалы показаны по времени закрытия минуты; правая граница не включается. Время — в вашем часовом поясе. Пригодный интервал может содержать небольшие пропуски, разрешённые настройками.</InfoNote></span></caption>
       <TableHeader><TableRow><TableHead>Начало</TableHead><TableHead>Конец (не включая)</TableHead><TableHead>Результат оценки</TableHead></TableRow></TableHeader>
       <TableBody>{state.data.intervals.slice(0, 50).map((interval, index) => <TableRow key={`${interval.fromUnix}-${index}`}>
         <TableCell>{localTime(interval.fromUnix)}</TableCell>
@@ -113,7 +113,7 @@ export function ReplayQualitySummary({ run, panel, onPanel, revision }: {
   const quality = run.quality;
   return <Card asChild><section className="mt-4 grid gap-3" aria-label="Качество расчёта">
     <div className="flex items-center gap-2"><h3 className="font-semibold">Качество расчёта: {qualityLabel(quality)}</h3>
-    {quality && <InfoNote>Качество данных и статус выполнения различаются. Полная оценка означает пригодность всех минут по настроенным допускам, а не отсутствие любых пропусков входных данных.</InfoNote>}</div>
+    {quality && <InfoNote>Качество данных и статус выполнения — разные вещи. Полная оценка означает, что все минуты пригодны по настроенным допускам, а не что пропусков нет совсем.</InfoNote>}</div>
     <p className="text-sm">{run.cacheHit ? "Из кеша" : "Результат этого запуска"}. Исходное вычисление завершено: {run.qualityComputedAt ? formatIsoDateTime(run.qualityComputedAt) : "время не сохранено или расчёт не завершён"}.{run.qualitySourceRunId != null && ` Исходный запуск: #${run.qualitySourceRunId}.`}</p>
     {run.cacheHit && <p className="text-xs text-muted-foreground">Качество относится к исходным данным кешированного расчёта. Последующая дозагрузка истории не обновляет эту сводку.</p>}
     {quality && "state" in quality ? <>

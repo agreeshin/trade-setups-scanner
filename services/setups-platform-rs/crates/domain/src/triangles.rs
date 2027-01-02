@@ -5,7 +5,7 @@ use setups_indicators::{DirectionalTriangles, GeometryTriangles, TriangleParams}
 
 #[path = "triangle_search.rs"]
 mod search;
-pub use search::{MAX_COORDINATE_CHOICES, TriangleSearchDomains, triangles_fields};
+pub use search::{MAX_COORDINATE_CHOICES, TriangleSearchDomains, parameter_description, triangles_fields};
 
 pub fn manual_triangle_version(id: &str, version: &str) -> Option<AlgorithmIdentity> {
     directional_identity::<true>(id, version)

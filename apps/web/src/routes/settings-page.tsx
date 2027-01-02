@@ -232,7 +232,7 @@ export function SettingsPage() {
     <PageSidebarPanel value="notifications">
       <form className="grid gap-3" onSubmit={(event) => { void save(event); }} aria-labelledby="notifications-heading">
         <div className="flex flex-wrap items-center gap-2"><SectionHeader id="notifications-heading" title="Уведомления" />
-          <InfoNote label="О доставке уведомлений"><span className="grid gap-2"><span>Настройка возраста задаёт порог свежести; Telegram relay и подписка Web Push включаются отдельно ниже и только по вашему действию.</span><span>Web Push недоступен по обычному HTTP: требуется HTTPS (исключение — localhost). Сохранение порога не запрашивает разрешение на уведомления.</span><span>Просроченные сетапы остаются в ленте, но не рассылаются как свежие.</span></span></InfoNote></div>
+          <InfoNote label="О доставке уведомлений"><span className="grid gap-2"><span>Настройка возраста определяет, какие сетапы считать свежими. Telegram и Web Push включаются отдельно ниже и только по вашему действию.</span><span>Web Push работает только по защищённому соединению (HTTPS), кроме localhost. Сохранение порога не запрашивает разрешение на уведомления.</span><span>Просроченные сетапы остаются в ленте, но не рассылаются.</span></span></InfoNote></div>
         <div className="grid gap-3">
           <Field label="Максимальный возраст уведомления (секунд)">
             {(control) => <Input type="number" min="1" step="1" required disabled={!ready} value={maxAge} onChange={(event) => { setMaxAge(event.target.value); setMessage(null); }} {...control} />}

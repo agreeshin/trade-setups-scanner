@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Eye, EyeOff, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Eye, EyeOff, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
 import { Checkbox } from "../components/ui/checkbox";
@@ -9,6 +9,7 @@ import { Field } from "../components/ui/field";
 import { InfoNote } from "../components/ui/info-note";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { indicatorParameterLabel } from "../lib/algorithm-parameters";
 import { triangleHints, triangleParameterGroups } from "../lib/triangle-parameter-groups";
 import { isTriangleComputation, isTriangleId, triangleBooleanKeys, type TriangleId } from "../lib/chart-indicators";
@@ -59,7 +60,7 @@ function ImbalanceSettings({ indicator, definition, name, onChange }: { indicato
   }
   return <form onSubmit={apply} className="space-y-3">
     <fieldset className="flex flex-wrap gap-3"><legend className="mb-1 text-xs font-medium">{indicatorParameterLabel("imbalance", "timeframes")}</legend>{IMBALANCE_TIMEFRAMES.map((tf) => <label key={tf} className="flex items-center gap-1.5 text-xs"><Checkbox name="timeframes" value={tf} defaultChecked={computation.params.timeframes.includes(tf)} />{tf}</label>)}</fieldset>
-    <Field label={indicatorParameterLabel("imbalance", "minWidthPercent")} hint="От исходной зоны; к остаткам повторно не применяется">{(control) => <Input {...control} name="minWidthPercent" type="number" required min={0} step="any" defaultValue={computation.params.minWidthPercent} />}</Field>
+    <Field label={indicatorParameterLabel("imbalance", "minWidthPercent")} hint="Отсчитывается от исходной зоны; повторно к остаткам не применяется.">{(control) => <Input {...control} name="minWidthPercent" type="number" required min={0} step="any" defaultValue={computation.params.minWidthPercent} />}</Field>
     {IMBALANCE_STYLE_KEYS.map((key) => <details key={key} className="rounded border border-input p-2"><summary className="cursor-pointer text-xs font-semibold">{imbalanceStyleLabels[key]}</summary><div role="group" aria-label={imbalanceStyleLabels[key]} className="mt-3 grid grid-cols-2 gap-3">
       <label className="col-span-2 flex items-center gap-1.5 text-xs"><Checkbox name={`${key}.visible`} defaultChecked={styles[key].visible !== false} />Показывать на графике</label>
       {([ ["borderColor", "Цвет границы"], ["fillColor", "Цвет заливки"] ] as const).map(([field, label]) => <Field key={field} label={label}>{(control) => <ColorPicker {...control} name={`${key}.${field}`} required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={styles[key][field]} />}</Field>)}
@@ -130,10 +131,11 @@ function TriangleSettings({ indicator, definition, name, onChange }: { indicator
     setError(null); onChange({ ...indicator, computation: { ...computation, params }, presentation: { ...indicator.presentation, triangleStyle: nextStyle } });
   }
   const preset = trianglePresets.find(([touches, compression]) => touches === minTouches && compression === minCompressionPct);
+  const parameterDescription = (key: string) => definition?.parameters.find((parameter) => parameter.name === key)?.description;
   function numberField(key: typeof TRIANGLE_NUMBER_KEYS[number]) {
     const range = triangleRange(key);
     const presetValue = key === "minTouches" ? minTouches : key === "minCompressionPct" ? minCompressionPct : undefined;
-    return <Field key={key} label={triangleNumberLabels[key]} className="min-w-0">{(control) => <Input {...control} name={key} type="number" required {...range}
+    return <Field key={key} label={triangleNumberLabels[key]} hint={parameterDescription(key)} className="min-w-0">{(control) => <Input {...control} name={key} type="number" required {...range}
       step={triangleIntegerKeys.has(key) ? 1 : "any"} value={presetValue} defaultValue={presetValue === undefined ? computation.params[key] : undefined}
       onChange={key === "minTouches" ? (event) => setMinTouches(Number(event.target.value)) : key === "minCompressionPct" ? (event) => setMinCompressionPct(Number(event.target.value)) : undefined} />}</Field>;
   }
@@ -142,7 +144,7 @@ function TriangleSettings({ indicator, definition, name, onChange }: { indicator
       <legend className="px-1 text-xs font-semibold">{title}</legend>
       {keys.map((key) => isTriangleFlag(key) ? <div key={key} className="col-span-full flex items-center justify-between gap-2">
         <label className="flex items-center gap-2 text-xs"><Checkbox name={key} defaultChecked={computation.params[key]} />{triangleBooleanLabels[key]}</label>
-        <InfoNote label={`Пояснение: ${triangleBooleanLabels[key]}`}>{triangleHints[key]}</InfoNote>
+        <InfoNote label={`Пояснение: ${triangleBooleanLabels[key]}`}>{parameterDescription(key) ?? triangleHints[key]}</InfoNote>
       </div> : numberField(key))}
     </fieldset>;
   }
@@ -153,11 +155,11 @@ function TriangleSettings({ indicator, definition, name, onChange }: { indicator
     {parameterGroup({ title: "Направления и формы", keys: [`${side}Ascending`, `${side}Symmetrical`, `${side}Descending`] })}
     {computation.version === 2 && <fieldset className="grid min-w-0 gap-2 rounded-md border border-input p-3 sm:grid-cols-2">
       <legend className="px-1 text-xs font-semibold">Геометрия и качество</legend>
-      <label className="flex items-center gap-2 text-xs"><Checkbox name="multiScale" defaultChecked={computation.params.multiScale} />Поиск на нескольких масштабах</label>
-      <label className="flex items-center gap-2 text-xs"><Checkbox name="useWicks" defaultChecked={computation.params.useWicks} />Учитывать тени свечей</label>
-      <Field label="Минимальная амплитуда, %">{control => <Input {...control} name="minAmplitudePct" type="number" min={1} max={100} required defaultValue={computation.params.minAmplitudePct} />}</Field>
-      <Field label="Минимум переходов между границами">{control => <Input {...control} name="minWaveTransitions" type="number" min={0} max={511} required defaultValue={computation.params.minWaveTransitions} />}</Field>
-      <Field label="Минимальное качество, баллы">{control => <Input {...control} name="minQuality" type="number" min={0} max={100} required defaultValue={computation.params.minQuality} />}</Field>
+      <div className="flex items-center justify-between gap-2"><label className="flex items-center gap-2 text-xs"><Checkbox name="multiScale" defaultChecked={computation.params.multiScale} />Поиск на нескольких масштабах</label><InfoNote label="Пояснение: Поиск на нескольких масштабах">{parameterDescription("multiScale") ?? "Искать фигуры одновременно на нескольких таймфреймах и объединять подтверждения."}</InfoNote></div>
+      <div className="flex items-center justify-between gap-2"><label className="flex items-center gap-2 text-xs"><Checkbox name="useWicks" defaultChecked={computation.params.useWicks} />Учитывать тени свечей</label><InfoNote label="Пояснение: Учитывать тени свечей">{parameterDescription("useWicks") ?? "Учитывать тени свечей при определении границ и экстремумов."}</InfoNote></div>
+      <Field label="Минимальная амплитуда, %" hint={parameterDescription("minAmplitudePct")}>{control => <Input {...control} name="minAmplitudePct" type="number" min={1} max={100} required defaultValue={computation.params.minAmplitudePct} />}</Field>
+      <Field label="Минимум переходов между границами" hint={parameterDescription("minWaveTransitions")}>{control => <Input {...control} name="minWaveTransitions" type="number" min={0} max={511} required defaultValue={computation.params.minWaveTransitions} />}</Field>
+      <Field label="Минимальное качество, баллы" hint={parameterDescription("minQuality")}>{control => <Input {...control} name="minQuality" type="number" min={0} max={100} required defaultValue={computation.params.minQuality} />}</Field>
       <p className="self-center text-xs text-muted-foreground">От 0 до 100. Балл оценивает форму и импульс, а не вероятность прибыли.</p>
     </fieldset>}
     <Field label="Пресет касаний / сжатия">{(control) => <Select {...control} value={preset ? `${preset[0]}:${preset[1]}` : "custom"} onChange={(event) => { if (event.target.value === "custom") return; const [touches, compression] = event.target.value.split(":").map(Number); setMinTouches(touches!); setMinCompressionPct(compression!); }}><option value="4:10">4 / 10%</option><option value="4:20">4 / 20%</option><option value="5:25">5 / 25% (по умолчанию)</option><option value="6:35">6 / 35%</option><option value="8:45">8 / 45%</option><option value="custom">Расширенный</option></Select>}</Field>
@@ -220,12 +222,12 @@ function IndicatorSettings({ indicator, index, definition, onChange, onRemove }:
     </div></div>
     <p className="text-xs text-muted-foreground">{computation.definitionId === "pivot-high-ray" ? "Собственный таймфрейм экстремумов не зависит от периода графика. Вершины и перекрытия определяются по закрытым минутам." : computation.definitionId === "rsi-divergence" ? "Закрытые high/low и RSI выбранного таймфрейма. Зоны рассчитывает сервер; активная полоса идёт до последнего обработанного закрытия." : computation.definitionId === "imbalance" ? "Горизонтальные зоны выбранных периодов не зависят от периода графика. Сервер определяет границы и перекрытые части; открытые части продолжаются вправо." : computation.definitionId === "triangles" ? "Сохранённый двунаправленный индикатор. Для новых настроек добавьте бычьи или медвежьи треугольники." : isTriangleId(computation.definitionId) ? "Сервер ищет формирующиеся треугольники на упорядоченных периодах. График показывает фигуру, когда известно её направление." : "Закрытия выбранного таймфрейма. Шкала 0–100, прогрев и пробелы определяет сервер."}</p>
     {computation.definitionId === "imbalance" ? <ImbalanceSettings indicator={indicator} definition={definition} name={name} onChange={onChange} /> : computation.definitionId === "triangles" ? null : isTriangleComputation(computation) ? <TriangleSettings indicator={indicator} definition={definition} name={name} onChange={onChange} /> : <form onSubmit={apply} className="grid grid-cols-2 gap-3">
-      {(definition?.parameters ?? []).filter((parameter): parameter is Extract<IndicatorParameter, { kind: "integer" | "number" }> => parameter.kind === "integer" || parameter.kind === "number").map((parameter) => parameter.name === "confirmationMinutes" && computation.definitionId === "pivot-high-ray" ? <Field key={parameter.name} label={indicatorParameterLabel("pivot-high-ray", parameter.name)} hint="Независимо от графика">
+      {(definition?.parameters ?? []).filter((parameter): parameter is Extract<IndicatorParameter, { kind: "integer" | "number" }> => parameter.kind === "integer" || parameter.kind === "number").map((parameter) => parameter.name === "confirmationMinutes" && computation.definitionId === "pivot-high-ray" ? <Field key={parameter.name} label={indicatorParameterLabel("pivot-high-ray", parameter.name)} hint="Не зависит от периода графика.">
         {(control) => { const selected = computation.params.confirmationMinutes ?? parameter.default; return <Select {...control} name={parameter.name} defaultValue={String(selected)}>{pivotTimeframes.map(([minutes, label]) => <option key={minutes} value={minutes}>{label}</option>)}{!pivotTimeframes.some(([minutes]) => minutes === selected) && <option value={selected}>{selected}m</option>}</Select>; }}
-      </Field> : <Field key={parameter.name} label={indicatorParameterLabel(computation.definitionId, parameter.name)} hint={`${parameter.minimum}–${parameter.maximum}`}>
+      </Field> : <Field key={parameter.name} label={indicatorParameterLabel(computation.definitionId, parameter.name)} hint={parameter.description ?? `${parameter.minimum}–${parameter.maximum}`}>
         {(control) => <Input {...control} name={parameter.name} type="number" required step={1} min={parameter.minimum} max={parameter.maximum} defaultValue={computation.definitionId === "rsi-wilder" ? computation.params.length : computation.definitionId === "rsi-divergence" ? computation.params[parameter.name as keyof typeof computation.params] : parameter.name === "leftMinutes" ? computation.params.leftMinutes : parameter.name === "confirmationMinutes" ? computation.params.confirmationMinutes ?? parameter.default : computation.params.rightMinutes} />}
       </Field>)}
-      <Field label="Цвет линии" hint="#RGB или #RRGGBB">{(control) => <ColorPicker {...control} name="color" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.color} />}</Field>
+      <Field label="Цвет линии" hint="Выберите цвет линии.">{(control) => <ColorPicker {...control} name="color" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.color} />}</Field>
       <Field label="Толщина, px">{(control) => <Input {...control} name="width" type="number" required min={1} max={5} step={1} defaultValue={presentation.width} />}</Field>
       <Field label="Тип линии">{(control) => <Select {...control} name="lineStyle" defaultValue={presentation.lineStyle}><option value="solid">Сплошная</option><option value="dashed">Штриховая</option><option value="dotted">Пунктирная</option></Select>}</Field>
       {computation.definitionId === "rsi-wilder" && <>
@@ -239,8 +241,8 @@ function IndicatorSettings({ indicator, index, definition, onChange, onRemove }:
         </div>
       </>}
       {computation.definitionId === "rsi-divergence" && <>
-        <Field label="Цвет бычьей зоны" hint="#RGB или #RRGGBB">{(control) => <ColorPicker {...control} name="bullishColor" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.bullishColor ?? "#22c55e"} />}</Field>
-        <Field label="Цвет медвежьей зоны" hint="#RGB или #RRGGBB">{(control) => <ColorPicker {...control} name="bearishColor" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.bearishColor ?? "#ef4444"} />}</Field>
+        <Field label="Цвет бычьей зоны" hint="Выберите цвет линии.">{(control) => <ColorPicker {...control} name="bullishColor" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.bullishColor ?? "#22c55e"} />}</Field>
+        <Field label="Цвет медвежьей зоны" hint="Выберите цвет линии.">{(control) => <ColorPicker {...control} name="bearishColor" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.bearishColor ?? "#ef4444"} />}</Field>
         <Field label="Непрозрачность бычьей зоны, %">{(control) => <Input {...control} name="bullishOpacity" type="number" required min={0} max={100} step={1} defaultValue={presentation.bullishOpacity} />}</Field>
         <Field label="Непрозрачность медвежьей зоны, %">{(control) => <Input {...control} name="bearishOpacity" type="number" required min={0} max={100} step={1} defaultValue={presentation.bearishOpacity} />}</Field>
       </>}
@@ -270,14 +272,23 @@ export function ChartIndicatorsDialog({ indicators, onChange, timeframe }: { ind
   const maximum = Math.min(MAX_CHART_INDICATORS, catalogs?.v2.limits.maxInstances ?? MAX_CHART_INDICATORS);
   return <Dialog open={open && active} onOpenChange={setOpen}>
     <DialogTrigger asChild><Button variant="ghost" size="sm" className="h-8 gap-1 px-2 text-xs" aria-label="Индикаторы"><SlidersHorizontal className="size-3.5" aria-hidden="true" />Индикаторы{indicators.length > 0 ? ` (${indicators.length})` : ""}</Button></DialogTrigger>
-    <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-xl">
+    <DialogContent className="sm:max-w-xl">
       <DialogHeader><DialogTitle>Индикаторы</DialogTitle><DialogDescription>Общие для всех инструментов. Сохраняются в вашем рабочем месте; скрытие оставляет валидные настройки.</DialogDescription></DialogHeader>
       {error ? <Alert role="alert" variant="destructive">{error}<Button variant="outline" size="sm" onClick={() => { setError(null); setRetry((value) => value + 1); }}>Повторить каталог</Button></Alert> : !catalogs ? <p role="status">Загрузка каталога…</p> : null}
-      <div className="flex flex-wrap gap-2">{addButtons.map(({ key, id, version, label }) => {
-        const definition = catalogDefinition(catalogs, id, version);
-        const supported = definition?.input.chartTimeframes.includes(timeframe) && definition.outputs.some((output) => output.name === (id === "pivot-high-ray" ? "rays" : id === "rsi-divergence" ? "zones" : id === "imbalance" ? "imbalance-segments" : isTriangleId(id) ? "triangles" : "rsi") && output.availability === "implemented");
-        return <div key={key}><Button variant="outline" size="sm" disabled={!definition || !supported || indicators.length >= maximum} onClick={() => { if (definition && indicators.length < maximum) onChange([...indicators, createChartIndicator(definition, randomRequestId())]); }}>Добавить {label}</Button>{catalogs && (!definition || !supported) && <p className="max-w-52 text-xs text-muted-foreground">Версия {version ? `v${version}` : "индикатора"} или таймфрейм {timeframe} недоступны.</p>}</div>;
-      })}</div>
+      <div className="overflow-x-auto rounded-md border border-input/60">
+        <Table>
+          <TableHeader><TableRow><TableHead>Индикатор</TableHead><TableHead className="w-14 text-right"><span className="sr-only">Добавить</span></TableHead></TableRow></TableHeader>
+          <TableBody>{addButtons.map(({ key, id, version, label }) => {
+            const definition = catalogDefinition(catalogs, id, version);
+            const supported = definition?.input.chartTimeframes.includes(timeframe) && definition.outputs.some((output) => output.name === (id === "pivot-high-ray" ? "rays" : id === "rsi-divergence" ? "zones" : id === "imbalance" ? "imbalance-segments" : isTriangleId(id) ? "triangles" : "rsi") && output.availability === "implemented");
+            const unavailable = catalogs && (!definition || !supported) ? `Версия ${version ? `v${version}` : "индикатора"} или таймфрейм ${timeframe} недоступны.` : null;
+            return <TableRow key={key}>
+              <TableCell><span className="font-medium">{label}</span>{unavailable && <p className="text-xs text-muted-foreground">{unavailable}</p>}</TableCell>
+              <TableCell className="text-right"><Button type="button" variant="outline" size="icon" className="size-8" aria-label={`Добавить ${label}`} disabled={!definition || !supported || indicators.length >= maximum} onClick={() => { if (definition && indicators.length < maximum) onChange([...indicators, createChartIndicator(definition, randomRequestId())]); }}><Plus className="size-4" aria-hidden="true" /></Button></TableCell>
+            </TableRow>;
+          })}</TableBody>
+        </Table>
+      </div>
       {indicators.length >= maximum && <p role="status" className="text-xs text-muted-foreground">Лимит {maximum} экземпляров, включая скрытые.</p>}
       {indicators.map((indicator, index) => <IndicatorSettings key={indicator.computation.instanceId} indicator={indicator} index={index} definition={isTriangleComputation(indicator.computation) ? catalogDefinition(catalogs, indicator.computation.definitionId, indicator.computation.version) : catalogDefinition(catalogs, indicator.computation.definitionId)} onChange={(next) => onChange(indicators.map((item) => item.computation.instanceId === next.computation.instanceId ? next : item))} onRemove={() => onChange(indicators.filter((item) => item.computation.instanceId !== indicator.computation.instanceId))} />)}
     </DialogContent>

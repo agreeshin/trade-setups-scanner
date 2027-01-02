@@ -74,7 +74,8 @@ it("shows the same registered topic in the registry and algorithm picker", async
   vi.mocked(globalThis.fetch).mockImplementation((url, init) => requestPath(url) === channelsPath
     ? Promise.resolve(json({ channels: [{ ...channels[1], topicId: 42 }], routes: [] })) : fetchRelay(url, init));
   render(<><TelegramRelaySettingsSection active /><Picker /></>); await tick();
-  expect(screen.getAllByText(/Топик 42/)).toHaveLength(2);
+  expect(screen.getAllByText(/Топик 42/)).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Настроить Telegram" }));
   expect(screen.getByRole("checkbox", { name: /Топик 42/ })).toBeEnabled();
 });
 

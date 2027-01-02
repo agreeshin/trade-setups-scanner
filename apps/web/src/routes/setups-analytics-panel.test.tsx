@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "../lib/datetime-format";
 import { SetupsAnalyticsPanel } from "./setups-analytics-panel";
+import { CHART_STYLE } from "./study-chart-style";
 import { forecastViewFixture } from "../../test/setups-forecast-fixture";
 import { resistanceContinuousStudy } from "../../test/resistance-continuous-result-fixture";
 import { resistanceManualStudy } from "../../test/resistance-manual-result-fixture";
@@ -329,7 +330,7 @@ it("opens a partial native Manual projection with measured analytics and no inve
   fireEvent.click(screen.getByRole("button", { name: "Подробности исследования 40" })); await settle(); await settle();
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.getByText("Отменено")).toBeInTheDocument();
-  expect(dialog.getByText("Частичный итог остановленного исследования.")).toBeInTheDocument();
+  expect(dialog.getByText(/Лучший из частично проверенных вариантов/)).toBeInTheDocument();
   expect(dialog.getByText("+0.50 R")).toBeInTheDocument();
   expect(dialog.getByText("Сдвиг времени, мин").nextElementSibling).toHaveTextContent("3");
   expect(dialog.getByText("Смещение цены, %").nextElementSibling).toHaveTextContent("1");
@@ -722,7 +723,7 @@ it("renders the server M/F/B projection from the full calculated snapshot indepe
   expect(screen.getByText("Модель F · Тренд дневной суммы R")).toBeInTheDocument();
   expect(screen.getByTestId("setups-model-now-value")).toHaveTextContent("+3.75R");
   const marker = screen.getByTestId("setups-model-now-marker");
-  expect(marker).toHaveAttribute("fill", "#f5b041"); expect(marker).toHaveAttribute("data-now-unix", String(snapshot.observationCutoff + 37));
+  expect(marker).toHaveAttribute("fill", CHART_STYLE.trend); expect(marker).toHaveAttribute("data-now-unix", String(snapshot.observationCutoff + 37));
   expect(screen.getByTestId("setups-model-now-value").getAttribute("x")).toBe(marker.getAttribute("cx"));
   for (const circle of screen.getByTestId("setups-daily-outcomes").querySelectorAll("circle")) {
     expect(Number(circle.getAttribute("cy"))).toBeGreaterThanOrEqual(66); expect(Number(circle.getAttribute("cy"))).toBeLessThanOrEqual(258);
@@ -838,9 +839,9 @@ it.each([
   if (mode === "blend") expect(dialog.getByTestId("issued-study-recipe")).toHaveTextContent("λ 0.35");
   expect(dialog.getByText("TP 14% / SL 4%")).toBeInTheDocument();
   expect(dialog.queryByText(/TP 20% \/ SL 6%/)).toBeNull();
-  expect(dialog.getByTestId("study-original-objective-line")).toHaveAttribute("stroke", "#f5b041");
+  expect(dialog.getByTestId("study-original-objective-line")).toHaveAttribute("stroke", CHART_STYLE.trend);
   expect(dialog.getByTestId("study-original-objective-line")).toHaveAttribute("stroke-dasharray", "6 4");
-  expect(dialog.getByTestId("study-combined-objective-line")).toHaveAttribute("stroke", "#f5b041");
+  expect(dialog.getByTestId("study-combined-objective-line")).toHaveAttribute("stroke", CHART_STYLE.trend);
   expect(dialog.getByTestId("study-combined-objective-line")).not.toHaveAttribute("stroke-dasharray");
   expect(dialog.getByTestId("study-original-end-value")).toHaveTextContent("+0.20R");
   expect(dialog.getByTestId("study-combined-end-value")).toHaveTextContent("+0.45R");

@@ -168,7 +168,7 @@ export function AlgorithmOptimizer({ algorithm, controller, open, onOpenChange, 
       <DialogHeader>
         <div className="flex flex-wrap items-center gap-2"><DialogTitle>Оптимизация · {algorithmDisplayName(algorithm)}</DialogTitle>
           {headerStudy && <><span className="font-semibold">Исследование #{headerStudy.id}</span><StudyStatusBadges study={headerStudy} /></>}
-          <InfoNote>Исследование изолировано от live, обычных прогонов и кешей. Все выбранные TP×SL-ячейки имеют равный вес; baseline оценивается как trial 0 и входит в бюджет. Открытие и изменение формы ничего не запускают.</InfoNote></div>
+          <InfoNote>Исследование не влияет на live, обычные запуски и кеш. Все выбранные ячейки TP×SL равнозначны; исходные значения оцениваются как первый вариант и входят в бюджет. Открытие и изменение формы ничего не запускают.</InfoNote></div>
         <DialogDescription>Серверное исследование Plan A. Закрытие окна не останавливает работу; для остановки нужна отдельная команда.</DialogDescription>
       </DialogHeader>
       <div className="grid min-w-0 gap-4">

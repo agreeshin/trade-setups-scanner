@@ -32,6 +32,8 @@ struct Parameter {
     default: u32,
     minimum: u32,
     maximum: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'static str>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -115,11 +117,13 @@ fn output(
 }
 fn triangle_parameters(defaults: serde_json::Value) -> Vec<serde_json::Value> {
     defaults.as_object().expect("triangle parameters are an object").iter().map(|(name, value)| {
+        let description = setups_domain::triangles::parameter_description(name);
         if name == "timeframes" {
-            return serde_json::json!({"name":name,"kind":"timeframes","default":value,"choices":TIMEFRAMES});
+            return serde_json::json!({"name":name,"kind":"timeframes","default":value,"choices":TIMEFRAMES,
+                "description": description.unwrap_or("Периоды графика, на которых выполняется поиск.")});
         }
         let kind = if value.is_boolean() { "boolean" } else if value.is_u64() { "integer" } else { "number" };
-        serde_json::json!({"name":name,"kind":kind,"default":value})
+        serde_json::json!({"name":name,"kind":kind,"default":value,"description":description})
     }).collect()
 }
 
@@ -130,6 +134,12 @@ pub fn catalog(triangle_version: u16) -> Catalog {
         default,
         minimum: 1,
         maximum: 10_080,
+        description: match name {
+            "leftMinutes" => Some("Сколько минут слева от вершины нужно, чтобы считать её подтверждённой."),
+            "rightMinutes" => Some("Сколько минут справа от вершины нужно, чтобы считать её подтверждённой."),
+            "length" => Some("Число свечей для расчёта RSI. Чем больше период, тем плавнее индикатор."),
+            _ => None,
+        },
     });
     let input = |timeframe, gaps| Input {
         kind: "saved_complete_closed_ohlcv",
@@ -157,7 +167,7 @@ pub fn catalog(triangle_version: u16) -> Catalog {
                 parameters: vec![
                     parameter("leftMinutes", 720),
                     parameter("rightMinutes", 720),
-                    serde_json::json!(Parameter { name: "confirmationMinutes", kind: "integer", default: 60, minimum: 1, maximum: 1440 }),
+                    serde_json::json!(Parameter { name: "confirmationMinutes", kind: "integer", default: 60, minimum: 1, maximum: 1440, description: Some("Сколько минут ждать после вершины, чтобы считать её подтверждённой.") }),
                 ],
                 input: input("1m", "unavailable_on_any_gap"),
                 outputs: vec![
@@ -215,11 +225,11 @@ pub fn catalog(triangle_version: u16) -> Catalog {
                 version: 2,
                 parameters: vec![
                     parameter("length", 14),
-                    serde_json::json!(Parameter { name: "leftBars", kind: "integer", default: 3, minimum: 1, maximum: 256 }),
-                    serde_json::json!(Parameter { name: "rightBars", kind: "integer", default: 2, minimum: 1, maximum: 256 }),
-                    serde_json::json!(Parameter { name: "maxLag", kind: "integer", default: 1, minimum: 0, maximum: 8 }),
-                    serde_json::json!(Parameter { name: "maxDistance", kind: "integer", default: 60, minimum: 1, maximum: 10_080 }),
-                    serde_json::json!(Parameter { name: "minMultiplicity", kind: "integer", default: 2, minimum: 1, maximum: 32 }),
+                    serde_json::json!(Parameter { name: "leftBars", kind: "integer", default: 3, minimum: 1, maximum: 256, description: Some("Сколько свечей слева нужна для подтверждения вершины или впадины.") }),
+                    serde_json::json!(Parameter { name: "rightBars", kind: "integer", default: 2, minimum: 1, maximum: 256, description: Some("Сколько свечей справа нужна для подтверждения вершины или впадины.") }),
+                    serde_json::json!(Parameter { name: "maxLag", kind: "integer", default: 1, minimum: 0, maximum: 8, description: Some("Максимальное допустимое отставание экстремума RSI от экстремума цены.") }),
+                    serde_json::json!(Parameter { name: "maxDistance", kind: "integer", default: 60, minimum: 1, maximum: 10_080, description: Some("Максимальное расстояние между сравниваемыми экстремумами цены и RSI.") }),
+                    serde_json::json!(Parameter { name: "minMultiplicity", kind: "integer", default: 2, minimum: 1, maximum: 32, description: Some("Сколько раз должно встретиться расхождение, чтобы оно засчиталось.") }),
                 ],
                 input: input("chart_timeframe", "explicit_gap_then_new_warmup"),
                 outputs: vec![output(

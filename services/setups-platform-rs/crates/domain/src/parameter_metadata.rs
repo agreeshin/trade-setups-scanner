@@ -175,6 +175,7 @@ pub const SPIKE_PARAMETERS: NumericParameters = NumericParameters {
             "Рост цены",
             1000,
             "Окно роста цены и оборота",
+            "Насколько процентов цена должна вырасти за выбранное окно, чтобы запустить поиск сетапа.",
     ),
     defaults: AlgorithmParams::default,
     decode: |value| serde_json::from_value(value).map(AlgorithmParams::Spike),
@@ -188,6 +189,7 @@ pub const SPIKE_DROP_PARAMETERS: NumericParameters = NumericParameters {
             "Падение цены",
             100,
             "Окно падения цены и оборота",
+            "Насколько процентов цена должна упасть за выбранное окно, чтобы запустить поиск сетапа.",
     ),
     defaults: || AlgorithmParams::SpikeDrop(crate::SpikeDropParams::default()),
     decode: |value| serde_json::from_value(value).map(AlgorithmParams::SpikeDrop),
@@ -296,25 +298,34 @@ pub fn algorithm_fields(id: &str) -> Option<Value> {
     Some((numeric_parameters(id)?.fields)())
 }
 
-fn fields(price_key: &str, price_label: &str, price_max: i32, window_label: &str) -> Value {
+fn fields(price_key: &str, price_label: &str, price_max: i32, window_label: &str, price_description: &str) -> Value {
     json!([
         { "key": price_key, "label": price_label, "type": "decimal", "min": 0, "max": price_max, "unit": "%",
+          "description": price_description,
           "optimization": {"enabledByDefault":true,"values":["4","8","12","16","20"]} },
         { "key": "windowMinutes", "label": window_label, "type": "integer", "min": 1, "max": 1440, "unit": "мин",
+          "description": "За сколько минут цена и оборот должны показать заданное движение.",
           "optimization": {"enabledByDefault":true,"values":[3,5,10,15]} },
         { "key": "volumeMultiplier", "label": "Множитель оборота", "type": "decimal", "min": 0.000001, "max": 1000, "unit": "×",
+          "description": "Во сколько раз оборот за окно должен превысить обычный оборот.",
           "optimization": {"enabledByDefault":true,"values":["2","3","4","6"]} },
         { "key": "baselineLongDays", "label": "Длинная база", "type": "integer", "min": 1, "max": 90, "unit": "дней",
+          "description": "За сколько дней рассчитывается обычный (базовый) оборот для сравнения.",
           "optimization": {"enabledByDefault":true,"values":[14,30,60]} },
         { "key": "baselineShortDays", "label": "Короткая база", "type": "integer", "min": 1, "max": 90, "unit": "дней",
+          "description": "За сколько последних дней рассчитывается короткая база оборота.",
           "optimization": {"enabledByDefault":true,"values":[3,7,14]} },
         { "key": "cooldownMinutes", "label": "Интервал между сетапами", "type": "integer", "min": 0, "max": 10080, "unit": "мин",
+          "description": "Минимальный перерыв между сетапами по одному инструменту.",
           "optimization": {"enabledByDefault":true,"values":[0,5,15,60]} },
         { "key": "maxGapPercent", "label": "Допустимая доля пропусков", "type": "decimal", "min": 0, "max": 100, "unit": "%",
+          "description": "Какая доля минут в окне может отсутствовать, чтобы расчёт всё же выполнялся.",
           "optimization": {"enabledByDefault":false,"values":["0","1","2"]} },
         { "key": "maxConsecutiveGapMinutes", "label": "Максимальный непрерывный пропуск", "type": "integer", "min": 0, "max": 1440, "unit": "мин",
+          "description": "Самый длинный непрерывный участок без свечей, который ещё допускается.",
           "optimization": {"enabledByDefault":false,"values":[0,5,10]} },
         { "key": "requiredRecentMinutes", "label": "Последние минуты без пропусков", "type": "integer", "min": 0, "max": 1440, "unit": "мин",
+          "description": "Сколько последних минут перед сигналом должны быть без пропусков.",
           "optimization": {"enabledByDefault":false,"values":[5,10,30]} }
     ])
 }

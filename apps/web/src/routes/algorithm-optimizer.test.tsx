@@ -747,7 +747,9 @@ it("builds unknown fields from metadata and submits the complete typed scope onl
   expect(await controls.findByLabelText("Значения: Новый порог")).toHaveValue("1.5, 2.5, 4");
   expect(controls.getByLabelText("Подбирать: Новый порог")).toBeChecked();
   expect(controls.getByLabelText("Подбирать: Новое окно")).not.toBeChecked();
-  expect(controls.getByLabelText("OLDUSDT (Delisted)")).toBeChecked();
+  fireEvent.click(controls.getByRole("button", { name: "Выбрать инструменты" }));
+  expect(screen.getByLabelText("OLDUSDT (Delisted)")).toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: "Закрыть" }));
   const expectation = within(controls.getByRole("region", { name: "Оптимизируемое матожидание" }));
   expect(expectation.getByLabelText("Минимальный прогноз матрицы, R")).toHaveValue(0);
   expect(controls.queryByLabelText("Минимальное среднее матожидание, R")).not.toBeInTheDocument();
@@ -898,9 +900,9 @@ it.each([
   const heading = await screen.findByRole("heading", { name: "Лучший score: 0.23 R" });
   const current = screen.getByText("Текущий лучший score").nextElementSibling!;
   expect(current).toHaveTextContent("0.23 R");
-  const explanation = `${partial ? "Частичный итог остановленного исследования." : "Лучший полностью проверенный кандидат в пределах бюджета."} Это не доказанный глобальный оптимум. Score — равное среднее ${mode === "blend" ? "blend R" : mode === "forecast" ? "прогноза R" : "R"} всех выбранных TP×SL-ячеек, а не выбор лучшей TP/SL-пары.`;
+  const explanation = `${partial ? "Лучший из частично проверенных вариантов." : "Лучший из полностью проверенных вариантов в рамках бюджета."} Это не доказанный глобальный максимум: оценка — среднее по всем выбранным ячейкам TP×SL, а не лучшая пара.`;
   expect(screen.queryByText(explanation)).not.toBeInTheDocument();
-  const help = within(heading.parentElement!).getByRole("button", { name: "О лучшем score" });
+  const help = within(heading.parentElement!).getByRole("button", { name: "О лучшем результате" });
   expect(heading.nextElementSibling).toContainElement(help);
   if (mode === "mean") fireEvent.mouseEnter(help.closest('[data-slot="tooltip-trigger"]')!);
   else if (mode === "forecast") act(() => { help.focus(); });
@@ -916,7 +918,7 @@ it.each([
   const parameters = screen.getByRole("region", { name: "Полные параметры результата" });
   expect(parameters.previousElementSibling).toHaveAttribute("data-slot", "separator");
   const pair = screen.getByRole("region", { name: "Лучшая forecast-пара" });
-  const caption = "Максимальный чистый прогноз ячейки сохранённого победителя, не score всей матрицы. Среднее и TP/SL относятся к этой же ячейке.";
+  const caption = "Самый высокий прогноз среди ячеек сохранённого победителя. Среднее и пара TP/SL относятся к этой же ячейке, а не ко всей матрице.";
   expect(screen.queryByText(caption)).not.toBeInTheDocument();
   const pairHelp = within(pair).getByRole("button", { name: "О лучшей forecast-паре" });
   expect(within(pair).getByRole("heading").nextElementSibling).toContainElement(pairHelp);
@@ -1277,8 +1279,8 @@ it.each([false, true])("restores full terminal inputs with exact UI labels and c
   expect(within(screen.getByRole("region", { name: "Лучшая forecast-пара" })).getByText("—")).toBeInTheDocument();
   await userEvent.click(screen.getByText("Матрица и поддержка результата"));
   expect(screen.getByRole("table", { name: "Матрица и поддержка результата" })).toHaveTextContent("Закрытых");
-  await userEvent.click(screen.getByRole("button", { name: "О лучшем score" }));
-  expect(screen.getByRole("tooltip")).toHaveTextContent(/не доказанный глобальный оптимум/);
+  await userEvent.click(screen.getByRole("button", { name: "О лучшем результате" }));
+  expect(screen.getByRole("tooltip")).toHaveTextContent(/не доказанный глобальный максимум/);
   fireEvent.pointerDown(screen.getByRole("heading", { name: "Лучший score: 0.13 R" }));
   const requirements = within(screen.getByRole("region", { name: "Фиксированные требования исследования" }));
   expect(requirements.getByText("Гейт не применялся")).toBeInTheDocument();

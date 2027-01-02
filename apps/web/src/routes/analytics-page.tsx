@@ -241,7 +241,7 @@ function MatrixSection({
       <div className="flex flex-wrap items-center justify-center gap-2 text-center">
         <h2 className="text-lg font-semibold">{trendMode === "blend" ? "Смесь среднего и прогноза" : trendMode === "forecast" ? forecast?.method === "decayed_probability" ? "Прогноз матожидания" : "Прогноз матожидания по тренду" : "Среднее матожидание сетапов"}</h2>
         <InfoNote>{description}</InfoNote>
-        <InfoNote>{trendMode === "mean" ? "Ячейка — матожидание в единицах риска: среднее движение по закрытым сделкам / SL. «—» — нет закрытых сделок." : forecast?.method === "decayed_probability" ? "Матрица показывает decisionR выбранного режима. Подсказка отдельно содержит среднее M, чистый прогноз F, реальные закрытия, prior и cutoff. Prior не выполняет минимум реальных закрытий." : "Прогноз — сглаженный уровень МО на последней дате с закрытыми сделками, без экстраполяции. Подсказка содержит SE и 95% неопределённость уровня, не будущей сделки."} Спорная свеча считается Stop Loss. Цвет жирных значений интерполируется от красного к зелёному между порогами ползунков.</InfoNote>
+        <InfoNote>{trendMode === "mean" ? "Каждая ячейка — средний результат закрытых сделок в единицах риска. «—» означает, что закрытых сделок нет. Спорная свеча считается стоп-лоссом. Цвет значения меняется от красного к зелёному между порогами ползунков." : forecast?.method === "decayed_probability" ? "Матрица показывает итог выбранного режима: среднее, прогноз и реальные закрытия. Оценка строится только по наблюдавшимся сделкам." : "Прогноз — сглаженный уровень матожидания на последней дате с закрытыми сделками. Точность оценки относится к уровню, а не к отдельной сделке."}</InfoNote>
       </div>
       <div className="flex flex-wrap items-end gap-3">
         <TimeRangeControls setId={setId} setBounds={setBounds} value={timeRange} onChange={setTimeRange} onCommit={onCommit} />
@@ -265,10 +265,10 @@ function MatrixSection({
         {progress.total > 0 && <Badge variant={progress.done >= progress.total ? "success" : "info"}>Ячеек: {progress.done} / {progress.total}</Badge>}
       </div>
       <div className="flex flex-wrap items-end gap-3">
-        <Field label="Уровни TP, %" className="w-80 max-w-full" hint="Строки матрицы. Через запятую; дроби через точку. До 64 уровней, 0.000001–100%.">
+        <Field label="Уровни TP, %" className="w-80 max-w-full" hint="Уровни тейк-профита в процентах: через запятую, дроби с точкой. До 64 уровней, от 0.000001 до 100%.">
           {(control) => <Input {...control} value={tpAxisInput} maxLength={4096} aria-invalid={axes.error !== null} onChange={(event) => { setTpAxisEdited(true); setTpAxisInput(event.target.value); }} onBlur={() => onCommit?.()} />}
         </Field>
-        <Field label="Уровни SL, %" className="w-80 max-w-full" hint="Столбцы матрицы. Порядок сохраняется; повторы недопустимы. До 4096 ячеек.">
+        <Field label="Уровни SL, %" className="w-80 max-w-full" hint="Уровни стоп-лосса в процентах: порядок сохраняется, повторы не допускаются. До 4096 ячеек.">
           {(control) => <Input {...control} value={slAxisInput} maxLength={4096} aria-invalid={axes.error !== null} onChange={(event) => { setSlAxisEdited(true); setSlAxisInput(event.target.value); }} onBlur={() => onCommit?.()} />}
         </Field>
       </div>
@@ -894,7 +894,7 @@ function AnalyticsCacheCard() {
   return <section className="grid min-w-0 gap-4">
       <div className="flex flex-wrap items-center justify-center gap-2 text-center">
         <h2 className="text-lg font-semibold">Кеш аналитики</h2>
-        <InfoNote>Кеш результатов хранится в БД платформы рядом с сетапами. Догрузка истории не сбрасывает его автоматически; очистка удаляет только кеш аналитики, не трогая запуски, сетапы и рыночные данные.</InfoNote>
+        <InfoNote>Результаты аналитики хранятся на сервере рядом с сетапами. Дозагрузка истории не сбрасывает их автоматически; очистка удаляет только кеш аналитики, не запуски, сетапы и рыночные данные.</InfoNote>
       </div>
       {state === "loading" && <Spinner label="Загрузка сводки…" />}
       {state === "error" && <Alert variant="destructive" role="alert">Сводка кеша недоступна</Alert>}
@@ -1103,7 +1103,7 @@ export function AnalyticsPage() {
           </div>
           <div className="flex flex-wrap items-end gap-3">
             <Field label="Горизонт сделки, мин" className="w-40" error={horizonError}
-              hint="Целое число от 1 до 129 600 минут. Default 10 080 минут (7 дней); горизонт не обрезается концом выбранного периода.">
+              hint="Как долго ждать выхода цены к цели или стопу: от 1 до 129 600 минут. По умолчанию 10 080 минут (7 дней). Конец выбранного периода не обрезает ожидание.">
               {(control) => <Input {...control} type="number" min={1} max={MAX_TRADE_HORIZON_MINUTES} step={1} value={horizonInput} onBlur={() => onSettingsCommit()} onChange={(event) => setHorizonInput(event.target.value)} />}
             </Field>
           </div>
@@ -1124,7 +1124,7 @@ export function AnalyticsPage() {
         <Separator />
         <div className="grid gap-3">
           <div className="flex items-center gap-2"><h3 className="text-sm font-semibold text-muted-foreground">Кластеризация</h3>
-          <InfoNote>Настройки кластеризации действуют одновременно на все разделы SHORT и LONG. 0 — первый сетап кластера, 1 — последний, 0.5 — середина; соседние сигналы одной монеты с разрывом до {(appliedClusterGapHours ?? 8).toString()} часов образуют кластер. При выключенной галочке кластеризация не выполняется — в расчёт входят все сетапы.</InfoNote></div>
+          <InfoNote>Настройки кластеризации общие для SHORT и LONG. 0 — первый сетап в группе, 1 — последний, 0.5 — середина. Соседние сигналы одной монеты с разрывом до {(appliedClusterGapHours ?? 8).toString()} часов считаются одной группой. При выключенной галочке в расчёт входят все сетапы.</InfoNote></div>
           <div className="flex flex-wrap items-end gap-3">
             <label className="flex items-center gap-2 text-sm">
               <Checkbox checked={clusterize} onCheckedChange={(checked) => { setClusterize(checked === true); onSettingsCommit(); }} />
@@ -1153,7 +1153,7 @@ export function AnalyticsPage() {
         <Separator />
         <div className="grid gap-3">
           <div className="flex flex-wrap items-center justify-center gap-2 text-center"><h3 className="text-sm font-semibold text-muted-foreground">Матожидание и модель прогноза</h3>
-          <InfoNote>Режим mean по умолчанию. Среднее M, чистый прогноз F и decisionR смеси различаются. Probability использует только наблюдавшиеся TP/SL и единый cutoff C; за C продолжение плоское. Прежний trend доступен отдельно для сравнения; его fitted endpoint не является probability-моделью или третьей компонентой смеси. Ретроспективная кривая не доказывает OOS-качество.</InfoNote></div>
+          <InfoNote>По умолчанию используется среднее. Среднее, прогноз и смешанная оценка — разные величины. Вероятность строится только по реально закрытым сделкам. Ретроспективный график не гарантирует будущий результат.</InfoNote></div>
           <AnalyticsTrendControls scope="analytics" mode={trendMode} bend={trendBendDays}
             forecast={forecast} onForecastChange={(next) => { updateSharedAnalyticsSettings({ forecast: next, ...(next.method !== "decayed_probability" ? { trendBendDays: next.bendDays } : {}) }); onSettingsCommit(true, false); }}
             onBlendModeChange={() => { updateSharedAnalyticsSettings({ trendMode: "blend" }); onSettingsCommit(true, false); }} blendLambda={trendBlendLambda}

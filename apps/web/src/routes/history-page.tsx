@@ -357,11 +357,11 @@ export function HistoryPage() {
 
     <PageSidebarPanel value="upload" lazy><section className="grid gap-3" aria-labelledby="upload-heading">
       <SectionHeader id="upload-heading" title="Загрузить историю" description="Выберите инструменты вручную, импортом CSV без заголовка или текущим листингом Bybit, при необходимости отредактируйте список и подтвердите загрузку для выбранных дат. Один план подготавливает 1m и все 11 старших периодов для выбранных инструментов, используя сохранённые минуты. Загрузка истории не включает выключенный текущий сбор." />
-      <div className="flex flex-wrap gap-2">
-        <Button type="button" variant="outline" className="h-auto max-w-full whitespace-normal" disabled={busy} onClick={() => { void importListing(); }}>Импортировать текущий листинг Bybit (линейные USDT perpetual)</Button>
-        <Button type="button" variant="outline" disabled={busy || symbols.trim().length === 0} onClick={() => { setSymbols(""); setMessage(null); }}>Очистить выбор</Button>
-      </div>
-      <InstrumentPicker catalog={instruments} symbols={symbols} onChange={(value) => { setSymbols(value); setMessage(null); }} disabled={busy || catalog.kind !== "ready"} limit={null} />
+      <InstrumentPicker catalog={instruments} symbols={symbols} onChange={(value) => { setSymbols(value); setMessage(null); }} disabled={busy || catalog.kind !== "ready"} limit={null}
+        actions={<>
+          <Button type="button" variant="outline" className="h-auto max-w-full whitespace-normal" disabled={busy} onClick={() => { void importListing(); }}>Импортировать текущий листинг Bybit (линейные USDT perpetual)</Button>
+          <Button type="button" variant="outline" disabled={busy || symbols.trim().length === 0} onClick={() => { setSymbols(""); setMessage(null); }}>Очистить выбор</Button>
+        </>} />
       <form className="grid gap-3" onSubmit={(event) => { void enqueue(event); }}>
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="Начало загрузки">{(control) => <Input type="datetime-local" required value={from} onChange={(event) => setFrom(utcMidnightOnDateChange(from, event.target.value))} {...control} />}</Field>
@@ -397,8 +397,8 @@ export function HistoryPage() {
       <CollectionLiveOverview active={tab === "collection"} revision={revision} />
       <CoverageOverview revision={revision} />
       <div className="grid gap-3">
-        <div><Button type="button" variant="outline" disabled={busy} onClick={() => { void importListingToCollection(); }}>Импортировать листинг для сбора</Button></div>
-        <InstrumentPicker catalog={instruments} symbols={collectionSymbols} onChange={(value) => { setCollectionSymbols(value); setMessage(null); }} disabled={busy || catalog.kind !== "ready"} limit={null} />
+        <InstrumentPicker catalog={instruments} symbols={collectionSymbols} onChange={(value) => { setCollectionSymbols(value); setMessage(null); }} disabled={busy || catalog.kind !== "ready"} limit={null}
+          actions={<Button type="button" variant="outline" disabled={busy} onClick={() => { void importListingToCollection(); }}>Импортировать листинг для сбора</Button>} />
         <div className="flex flex-wrap gap-2">
           <Button type="button" disabled={busy || collectionSelectionIds.length === 0} onClick={() => { void bulkSetCollection(true); }}>Включить сбор для выбранных ({collectionSelectionIds.length})</Button>
           <Button type="button" variant="outline" disabled={busy || collectionSelectionIds.length === 0} onClick={() => { void bulkSetCollection(false); }}>Выключить сбор для выбранных</Button>

@@ -99,10 +99,10 @@ export function TelegramChannels({ disabled }: { disabled: boolean }) {
         <label><input type="radio" name="destination" checked={topic} onChange={() => setTopic(true)} /> Топик группы</label>
       </fieldset>
       <Field label={topic ? "Имя топика" : "Имя канала"}>{control => <Input {...control} name="channelName" defaultValue={editing?.name} required pattern=".*\S.*" disabled={blocked} />}</Field>
-      <Field label="Chat ID" hint={editing && !replacing ? `Оставьте пустым для переименования. Для замены ${editing.maskedChatId} укажите новый адрес и заново выберите его в алгоритмах.` : topic ? "Числовой ID группы, начинается с -100." : "Числовой ID канала, не ссылка и не токен."}>
+      <Field label="Chat ID" hint={editing && !replacing ? `Оставьте пустым, чтобы просто переименовать. Для замены ${editing.maskedChatId} укажите новый числовой адрес и заново выберите его в алгоритмах.` : topic ? "Числовой адрес группы, начинается с -100." : "Числовой адрес канала, не ссылка и не токен."}>
         {control => <Input {...control} data-address="" autoComplete="off" spellCheck={false} required={!editing || !!replacing} pattern="-[1-9][0-9]*" onChange={event => setHasChat(!!event.target.value)} disabled={blocked} />}
       </Field>
-      {topic && <Field label="Topic ID" hint="Номер темы, кроме общей. Для замены темы введите также Chat ID группы.">
+      {topic && <Field label="Topic ID" hint="Номер темы, кроме общей. Для замены темы введите также числовой адрес группы.">
         {control => <Input {...control} name="topicId" type="number" min={2} max={2147483647} step={1} required defaultValue={editing?.topicId} disabled={blocked || (!!editing && !replacing && !hasChat)} />}
       </Field>}
       <div className="flex flex-wrap gap-2 sm:col-span-2">
@@ -174,8 +174,8 @@ export function ImageSettings({ route, onChange, disabled, scope = route.algorit
     const next = visible.includes(id) ? visible.filter(value => value !== id) : [...visible, id];
     onChange({ ...image, visibleIndicators: next.length === allIds.length ? null : next });
   };
-  return <section aria-label="Изображения Telegram" className="grid gap-2 rounded-md border p-3">
-    <h5 className="font-medium">Изображения</h5>
+  return <section aria-label="Изображения Telegram" className="grid gap-2 border-t border-input/60 pt-3">
+    <h4 className="text-center font-semibold">Изображения</h4>
     <div className="flex flex-wrap gap-5">
       <label className="flex items-center gap-2"><Switch checked={image.expectancy} disabled={disabled}
         onCheckedChange={expectancy => onChange({ ...image, expectancy })} />График матожидания</label>
@@ -194,7 +194,7 @@ export function ImageSettings({ route, onChange, disabled, scope = route.algorit
             onChange={event => onChange({ ...image, timeframe: event.target.value })}>
             {CHART_TIMEFRAMES.map(timeframe => <option key={timeframe} value={timeframe}>{timeframe}</option>)}
           </Select>}</Field>
-        : <Field label="Индикатор — источник таймфрейма" hint="Для треугольника берётся таймфрейм обнаруженной фигуры. Для имбаланса и дивергенции — таймфрейм активной зоны сетапа.">
+        : <Field label="Индикатор — источник таймфрейма" hint="Для треугольника берётся период найденной фигуры. Для имбаланса и дивергенции — период активной зоны сетапа.">
             {control => <Select {...control} value={image.timeframeSource ?? ""} disabled={disabled}
               onChange={event => onChange({ ...image, timeframeSource: event.target.value || null })}>
               {sources.map(source => <option key={source.id} value={source.id}>{source.label}</option>)}
@@ -208,7 +208,7 @@ export function ImageSettings({ route, onChange, disabled, scope = route.algorit
           <Checkbox checked={visible.includes(indicator.id)} onCheckedChange={() => toggleIndicator(indicator.id)} />{indicator.label}
         </label>)}
       </fieldset>
-      <Field label="Свечей слева" hint="От 60 до 1000. Справа всегда остаётся небольшая свободная полоса, как на странице «График».">
+      <Field label="Свечей слева" hint="От 60 до 1000 свечей. Справа всегда остаётся небольшая свободная полоса, как на странице «График».">
         {control => <Input {...control} type="number" min={60} max={1000} step={1} value={image.candleCount} disabled={disabled}
           onChange={event => onChange({ ...image, candleCount: Math.max(60, Math.min(1000, Number(event.target.value) || 260)) })} />}
       </Field>
@@ -222,33 +222,27 @@ export function ImageSettings({ route, onChange, disabled, scope = route.algorit
   </section>;
 }
 
-export function AlgorithmTelegram({ state, algorithmId }: { state: Controller; algorithmId: string }) {
-  const saved = state.data?.routes.find(route => route.algorithmId === algorithmId);
-  const [draft, setDraft] = useState<Route | null>(null);
-  const route: Route = draft ?? saved ?? emptyRoute(algorithmId);
-  return <section aria-label="Telegram" className="grid min-w-0 gap-2 rounded-md border p-3 text-sm">
-    <h4 className="font-semibold">Telegram</h4>
-    <p>Настройки алгоритма по умолчанию для всех его live-профилей, включая постоянные, адаптивные и добавленные вручную. Профиль может переопределить их или отключить отправку кнопкой Telegram в своей строке. Без выбранных каналов отправок нет.</p>
-    {state.data && <>
-      <div className="flex flex-wrap gap-3">{state.data.channels.map(({ id, name, topicId }) => {
-        const checked = route.channelIds.includes(id);
-        return <label key={id} className="flex items-center gap-2"><Checkbox checked={checked} disabled={state.busy}
-          onCheckedChange={() => setDraft({ ...route, channelIds: checked ? route.channelIds.filter(value => value !== id) : [...route.channelIds, id] })} />{name}{topicId && ` · Топик ${topicId}`}</label>;
-      })}</div>
-      {!state.data.channels.length && <p>Добавьте каналы в «Настройки → Уведомления».</p>}
-      <fieldset disabled={state.busy} className="grid gap-1">
-        <legend className="font-medium">Когда отправлять</legend>
-        {(["immediate", "confirmed"] as const).map(mode => <label key={mode} className="flex items-center gap-2">
-          <input type="radio" name={`telegram-${algorithmId}`} checked={route.mode === mode} onChange={() => setDraft({ ...route, mode })} />
-          {mode === "immediate" ? "Сразу после обнаружения сетапа" : "После подтверждения условий входа"}
-        </label>)}
-      </fieldset>
-      <p>Без рекомендации, включая WATCH, сообщение приходит сразу в обоих режимах. При подтверждении запаса времени до входа нет. Если условие цены не выполнено, сообщения не будет.</p>
-      <ImageSettings route={route} disabled={state.busy}
-        onChange={image => setDraft({ ...route, image })} />
-    </>}
+function TelegramRouteEditor({ state, algorithmId, route, setDraft, dirty }: {
+  state: Controller; algorithmId: string; route: Route; setDraft: (route: Route | null) => void; dirty: boolean;
+}) {
+  return <>
+    <div className="flex flex-wrap gap-3">{state.data?.channels.map(({ id, name, topicId }) => {
+      const checked = route.channelIds.includes(id);
+      return <label key={id} className="flex items-center gap-2"><Checkbox checked={checked} disabled={state.busy}
+        onCheckedChange={() => setDraft({ ...route, channelIds: checked ? route.channelIds.filter(value => value !== id) : [...route.channelIds, id] })} />{name}{topicId && ` · Топик ${topicId}`}</label>;
+    })}</div>
+    {!state.data?.channels.length && <p>Добавьте каналы в «Настройки → Уведомления».</p>}
+    <fieldset disabled={state.busy} className="grid gap-1">
+      <legend className="font-medium">Когда отправлять</legend>
+      {(["immediate", "confirmed"] as const).map(mode => <label key={mode} className="flex items-center gap-2">
+        <input type="radio" name={`telegram-${algorithmId}`} checked={route.mode === mode} onChange={() => setDraft({ ...route, mode })} />
+        {mode === "immediate" ? "Сразу после обнаружения сетапа" : "После подтверждения условий входа"}
+      </label>)}
+    </fieldset>
+    <p>Без рекомендации, включая WATCH, сообщение приходит сразу в обоих режимах. При подтверждении запаса времени до входа нет. Если условие цены не выполнено, сообщения не будет.</p>
+    <ImageSettings route={route} disabled={state.busy} onChange={image => setDraft({ ...route, image })} />
     <div className="flex flex-wrap items-center gap-2">
-      <Button type="button" disabled={!state.data || !draft || state.busy} onClick={() => {
+      <Button type="button" disabled={!state.data || state.busy || !dirty} onClick={() => {
         void state.run(async signal => {
           const response = await saveRoute(route, signal);
           if (!signal.aborted) setDraft(null);
@@ -257,6 +251,29 @@ export function AlgorithmTelegram({ state, algorithmId }: { state: Controller; a
       }}>Сохранить Telegram</Button>
       <Feedback state={state} />
     </div>
+  </>;
+}
+
+export function AlgorithmTelegram({ state, algorithmId }: { state: Controller; algorithmId: string }) {
+  const saved = state.data?.routes.find(route => route.algorithmId === algorithmId);
+  const [draft, setDraft] = useState<Route | null>(null);
+  const [open, setOpen] = useState(false);
+  const route: Route = draft ?? saved ?? emptyRoute(algorithmId);
+  const connected = state.data?.channels.filter(({ id }) => route.channelIds.includes(id))
+    .map(({ name, topicId }) => topicId ? `${name} · топик ${topicId}` : name).join(", ") ?? "";
+  return <section aria-label="Telegram" className="grid min-w-0 gap-2 rounded-md border p-3 text-sm">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h4 className="font-semibold">Telegram</h4>
+      <Button type="button" variant="outline" size="sm" onClick={() => setOpen(true)}>Настроить Telegram</Button>
+    </div>
+    <p className="text-sm">{state.data === null ? "Загрузка каналов…" : connected ? <>Подключено: <strong>{connected}</strong></> : "Каналы не подключены — отправка выключена."}</p>
+    <p className="text-xs text-muted-foreground">Сетапы отправляются в выбранные каналы и топики. Полные настройки — в окне.</p>
+    <Dialog open={open} onOpenChange={(next) => { setOpen(next); if (!next) setDraft(null); }}>
+      {open && <DialogContent className="max-w-3xl">
+        <DialogHeader><DialogTitle>Telegram · настройки алгоритма</DialogTitle><DialogDescription>Настройки алгоритма по умолчанию для всех его live-профилей, включая постоянные, адаптивные и добавленные вручную. Профиль может переопределить их или отключить отправку кнопкой Telegram в своей строке. Без выбранных каналов отправок нет.</DialogDescription></DialogHeader>
+        {state.data ? <TelegramRouteEditor state={state} algorithmId={algorithmId} route={route} setDraft={setDraft} dirty={draft !== null} /> : <p role="status">Загрузка каналов…</p>}
+      </DialogContent>}
+    </Dialog>
   </section>;
 }
 
@@ -330,7 +347,7 @@ export function ProfileTelegramDialog({ target, state, onClose, onSaved }: {
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
     <DialogContent className="max-w-3xl">
       <DialogHeader><DialogTitle>Telegram профиля «{target.title}»</DialogTitle><DialogDescription>По умолчанию профиль использует настройки алгоритма. Свои настройки заменяют их полностью: каналы и топики, момент отправки и изображения. Изменения применяются к новым сетапам без перезапуска профиля; ещё не отправленные сообщения проверяются по новому маршруту.</DialogDescription></DialogHeader>
-      <div className="grid max-h-[70dvh] gap-4 overflow-y-auto pr-1">
+      <div className="grid gap-4">
         <fieldset disabled={busy || !state.data} className="grid gap-1" aria-label="Источник настроек Telegram">
           <legend className="font-medium">Настройки отправки</legend>
           {(["inherit", "custom", "off"] as const).map(value => <label key={value} className="flex items-center gap-2">

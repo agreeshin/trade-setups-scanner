@@ -4,7 +4,6 @@ import { AlgorithmsPage } from "./algorithms-page";
 import { ChartPage } from "./chart-page";
 import { AnalyticsPage } from "./analytics-page";
 import { HistoryPage } from "./history-page";
-import { OverviewPage } from "./overview-page";
 import { ProfilesPage } from "./profiles-page";
 import { RunsPage } from "./runs-page";
 import { RouteActiveContext } from "./route-active";
@@ -14,7 +13,6 @@ import { SetupsPage } from "./setups-page";
 /** Stable page registry: element identity must not change between renders, otherwise pages remount. */
 const PAGES: readonly { path: string; element: ReactNode }[] = [
   { path: "/chart", element: <ChartPage /> },
-  { path: "/", element: <OverviewPage /> },
   { path: "/setups", element: <SetupsPage /> },
   { path: "/analytics", element: <AnalyticsPage /> },
   { path: "/runs", element: <RunsPage /> },

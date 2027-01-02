@@ -86,7 +86,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   return <><form onSubmit={(event) => { event.preventDefault(); }} className="grid min-w-0 gap-4">
     <AlgorithmHeading algorithm={algorithm} />
     {fixed && <>
-    <Field label="Внешнее название алгоритма" hint="До 120 символов. Сохраняется при потере фокуса. Отдельная пользовательская подпись; служебное имя, ID, версия и старые сетапы не меняются.">{(control) => <Input {...control} maxLength={240} disabled={nameBusy} value={externalName} onChange={(event) => { setExternalName(event.target.value); setNameSaved(false); setNameError(null); }} onBlur={() => { void saveName(); }} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur(); } }} />}</Field>
+    <Field label="Внешнее название алгоритма" hint="Это название видят подписчики ваших Telegram-каналов при получении сетапов.">{(control) => <Input {...control} maxLength={240} disabled={nameBusy} value={externalName} onChange={(event) => { setExternalName(event.target.value); setNameSaved(false); setNameError(null); }} onBlur={() => { void saveName(); }} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur(); } }} />}</Field>
     {nameBusy && <p role="status" className="text-sm">Сохранение названия…</p>}
     {nameError && <Alert variant="destructive" role="alert">{nameError}</Alert>}
     {nameSaved && <p role="status" className="text-sm">Название алгоритма сохранено.</p>}
@@ -108,7 +108,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
       <OptimizationDraftButton algorithm={{ ...algorithm, ...algorithm.geometryDraft }} controller={optimization} label="Настроить геометрию v2 · ручное исследование" />}
     {!fixedOnly && <><section aria-labelledby={`${optimizerTriggerId}-flexible`} className="grid min-w-0 gap-3">
       <div className="flex items-center justify-center gap-2 text-center"><h4 id={`${optimizerTriggerId}-flexible`} className="min-w-0 font-semibold">{liveTabs[0]!.label}</h4>
-        <InfoNote label="О самостоятельных адаптивных профилях">Профиль появляется только после полного принятого исследования. Stop/Play каждой строки не управляет исследованием. Research Stop и изменение очереди сохраняют профили, их рекомендации и историю. Кандидат инициализируется независимо, без повторной проверки исторического результата. Дата профиля — изменение состояния, не дата исследования.</InfoNote></div>
+        <InfoNote label="О самостоятельных адаптивных профилях">Профиль появляется только после завершённого исследования. Остановка и пуск отдельной строки не управляют исследованием. Остановка исследования и изменение очереди сохраняют профили, их рекомендации и историю. Профиль начинает работать самостоятельно, без повторной проверки прошлого результата. Дата профиля — дата изменения состояния, а не дата исследования.</InfoNote></div>
       {adaptive ? <AdaptiveLive controller={profiles} /> : <p role="status" className="text-sm">Адаптивный live недоступен.</p>}
       <Separator />
       <AdaptiveProfiles algorithm={optimizerAlgorithm} controller={profiles} telegram={telegram} />

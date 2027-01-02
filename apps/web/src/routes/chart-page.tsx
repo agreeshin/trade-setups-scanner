@@ -61,17 +61,17 @@ function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { i
   }
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
     <div className="flex shrink-0 items-center justify-between gap-1"><h2 className="text-xs font-medium">Закреплённые</h2><ChartInstrumentPicker instruments={instruments} selected={undefined} add onSelect={(instrument) => { if (!pins.some((pin) => pin.instrumentId === instrument.id)) onPins([...pins, { instrumentId: instrument.id, color: null }]); }} /></div>
-    <ol aria-label="Закреплённые инструменты" className="min-h-0 flex-1 space-y-1 overflow-y-auto">
+    <ol aria-label="Закреплённые инструменты" className="min-h-0 flex-1 gap-0 overflow-y-auto">
       {pins.map((pin, index) => {
         const instrument = instruments.find((item) => item.id === pin.instrumentId);
         const name = instrument?.symbol ?? `#${pin.instrumentId}`;
         const setColor = (color: string | null) => onPins(pins.map(item => item === pin ? { ...item, color } : item));
-        return <li key={pin.instrumentId} data-drop={target === index} className="flex items-center rounded-md border border-transparent px-0.5 data-[drop=true]:border-ring data-[drop=true]:bg-accent">
+        return <li key={pin.instrumentId} data-drop={target === index} className={`flex items-center border border-transparent px-0.5 data-[drop=true]:border-ring data-[drop=true]:bg-accent ${selectedId === pin.instrumentId ? "bg-muted" : ""}`}>
           <ColorPicker defaultValue={pin.color ?? ""} onColorChange={setColor} onClear={pin.color ? () => setColor(null) : undefined}
-            trigger={<Button variant="ghost" size="icon" className="size-7" aria-label={`Цвет флажка ${name}`} title={`Цвет флажка ${name}`}>
+            trigger={<Button variant="ghost" size="icon" className="size-6 rounded-none" aria-label={`Цвет флажка ${name}`} title={`Цвет флажка ${name}`}>
               <Flag aria-hidden="true" className="size-3.5" fill={pin.color ?? "none"} stroke={pin.color ?? "currentColor"} />
             </Button>} />
-          <Button variant="navigation" size="sm" className="h-8 min-w-0 flex-1 cursor-grab touch-none select-none justify-start gap-1.5 px-1 active:cursor-grabbing aria-[current=true]:bg-primary/10 aria-[current=true]:text-primary"
+          <Button variant="navigation" size="sm" className="h-auto min-w-0 flex-1 cursor-grab touch-none select-none justify-start gap-1.5 rounded-none px-1 py-0.5 active:cursor-grabbing aria-[current=true]:bg-muted aria-[current=true]:text-foreground"
             aria-current={selectedId === pin.instrumentId ? "true" : undefined} aria-label={`Открыть ${name}, ${instrument?.exchange ?? "недоступен"}`}
             title={`${name} · ${instrument?.category ?? "Нет в каталоге"}. Перетащите или нажмите Alt + ↑/↓`} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
             onKeyDown={event => {
@@ -100,7 +100,7 @@ function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { i
             onClick={event => { if (instrument && (!event.detail || !drag.current?.moved)) onSelect(instrument); drag.current = null; }}>
             <span className="truncate text-xs font-semibold">{name}</span><span className="max-w-[45%] shrink-0 truncate text-[10px] text-muted-foreground">{instrument?.exchange ?? "Нет в каталоге"}</span>
           </Button>
-          <Button variant="ghost" size="icon" className="size-7" aria-label={`Убрать закрепление ${name}`} onClick={() => onPins(pins.filter((item) => item.instrumentId !== pin.instrumentId))}><X aria-hidden="true" className="size-3" /></Button>
+          <Button variant="ghost" size="icon" className="size-6 rounded-none" aria-label={`Убрать закрепление ${name}`} onClick={() => onPins(pins.filter((item) => item.instrumentId !== pin.instrumentId))}><X aria-hidden="true" className="size-3" /></Button>
         </li>;
       })}
     </ol>
@@ -243,7 +243,7 @@ function WorkspaceChartPage({ target }: { target?: ChartWorkspaceTargetContext }
       {document && workspace.kind === "ready" && <ChartIndicatorsDialog key={workspace.generation} indicators={document.indicators} onChange={saveIndicators} timeframe={timeframe} />}
       {selected && <Button variant="ghost" size="icon" className="size-8" title={pinned ? "Убрать закрепление" : "Закрепить инструмент"} aria-label={`${pinned ? "Убрать закрепление" : "Закрепить"} ${selected.symbol}`} aria-pressed={pinned} disabled={workspace.kind !== "ready"} onClick={() => changePins(pinned ? pins.filter((pin) => pin.instrumentId !== selected.id) : [...pins, { instrumentId: selected.id, color: null }])}><Pin aria-hidden="true" className="size-3.5" fill={pinned ? "currentColor" : "none"} /></Button>}
       <Button variant="ghost" size="icon" className="size-8" aria-label="Автошкала цены" title="Автошкала цены" onClick={() => controlsRef.current?.resetPriceScale()}><RotateCcw aria-hidden="true" className="size-3.5" /></Button>
-      <Dialog open={watchlistOpen} onOpenChange={setWatchlistOpen}><DialogTrigger asChild><Button variant="ghost" size="icon" className="ml-auto size-8 md:hidden" aria-label="Закреплённые инструменты"><List aria-hidden="true" className="size-4" /></Button></DialogTrigger><DialogContent className="max-h-[85dvh]"><DialogHeader><DialogTitle>Закреплённые инструменты</DialogTitle><DialogDescription>Выбор, порядок и цвет флажка сохраняются в рабочем месте.</DialogDescription></DialogHeader>{watchlist}</DialogContent></Dialog>
+      <Dialog open={watchlistOpen} onOpenChange={setWatchlistOpen}><DialogTrigger asChild><Button variant="ghost" size="icon" className="ml-auto size-8 md:hidden" aria-label="Закреплённые инструменты"><List aria-hidden="true" className="size-4" /></Button></DialogTrigger><DialogContent><DialogHeader><DialogTitle>Закреплённые инструменты</DialogTitle><DialogDescription>Выбор, порядок и цвет флажка сохраняются в рабочем месте.</DialogDescription></DialogHeader>{watchlist}</DialogContent></Dialog>
     </div>
     {workspace.kind === "loading" && <p role="status" className="shrink-0 px-3 py-2 text-xs text-muted-foreground">Загрузка рабочего места…</p>}
     {workspace.error && <Alert variant="destructive" role="alert" className="flex shrink-0 flex-wrap items-center gap-2">{workspace.error}<Button variant="outline" size="sm" onClick={() => { void client.reload(); }}>Повторить загрузку</Button></Alert>}

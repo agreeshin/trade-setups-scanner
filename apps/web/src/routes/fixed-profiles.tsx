@@ -235,8 +235,8 @@ function FixedProfileDialog({ algorithm, state, onClose, onSaved, onBusy }: {
   return <Dialog open={state.open} onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
     <DialogContent className="max-w-3xl">
       <DialogHeader><DialogTitle>{state.profile ? "Настройки профиля постоянного live" : state.copy ? "Создать копию профиля" : "Добавить профиль постоянного live"}</DialogTitle><DialogDescription>Параметры алгоритма, версия и аналитика. Профиль перезапускается после сохранения. Копия не создаётся, если профиль с такими же параметрами уже существует.</DialogDescription></DialogHeader>
-      <form onSubmit={(event) => { void submit(event); }} className="grid max-h-[70dvh] gap-4 overflow-y-auto pr-1">
-        <Field label="Название профиля" hint="Необязательно; по умолчанию «Профиль N».">{control => <Input {...control} maxLength={120} value={label ?? ""} onChange={(event) => setLabel(event.target.value)} />}</Field>
+      <form onSubmit={(event) => { void submit(event); }} className="grid gap-4">
+        <Field label="Название профиля" hint="Необязательно. По умолчанию — «Профиль N».">{control => <Input {...control} maxLength={120} value={label ?? ""} onChange={(event) => setLabel(event.target.value)} />}</Field>
         <Field label="Версия алгоритма" hint="Для треугольников доступны V1 и V2.">{control => <Select {...control} value={version} disabled={busy} onChange={(event) => editVersion(event.target.value)}>
           <option value="1">V1</option>
           {algorithm.geometryDraft && <option value="2">V2 · Геометрия</option>}

@@ -5,6 +5,8 @@ export interface ParameterField {
   unit: string; min?: number; max?: number; step?: number;
   pointer?: string; wireType?: "number" | "boolean" | "string" | "array"; default?: ParameterValue;
   optionLabels?: string[]; ordered?: boolean;
+  /** Серверное пояснение для пользователя: на что влияет параметр. */
+  description?: string;
   options?: (string | boolean)[]; minItems?: number; maxItems?: number; uniqueItems?: boolean;
   optimization?: { enabledByDefault: boolean; values: ParameterValue[]; maxChoices?: number };
 }

@@ -13,6 +13,7 @@ import { EnumChoices, ParameterInput, TimeframeChoices, TriangleCheckbox, Triang
 import { groupTriangleParameters, triangleSide } from "../lib/triangle-parameter-groups";
 
 function baselineHint(field: SearchField) {
+  if (field.description) return field.description;
   switch (field.type) {
     case "enum": return "Выберите один вариант.";
     case "timeframe_list": return "Первый таймфрейм имеет наивысший приоритет. Добавляйте периоды и меняйте порядок стрелками.";
@@ -33,7 +34,7 @@ function DomainControls({ fields, value, onChange, triangles = false, analytics 
     const update = (patch: Partial<typeof draft>) => onChange({ ...value, [field.key]: { ...draft, ...patch } });
     return <fieldset key={field.key} className="grid min-w-0 gap-3 rounded-md border border-input p-3 sm:grid-cols-2">
       <legend className="max-w-full px-1 font-medium">{label}{field.unit && label === field.label ? ` (${field.unit})` : ""}</legend>
-      {triangleParameters && field.type === "boolean" ? <TriangleFlag field={field} label={`Baseline: ${label}`} value={draft.baseline} onChange={(baseline) => update({ baseline })} /> : <Field className="min-w-0 content-start" label={`Baseline: ${label}`} hint={baselineHint(field)}>
+      {triangleParameters && field.type === "boolean" ? <TriangleFlag field={field} label={`Baseline: ${label}`} value={draft.baseline} hint={field.description} onChange={(baseline) => update({ baseline })} /> : <Field className="min-w-0 content-start" label={`Baseline: ${label}`} hint={baselineHint(field)}>
         {(control) => <ParameterInput {...control} field={field} label={`Baseline: ${label}`} value={draft.baseline} onChange={(baseline) => update({ baseline })} />}
       </Field>}
       <div className="grid min-w-0 content-start gap-2">
@@ -78,8 +79,8 @@ export function OptimizationFields({ algorithm, scope, onScopeChange, catalog, r
   ];
   return <fieldset disabled={disabled} className="grid min-w-0 gap-4">
     <legend className="mb-2 font-semibold"><span className="inline-flex items-center gap-2">Фиксированный scope
-    {!continuous && <InfoNote>Часовой пояс ввода: {localTimezoneLabel()} (настройки интерфейса). Период по времени закрытия сигнала [начало, конец), границы кратны минуте. Горизонт сделки не обрезается концом периода.</InfoNote>}
-    <InfoNote>Выбрано ячеек TP×SL: {scope.tpLevels.split(",").filter((item) => item.trim()).length} × {scope.slLevels.split(",").filter((item) => item.trim()).length}. Зрелость не подбирается; без кластеризации не применяется. Гейт null отличается от порога 0.</InfoNote></span></legend>
+    {!continuous && <InfoNote>Время вводится в вашем часовом поясе: {localTimezoneLabel()}. Период считается по времени закрытия сигнала; границы кратны минуте. Конец периода не обрезает ожидание сделки.</InfoNote>}
+    <InfoNote>Выбрано ячеек TP×SL: {scope.tpLevels.split(",").filter((item) => item.trim()).length} × {scope.slLevels.split(",").filter((item) => item.trim()).length}. Зрелость не подбирается и без кластеризации не применяется. Отсутствие порога и порог 0 — разные условия.</InfoNote></span></legend>
     <div className="grid gap-3 sm:grid-cols-2">
       {!continuous && <>
         <Field label="Начало периода сигналов">{(control) => <Input {...control} type="datetime-local" step={60} value={scope.from} onChange={(event) => onScopeChange({ from: event.target.value })} />}</Field>
@@ -89,26 +90,26 @@ export function OptimizationFields({ algorithm, scope, onScopeChange, catalog, r
     </div>
     <InstrumentPicker catalog={catalog} symbols={scope.symbols} onChange={(symbols) => onScopeChange({ symbols })} disabled={!ready || disabled} limit={null} />
     <div className="grid gap-3 sm:grid-cols-2">
-      <Field label="Уровни TP, %" hint="1..64 уникальных значений через запятую; 0 < TP ≤ 100.">{(control) => <Input {...control} maxLength={8192} value={scope.tpLevels} onChange={(event) => onScopeChange({ tpLevels: event.target.value })} />}</Field>
-      <Field label="Уровни SL, %" hint="Независимая ось: 0 < SL ≤ 100, не более 64 уровней.">{(control) => <Input {...control} maxLength={8192} value={scope.slLevels} onChange={(event) => onScopeChange({ slLevels: event.target.value })} />}</Field>
+      <Field label="Уровни TP, %" hint="Уровни тейк-профита в процентах: от 1 до 64 значений через запятую, каждое больше 0 и не больше 100.">{(control) => <Input {...control} maxLength={8192} value={scope.tpLevels} onChange={(event) => onScopeChange({ tpLevels: event.target.value })} />}</Field>
+      <Field label="Уровни SL, %" hint="Уровни стоп-лосса в процентах: до 64 значений, каждое больше 0 и не больше 100.">{(control) => <Input {...control} maxLength={8192} value={scope.slLevels} onChange={(event) => onScopeChange({ slLevels: event.target.value })} />}</Field>
       {numericFields.filter((field) => !continuous || field.key !== "minSetupsPerDay").map((field) => <Field key={field.key} label={field.label} hint={continuous && field.key === "setupMaturity" ? "Только первый сетап кластера. При выключенной кластеризации не применяется." : field.hint}>{(control) => <Input {...control} type="number" min={field.min} max={field.max} step={field.step ?? 1} disabled={continuous && field.key === "setupMaturity"} value={continuous && field.key === "setupMaturity" ? "0" : scope[field.key]} onChange={(event) => onScopeChange({ [field.key]: event.target.value })} />}</Field>)}
     </div>
     <div className="flex items-center gap-2"><h3 className="font-semibold">Параметры алгоритма · {algorithm.version}</h3>
-    <InfoNote>Baseline скопирован из сохранённой конфигурации, а не из несохранённых правок карточки. Изменения здесь относятся только к исследованию. Составные ограничения проверяет сервер.</InfoNote></div>
+    <InfoNote>Исходные значения взяты из сохранённой конфигурации, а не из несохранённых правок. Изменения действуют только внутри исследования. Сервер проверит ограничения по их совокупности.</InfoNote></div>
     <DomainControls fields={algorithm.fields} value={algorithmDomains} onChange={onAlgorithmDomainsChange} triangles={triangles} />
     {unlistedParameters(algorithm.params, algorithm.fields).map(([key, value]) => <p key={key} className="text-sm">{key}: {formatParameter(value)} (фиксирован)</p>)}
     <h3 className="font-semibold">Параметры аналитики</h3>
     <DomainControls analytics fields={ANALYTICS_SEARCH_FIELDS} value={analyticsDomains} onChange={onAnalyticsDomainsChange} triangles={triangles} />
     <section aria-labelledby={expectationId} className="grid min-w-0 gap-3">
       <div className="flex items-center gap-2"><h3 id={expectationId} className="font-semibold">Оптимизируемое матожидание</h3>
-      <InfoNote>Фиксированная метрика всего исследования, не поисковый параметр. Среднее за период, чистый прогноз выбранного метода и decisionR смеси различаются. H, κ, prior и λ не подбираются по той же обучающей выборке. Если ячейка неоценима, она не заменяется нулём и не исчезает из матрицы.</InfoNote></div>
+      <InfoNote>Метрика исследования задаётся один раз и не подбирается. Среднее за период, прогноз и смешанная оценка — разные величины. Если ячейку нельзя оценить, она не заменяется нулём и не исчезает.</InfoNote></div>
       <AnalyticsTrendControls mode={scope.trendMode ?? "mean"} bend={scope.trendBendDays ?? "linear"} disableMeanBend
         onBlendModeChange={() => onScopeChange({ trendMode: "blend" })} blendLambda={scope.trendBlendLambda ?? "0.7"}
         onBlendLambdaChange={(trendBlendLambda) => onScopeChange({ trendBlendLambda })}
         forecast={scope.forecast} onForecastChange={(forecast) => onScopeChange({ forecast, ...(forecast.method === "trend" ? { trendBendDays: forecast.bendDays } : {}) })}
         onModeChange={(trendMode) => onScopeChange({ trendMode })} onBendChange={(trendBendDays) => onScopeChange({ trendBendDays })} />
       {expectationControls}
-      <Field label="Минимальный прогноз матрицы, R" hint="Отдельный порог forecast/blend: score всей матрицы должен быть строго выше него. Default 0. Mean использует прежний mean-гейт.">
+      <Field label="Минимальный прогноз матрицы, R" hint="Минимальный прогноз всей матрицы для режима прогноза или смеси. По умолчанию 0. Для среднего действует отдельный порог.">
         {(control) => <Input {...control} type="number" min={0} max={100} step="any" value={scope.minForecastExpectancy ?? "0"} onChange={(event) => onScopeChange({ minForecastExpectancy: event.target.value })} />}
       </Field>
     </section>

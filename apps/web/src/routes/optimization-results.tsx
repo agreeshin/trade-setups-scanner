@@ -126,7 +126,7 @@ function SavedRecommendedPair({ study }: { study: OptimizationStudy }) {
   const recommended = study.recommendedPair;
   const risk = (value: number | null | undefined) => value != null && Number.isFinite(value) ? `${expectancyFormatter.format(value)} R` : "—";
   return <section aria-label="Рекомендованная пара" className="grid gap-2">
-    <div className="flex flex-wrap items-center gap-2"><h4 className="font-medium">Рекомендованная пара</h4><Badge>{study.spec.direction.toUpperCase()}</Badge><InfoNote label="О рекомендованной паре">Устойчивая ячейка исходного исследования. Она может отличаться от ячейки с максимальным прогнозом. Decision R показывает значение выбранной метрики для этой пары, а не оценку устойчивости или всей матрицы.</InfoNote></div>
+    <div className="flex flex-wrap items-center gap-2"><h4 className="font-medium">Рекомендованная пара</h4><Badge>{study.spec.direction.toUpperCase()}</Badge><InfoNote label="О рекомендованной паре">Устойчивая ячейка исходного исследования. Она может отличаться от ячейки с самым высоким прогнозом. Показано значение выбранной метрики именно для этой пары, а не оценка всей матрицы.</InfoNote></div>
     {recommended == null ? <p className="text-sm text-muted-foreground">Сохранённая рекомендованная пара недоступна. История не пересчитывается, лучшая forecast-пара не подставляется.</p> : <>
       <dl className="grid gap-2 text-sm sm:grid-cols-2">
         <div><dt className="text-muted-foreground">TP / SL</dt><dd>{recommended.tpPct}% / {recommended.slPct}%</dd></div>
@@ -143,7 +143,7 @@ function SavedRecommendedPair({ study }: { study: OptimizationStudy }) {
 function SavedForecastPair({ study }: { study: OptimizationStudy }) {
   const pair = study.forecastBest;
   return <section aria-label="Лучшая forecast-пара" className="grid gap-2">
-    <div className="flex flex-wrap items-center gap-2"><h4 className="font-medium">Лучшая forecast-пара</h4><InfoNote label="О лучшей forecast-паре">Максимальный чистый прогноз ячейки сохранённого победителя, не score всей матрицы. Среднее и TP/SL относятся к этой же ячейке.</InfoNote></div>
+    <div className="flex flex-wrap items-center gap-2"><h4 className="font-medium">Лучшая forecast-пара</h4><InfoNote label="О лучшей forecast-паре">Самый высокий прогноз среди ячеек сохранённого победителя. Среднее и пара TP/SL относятся к этой же ячейке, а не ко всей матрице.</InfoNote></div>
     <p className="text-xs text-muted-foreground">Сравнительный максимум чистого F, не рекомендация: TP/SL и среднее могут отличаться от рекомендованной пары.</p>
     {pair == null ? <p className="text-sm">—</p> : <dl className="grid gap-2 text-sm sm:grid-cols-3">
       <div><dt className="text-muted-foreground">Прогноз матожидания</dt><dd>{expectancyFormatter.format(pair.forecastR)} R</dd></div>
@@ -256,7 +256,7 @@ function LegacyOptimizationResults({ study, algorithm, controller, onNew, result
     {result && !best && <Alert variant="warning">Нет оценимого кандидата, удовлетворившего требованиям всех выбранных ячеек и порогу «Минимум закрытых на ячейку»{spec.minSetupsPerDay !== undefined && spec.minSetupsPerDay > 0 ? " и частотному порогу «Минимум сетапов в день»" : ""}. Отсутствующий score не равен нулю.</Alert>}
     {best && <>
       <div className="flex flex-wrap items-center gap-2"><h3 className="font-semibold">Лучший score: {expectancyFormatter.format(best.score)} R</h3>
-      <InfoNote label="О лучшем score">{best.partial ? "Частичный итог остановленного исследования." : "Лучший полностью проверенный кандидат в пределах бюджета."} Это не доказанный глобальный оптимум. Score — равное среднее {blend ? "blend R" : forecast ? "прогноза R" : "R"} всех выбранных TP×SL-ячеек, а не выбор лучшей TP/SL-пары.</InfoNote></div>
+      <InfoNote label="О лучшем результате">{best.partial ? "Лучший из частично проверенных вариантов." : "Лучший из полностью проверенных вариантов в рамках бюджета."} Это не доказанный глобальный максимум: оценка — среднее по всем выбранным ячейкам TP×SL, а не лучшая пара.</InfoNote></div>
       {forecast && <p className="text-sm">{blend ? `Выбор по смеси среднего и прогноза (${blendLabel}).` : recipe?.method === "decayed_probability" ? "Выбор по вероятностному прогнозу TP с памятью." : "Выбор по прогнозу тренда."} Среднее всей матрицы за период: {best.meanScore == null ? "Не сохранено" : `${expectancyFormatter.format(best.meanScore)} R`}.{!blend && " Прогноз не является средним за период; ретроспективная оценка не доказывает качество будущих сделок."}</p>}
       <SavedRecommendedPair study={study} />
       <SavedForecastPair study={study} />

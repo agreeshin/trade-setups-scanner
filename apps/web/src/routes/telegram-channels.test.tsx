@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AlgorithmTelegram, effectiveTelegram, ProfileTelegramDialog } from "./telegram-channels";
 import { ToastProvider } from "../components/ui/toast";
@@ -36,20 +37,25 @@ describe("AlgorithmTelegram image settings", () => {
     });
     const state = { data: registry, busy: false, error: "", message: "", run } as unknown as Parameters<typeof AlgorithmTelegram>[0]["state"];
     render(<AlgorithmTelegram state={state} algorithmId="resistance_short" />);
+    expect(screen.getByText("Подключено:")).toBeInTheDocument();
+    expect(screen.getByText("Main")).toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Настроить Telegram" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Telegram · настройки алгоритма" }));
 
-    expect(screen.getByRole("switch", { name: "График матожидания" })).toHaveAttribute("aria-checked", "true");
-    const candles = screen.getByRole("switch", { name: "Свечной график" });
+    expect(dialog.getByRole("switch", { name: "График матожидания" })).toHaveAttribute("aria-checked", "true");
+    const candles = dialog.getByRole("switch", { name: "Свечной график" });
     expect(candles).toHaveAttribute("aria-checked", "false");
     fireEvent.click(candles);
     expect(candles).toHaveAttribute("aria-checked", "true");
 
-    expect(screen.getByText("Индикаторы на графике")).toBeInTheDocument();
-    expect(screen.getByRole("checkbox", { name: "Экстремум" })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByRole("checkbox", { name: "Имбалансы" })).toHaveAttribute("aria-checked", "true");
-    fireEvent.click(screen.getByRole("checkbox", { name: "Имбалансы" }));
-    expect(screen.getByRole("checkbox", { name: "Имбалансы" })).toHaveAttribute("aria-checked", "false");
+    expect(dialog.getByText("Индикаторы на графике")).toBeInTheDocument();
+    expect(dialog.getByRole("checkbox", { name: "Экстремум" })).toHaveAttribute("aria-checked", "true");
+    expect(dialog.getByRole("checkbox", { name: "Имбалансы" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(dialog.getByRole("checkbox", { name: "Имбалансы" }));
+    expect(dialog.getByRole("checkbox", { name: "Имбалансы" })).toHaveAttribute("aria-checked", "false");
 
-    fireEvent.click(screen.getByRole("button", { name: "Сохранить Telegram" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Сохранить Telegram" }));
     await waitFor(() => expect(bodies).toHaveLength(1));
     const body = bodies[0] as { mode: string; channelIds: string[]; image: Record<string, unknown> };
     expect(body.mode).toBe("immediate");

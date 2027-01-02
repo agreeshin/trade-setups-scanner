@@ -21,10 +21,10 @@ export function TriangleCheckbox({ label, hint, checked, onChange }: {
   </div>;
 }
 
-export function TriangleFlag({ field, label, value, onChange }: {
-  field: ParameterField; label: string; value: string; onChange: (value: string) => void;
+export function TriangleFlag({ field, label, value, onChange, hint }: {
+  field: ParameterField; label: string; value: string; onChange: (value: string) => void; hint?: string | undefined;
 }) {
-  return <TriangleCheckbox label={label} hint={triangleHints[field.key as keyof typeof triangleHints] ?? field.label}
+  return <TriangleCheckbox label={label} hint={hint ?? triangleHints[field.key as keyof typeof triangleHints] ?? field.label}
     checked={value === "true"} onChange={(checked) => onChange(String(checked))} />;
 }
 

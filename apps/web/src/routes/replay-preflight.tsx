@@ -24,7 +24,7 @@ export function ReplayPreflight({ preview }: { preview: PreflightResponse }) {
   const versionMatches = preview.algorithmVersion === preview.request.algorithmVersion;
   return <Card asChild><section aria-label="Предварительная проверка" className="grid gap-3">
     <div className="flex items-center gap-2"><h2 className="text-lg font-semibold">Предварительная проверка данных</h2>
-    <InfoNote>Это снимок на момент проверки. Кеш и покрытие могут измениться до исполнения; исполнитель повторно проверяет кеш. Покрытие минут не гарантирует пригодность по допускам алгоритма. Частичный расчёт по имеющимся данным разрешён; история автоматически не догружается.</InfoNote></div>
+    <InfoNote>Это снимок на момент проверки. Данные и покрытие могут измениться до запуска; перед расчётом сервер повторно проверит их. Наличие минут не гарантирует пригодность по допускам алгоритма. Частичный расчёт по имеющимся данным разрешён; история автоматически не догружается.</InfoNote></div>
     <p className="text-sm">Проверено: {formatIsoDateTime(preview.checkedAt)}. Проверенная версия алгоритма: {preview.request.algorithmVersion}. Требуемая история: {preview.requiredHistory === "bounded_saved_frames" ? "bounded-прогрев по сохранённым свечам выбранных ТФ" : preview.requiredHistory === "canonical_saved_prefix" ? "канонический сохранённый префикс" : "не сообщено"}{preview.requiredHistoryMinutes === null ? "" : ` · ${preview.requiredHistoryMinutes} мин`}.</p>
     {!versionMatches && <Alert variant="destructive" role="alert">Сервер сообщил готовность версии {preview.algorithmVersion}, но проверенный запрос содержит версию {preview.request.algorithmVersion}. Повторите проверку перед запуском.</Alert>}
     <p className="text-sm">Период расчёта: {localTime(preview.request.fromUnix)} – {localTime(preview.request.toUnix)} ({localTimezoneLabel()}).</p>
@@ -56,7 +56,7 @@ export function ReplayPreflight({ preview }: { preview: PreflightResponse }) {
               {item.coverage.presentMinutes === 0 && <p>Проверено: в этом входном диапазоне истории нет. Это не ошибка доступности; пригодных минут может не оказаться.</p>}
               {item.coverage.missingMinutes > 0 && <p>Есть отсутствующие минуты. При подтверждении будет выполнен расчёт по имеющимся данным; итог может быть частичным или без пригодных минут.</p>}
               <details><summary className="cursor-pointer">Пропуски: показано {Math.min(50, item.coverage.gaps.length)} из {item.coverage.gapCount} интервалов</summary>
-                <InfoNote>Ограниченный предварительный список. Интервалы [начало, конец), на UTC-сетке открытия минут; показаны в {localTimezoneLabel()}.</InfoNote>
+                <InfoNote>Предварительный список. Интервалы показаны по времени закрытия минуты в вашем часовом поясе; конец интервала не включается.</InfoNote>
                 <ul className="mt-2 max-h-64 overflow-y-auto">{item.coverage.gaps.slice(0, 50).map((gap) => <li key={`${gap.fromUnix}-${gap.toUnix}`}>{localTime(gap.fromUnix)} – {localTime(gap.toUnix)}</li>)}</ul>
               </details>
             </> : <Alert variant="warning" role="alert">{item.status === "not_found" ? "Инструмент не найден" : item.status === "no_usable_data" ? "Нет пригодных данных для расчёта" : "Покрытие недоступно или не получено"}{item.error ? `: ${item.error}` : ". Это не означает пустую историю."}</Alert>}

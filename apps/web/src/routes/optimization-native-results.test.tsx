@@ -149,8 +149,8 @@ it.each([false, true])("renders native Manual's public projection and original p
   await userEvent.click(screen.getByText("Матрица и поддержка результата", { selector: "summary" }));
   const matrix = within(screen.getByRole("table", { name: "Матрица и поддержка результата" }));
   expect(matrix.getAllByRole("cell").map((cell) => cell.textContent)).toEqual(["4.0000", "2.0000", "0.5000", "—", "6", "3", "3", "1", "0", "2"]);
-  await userEvent.click(screen.getByRole("button", { name: "О лучшем score" }));
-  expect(screen.getByRole("tooltip")).toHaveTextContent(partial ? "Частичный итог остановленного исследования." : "Лучший полностью проверенный кандидат в пределах бюджета.");
+  await userEvent.click(screen.getByRole("button", { name: "О лучшем результате" }));
+  expect(screen.getByRole("tooltip")).toHaveTextContent(partial ? "Лучший из частично проверенных вариантов." : "Лучший из полностью проверенных вариантов в рамках бюджета.");
   expect(JSON.stringify(study)).toBe(original);
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(fetch.mock.calls[0]?.[0]).toBe("/v1/optimization-studies/62");

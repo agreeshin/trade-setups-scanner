@@ -12,6 +12,9 @@ import { HistoryPage } from "./history-page";
 import { LiveInstruments } from "./live-instruments";
 import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "../lib/datetime-format";
 
+async function openPicker(name = "Выбрать инструменты") { await userEvent.click(await screen.findByRole("button", { name })); }
+async function closePicker() { await userEvent.click(screen.getByRole("button", { name: "Закрыть" })); }
+
 const instruments = [
   { id: 1, exchange: "bybit", category: "linear", symbol: "BTCUSDT", status: "Trading" },
   { id: 2, exchange: "bybit", category: "linear", symbol: "ETHUSDT", status: "Delisted" },
@@ -350,8 +353,10 @@ describe("platform screens", () => {
     vi.setSystemTime(new Date("2026-11-19T10:42:00Z"));
     render(<MemoryRouter><RunsPage /></MemoryRouter>);
     await waitFor(() => expect(screen.getByRole("button", { name: "Проверить данные" })).toBeEnabled());
+    await openPicker();
     expect(screen.getByRole("checkbox", { name: "BTCUSDT (Trading)" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "ETHUSDT (Delisted)" })).toBeChecked();
+    await closePicker();
     fireEvent.change(screen.getByLabelText("Начало"), { target: { value: "2026-10-10T12:00" } });
     fireEvent.change(screen.getByLabelText("Конец"), { target: { value: "2026-10-11T13:00" } });
     await userEvent.click(screen.getByRole("button", { name: "Проверить данные" }));
@@ -413,7 +418,7 @@ describe("platform screens", () => {
     await waitFor(() => expect(relay).toBeEnabled());
     fireEvent.change(relay, { target: { value: "https://relay.example/" } });
     await userEvent.hover(screen.getByRole("button", { name: "О доставке уведомлений" }));
-    expect(screen.getByRole("tooltip")).toHaveTextContent("Web Push недоступен по обычному HTTP");
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Web Push работает только по защищённому соединению");
     expect(screen.getByRole("tooltip")).toHaveTextContent("localhost");
     await userEvent.click(screen.getByRole("tab", { name: "Обслуживание" }));
     expect(screen.getByRole("heading", { name: "Обслуживание непрерывных исследований" })).toBeVisible();
@@ -619,6 +624,7 @@ describe("platform screens", () => {
   });
   it("previews CSV exclusions and duplicates before replacing the catalog selection", async () => {
     render(<MemoryRouter><RunsPage /></MemoryRouter>);
+    await openPicker();
     await screen.findByRole("checkbox", { name: "BTCUSDT (Trading)" });
     expect(screen.queryByLabelText("CSV: один символ на строку")).toBeNull();
     expect(screen.queryByRole("button", { name: "Проверить импорт" })).toBeNull();
@@ -668,7 +674,9 @@ describe("platform screens", () => {
     await userEvent.selectOptions(screen.getByLabelText("Инструмент БД"), "1");
     await screen.findByText("В БД нет свечей этого инструмента.");
     await userEvent.click(screen.getByRole("tab", { name: "Загрузка истории" }));
+    await openPicker();
     await userEvent.click(await screen.findByRole("checkbox", { name: "BTCUSDT (Trading)" }));
+    await closePicker();
     fireEvent.change(screen.getByLabelText("Начало загрузки"), { target: { value: "2026-10-10T12:00" } });
     fireEvent.change(screen.getByLabelText("Конец загрузки"), { target: { value: "2026-10-11T13:00" } });
     expect(screen.getByLabelText("Начало загрузки").closest("form")?.className).not.toMatch(/max-w-/);
@@ -685,7 +693,9 @@ describe("platform screens", () => {
     await screen.findByText("Отмена задания #9 запрошена.");
     expect(requests.some((request) => request.path === "/v1/history/backfill-jobs/9/cancel" && request.method === "POST")).toBe(true);
     await userEvent.click(screen.getByRole("tab", { name: "Текущий сбор свечей" }));
+    await openPicker();
     expect(screen.getByRole("button", { name: "Импортировать листинг для сбора" }).closest("[data-slot='card']")).toBeNull();
+    await closePicker();
     await userEvent.click(screen.getByRole("button", { name: "Включить сбор" }));
     await screen.findByText("Настройка сбора сохранена.");
     expect(requests.find((request) => request.path === "/v1/history/collection-targets/1")?.body).toEqual({ enabled: true });
@@ -694,7 +704,9 @@ describe("platform screens", () => {
   });
   it("loads heavy history panels lazily and retains their filters after switching the sidebar", async () => {
     const { container } = render(<HistoryPage />);
+    await openPicker();
     await screen.findByRole("checkbox", { name: "BTCUSDT (Trading)" });
+    await closePicker();
     expect(requests.some((request) => request.path.endsWith("/coverage-summary"))).toBe(false);
     expect(container.querySelector('[data-slot="page-sidebar"]')).toBeInTheDocument();
     expect(container.querySelector('[data-slot="segmented-list"]')).toBeNull();
@@ -726,9 +738,11 @@ describe("platform screens", () => {
     const original = globalThis.fetch;
     vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => path === "/v1/instruments" ? Promise.resolve(new Response(JSON.stringify({ instruments: [{ ...instruments[0], status: "active" }, instruments[1]] }))) : original(path, init)));
     render(<LiveInstruments />);
+    await openPicker("Выбрать live-инструменты");
     expect(await screen.findByRole("checkbox", { name: "BTCUSDT (active)" })).toBeChecked();
     expect(screen.queryByRole("checkbox", { name: "ETHUSDT (Delisted)" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Убрать все" }));
+    await closePicker();
     expect(requests.every((request) => request.method === "GET")).toBe(true);
     await userEvent.click(screen.getByRole("button", { name: "Сохранить live-список" }));
     await screen.findByText("Live-список сохранён. Состояние сканера не изменено.");

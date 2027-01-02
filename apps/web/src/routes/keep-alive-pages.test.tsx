@@ -31,6 +31,9 @@ beforeEach(() => {
     if (path.startsWith("/v1/setups/outcomes/refresh")) { refreshSignals.push(init?.signal); return Promise.resolve(refreshResponse()); }
     let data: unknown = {};
     if (path === "/v1/status") data = { platform: "ready", marketData: "ready" };
+    if (path === "/v1/instruments") data = { instruments: [] };
+    if (path === "/v1/instrument-lists/live") data = { configured: false, instruments: [] };
+    if (path === "/v1/replay-runs") data = { runs: [] };
     if (path === "/v1/settings/ui") data = { value: {} };
     if (path.startsWith("/v1/optimization-studies/actual/continuous?")) data = actualContinuousFixture(new URL(path, "http://localhost").searchParams.get("algorithmId")!);
     if (path === "/v1/algorithms" || path === "/v1/algorithms?scope=manual") data = { algorithms: [{
@@ -76,7 +79,7 @@ describe("keep-alive navigation tabs", () => {
     expect(main).toHaveClass("px-4", "sm:px-6");
     expect(main.querySelector('[data-slot="page-card"]')).toHaveAttribute("class", "min-w-0");
     expect(main.querySelector('[data-slot="page-sidebar"]')).toHaveClass("md:right-0", "md:fixed", "md:w-56");
-    await user.click(screen.getByRole("link", { name: "Обзор" }));
+    await user.click(screen.getByRole("link", { name: "Запуски" }));
     expect(main.matches(selector)).toBe(false);
     expect(main.querySelector('[data-page-path="/algorithms"]')).toHaveAttribute("hidden");
     expect(main).toHaveClass("max-w-7xl");
@@ -98,7 +101,7 @@ describe("keep-alive navigation tabs", () => {
     expect(screen.queryByRole("tab", { name: "Аналитика" })).not.toBeInTheDocument();
     expect(analyticsPosts()).toHaveLength(0);
     expect(requests.filter((path) => path.startsWith("/v1/setups/analytics/studies?"))).toHaveLength(0);
-    await user.click(screen.getByRole("link", { name: "Обзор" }));
+    await user.click(screen.getByRole("link", { name: "Настройки" }));
     expect(refreshSignals[0]?.aborted).toBe(false);
     await act(async () => { finish?.(new Response(JSON.stringify({ snapshotId: 0, observedThroughUnix: 200, processed: 1, computed: 1, updated: 1, nextCursor: null }))); await Promise.resolve(); });
     expect(analyticsPosts()).toHaveLength(0);
@@ -107,7 +110,7 @@ describe("keep-alive navigation tabs", () => {
     expect(screen.getByRole("button", { name: "Обновить результаты сетапов" })).toBe(icon);
     expect(icon).toBeEnabled(); expect(icon).toHaveAttribute("aria-busy", "false");
     expect(screen.getByText(/Результаты обновлены:/)).toHaveTextContent("обновлено 1");
-    await user.click(screen.getByRole("link", { name: "Обзор" }));
+    await user.click(screen.getByRole("link", { name: "Настройки" }));
     await user.click(screen.getByRole("link", { name: "Сетапы" }));
     expect(refreshSignals).toHaveLength(1); expect(refreshSignals[0]?.aborted).toBe(false);
     expect(analyticsPosts()).toHaveLength(1);
@@ -136,7 +139,7 @@ describe("keep-alive navigation tabs", () => {
     const options = requests.filter((path) => path.startsWith("/v1/setups/analytics/studies?"));
     expect(options).toHaveLength(1);
     expect(new URL(options[0]!, "http://localhost").searchParams.get("toUnix")).toBe(String(boot));
-    await user.click(screen.getByRole("link", { name: "Обзор" }));
+    await user.click(screen.getByRole("link", { name: "Настройки" }));
     clock.mockReturnValue((boot + 10800) * 1000);
     await user.click(screen.getByRole("link", { name: "Сетапы" }));
     expect(screen.getByLabelText("Конец")).toHaveValue("2026-11-21T12:34");
@@ -147,7 +150,7 @@ describe("keep-alive navigation tabs", () => {
     const user = userEvent.setup();
     const view = renderAppAt("/");
     const navigation = within(screen.getByRole("navigation", { name: "Основная навигация" }));
-    expect(navigation.getAllByRole("link").map((link) => link.textContent)).toEqual(["График", "Обзор", "Сетапы", "Аналитика", "Запуски", "Алгоритмы", "Профили", "Настройки", "История и сбор"]);
+    expect(navigation.getAllByRole("link").map((link) => link.textContent)).toEqual(["График", "Сетапы", "Аналитика", "Запуски", "Алгоритмы", "Профили", "Настройки", "История и сбор"]);
     const algorithmsLink = navigation.getByRole("link", { name: "Алгоритмы" });
     expect(algorithmsLink).toHaveAttribute("href", "/algorithms");
     expect(requests.filter((path) => path === "/v1/algorithms")).toHaveLength(0);
@@ -174,7 +177,7 @@ describe("keep-alive navigation tabs", () => {
     expect(addProfile).toBeInTheDocument(); expect(addProfile).not.toBeVisible();
     expect(fixedPanel).toHaveAttribute("hidden");
 
-    await user.click(navigation.getByRole("link", { name: "Обзор" }));
+    await user.click(navigation.getByRole("link", { name: "Настройки" }));
     expect(view.container.querySelector('[data-page-path="/algorithms"]')).toHaveAttribute("hidden");
     expect(addProfile).not.toBeVisible();
 
@@ -206,10 +209,9 @@ describe("keep-alive navigation tabs", () => {
     await screen.findByTestId("setups-analytics-mean");
     expect(analyticsPosts()).toHaveLength(2);
 
-    await user.click(screen.getByRole("link", { name: "Обзор" }));
+    await user.click(screen.getByRole("link", { name: "Настройки" }));
     expect(view.container.querySelector('[data-page-path="/setups"]')).toHaveAttribute("hidden");
-    expect(view.container.querySelector('[data-page-path="/"]')).not.toHaveAttribute("hidden");
-    expect(view.container.querySelector('[data-page-path="/"] [data-slot="card"]')).not.toHaveClass("max-w-2xl");
+    expect(view.container.querySelector('[data-page-path="/settings"]')).not.toHaveAttribute("hidden");
 
     await user.click(screen.getByRole("link", { name: "Сетапы" }));
     expect(view.container.querySelector('[data-page-path="/setups"]')).not.toHaveAttribute("hidden");
@@ -231,7 +233,7 @@ describe("keep-alive navigation tabs", () => {
     renderAppAt("/");
     fireEvent.scroll(window);
     await user.click(screen.getByRole("link", { name: "Сетапы" }));
-    await user.click(screen.getByRole("link", { name: "Обзор" }));
+    await user.click(screen.getByRole("link", { name: "График" }));
     expect(scrollTo).toHaveBeenCalledWith({ top: 777 });
   });
 });

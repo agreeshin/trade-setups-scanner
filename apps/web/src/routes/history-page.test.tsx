@@ -7,6 +7,9 @@ import { PENDING_HISTORY_COMMAND_KEY, type BackfillPipeline, type BackfillPlanIt
 
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); applyInterfaceSettings(DEFAULT_INTERFACE_SETTINGS); });
 
+async function openPicker() { await userEvent.click(screen.getByRole("button", { name: "Выбрать инструменты" })); }
+async function closePicker() { await userEvent.click(screen.getByRole("button", { name: "Закрыть" })); }
+
 const catalog = {
   instruments: [
     { id: 1, exchange: "bybit", category: "linear", symbol: "BTCUSDT", status: "active" },
@@ -104,10 +107,12 @@ it("imports the bybit listing, keeps the list editable and submits one confirmed
   await screen.findByText(/Выбрано инструментов: 0/);
   expect(screen.queryByText(/Лимит одного запуска/)).not.toBeInTheDocument();
   expect(screen.queryByText(/Уменьшите список/)).not.toBeInTheDocument();
+  await openPicker();
   expect(screen.getByRole("button", { name: "Импортировать текущий листинг Bybit (линейные USDT perpetual)" })).toHaveClass("max-w-full", "whitespace-normal");
   await userEvent.click(screen.getByRole("button", { name: "Импортировать текущий листинг Bybit (линейные USDT perpetual)" }));
   expect(await screen.findByText(/Импортирован текущий листинг Bybit: 2/)).toBeInTheDocument();
   expect(await screen.findByText(/Выбрано инструментов: 2/)).toBeInTheDocument();
+  await closePicker();
   fireEvent.change(screen.getByLabelText("Начало загрузки"), { target: { value: "2026-01-01T00:00" } });
   fireEvent.change(screen.getByLabelText("Конец загрузки"), { target: { value: "2026-01-02T00:00" } });
   await userEvent.click(screen.getByRole("button", { name: "Создать план загрузки (2)" }));
@@ -134,8 +139,10 @@ it("creates the full 844-instrument plan without randomUUID and retains its fall
   const posts = stubFetch({ instruments, historyResponses: ["lost", "ack"] });
   const view = render(<HistoryPage />);
   await screen.findByText(/Выбрано инструментов: 0/);
+  await openPicker();
   await userEvent.click(screen.getByRole("button", { name: "Импортировать текущий листинг Bybit (линейные USDT perpetual)" }));
   await screen.findByText(/Выбрано инструментов: 844/);
+  await closePicker();
   fireEvent.change(screen.getByLabelText("Начало загрузки"), { target: { value: "2026-05-31T00:00" } });
   fireEvent.change(screen.getByLabelText("Конец загрузки"), { target: { value: "2026-11-30T00:00" } });
   fireEvent.change(screen.getByLabelText("Конец загрузки"), { target: { value: "2026-11-30T12:00" } });
@@ -343,8 +350,10 @@ it("polls item details only while visible and aborts requests/timers when closed
 });
 
 async function prepareHistory() {
+  await openPicker();
   await userEvent.click(screen.getByRole("button", { name: "Импортировать текущий листинг Bybit (линейные USDT perpetual)" }));
   await screen.findByText(/Выбрано инструментов: 2/);
+  await closePicker();
   fireEvent.change(screen.getByLabelText("Начало загрузки"), { target: { value: "2026-01-01T00:00" } });
   fireEvent.change(screen.getByLabelText("Конец загрузки"), { target: { value: "2026-01-02T00:00" } });
 }
@@ -476,9 +485,11 @@ it("bulk-enables collection for listing-imported instruments", async () => {
   render(<HistoryPage />);
   await userEvent.click(screen.getByRole("tab", { name: "Текущий сбор свечей" }));
   expect(await screen.findByText(/Актуальность HTF неизвестна: Неподдерживаемый формат/)).toBeInTheDocument();
+  await openPicker();
   expect(screen.getByRole("button", { name: "Импортировать листинг для сбора" })).toBeEnabled();
   await userEvent.click(screen.getByRole("button", { name: "Импортировать листинг для сбора" }));
   expect(await screen.findByText(/Листинг Bybit загружен: 2 инструментов/)).toBeInTheDocument();
+  await closePicker();
   await userEvent.click(screen.getByRole("button", { name: "Включить сбор для выбранных (2)" }));
   expect(await screen.findByText(/Сбор включён для 2 инструментов/)).toBeInTheDocument();
   expect(posts.find((post) => post.url === "/v1/history/collection-targets")?.body).toEqual({ instrumentIds: [1, 2], enabled: true });
@@ -488,8 +499,10 @@ it("starts gap repairs for listing-imported instruments", async () => {
   const posts = stubFetch();
   render(<HistoryPage />);
   await userEvent.click(screen.getByRole("tab", { name: "Текущий сбор свечей" }));
+  await openPicker();
   await userEvent.click(screen.getByRole("button", { name: "Импортировать листинг для сбора" }));
   expect(await screen.findByText(/Листинг Bybit загружен: 2 инструментов/)).toBeInTheDocument();
+  await closePicker();
   await userEvent.click(screen.getByRole("button", { name: "Проверить и заполнить пропуски (2)" }));
   expect(await screen.findByText(/Создано операций ремонта пропусков: 2/)).toBeInTheDocument();
   expect(posts.find((post) => post.url === "/v1/history/gap-repairs")?.body).toEqual({ instrumentIds: [1, 2] });

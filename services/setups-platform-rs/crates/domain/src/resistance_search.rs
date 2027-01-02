@@ -319,7 +319,26 @@ pub fn resistance_short_fields() -> Value {
             DivergenceMaxDistance => ("Maximum anchor distance", "bars", json!(1), json!(setups_indicators::MAX_WINDOW), json!([30,60,120])),
             DivergenceMinMultiplicity => ("Minimum multiplicity", "", json!(1), json!(32), json!([1,2,3])),
         };
+        let description = match coordinate {
+            ApproachDistancePct => "Насколько близко цена должна подойти к уровню сопротивления, чтобы искать сетап.",
+            MinScore => "Минимальная оценка силы сетапа, при которой он допускается.",
+            CooldownMinutes => "Минимальный перерыв между сетапами по одному инструменту.",
+            RequireDivergence => "Требовать медвежье расхождение цены и индикатора RSI перед входом.",
+            PivotLeftMinutes => "Сколько минут слева от экстремума нужно для его подтверждения.",
+            PivotRightMinutes => "Сколько минут справа от экстремума нужно для его подтверждения.",
+            PivotConfirmationMinutes => "Сколько минут ждать после экстремума, чтобы считать его подтверждённым.",
+            ImbalanceTimeframes => "Периоды графика, на которых ищутся зоны дисбаланса.",
+            ImbalanceMinWidthPercent => "Минимальная ширина зоны дисбаланса, чтобы она учитывалась.",
+            DivergenceTimeframes => "Периоды графика, на которых ищется расхождение цены и RSI.",
+            DivergenceLength => "Число свечей для расчёта RSI. Чем больше период, тем плавнее индикатор.",
+            DivergenceLeftBars => "Сколько свечей слева нужна для подтверждения вершины или впадины.",
+            DivergenceRightBars => "Сколько свечей справа нужна для подтверждения вершины или впадины.",
+            DivergenceMaxLag => "Максимальное допустимое отставание экстремума RSI от экстремума цены.",
+            DivergenceMaxDistance => "Максимальное расстояние между сравниваемыми экстремумами цены и RSI.",
+            DivergenceMinMultiplicity => "Сколько раз должно встретиться расхождение, чтобы оно засчиталось.",
+        };
         let mut field = json!({"key":coordinate,"pointer":coordinate.pointer(),"label":label,"unit":unit,
+            "description":description,
             "default":defaults.pointer(coordinate.pointer()).expect("declared resistance coordinate"),
             "optimization":{"enabledByDefault":matches!(coordinate,ApproachDistancePct|MinScore|CooldownMinutes|RequireDivergence),"values":values,"maxChoices":MAX_COORDINATE_CHOICES}});
         match coordinate.kind() {

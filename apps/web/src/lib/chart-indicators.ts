@@ -46,9 +46,9 @@ export type DivergenceParams = Record<"length" | "leftBars" | "rightBars" | "max
 export interface IndicatorPresentation extends Partial<DivergencePresentation> { color: string; width: number; lineStyle: IndicatorLineStyle; overbought: number; oversold: number; imbalanceStyles?: ImbalanceStyles; triangleStyle?: TrianglePresentation }
 export interface DivergencePresentation { bullishColor: string; bearishColor: string; bullishOpacity: number; bearishOpacity: number }
 export interface ChartIndicator { computation: IndicatorComputation; visible: boolean; presentation: IndicatorPresentation }
-export type IndicatorParameter = { name: string; kind: "integer" | "number"; default: number; minimum: number; maximum: number }
-  | { name: "timeframes"; kind: "timeframes"; default: ChartTimeframe[]; choices?: ChartTimeframe[] }
-  | { name: string; kind: "boolean"; default: boolean };
+export type IndicatorParameter = { name: string; kind: "integer" | "number"; default: number; minimum: number; maximum: number; description?: string }
+  | { name: "timeframes"; kind: "timeframes"; default: ChartTimeframe[]; choices?: ChartTimeframe[]; description?: string }
+  | { name: string; kind: "boolean"; default: boolean; description?: string };
 export interface IndicatorDefinition {
   id: IndicatorId; name?: string; version: 1 | 2; parameters: IndicatorParameter[];
   input: { timeframe: string; chartTimeframes: ChartTimeframe[] };

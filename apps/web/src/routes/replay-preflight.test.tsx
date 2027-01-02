@@ -216,7 +216,9 @@ it("aborts preflight on edits and ignores an aborted late response", async () =>
 it("invalidates a ready preview on selection change", async () => {
   mockApi(); await openForm(); await userEvent.click(screen.getByRole("button", { name: "Проверить данные" }));
   await screen.findByRole("button", { name: "Запустить проверенный расчёт" });
+  await userEvent.click(screen.getByRole("button", { name: "Выбрать инструменты" }));
   await userEvent.click(screen.getByRole("button", { name: "Убрать все" }));
+  await userEvent.click(screen.getByRole("button", { name: "Закрыть" }));
   expect(screen.queryByRole("button", { name: "Запустить проверенный расчёт" })).not.toBeInTheDocument();
 });
 it("aborts an in-flight preflight on unmount", async () => {

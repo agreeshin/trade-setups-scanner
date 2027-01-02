@@ -48,7 +48,6 @@ export function AppLayout() {
   return (
     <AppFrame viewport={pathname === "/chart"} navigation={<>
       <Button asChild variant="navigation" size="sm"><NavLink to="/chart" end>График</NavLink></Button>
-      <Button asChild variant="navigation" size="sm"><NavLink to="/" end>Обзор</NavLink></Button>
       <Button asChild variant="navigation" size="sm"><NavLink to="/setups" end>Сетапы</NavLink></Button>
       <Button asChild variant="navigation" size="sm"><NavLink to="/analytics" end>Аналитика</NavLink></Button>
       <Button asChild variant="navigation" size="sm"><NavLink to="/runs">Запуски</NavLink></Button>
