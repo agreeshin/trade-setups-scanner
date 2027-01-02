@@ -66,7 +66,7 @@ function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { i
         const instrument = instruments.find((item) => item.id === pin.instrumentId);
         const name = instrument?.symbol ?? `#${pin.instrumentId}`;
         const setColor = (color: string | null) => onPins(pins.map(item => item === pin ? { ...item, color } : item));
-        return <li key={pin.instrumentId} data-drop={target === index} className={`flex items-center border border-transparent px-0.5 data-[drop=true]:border-ring data-[drop=true]:bg-accent ${selectedId === pin.instrumentId ? "bg-muted" : ""}`}>
+        return <li key={pin.instrumentId} data-drop={target === index} className={`flex items-center border border-transparent px-0 data-[drop=true]:border-ring data-[drop=true]:bg-accent ${selectedId === pin.instrumentId ? "bg-muted" : ""}`}>
           <ColorPicker defaultValue={pin.color ?? ""} onColorChange={setColor} onClear={pin.color ? () => setColor(null) : undefined}
             trigger={<Button variant="ghost" size="icon" className="size-6 rounded-none" aria-label={`Цвет флажка ${name}`} title={`Цвет флажка ${name}`}>
               <Flag aria-hidden="true" className="size-3.5" fill={pin.color ?? "none"} stroke={pin.color ?? "currentColor"} />
@@ -266,7 +266,7 @@ function WorkspaceChartPage({ target }: { target?: ChartWorkspaceTargetContext }
         <CandleChart key={`${selected.id}:${timeframe}:${workspace.generation}:${zoomRevision}`} instrument={selected} timeframe={timeframe} savedView={savedView} controlsRef={controlsRef} onViewChange={saveView} indicators={document.indicators} indicatorRatio={document.rsiPanelRatio} onIndicatorRatioChange={saveIndicatorRatio} exactInitialView={exactInitialView} />
         </div>
       </>}
-      <aside aria-label="Закреплённые инструменты" className="hidden min-h-0 w-60 shrink-0 flex-col border-l border-input/60 bg-card p-2 md:flex">{watchlist}</aside>
+      <aside aria-label="Закреплённые инструменты" className="hidden min-h-0 w-60 shrink-0 flex-col border-l border-input/60 bg-card py-2 md:flex">{watchlist}</aside>
     </div>
   </section>;
 }

@@ -270,9 +270,13 @@ export function ChartIndicatorsDialog({ indicators, onChange, timeframe }: { ind
     return () => controller.abort();
   }, [open, active, retry]);
   const maximum = Math.min(MAX_CHART_INDICATORS, catalogs?.v2.limits.maxInstances ?? MAX_CHART_INDICATORS);
+  useEffect(() => {
+    if (!open || !active || !catalogs) return;
+    document.querySelector<HTMLButtonElement>('[data-slot="dialog-content"] [data-testid="indicator-add-first"]')?.focus();
+  }, [open, active, catalogs]);
   return <Dialog open={open && active} onOpenChange={setOpen}>
     <DialogTrigger asChild><Button variant="ghost" size="sm" className="h-8 gap-1 px-2 text-xs" aria-label="Индикаторы"><SlidersHorizontal className="size-3.5" aria-hidden="true" />Индикаторы{indicators.length > 0 ? ` (${indicators.length})` : ""}</Button></DialogTrigger>
-    <DialogContent className="sm:max-w-xl">
+    <DialogContent tabIndex={-1} className="sm:max-w-xl" onOpenAutoFocus={(event) => { event.preventDefault(); document.querySelector<HTMLElement>('[data-slot="dialog-content"]')?.focus(); }}>
       <DialogHeader><DialogTitle>Индикаторы</DialogTitle><DialogDescription>Общие для всех инструментов. Сохраняются в вашем рабочем месте; скрытие оставляет валидные настройки.</DialogDescription></DialogHeader>
       {error ? <Alert role="alert" variant="destructive">{error}<Button variant="outline" size="sm" onClick={() => { setError(null); setRetry((value) => value + 1); }}>Повторить каталог</Button></Alert> : !catalogs ? <p role="status">Загрузка каталога…</p> : null}
       <div className="overflow-x-auto rounded-md border border-input/60">
@@ -284,7 +288,7 @@ export function ChartIndicatorsDialog({ indicators, onChange, timeframe }: { ind
             const unavailable = catalogs && (!definition || !supported) ? `Версия ${version ? `v${version}` : "индикатора"} или таймфрейм ${timeframe} недоступны.` : null;
             return <TableRow key={key}>
               <TableCell><span className="font-medium">{label}</span>{unavailable && <p className="text-xs text-muted-foreground">{unavailable}</p>}</TableCell>
-              <TableCell className="text-right"><Button type="button" variant="outline" size="icon" className="size-8" aria-label={`Добавить ${label}`} disabled={!definition || !supported || indicators.length >= maximum} onClick={() => { if (definition && indicators.length < maximum) onChange([...indicators, createChartIndicator(definition, randomRequestId())]); }}><Plus className="size-4" aria-hidden="true" /></Button></TableCell>
+              <TableCell className="text-right"><Button data-testid={addButtons[0]?.key === key ? "indicator-add-first" : undefined} type="button" variant="outline" size="icon" className="size-8" aria-label={`Добавить ${label}`} disabled={!definition || !supported || indicators.length >= maximum} onClick={() => { if (definition && indicators.length < maximum) onChange([...indicators, createChartIndicator(definition, randomRequestId())]); }}><Plus className="size-4" aria-hidden="true" /></Button></TableCell>
             </TableRow>;
           })}</TableBody>
         </Table>

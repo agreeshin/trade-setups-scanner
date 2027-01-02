@@ -21,7 +21,7 @@ export function PageSidebar<T extends string>({ label, items, value, onValueChan
   }
   return <SidebarContext.Provider value={{ id, selected: value, visited: acceptedVisitState.visited }}>
     <div data-slot="page-sidebar-layout" className={items.length ? "grid min-w-0 gap-6" : "min-w-0"}>
-      {items.length > 0 && <aside data-slot="page-sidebar" className="min-w-0 rounded-none border-b border-input/60 pb-4 md:fixed md:inset-y-0 md:right-0 md:z-10 md:w-56 md:overflow-y-auto md:border-b-0 md:border-l md:bg-card md:px-4 md:pb-6 md:pt-[calc(var(--app-header-height,5rem)+1rem)]">
+      {items.length > 0 && <aside data-slot="page-sidebar" className="min-w-0 rounded-none border-b border-input/60 pb-4 md:fixed md:inset-y-0 md:right-0 md:z-10 md:w-56 md:overflow-y-auto md:border-b-0 md:border-l md:bg-card md:px-0 md:pb-6 md:pt-[calc(var(--app-header-height,5rem)+1rem)]">
         <div role="tablist" aria-label={label} aria-orientation="vertical" className="grid gap-0">
           {items.map((item, index) => <Button key={item.id} type="button" variant="navigation" role="tab"
             id={`${id}-tab-${item.id}`} aria-controls={`${id}-panel-${item.id}`} aria-selected={value === item.id}
