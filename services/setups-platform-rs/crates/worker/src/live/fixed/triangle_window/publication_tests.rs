@@ -1952,16 +1952,23 @@ async fn delayed_closes<const B: bool>(mut engine: Engine<B>, stored: &Value, si
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16 load test"]
 async fn repeated_incomplete_windows() {
-    check_incomplete_windows(false).await;
+    check_incomplete_windows(0).await;
 }
 
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16 load test"]
 async fn dense_multiframe_tail() {
-    check_incomplete_windows(true).await;
+    check_incomplete_windows(1).await;
 }
 
-async fn check_incomplete_windows(with_tail: bool) {
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16 load test"]
+async fn late_group_during_active_history() {
+    check_incomplete_windows(55).await;
+}
+
+async fn check_incomplete_windows(ready_tail: i64) {
+    let with_tail = ready_tail > 0;
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
     let pool = &db.pool;
@@ -1981,7 +1988,7 @@ async fn check_incomplete_windows(with_tail: bool) {
     setups_db::settings_set(pool, &format!("algorithm:{id}"), &stored).await.unwrap();
     let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "1".into(), None, Value::Null);
     let end = chrono::Utc::now().timestamp().div_euclid(3600) * 3600;
-    let total = if with_tail { 825 } else { 824 };
+    let total = if ready_tail == 55 { 120 } else { 824 + ready_tail };
     let items: Vec<_> = (1..=total).map(|id| CatalogInstrument {
         id, exchange: "fixture".into(), category: "linear".into(), symbol: format!("GAP{id}"), status: "active".into(),
     }).collect();
@@ -1989,26 +1996,52 @@ async fn check_incomplete_windows(with_tail: bool) {
         let step = timeframe_seconds(&frame.timeframe).unwrap();
         eprintln!("{} bars={}", frame.timeframe, frame.bars);
         sqlx::query("insert into aggregated_candles select i,$1,t,t+$2,70,72,68,70,1,
-            ($2/60)::int-case when i<=824 and t=$3-100*$2 then 1 else 0 end,($2/60)::int,
+            ($2/60)::int-case when i<=$6 and t=$3-100*$2 then 1 else 0 end,($2/60)::int,
             jsonb_build_object('highTimeUnix',t,'lowTimeUnix',t),1,now()
-            from generate_series(1,$5::int)i cross join generate_series($4::bigint,$3::bigint-$2::bigint,$2::bigint)t")
-            .bind(&frame.timeframe).bind(step).bind(end).bind(frame.start_unix).bind(total).execute(pool).await.unwrap();
+            from generate_series(1,$5::bigint)i cross join generate_series($4::bigint,$3::bigint-$2::bigint,$2::bigint)t")
+            .bind(&frame.timeframe).bind(step).bind(end).bind(frame.start_unix).bind(total).bind(total-ready_tail).execute(pool).await.unwrap();
     }
     sqlx::raw_sql("create index on aggregated_candles(instrument_id,timeframe,open_time_unix); analyze aggregated_candles").execute(pool).await.unwrap();
     if with_tail {
         for event in figure_window::<true>(end, 12, 12) {
             let bar = event.bar.unwrap();
-            let updated = sqlx::query("update aggregated_candles set open=$1::text::numeric,close=$1::text::numeric,high=$2::text::numeric,low=$3::text::numeric where instrument_id=825 and timeframe='15m' and open_time_unix=$4")
+            let updated = sqlx::query("update aggregated_candles set open=$1::text::numeric,close=$1::text::numeric,high=$2::text::numeric,low=$3::text::numeric where instrument_id=$5::bigint and timeframe='15m' and open_time_unix=$4")
                 .bind(bar.close.to_string()).bind(bar.high.to_string()).bind(bar.low.to_string())
-                .bind(end + 3 * (event.open_at - end)).execute(pool).await.unwrap();
+                .bind(end + 3 * (event.open_at - end)).bind(total).execute(pool).await.unwrap();
             assert_eq!(updated.rows_affected(), 1);
         }
     }
     let stop = AtomicBool::new(false);
     let settings = std::slice::from_ref(&stored);
+    engine.lease = Some((Box::new(|| Some(Box::new(()))), 4));
+    if ready_tail == 55 {
+        // Model the post-poll state: older gaps plus late cursors without pending.
+        for (group, from) in [(&items[..65], end - 2700), (&items[..], end - 900)] {
+            engine.admit(group, from);
+            engine.admit_durable(group, from, settings, &stop).await.unwrap();
+        }
+        let mut history = (0, 0);
+        let started = Instant::now();
+        engine.recover(&items, end + 60, settings, &stop, &mut history).await.unwrap();
+        assert_eq!(history, (end - 1800, 65));
+        let first = started.elapsed();
+        engine.recover(&items, end + 60, settings, &stop, &mut history).await.unwrap();
+        assert_eq!(history, (end - 1800, 65));
+        for id in 66..=120 {
+            let state = &engine.detectors[0].states[&id];
+            assert_eq!(state.committed_open, end);
+            assert!(state.pending.is_empty());
+        }
+        let rows = sqlx::query_scalar::<_, String>("select symbol from live_setups").fetch_all(pool).await.unwrap();
+        assert_eq!(rows, ["GAP120"]);
+        eprintln!("history={first:?} group SQL visible={:?}", started.elapsed());
+        engine.recover(&items, end + 60, settings, &stop, &mut history).await.unwrap();
+        assert_eq!(history, (end - 900, 65));
+        db.close().await;
+        return;
+    }
     engine.admit(&items, end - 60);
     engine.admit_durable(&items, end - 60, settings, &stop).await.unwrap();
-    engine.lease = Some((Box::new(|| Some(Box::new(()))), 4));
     engine.recovery_resume = Some(Instant::now() + Duration::from_secs(300));
     let mut history = (0, 0);
     let start = Instant::now();
