@@ -2132,6 +2132,28 @@ async fn fresh_locked_prefix() -> Result<(), Error> {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
+async fn live_admission_prefix() -> Result<(), Error> {
+    use market_data::storage::targets::{admit_live, reconcile_live};
+    with_connections(async |db, _| {
+        let schema: String = sqlx::query_scalar("SELECT current_schema()").fetch_one(&mut *db).await?;
+        let options = std::env::var("TEST_DATABASE_URL").unwrap().parse::<sqlx::postgres::PgConnectOptions>()?.options([("search_path", schema.as_str())]);
+        let pool = sqlx::PgPool::connect_with(options).await?;
+        sqlx::raw_sql("INSERT INTO instruments(exchange_id,category,symbol) SELECT 1,'linear','S'||n FROM generate_series(3,17) n;
+            INSERT INTO collection_targets(instrument_id,enabled) SELECT id,true FROM instruments ON CONFLICT(instrument_id) DO UPDATE SET enabled=true").execute(&pool).await?;
+        let now = minute(1).timestamp();
+        reconcile_live(&pool, now).await?;
+        sqlx::query("UPDATE aggregation_jobs SET updated_at=to_timestamp(instrument_id),
+            checkpoint=jsonb_set(checkpoint,'{live,admitted}',to_jsonb(instrument_id<=16)) WHERE kind='live'").execute(&pool).await?;
+        assert!(admit_live(&pool, Default::default(), now).await?);
+        assert!(sqlx::query_scalar::<_, bool>("SELECT (checkpoint#>>'{live,admitted}')::boolean FROM aggregation_jobs WHERE kind='live' AND instrument_id=17").fetch_one(&pool).await?);
+        assert!(!admit_live(&pool, Default::default(), now).await?);
+        pool.close().await;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL and CREATE SCHEMA"]
 async fn live_bootstrap() -> Result<(), Error> {
     use market_data::storage::targets::reconcile_live;
     with_connections(async |db,_| {

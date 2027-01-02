@@ -60,11 +60,12 @@ pub async fn claim_live(
         ));
     }
     const FULL: &str = include_str!("claim_live.sql");
-    // Bound checkpoint checks when PostgreSQL would sort the entire live queue.
+    // Keep bootstrap jobs from filling all fresh candidate slots.
     static PREFIX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         FULL.replace(
             "/* fresh_prefix */",
-            "AND j.id IN (SELECT id FROM aggregation_jobs WHERE kind='live' ORDER BY updated_at,id LIMIT 16)",
+            "AND j.id IN (SELECT id FROM aggregation_jobs WHERE kind='live' AND status IN ('queued','running')
+                AND coalesce(checkpoint#>>'{live,phase}','fresh')='fresh' ORDER BY updated_at,id LIMIT 16)",
         )
     });
     let fresh = matches!(lane, LiveLane::Fresh);

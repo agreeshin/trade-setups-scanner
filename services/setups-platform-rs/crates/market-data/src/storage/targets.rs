@@ -85,14 +85,32 @@ pub(super) async fn admit_live_on(
     sqlx::query("SELECT pg_advisory_xact_lock(716243921)")
         .execute(&mut *tx)
         .await?;
-    let Some(job)=sqlx::query("SELECT j.id::text,j.instrument_id,j.timeframes,j.checkpoint,j.cursor_unix,j.from_unix,j.effective_from_unix
+    const FULL: &str = "SELECT j.id::text,j.instrument_id,j.timeframes,j.checkpoint,j.cursor_unix,j.from_unix,j.effective_from_unix
         FROM aggregation_jobs j JOIN collection_targets c USING(instrument_id)
         LEFT JOIN instrument_watermarks w USING(instrument_id)
         WHERE j.kind='live' AND (j.status='queued' OR (j.status='running' AND j.lease_until<now()))
           AND c.enabled AND NOT coalesce((checkpoint#>>'{live,admitted}')::boolean,false)
           AND (coalesce(checkpoint#>>'{live,phase}','fresh')<>'fresh' OR extract(epoch FROM w.latest_open_time)+60-j.cursor_unix>$1)
           AND (j.not_before<=now() OR extract(epoch FROM w.latest_open_time)+60>j.cursor_unix)
-        ORDER BY j.updated_at,j.id LIMIT 1 FOR UPDATE OF j").bind((limits.page_size*60).max(120)).fetch_optional(&mut *tx).await? else {tx.commit().await?;return Ok(false)};
+          /* admission_prefix */
+        ORDER BY j.updated_at,j.id LIMIT 1 FOR UPDATE OF j";
+    static PREFIX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        FULL.replace(
+            "/* admission_prefix */",
+            "AND j.id IN (SELECT id FROM aggregation_jobs WHERE kind='live' AND status IN ('queued','running')
+                ORDER BY updated_at,id LIMIT 16)",
+        )
+    });
+    let lag = (limits.page_size * 60).max(120);
+    let mut job = sqlx::query(&PREFIX).bind(lag).fetch_optional(&mut *tx).await?;
+    // The oldest jobs may already be admitted or waiting for data.
+    if job.is_none() {
+        job = sqlx::query(FULL).bind(lag).fetch_optional(&mut *tx).await?;
+    }
+    let Some(job) = job else {
+        tx.commit().await?;
+        return Ok(false);
+    };
     let current = now - now.rem_euclid(60);
     let mut cp: serde_json::Value = job.try_get("checkpoint")?;
     let frames: Vec<String> = job.try_get("timeframes")?;

@@ -20,6 +20,6 @@ SELECT CASE
             AND (checkpoint->'live'->>'phase'<>'fresh' OR
                 extract(epoch FROM w.latest_open_time)+60-j.cursor_unix>greatest(120,$9::bigint*60))
     ) THEN 'aggregation_capacity'
-    WHEN (SELECT count(DISTINCT instrument_id)>=$8::bigint AND NOT coalesce(bool_or(instrument_id=$1::int),false)
-        FROM aggregation_targets) THEN 'target_limit'
+    WHEN EXISTS (SELECT FROM aggregation_targets WHERE instrument_id=$1::int) THEN NULL
+    WHEN (SELECT count(DISTINCT instrument_id) FROM aggregation_targets)>=$8::bigint THEN 'target_limit'
 END FROM derived,raw
