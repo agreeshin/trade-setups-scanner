@@ -1952,6 +1952,16 @@ async fn delayed_closes<const B: bool>(mut engine: Engine<B>, stored: &Value, si
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16 load test"]
 async fn repeated_incomplete_windows() {
+    check_incomplete_windows(false).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16 load test"]
+async fn dense_multiframe_tail() {
+    check_incomplete_windows(true).await;
+}
+
+async fn check_incomplete_windows(with_tail: bool) {
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
     let pool = &db.pool;
@@ -1961,25 +1971,39 @@ async fn repeated_incomplete_windows() {
     stored["params"]["maxBars"] = json!(360);
     stored["params"]["maxPoleBars"] = json!(10);
     stored["params"]["atrPeriod"] = json!(14);
+    if with_tail {
+        stored["params"]["gapLeftMinutes"] = json!(60);
+        stored["params"]["gapRightMinutes"] = json!(60);
+    }
     let params = super::super::triangle_frames::decode_params::<true>(&stored).unwrap().unwrap();
     let id = params.identity().algorithm_id;
     setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
     setups_db::settings_set(pool, &format!("algorithm:{id}"), &stored).await.unwrap();
     let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "1".into(), None, Value::Null);
     let end = chrono::Utc::now().timestamp().div_euclid(3600) * 3600;
-    let items: Vec<_> = (1..=824).map(|id| CatalogInstrument {
+    let total = if with_tail { 825 } else { 824 };
+    let items: Vec<_> = (1..=total).map(|id| CatalogInstrument {
         id, exchange: "fixture".into(), category: "linear".into(), symbol: format!("GAP{id}"), status: "active".into(),
     }).collect();
     for frame in engine.frames(end).unwrap() {
         let step = timeframe_seconds(&frame.timeframe).unwrap();
         eprintln!("{} bars={}", frame.timeframe, frame.bars);
         sqlx::query("insert into aggregated_candles select i,$1,t,t+$2,70,72,68,70,1,
-            ($2/60)::int-case when t=$3-100*$2 then 1 else 0 end,($2/60)::int,
+            ($2/60)::int-case when i<=824 and t=$3-100*$2 then 1 else 0 end,($2/60)::int,
             jsonb_build_object('highTimeUnix',t,'lowTimeUnix',t),1,now()
-            from generate_series(1,824)i cross join generate_series($4::bigint,$3::bigint-$2::bigint,$2::bigint)t")
-            .bind(&frame.timeframe).bind(step).bind(end).bind(frame.start_unix).execute(pool).await.unwrap();
+            from generate_series(1,$5::int)i cross join generate_series($4::bigint,$3::bigint-$2::bigint,$2::bigint)t")
+            .bind(&frame.timeframe).bind(step).bind(end).bind(frame.start_unix).bind(total).execute(pool).await.unwrap();
     }
     sqlx::raw_sql("create index on aggregated_candles(instrument_id,timeframe,open_time_unix); analyze aggregated_candles").execute(pool).await.unwrap();
+    if with_tail {
+        for event in figure_window::<true>(end, 12, 12) {
+            let bar = event.bar.unwrap();
+            let updated = sqlx::query("update aggregated_candles set open=$1::text::numeric,close=$1::text::numeric,high=$2::text::numeric,low=$3::text::numeric where instrument_id=825 and timeframe='15m' and open_time_unix=$4")
+                .bind(bar.close.to_string()).bind(bar.high.to_string()).bind(bar.low.to_string())
+                .bind(end + 3 * (event.open_at - end)).execute(pool).await.unwrap();
+            assert_eq!(updated.rows_affected(), 1);
+        }
+    }
     let stop = AtomicBool::new(false);
     let settings = std::slice::from_ref(&stored);
     engine.admit(&items, end - 60);
@@ -1989,9 +2013,17 @@ async fn repeated_incomplete_windows() {
     let mut history = (0, 0);
     let start = Instant::now();
     let sql = engine.scan.sql;
-    for last in [200, 400, 600, 800, 824, 0] {
+    for last in [200, 400, 600, 800, total, 0] {
         engine.recover(&items, end + 60, settings, &stop, &mut history).await.unwrap();
         assert_eq!(engine.fresh_cursor.1, last);
+        if with_tail && last == total {
+            let rows = sqlx::query_scalar::<_, String>("select symbol from live_setups").fetch_all(pool).await.unwrap();
+            eprintln!("multiframe SQL visible {:?} reads={}", start.elapsed(), engine.scan.sql - sql);
+            assert_eq!(rows, ["GAP825"]);
+            assert_eq!(engine.detectors[0].states.values().filter(|s| !s.pending.is_empty()).count(), 824);
+            db.close().await;
+            return;
+        }
     }
     eprintln!("elapsed={:?} reads={}", start.elapsed(), engine.scan.sql - sql);
     assert!(items.iter().all(|i| engine.detectors[0].states[&i.id].pending == [(end, end)]));
