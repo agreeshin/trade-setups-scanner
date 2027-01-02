@@ -259,7 +259,7 @@ pub fn catalog(triangle_version: u16) -> Catalog {
             },
             Definition {
                 id: "imbalance", version: 1, name: None,
-                parameters: vec![serde_json::json!({"name":"timeframes","kind":"timeframes","default":["1h","4h","1d","1w"],"choices":IMBALANCE_TIMEFRAMES}), serde_json::json!({"name":"minWidthPercent","kind":"number","default":1,"minimum":0,"maximum":10000})],
+                parameters: vec![serde_json::json!({"name":"timeframes","kind":"timeframes","default":["1h","4h","1d","1w"],"choices":IMBALANCE_TIMEFRAMES,"description":"Периоды графика, на которых ищутся зоны дисбаланса."}), serde_json::json!({"name":"minWidthPercent","kind":"number","default":1,"minimum":0,"maximum":10000,"description":"Минимальная ширина зоны дисбаланса, чтобы она учитывалась."})],
                 input: input("1m", "explicit_gap_then_new_warmup"),
                 outputs: vec![output("imbalance-segments", "objects", "quote", "price_overlay", true)],
                 presentation_defaults: Presentation { color: "#ef4444", width: 1, line_style: "dashed", overbought: None, oversold: None, scale_min: None, scale_max: None, show_divergences: false, based_on_price_extrema: false, show_bollinger_bands: false, multiplier: None, bullish_color: None, bearish_color: None, bullish_opacity: None, bearish_opacity: None },
