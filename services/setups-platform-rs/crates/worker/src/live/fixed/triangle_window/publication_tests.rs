@@ -1839,9 +1839,28 @@ async fn check_polling_then_recovery(case: RetryCase) {
         db.close().await;
         return;
     }
+    sqlx::raw_sql("create table aggregation_targets(instrument_id bigint,timeframe text,enabled boolean,revision bigint);
+        create table instrument_watermarks(instrument_id bigint,latest_open_time timestamptz);
+        create table aggregation_jobs(idempotency_key text,status text,kind text,instrument_id bigint,
+            timeframes text[],from_unix bigint,to_unix bigint,checkpoint jsonb);
+        insert into aggregation_targets values(201,'5m',true,7)").execute(pool).await.unwrap();
+    sqlx::query("insert into instrument_watermarks values(201,to_timestamp($1))").bind((end-60) as f64).execute(pool).await.unwrap();
+    sqlx::query("insert into aggregation_jobs(status,kind,instrument_id,checkpoint) values('running','live',201,$1)")
+        .bind(json!({"live":{"floors":{"5m":end}}})).execute(pool).await.unwrap();
+    let queue = pool.clone();
     let app = Router::new().route("/v1/instruments", get(move || {
         let body = json!({"instruments":[item]});
         async move { Json(body) }
+    })).route("/v1/aggregates/jobs", axum::routing::post(move |Json(body): Json<Value>| {
+        let queue = queue.clone();
+        async move {
+            sqlx::query("insert into aggregation_jobs values($1,'queued','history',$2,$3,$4,$5,null)")
+                .bind(body["idempotencyKey"].as_str().unwrap()).bind(body["instrumentId"].as_i64().unwrap())
+                .bind(serde_json::from_value::<Vec<String>>(body["timeframes"].clone()).unwrap())
+                .bind(body["fromUnix"].as_i64().unwrap()).bind(body["toUnix"].as_i64().unwrap())
+                .execute(&queue).await.unwrap();
+            axum::http::StatusCode::ACCEPTED
+        }
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let market = Arc::new(MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture"));
@@ -1855,6 +1874,9 @@ async fn check_polling_then_recovery(case: RetryCase) {
     let observe = async {
         let mut times = Vec::new();
         tokio::time::sleep(READINESS_MAX).await;
+        let keys = sqlx::query_scalar::<_, String>("select idempotency_key from aggregation_jobs where kind='history'")
+            .fetch_all(pool).await.unwrap();
+        assert_eq!(keys, [format!("live-warmup:window:201:5m:{}:{end}:7", end-300)]);
         assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 0);
         insert_event(pool, &last).await;
         loop {
