@@ -35,8 +35,19 @@ describe("Dialog", () => {
       <p>тело списка</p>
     </DialogContent></Dialog>);
     expect(screen.getByRole("dialog", { name: "Длинный список" })).toBeVisible();
-    expect(document.querySelector('[data-slot="dialog-header"]')).toHaveClass("sticky", "top-0");
-    expect(document.querySelector('[data-slot="dialog-content"]')).toHaveClass("overflow-y-auto", "overscroll-contain");
+    expect(document.querySelector('[data-slot="dialog-header"]')).toHaveClass("sticky", "top-0", "bg-card");
+    // The content box is the only scroller: no top padding (so the header pins flush) and children keep their height.
+    const content = document.querySelector('[data-slot="dialog-content"]')!;
+    expect(content).toHaveClass("overflow-y-auto", "overscroll-contain", "[&>*]:shrink-0", "px-5", "pb-5", "sm:px-6", "sm:pb-6");
+    expect(content).not.toHaveClass("p-5", "sm:p-6", "pt-5");
+    // The close control is sticky and first in flex order (yet last in DOM, so focus/tab order of the
+    // content is unchanged), so it never scrolls away from the corner.
+    const close = screen.getByRole("button", { name: "Закрыть" });
+    expect(content).toContainElement(close);
+    expect(content.lastElementChild).toBe(close);
+    expect(close).toHaveClass("sticky", "top-3", "self-end", "order-first");
+    expect(content.firstElementChild).toBe(document.querySelector('[data-slot="dialog-header"]'));
+    expect(screen.getByText("тело списка")).toBeVisible();
   });
 
   it("closes via the explicit close button", async () => {
