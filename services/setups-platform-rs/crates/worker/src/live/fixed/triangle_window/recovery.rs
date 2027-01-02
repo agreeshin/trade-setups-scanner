@@ -318,13 +318,26 @@ impl<const B: bool> Engine<B> {
         after: &mut (i64, i64),
     ) -> Result<(), WorkerError> {
         // Keep the historical backoff, but don't spend a fresh signal's TTL on it.
-        let fresh_only = self.recovery_resume.is_some_and(|until| Instant::now() < until);
-        if fresh_only && !self.boundary(minute)? {
+        let paused = self.recovery_resume.is_some_and(|until| Instant::now() < until);
+        // The first retry can start after the closing minute, before any cursor exists.
+        let mut close = i64::MIN;
+        for frame in self.frames(minute)? {
+            let step = timeframe_seconds(&frame.timeframe)?;
+            close = close.max(minute - (minute - frame.start_unix).rem_euclid(step));
+        }
+        let cooling = self.fresh_retry.is_some_and(|(at, until)| at == close && Instant::now() < until);
+        if paused && cooling {
             return Ok(());
         }
-        if !fresh_only && self.recovery_resume.take().is_some() {
+        let fresh_only = paused || (self.fresh_turn && !cooling);
+        let minute = if fresh_only { close } else { minute };
+        if !paused && self.recovery_resume.take().is_some() {
             *after = (0, 0);
         }
+        // A fresh attempt must neither skip history nor monopolize retries on failure.
+        self.fresh_turn = false;
+        let history_cursor = after;
+        let after = if fresh_only { self.fresh_cursor } else { *history_cursor };
         let mut at = i64::MAX;
         for item in items {
             if !self.states.contains_key(&item.id) {
@@ -336,7 +349,9 @@ impl<const B: bool> Engine<B> {
                 };
                 let lower = (after.0 + if item.id > after.1 { 0 } else { 60 }).max(s.emit_from + 60);
                 if fresh_only {
-                    if lower <= minute && s.pending.last().is_some_and(|&(a, b)| a <= minute && minute <= b) {
+                    // A late bar can leave the cursor behind without a pending entry.
+                    if lower <= minute && (minute > s.committed_open
+                        || s.pending.last().is_some_and(|&(a, b)| a <= minute && minute <= b)) {
                         at = minute;
                         break;
                     }
@@ -352,22 +367,34 @@ impl<const B: bool> Engine<B> {
                 }
             }
         }
+        // History may reach the same close before the fresh retry is due.
+        if cooling && at == close {
+            return Ok(());
+        }
         if at > minute {
-            if !fresh_only && after.0 != 0 {
+            if fresh_only {
+                // Skip one status tick only after a nonempty sweep of this close.
+                if self.fresh_cursor.0 == close {
+                    self.fresh_retry = Some((close, Instant::now() + STATUS_POLL * 2));
+                }
+                self.fresh_cursor = (0, 0);
+                return Ok(());
+            }
+            if after.0 != 0 {
                 self.recovery_resume = Some(Instant::now() + Duration::from_secs(60));
             }
-            *after = (0, 0);
+            *history_cursor = (0, 0);
             return Ok(());
         }
         let mut batch: Vec<_> = items
             .iter()
             .filter(|i| {
-                (at, i.id) > *after
+                (at, i.id) > after
                     && self.states.contains_key(&i.id)
                     && self.detectors.iter().any(|detector| {
                         detector.states.get(&i.id).is_some_and(|s| {
                             at > s.emit_from
-                                && ((!fresh_only && at > s.committed_open)
+                                && (at > s.committed_open
                                     || s.pending.iter().any(|&(a, b)| a <= at && at <= b))
                         })
                     })
@@ -505,7 +532,17 @@ impl<const B: bool> Engine<B> {
             }
             self.scan.late = outcome.setups.len();
         }
-        *after = (at, last);
+        if fresh_only {
+            self.fresh_cursor = (at, last);
+        } else {
+            *history_cursor = (at, last);
+            self.fresh_turn = at < close && items.iter().any(|item| {
+                self.detectors.iter().any(|d| d.states.get(&item.id).is_some_and(|s| {
+                    close > s.emit_from && (close > s.committed_open
+                        || s.pending.last().is_some_and(|&(a, b)| a <= close && close <= b))
+                }))
+            });
+        }
         Ok(())
     }
 }

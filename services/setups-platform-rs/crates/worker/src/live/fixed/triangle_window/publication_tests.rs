@@ -1640,16 +1640,40 @@ async fn detector_failure_across_restart(recovery: bool, shared: bool) {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16, physical 30s readiness window"]
 async fn physical_polling_then_recovery() {
-    check_polling_then_recovery(false).await;
+    check_polling_then_recovery(RetryCase::Polling).await;
 }
 
 #[tokio::test]
 #[ignore = "isolated PostgreSQL 16"]
 async fn fresh_pending_retries_during_history_backoff() {
-    check_polling_then_recovery(true).await;
+    check_polling_then_recovery(RetryCase::Pending).await;
 }
 
-async fn check_polling_then_recovery(late: bool) {
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn fresh_cursor_retries_during_history_backoff() {
+    check_polling_then_recovery(RetryCase::Cursor).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn fresh_batch_minute_boundary() {
+    for offset in [0, 60] {
+        check_polling_then_recovery(RetryCase::Batch(offset)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16"]
+async fn first_retry_minute_boundary() {
+    for offset in [0, 60] {
+        check_polling_then_recovery(RetryCase::First(offset)).await;
+    }
+}
+
+enum RetryCase { Polling, Pending, Cursor, Batch(i64), First(i64) }
+
+async fn check_polling_then_recovery(case: RetryCase) {
     use axum::{Json, Router, routing::get};
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let db = super::super::tests::Database::create(url.parse().unwrap()).await;
@@ -1669,12 +1693,116 @@ async fn check_polling_then_recovery(late: bool) {
     for event in &window { insert_event(pool, event).await; }
     let item = CatalogInstrument { id:201, exchange:"fixture".into(), category:"linear".into(), symbol:"POLL".into(), status:"active".into() };
     let stop = Arc::new(AtomicBool::new(false));
-    engine.admit(std::slice::from_ref(&item), end-60);
-    engine.admit_durable(&[item.clone()], end-60, std::slice::from_ref(&stored), &stop).await.unwrap();
-    if late {
+    let start = if matches!(case, RetryCase::Cursor) { end - 960 } else { end - 60 };
+    engine.admit(std::slice::from_ref(&item), start);
+    engine.admit_durable(&[item.clone()], start, std::slice::from_ref(&stored), &stop).await.unwrap();
+    if !matches!(case, RetryCase::Polling) {
         engine.lease = Some((Box::new(|| Some(Box::new(()))), 1));
         let items = [item];
         let mut after = (0, 0);
+        if let RetryCase::First(offset) = case {
+            insert_event(pool, &last).await;
+            assert_eq!(engine.fresh_cursor, (0, 0));
+            assert!(engine.detectors[0].states[&201].pending.is_empty());
+            let resume = Instant::now() + Duration::from_secs(60);
+            engine.recovery_resume = Some(resume);
+            engine.recover(&items, end + offset, std::slice::from_ref(&stored), &stop, &mut after).await.unwrap();
+            assert!(Instant::now() < resume);
+            let rows = sqlx::query_scalar::<_, Value>("select details from live_setups").fetch_all(pool).await.unwrap();
+            let lag = end - engine.detectors[0].states[&201].committed_open;
+            assert_eq!(lag, 0, "offset={offset}");
+            assert_eq!(rows, vec![json!(expected[0])]);
+            db.close().await;
+            return;
+        }
+        if let RetryCase::Batch(offset) = case {
+            let mut batch = items.to_vec();
+            for id in 1..=200 {
+                let mut other = items[0].clone();
+                other.id = id;
+                other.symbol = format!("BATCH{id}");
+                batch.push(other);
+            }
+            let settings = std::slice::from_ref(&stored);
+            engine.admit(&batch, start);
+            engine.admit_durable(&batch, start, settings, &stop).await.unwrap();
+            insert_event(pool, &last).await;
+            let resume = Instant::now() + Duration::from_secs(60);
+            engine.recovery_resume = Some(resume);
+            engine.recover(&batch, end, settings, &stop, &mut after).await.unwrap();
+            assert_eq!(engine.fresh_cursor, (end, 200));
+            assert!(engine.detectors[0].states[&201].committed_open < end);
+            engine.recover(&batch, end + offset, settings, &stop, &mut after).await.unwrap();
+            assert!(Instant::now() < resume);
+            let count = sqlx::query_scalar::<_, i64>("select count(*) from live_setups where symbol='POLL'").fetch_one(pool).await.unwrap();
+            let lag = end - engine.detectors[0].states[&201].committed_open;
+            assert_eq!(engine.fresh_cursor, (end, 201));
+            assert_eq!((lag, count), (0, 1), "offset={offset}");
+            db.close().await;
+            return;
+        }
+        if matches!(case, RetryCase::Cursor) {
+            let mut older = items[0].clone();
+            older.id = 202;
+            older.symbol = "OLDER".into();
+            let both = [items[0].clone(),older];
+            engine.admit(&both, end-12000);
+            engine.admit_durable(&both, end-60, std::slice::from_ref(&stored), &stop).await.unwrap();
+            let old = engine.detectors[0].states.get_mut(&202).unwrap();
+            old.committed_open = end;
+            old.emit_from = end - 12000;
+            old.pending = (1..=39).rev().map(|n| (end-n*300,end-n*300)).collect();
+            insert_event(pool, &last).await;
+            let mut history = (end - 11700, 202);
+            // The previous fresh sweep stopped just before instrument 201.
+            engine.fresh_cursor = (end - 300, 200);
+            engine.recover(&both, end - 300, std::slice::from_ref(&stored), &stop, &mut history).await.unwrap();
+            assert_eq!(history, (end - 11400, 202));
+            assert_eq!(engine.fresh_cursor, (end - 300, 200));
+            assert!(engine.fresh_turn);
+            let before = engine.detectors[0].states[&201].committed_open;
+            assert!(before < end);
+            assert!(engine.detectors[0].states[&201].pending.is_empty());
+            engine.recover(&both,end,std::slice::from_ref(&stored),&stop,&mut history).await.unwrap();
+            assert_eq!(engine.detectors[0].states[&201].committed_open,end);
+            assert_eq!(engine.detectors[0].states[&201].pending, [(end - 900, end - 60)]);
+            assert_eq!(history, (end - 11400, 202));
+            assert_eq!(engine.fresh_cursor, (end, 201));
+            assert!(engine.recovery_resume.is_none());
+            assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 1);
+            engine.recover(&both, end, std::slice::from_ref(&stored), &stop, &mut history).await.unwrap();
+            assert_eq!(history, (end - 11100, 202));
+            engine.recover(&both,end,std::slice::from_ref(&stored),&stop,&mut history).await.unwrap();
+            assert_eq!(engine.detectors[0].states[&201].pending, [(end - 900, end - 60)]);
+            assert_eq!(engine.detectors[0].states[&201].committed_open,end);
+            assert_eq!(sqlx::query_scalar::<_,Value>("select details from live_setups").fetch_all(pool).await.unwrap(),vec![json!(expected[0])]);
+            assert_eq!(engine.detectors[0].states[&202].pending.len(),39);
+            drop(engine);
+            for event in figure_window::<true>(end, 12, window.len() as i64 + 4).iter().take(3) {
+                insert_event(pool, event).await;
+            }
+            let settings = std::slice::from_ref(&stored);
+            for pass in 0..2 {
+                let params = super::super::triangle_frames::decode_params::<true>(&stored).unwrap().unwrap();
+                let mut restarted = Engine::new(pool.clone(), pool.clone(), params, id, "2".into(), None, Value::Null);
+                restarted.admit(&items, end);
+                restarted.admit_durable(&items, end, settings, &stop).await.unwrap();
+                restarted.lease = Some((Box::new(|| Some(Box::new(()))), 1));
+                assert_eq!(restarted.detectors[0].states[&201].committed_open, end);
+                if pass == 0 {
+                    assert_eq!(restarted.detectors[0].states[&201].pending, [(end - 900, end - 60)]);
+                    let mut cursor = (0, 0);
+                    for at in [end - 900, end - 600, end - 300] {
+                        restarted.recover(&items, end, settings, &stop, &mut cursor).await.unwrap();
+                        assert_eq!(cursor, (at, 201));
+                    }
+                }
+                assert!(restarted.detectors[0].states[&201].pending.is_empty());
+            }
+            assert_eq!(sqlx::query_scalar::<_, Value>("select details from live_setups").fetch_all(pool).await.unwrap(), vec![json!(expected[0])]);
+            db.close().await;
+            return;
+        }
         for _ in 0..2 {
             engine.recover(&items, end, std::slice::from_ref(&stored), &stop, &mut after).await.unwrap();
         }
@@ -1797,6 +1925,85 @@ async fn delayed_closes<const B: bool>(mut engine: Engine<B>, stored: &Value, si
         assert_eq!(rows, expected, "{} +{elapsed}s", engine.algorithm_id);
     }
     sqlx::query("delete from aggregated_candles where instrument_id>300").execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16 load test"]
+async fn repeated_incomplete_windows() {
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let db = super::super::tests::Database::create(url.parse().unwrap()).await;
+    let pool = &db.pool;
+    empty_aggregates(pool).await;
+    let mut stored = figure_settings("1", "recognition");
+    stored["params"]["timeframes"] = json!(["15m", "30m", "1h"]);
+    stored["params"]["maxBars"] = json!(360);
+    stored["params"]["maxPoleBars"] = json!(10);
+    stored["params"]["atrPeriod"] = json!(14);
+    let params = super::super::triangle_frames::decode_params::<true>(&stored).unwrap().unwrap();
+    let id = params.identity().algorithm_id;
+    setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+    setups_db::settings_set(pool, &format!("algorithm:{id}"), &stored).await.unwrap();
+    let mut engine = Engine::new(pool.clone(), pool.clone(), params, id, "1".into(), None, Value::Null);
+    let end = chrono::Utc::now().timestamp().div_euclid(3600) * 3600;
+    let items: Vec<_> = (1..=824).map(|id| CatalogInstrument {
+        id, exchange: "fixture".into(), category: "linear".into(), symbol: format!("GAP{id}"), status: "active".into(),
+    }).collect();
+    for frame in engine.frames(end).unwrap() {
+        let step = timeframe_seconds(&frame.timeframe).unwrap();
+        eprintln!("{} bars={}", frame.timeframe, frame.bars);
+        sqlx::query("insert into aggregated_candles select i,$1,t,t+$2,70,72,68,70,1,
+            ($2/60)::int-case when t=$3-100*$2 then 1 else 0 end,($2/60)::int,
+            jsonb_build_object('highTimeUnix',t,'lowTimeUnix',t),1,now()
+            from generate_series(1,824)i cross join generate_series($4::bigint,$3::bigint-$2::bigint,$2::bigint)t")
+            .bind(&frame.timeframe).bind(step).bind(end).bind(frame.start_unix).execute(pool).await.unwrap();
+    }
+    sqlx::raw_sql("create index on aggregated_candles(instrument_id,timeframe,open_time_unix); analyze aggregated_candles").execute(pool).await.unwrap();
+    let stop = AtomicBool::new(false);
+    let settings = std::slice::from_ref(&stored);
+    engine.admit(&items, end - 60);
+    engine.admit_durable(&items, end - 60, settings, &stop).await.unwrap();
+    engine.lease = Some((Box::new(|| Some(Box::new(()))), 4));
+    engine.recovery_resume = Some(Instant::now() + Duration::from_secs(300));
+    let mut history = (0, 0);
+    let start = Instant::now();
+    let sql = engine.scan.sql;
+    for last in [200, 400, 600, 800, 824, 0] {
+        engine.recover(&items, end + 60, settings, &stop, &mut history).await.unwrap();
+        assert_eq!(engine.fresh_cursor.1, last);
+    }
+    eprintln!("elapsed={:?} reads={}", start.elapsed(), engine.scan.sql - sql);
+    assert!(items.iter().all(|i| engine.detectors[0].states[&i.id].pending == [(end, end)]));
+    let reads = engine.scan.sql;
+    engine.recover(&items, end + 60, settings, &stop, &mut history).await.unwrap();
+    assert_eq!(engine.scan.sql, reads);
+    let resume = engine.recovery_resume.take();
+    let started = Instant::now();
+    assert!(started < engine.fresh_retry.unwrap().1);
+    engine.recover(&items, end + 60, settings, &stop, &mut history).await.unwrap();
+    assert_eq!(history, (0, 0));
+    assert_eq!(engine.scan.sql, reads);
+    let older = engine.detectors[0].states.get_mut(&824).unwrap();
+    older.emit_from = end - 1800;
+    older.pending.insert(0, (end - 900, end - 900));
+    assert!(Instant::now() < engine.fresh_retry.unwrap().1);
+    engine.recover(&items, end + 60, settings, &stop, &mut history).await.unwrap();
+    assert_eq!(history, (end - 900, 824));
+    let reads = engine.scan.sql;
+    assert!(Instant::now() < engine.fresh_retry.unwrap().1);
+    engine.recover(&items, end + 60, settings, &stop, &mut history).await.unwrap();
+    assert_eq!(history, (end - 900, 824));
+    assert_eq!(engine.scan.sql, reads);
+    engine.recovery_resume = resume;
+    sqlx::query("update aggregated_candles set real_minutes=expected_minutes where instrument_id=1")
+        .execute(pool).await.unwrap();
+    tokio::time::sleep(STATUS_POLL * 2).await;
+    engine.recover(&items, end + 60, settings, &stop, &mut history).await.unwrap();
+    assert!(engine.detectors[0].states[&1].pending.is_empty());
+    assert_eq!(engine.detectors[0].states[&2].pending, [(end, end)]);
+    engine.fresh_retry = Some((end, Instant::now() + STATUS_POLL * 2));
+    engine.recover(&items, end + 900, settings, &stop, &mut history).await.unwrap();
+    assert_eq!(engine.fresh_cursor, (end + 900, 200));
+    db.close().await;
 }
 
 async fn empty_aggregates(pool: &PgPool) {

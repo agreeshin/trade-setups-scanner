@@ -777,6 +777,9 @@ struct Engine<const B: bool> {
     /// status poll during the boundary minute and rewrite every checkpoint.
     last_processed: i64,
     recovery_resume: Option<Instant>,
+    fresh_cursor: (i64, i64),
+    fresh_retry: Option<(i64, Instant)>,
+    fresh_turn: bool,
     publication: PublicationLatency,
     // Drop after states. CPU grants never cross an await.
     lease: Option<(crate::live::FixedMemory, u64)>,
@@ -836,6 +839,9 @@ impl<const B: bool> Engine<B> {
             admitted: HashMap::new(),
             last_processed: 0,
             recovery_resume: None,
+            fresh_cursor: (0, 0),
+            fresh_retry: None,
+            fresh_turn: false,
             publication: PublicationLatency::default(),
             lease: None,
             #[cfg(test)]
@@ -1175,14 +1181,16 @@ impl<const B: bool> Engine<B> {
                     // One binary stream per instrument/source. PostgreSQL send functions
                     // encode each exact (close, revision, xid) in 8+8+4 network-order bytes.
                     let stamps=sqlx::query_as::<_,(i64,bool,Vec<u8>,Option<i64>)>(
-                        "select instrument_id::bigint,head,string_agg(int8send(end_time_unix)||int8send(revision)||xidsend(xid),''::bytea),max(lag_ms)
+                        "select versions.* from (select distinct unnest($1::bigint[]) as id) ids
+                         cross join lateral (
+                         select instrument_id::bigint,head,string_agg(int8send(end_time_unix)||int8send(revision)||xidsend(xid),''::bytea),max(lag_ms)
                          from (select instrument_id,end_time_unix,revision,xmin as xid,false as head,
                             case when end_time_unix=$4 and computed_at >= to_timestamp(end_time_unix) then
                             floor((extract(epoch from computed_at)-end_time_unix)*1000)::bigint end as lag_ms from aggregated_candles
-                            where instrument_id=any($1) and timeframe=$2 and open_time_unix >= $3 and open_time_unix < $4 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0
+                            where instrument_id=ids.id and timeframe=$2 and open_time_unix >= $3 and open_time_unix < $4 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0
                             union all select instrument_id,end_time_unix,revision,xmin,true,null from aggregation_heads
-                            where instrument_id=any($1) and timeframe=$2 and open_time_unix >= $3 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0
-                         ) as stamps group by instrument_id,head")
+                            where instrument_id=ids.id and timeframe=$2 and open_time_unix >= $3 and end_time_unix <= $4 and real_minutes=expected_minutes and real_minutes>0
+                         ) as stamps group by instrument_id,head) versions")
                         .bind(group).bind(&frame.timeframe).bind(frame.start_unix).bind(boundary).fetch_all(&mut *tx).await?;
                     for (id, head, bytes, lag) in stamps {
                         self.scan.archive_lag = self.scan.archive_lag.max(lag);
@@ -1650,6 +1658,9 @@ impl<const B: bool> Engine<B> {
         self.lease = None;
         self.last_processed = 0;
         self.recovery_resume = None;
+        self.fresh_cursor = (0, 0);
+        self.fresh_retry = None;
+        self.fresh_turn = false;
         if bytes == 0 {
             return true;
         }
