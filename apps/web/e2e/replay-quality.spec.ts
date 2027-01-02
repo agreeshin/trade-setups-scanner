@@ -28,9 +28,10 @@ for (const width of [1440, 375]) {
     await expect(page.getByText(/На 20 пригодных оценённых минутах/)).toBeVisible();
     await page.getByRole("button", { name: "Показать интервалы качества" }).click();
     await page.getByRole("button", { name: "Следующие интервалы" }).click();
-    await expect(page.getByText("Интервалов: 51. Страница 2 из 2")).toBeVisible();
+    await expect(page.getByText("Интервалов: 51")).toBeVisible();
+    await expect(page.getByText("2 из 2", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Обновить", exact: true }).click();
-    await expect(page.getByText("Интервалов: 51. Страница 2 из 2")).toBeVisible();
+    await expect(page.getByText("2 из 2", { exact: true })).toBeVisible();
     expect(requests).toContain("/v1/replay-runs/7/quality-intervals?offset=50&limit=50");
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });

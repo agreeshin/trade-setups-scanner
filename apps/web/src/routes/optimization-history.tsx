@@ -3,6 +3,7 @@ import { UserPlus } from "lucide-react";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
 import { Badge } from "../components/ui/badge";
+import { Pagination } from "../components/ui/pagination";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableSkeletonRows } from "../components/ui/table";
 import { formatUnix, interfaceSettings, subscribeInterfaceSettings } from "../lib/datetime-format";
@@ -211,11 +212,12 @@ export function OptimizationHistory({ id, algorithmId, algorithmName, controller
         </>}</TableBody>
       </Table>
     </div>
-    {pagination && <div className="flex min-h-8 flex-wrap items-center gap-2 text-sm" aria-label={`Страницы исследований · ${algorithmName}`}>
-      <Button type="button" variant="outline" size="sm" disabled={placeholders || currentPage === null || offset === 0} aria-label={`Предыдущая страница исследований · ${algorithmName}`} onClick={() => { setPresentationSelection(null); setOffset(Math.max(0, offset - pageSize)); }}>Назад</Button>
-      <span>Страница {Math.floor(offset / pageSize) + 1} · всего {page?.total ?? "—"}</span>
-      <Button type="button" variant="outline" size="sm" disabled={placeholders || currentPage === null || offset + pageSize >= currentPage.total} aria-label={`Следующая страница исследований · ${algorithmName}`} onClick={() => { setPresentationSelection(null); setOffset(offset + pageSize); }}>Далее</Button>
-    </div>}
+    {pagination && <Pagination label={`Страницы исследований · ${algorithmName}`} page={Math.floor(offset / pageSize) + 1} pages={Math.ceil((currentPage?.total ?? page?.total ?? pageSize) / pageSize)} className="mt-1"
+      prevLabel={`Предыдущая страница исследований · ${algorithmName}`} nextLabel={`Следующая страница исследований · ${algorithmName}`}
+      prevDisabled={placeholders || currentPage === null || offset === 0} nextDisabled={placeholders || currentPage === null || offset + pageSize >= (currentPage?.total ?? 0)}
+      summary={`Всего исследований: ${currentPage?.total ?? page?.total ?? "—"}`}
+      onPrev={() => { setPresentationSelection(null); setOffset(Math.max(0, offset - pageSize)); }} onNext={() => { setPresentationSelection(null); setOffset(offset + pageSize); }}
+      onPage={(next) => { setPresentationSelection(null); setOffset((next - 1) * pageSize); }} />}
     {currentPage?.total === 0 && <p className="text-sm text-muted-foreground">Исследований пока нет.</p>}
     {active && routeActive && presentationSelection && presentationStudy?.currentPresentation?.status === "available" && <StudyPresentationDialog studyId={presentationStudy.id} snapshot={presentationStudy.currentPresentation.snapshot} returnFocusId={presentationSelection.triggerId} fallbackFocusId={regionId} onClose={() => setPresentationSelection(null)} onRefresh={() => refreshPage.current()} />}
   </section>;

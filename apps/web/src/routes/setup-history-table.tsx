@@ -142,7 +142,7 @@ export function SetupHistoryTable({ filter, revision = 0 }: { filter: SetupHisto
     </Table></div>}
     {page !== undefined && <Pagination label="Страницы сетапов" page={Math.floor(page.offset / page.limit) + 1} pages={Math.ceil(page.total / page.limit)}
       prevDisabled={busy || stale || page.offset === 0} nextDisabled={busy || stale || page.offset + page.limit >= page.total}
-      onPrev={() => go(page.offset - page.limit)} onNext={() => go(page.offset + page.limit)} />}
+      onPrev={() => go(page.offset - page.limit)} onNext={() => go(page.offset + page.limit)} onPage={(next) => go((next - 1) * page.limit)} />}
     {selection !== null && <SetupDetailsDialog key={selection.id} selection={selection} close={() => setSelection(null)} restoreFocus={restoreFocus} />}
     {chartTarget !== null && <SetupChartNavigationDialog target={chartTarget} onClose={() => setChartTarget(null)} restoreFocus={restoreFocus} />}
   </div>;

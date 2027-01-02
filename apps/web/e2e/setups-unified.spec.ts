@@ -121,7 +121,7 @@ for (const viewport of [{ width: 2560, height: 1080 }, { width: 375, height: 812
     const exportRequest = api.find((request) => request.path === "/v1/export/setups.csv")!;
     expect(new URL(exportRequest.url).search).toBe("");
 
-    await page.getByRole("navigation", { name: "Основная навигация" }).getByRole("link", { name: "Обзор", exact: true }).click();
+    await page.getByRole("navigation", { name: "Основная навигация" }).getByRole("link", { name: "График", exact: true }).click();
     await expect(current).toHaveAttribute("hidden", "");
     await page.getByRole("navigation", { name: "Основная навигация" }).getByRole("link", { name: "Сетапы", exact: true }).click();
     await expect(current.getByLabel("Инструмент, биржа или алгоритм", { exact: true })).toHaveValue("BTC_SHORT");

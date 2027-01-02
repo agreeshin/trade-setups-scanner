@@ -1257,7 +1257,8 @@ it("handles a cross-client 409 by discovering the active ID instead of retrying 
   render(<AlgorithmsPage />);
   await openOptimizer(); enterDates();
   await userEvent.click(screen.getByRole("button", { name: "Начать исследование" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent(/уже выполняется/);
+  // The page keeps announcing its own live regions, so the create error is looked up inside the optimizer dialog.
+  expect(await within(screen.getByRole("dialog")).findByRole("alert")).toHaveTextContent(/уже выполняется/);
   expect(screen.getByRole("button", { name: "Начать исследование" })).toBeInTheDocument();
   expect(requests.some((request) => request.path === "/v1/optimization-studies/17")).toBe(true);
   expect(requests.filter((request) => request.method === "POST")).toHaveLength(1);
@@ -1391,7 +1392,9 @@ it("reserves twenty skeleton rows, column widths and pagination throughout initi
   expect(table.querySelectorAll("tbody tr")).toHaveLength(20);
   expect(table.querySelectorAll('[data-slot="skeleton"]')).toHaveLength(240);
   const next = screen.getByRole("button", { name: /Следующая страница исследований/ });
-  expect(next).toBeDisabled(); expect(next.parentElement).toHaveClass("min-h-8");
+  const nav = screen.getByRole("navigation", { name: "Страницы исследований · Новый алгоритм" });
+  expect(next).toBeDisabled(); expect(next.closest("nav")).toBe(nav); expect(nav).toHaveClass("min-h-8");
+  expect(within(nav).getByRole("combobox", { name: "Страница" })).toBeDisabled();
   await act(async () => { finish?.(); await vi.advanceTimersByTimeAsync(0); });
   expect(screen.getByRole("button", { name: "Результат исследования 17" })).toBeInTheDocument();
   expect(table.querySelectorAll("tbody tr")).toHaveLength(20);
@@ -1474,7 +1477,7 @@ it("keeps the inline page underneath exact-ID detail and restores its page and u
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   await waitFor(() => expect(list.getByRole("button", { name: "Результат исследования 29" })).toBe(idTrigger));
   await waitFor(() => expect(idTrigger).toHaveFocus());
-  expect(list.getByText("Страница 2 · всего 25")).toBeInTheDocument();
+  expect(list.getByText("2 из 2")).toBeInTheDocument(); expect(list.getByText("Всего исследований: 25")).toBeInTheDocument();
   expect(requests.filter((request) => /^\/v1\/optimization-studies\/\d+$/.test(request.path)).map((request) => request.path)).toEqual(["/v1/optimization-studies/29"]);
   expect(requests.every((request) => request.method === "GET")).toBe(true);
 });
@@ -1544,7 +1547,7 @@ it("corrects inline pagination after deletion and restores the underlying list a
   const confirmation = within(await screen.findByRole("dialog", { name: "Удалить исследование #30?" }));
   await userEvent.click(confirmation.getByRole("button", { name: "Удалить" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-  await list.findByText("Страница 1 · всего 20");
+  await list.findByText("Всего исследований: 20"); expect(list.getByText("1 из 1")).toBeInTheDocument();
   await waitFor(() => expect(listDialog).toHaveFocus());
   expect(list.queryByRole("button", { name: "Результат исследования 30" })).not.toBeInTheDocument();
   expect(list.getByRole("button", { name: /Предыдущая страница/ })).toBeDisabled();

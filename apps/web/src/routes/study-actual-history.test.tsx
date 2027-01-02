@@ -484,7 +484,7 @@ describe("displayed-page request ownership", () => {
     expect(previous()).toBeDisabled(); expect(next()).toBeDisabled();
     expect(screen.queryByRole("button", { name: "Результат исследования 40" })).not.toBeInTheDocument();
     await act(async () => { pending[1]!.complete(pageResponse(40)); await Promise.resolve(); }); await settle();
-    expect(screen.getByText("Страница 3 · всего 60")).toBeInTheDocument();
+    expect(screen.getByText("3 из 3")).toBeInTheDocument(); expect(screen.getByText("Всего исследований: 60")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Результат исследования 20" })).toBeInTheDocument();
     expect(previous()).toBeEnabled(); expect(next()).toBeDisabled();
     rows[20] = { ...rows[20]!, bestScore: 9.99 };

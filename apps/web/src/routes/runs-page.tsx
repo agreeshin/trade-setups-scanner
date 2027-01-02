@@ -98,9 +98,10 @@ function RunResultPage({ id, isBatch, offset, revision, onPage, qualityPanel, on
         pages={Math.max(1, Math.ceil(state.data.total / 100))}
         onPrev={() => onPage(Math.max(0, offset - 100))}
         onNext={() => onPage(offset + 100)}
+        onPage={(next) => onPage((next - 1) * 100)}
         prevDisabled={offset === 0}
         nextDisabled={offset + 100 >= state.data.total}
-        summary={`Всего сетапов: ${state.data.total}. Страница ${Math.floor(offset / 100) + 1} из ${Math.max(1, Math.ceil(state.data.total / 100))}`}
+        summary={`Всего сетапов: ${state.data.total}`}
         label="Страницы результатов запуска"
         prevLabel="Предыдущая страница"
         nextLabel="Следующая страница"

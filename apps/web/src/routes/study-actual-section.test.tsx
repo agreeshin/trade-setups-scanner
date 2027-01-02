@@ -288,7 +288,7 @@ it("resets a later-page offset on toggle and discards its late prior-filter resp
   fireEvent.click(gateSwitch); await settle();
   expect(gateSwitch).not.toBeChecked(); expect(pending.signal?.aborted).toBe(true);
   expect(pageCalls().at(-1)?.path).toContain("offset=0&limit=50&hideGateFailed=false");
-  expect(screen.getByText("Всего сетапов: 90. Страница 1 из 2")).toBeInTheDocument();
+  expect(screen.getByText("Всего сетапов: 90")).toBeInTheDocument(); expect(screen.getByText("1 из 2")).toBeInTheDocument();
   expect(screen.getByText("ACTUAL2USDT")).toBeInTheDocument();
   await act(async () => { resolveOld(json({ studyId: 49, jobId: actual.jobId, revision: 1, retrospective: true,
     total: 60, offset: 50, limit: 50, setups: [actualSetupFixture(99)] })); await Promise.resolve(); });
@@ -326,10 +326,10 @@ it("shows an empty filtered population for all gate failures without changing pu
   const chart = screen.getByTestId("study-actual-chart").outerHTML;
   fireEvent.click(listButton()); await settle();
   expect(screen.getByText("Нет сетапов, соответствующих фильтру.")).toBeInTheDocument();
-  expect(screen.getByText("Всего сетапов: 0. Страница 1 из 1")).toBeInTheDocument();
+  expect(screen.getByText("Всего сетапов: 0")).toBeInTheDocument(); expect(screen.getByText("1 из 1")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Следующая страница сетапов" })).toBeDisabled();
   fireEvent.click(screen.getByRole("switch", { name: "Скрыть сетапы, которые не прошли гейт" })); await settle();
-  expect(screen.getByText("Всего сетапов: 3. Страница 1 из 1")).toBeInTheDocument();
+  expect(screen.getByText("Всего сетапов: 3")).toBeInTheDocument();
   expect(screen.getAllByText("Гейт не пройден")).toHaveLength(3);
   fireEvent.click(within(screen.getByRole("dialog", { name: "Сетапы после исследования #49" })).getByRole("button", { name: "Закрыть" })); await settle();
   expect(screen.getByText("0/3")).toBeInTheDocument(); expect(screen.getByText("Нет закрытых сделок")).toBeInTheDocument();
@@ -346,10 +346,20 @@ it("replaces pages rather than accumulating them even for 100000 rows, and resto
   expect(screen.queryByText("ACTUAL1USDT")).not.toBeInTheDocument(); await settle();
   expect(screen.getByText("ACTUAL51USDT")).toBeInTheDocument(); expect(screen.queryByText("ACTUAL1USDT")).not.toBeInTheDocument();
   expect(pageCalls()).toHaveLength(2); expect(pageCalls()[1]?.path).toContain("offset=50&limit=50");
-  expect(screen.getByText("Всего сетапов: 100000. Страница 2 из 2000")).toBeInTheDocument();
+  expect(screen.getByText("Всего сетапов: 100000")).toBeInTheDocument(); expect(screen.getByText("2 из 2000")).toBeInTheDocument();
+  // The selector lists every page and jumps without stepping; the list reloads, so the control is re-queried each time.
+  const pageSelector = () => screen.getByRole("combobox", { name: "Страница" }) as HTMLSelectElement;
+  expect(pageSelector().value).toBe("2"); expect(pageSelector().options).toHaveLength(2000); expect(pageSelector().options[1999]?.label).toBe("2000 из 2000");
+  fireEvent.change(pageSelector(), { target: { value: "2000" } }); await settle();
+  expect(pageCalls().at(-1)?.path).toContain("offset=99950&limit=50");
+  expect(screen.getByText("2000 из 2000")).toBeInTheDocument(); expect(screen.getByRole("button", { name: "Следующая страница сетапов" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Предыдущая страница сетапов" })).toBeEnabled();
+  fireEvent.change(pageSelector(), { target: { value: "2" } }); await settle();
+  expect(pageCalls().at(-1)?.path).toContain("offset=50&limit=50"); expect(screen.getByText("2 из 2000")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Предыдущая страница сетапов" })).toBeEnabled(); expect(screen.getByRole("button", { name: "Следующая страница сетапов" })).toBeEnabled();
   fireEvent.click(within(screen.getByRole("dialog", { name: "Сетапы после исследования #49" })).getByRole("button", { name: "Закрыть" })); await settle();
   expect(trigger).toHaveFocus();
-});
+}, 20_000);
 
 it("keeps factual mean/table usable when original graph assets are unavailable", async () => {
   actual = actualDetailFixture(49, { report: actualReportFixture({ sourceArtifactId: null, originalObjective: null,

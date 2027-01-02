@@ -91,7 +91,7 @@ export function ProfilesPage() {
       </Table></div>}
       <Pagination label="Страницы профилей" page={offset / profilePageSize + 1} pages={Math.ceil(state.data.total / profilePageSize)}
         summary={`Профили: ${profiles.length ? offset + 1 : 0}–${offset + profiles.length} из ${state.data.total}`}
-        onPrev={() => changePage(offset - profilePageSize)} onNext={() => changePage(offset + profilePageSize)} />
+        onPrev={() => changePage(offset - profilePageSize)} onNext={() => changePage(offset + profilePageSize)} onPage={(next) => changePage((next - 1) * profilePageSize)} />
     </>}
   </section>;
 }

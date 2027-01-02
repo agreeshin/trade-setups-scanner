@@ -564,7 +564,7 @@ describe("platform screens", () => {
   it("requests server pages and finds records beyond the former latest-500 cap", async () => {
     render(<MemoryRouter><SetupsPage /></MemoryRouter>);
     const history = within(screen.getByRole("region", { name: "История сохранённых сетапов" }));
-    await history.findByText("Страница 1 из 25");
+    await history.findByText("1 из 25");
     expect(history.getByRole("heading")).toHaveTextContent("Найдено: 601");
     expect(history.queryByRole("cell", { name: "BTC29" })).not.toBeInTheDocument();
     await userEvent.click(history.getByRole("button", { name: "Далее" }));
@@ -573,7 +573,7 @@ describe("platform screens", () => {
     expect(pages().some((query) => query.get("offset") === "25" && query.get("limit") === "25" && query.get("q") === ""
       && query.get("hideGateFailed") === "true" && query.get("snapshotId") === "601")).toBe(true);
     fireEvent.change(screen.getByLabelText("Инструмент, биржа или алгоритм"), { target: { value: "BTC600" } });
-    await history.findByText("Страница 1 из 1");
+    await history.findByText("1 из 1");
     expect(history.getByRole("heading")).toHaveTextContent("Найдено: 1");
     expect(history.getByRole("cell", { name: "BTC600" })).toBeInTheDocument();
     expect(pages().some((query) => query.get("offset") === "0" && query.get("limit") === "25" && query.get("q") === "BTC600"
@@ -777,7 +777,8 @@ describe("platform screens", () => {
     }));
     const view = render(<MemoryRouter><RunsPage /></MemoryRouter>);
     await userEvent.click(await screen.findByRole("button", { name: "Результаты запуска 7" }));
-    await screen.findByText("Всего сетапов: 101. Страница 1 из 2");
+    await screen.findByText("Всего сетапов: 101");
+    expect(screen.getByText("1 из 2")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Следующая страница" }));
     await screen.findByRole("button", { name: "Открыть график PAGE_TWO" });
     expect(screen.getByRole("row", { name: /PAGE_TWO/ })).toHaveTextContent("bybit · PAGE_TWO");
@@ -785,10 +786,11 @@ describe("platform screens", () => {
     expect(screen.getByRole("button", { name: "Следующая страница" })).toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: "Обновить" }));
     await waitFor(() => expect(detailRequests.filter((path) => path === "/v1/replay-runs/7?offset=100&limit=100")).toHaveLength(2));
-    expect(screen.getByText("Всего сетапов: 101. Страница 2 из 2")).toBeInTheDocument();
+    expect(screen.getByText("2 из 2")).toBeInTheDocument();
     await userEvent.keyboard("{Escape}");
     await userEvent.click(screen.getByRole("button", { name: "Результаты запуска 8" }));
-    await screen.findByText("Всего сетапов: 101. Страница 1 из 2");
+    await screen.findByText("Всего сетапов: 101");
+    expect(screen.getByText("1 из 2")).toBeInTheDocument();
     expect(detailRequests).toContain("/v1/replay-runs/8?offset=0&limit=100");
     await userEvent.click(screen.getByRole("button", { name: "Скачать CSV запуска" }));
     await waitFor(() => expect(click).toHaveBeenCalledOnce());

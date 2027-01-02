@@ -88,7 +88,7 @@ test.describe("application smoke", () => {
   test("live feed searches older records and requests bounded server pages", async ({ page }) => {
     let unavailable = false;
     const queries: URLSearchParams[] = [];
-    await page.route("**/v1/setups/outcomes/refresh", (route) => route.fulfill({ json: {
+    await page.route(/\/v1\/setups\/outcomes\/refresh(\?|$)/, (route) => route.fulfill({ json: {
       snapshotId: 601, observedThroughUnix: 1_700_086_400, processed: 1, computed: 0, updated: 1, nextCursor: null,
     } }));
     await page.route("**/v1/setups?*", async (route) => {
@@ -106,17 +106,23 @@ test.describe("application smoke", () => {
     await page.setViewportSize({ width: 375, height: 812 });
     await page.goto("/setups");
     const history = page.getByRole("region", { name: "История сохранённых сетапов" });
-    await expect(history.getByText("Страница 1 из 25", { exact: true })).toBeVisible();
+    await expect(history.getByText("1 из 25", { exact: true })).toBeVisible();
     await expect(history.getByRole("heading")).toContainText("Найдено: 601");
     await expect(history.locator("tbody tr")).toHaveCount(25);
+    await expect(history.getByRole("button", { name: "Назад", exact: true })).toHaveText("");
     await history.getByRole("button", { name: "Далее", exact: true }).click();
-    await expect(history.getByText("Страница 2 из 25", { exact: true })).toBeVisible();
+    await expect(history.getByText("2 из 25", { exact: true })).toBeVisible();
     expect(queries.at(-1)?.get("snapshotId")).toBe("601");
-    await history.getByRole("button", { name: "Назад", exact: true }).click();
-    await expect(history.getByText("Страница 1 из 25", { exact: true })).toBeVisible();
+    await history.getByRole("combobox", { name: "Страница" }).selectOption("25");
+    await expect(history.getByText("25 из 25", { exact: true })).toBeVisible();
+    expect(queries.at(-1)?.get("offset")).toBe("600");
+    await history.getByRole("combobox", { name: "Страница" }).selectOption("1");
+    await expect(history.getByText("1 из 25", { exact: true })).toBeVisible();
+    expect(queries.at(-1)?.get("offset")).toBe("0");
     await page.getByLabel("Инструмент, биржа или алгоритм").fill("ARCHIVE");
-    await expect(history.getByRole("cell", { name: "ARCHIVEUSDT", exact: true })).toBeVisible();
-    await expect(history.getByText("Страница 1 из 1", { exact: true })).toBeVisible();
+    await expect(history.getByRole("button", { name: "Открыть график ARCHIVEUSDT", exact: true })).toBeVisible();
+    await expect(history.getByText("1 из 1", { exact: true })).toBeVisible();
+    await expect(history.getByRole("combobox", { name: "Страница" })).toBeDisabled();
     await expect(history.getByRole("heading")).toContainText("Найдено: 1");
     expect(queries.at(-1)?.has("snapshotId")).toBe(false);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
@@ -124,12 +130,12 @@ test.describe("application smoke", () => {
     await page.getByRole("button", { name: "Обновить результаты сетапов", exact: true }).click();
     await expect(history.getByRole("alert")).toContainText("503");
     await expect(history.getByRole("alert")).toContainText("Показан последний подтверждённый список.");
-    await expect(history.getByRole("cell", { name: "ARCHIVEUSDT", exact: true })).toBeVisible();
+    await expect(history.getByRole("button", { name: "Открыть график ARCHIVEUSDT", exact: true })).toBeVisible();
     await expect(page.getByText("Сетапы не найдены.", { exact: true })).toHaveCount(0);
     unavailable = false;
     await page.getByRole("button", { name: "Обновить результаты сетапов", exact: true }).click();
     await expect(history.getByRole("alert")).toHaveCount(0);
-    await expect(history.getByRole("cell", { name: "ARCHIVEUSDT", exact: true })).toBeVisible();
+    await expect(history.getByRole("button", { name: "Открыть график ARCHIVEUSDT", exact: true })).toBeVisible();
   });
 
   test("theme preference supports system changes, explicit override and reload", async ({ page }) => {
@@ -191,7 +197,8 @@ test.describe("application smoke", () => {
     await expect(page.locator('[data-slot="page-card"]')).toBeVisible();
     const nav = page.getByRole("navigation", { name: "Основная навигация" });
     await expect(nav.locator("a button")).toHaveCount(0);
-    await expect(nav.getByRole("link", { name: "Обзор", exact: true })).toHaveAttribute("aria-current", "page");
+    await expect(nav.getByRole("link", { name: "График", exact: true })).toHaveAttribute("aria-current", "page");
+    await expect(nav.getByRole("link", { name: "Обзор", exact: true })).toHaveCount(0);
     const settings = nav.getByRole("link", { name: "Настройки", exact: true });
     await settings.focus();
     await page.keyboard.press("Enter");
@@ -307,9 +314,11 @@ test.describe("application smoke", () => {
     await page.screenshot({ path: test.info().outputPath("login-mobile.png") });
   });
 
-  test("overview page renders navigation and content", async ({ page }) => {
+  test("root route opens the chart instead of the removed overview page", async ({ page }) => {
     await page.goto("/");
-    await expect(page.getByRole("heading", { name: "Обзор" })).toBeVisible();
+    await expect(page).toHaveURL(/\/chart$/);
+    await expect(page.getByRole("link", { name: "График", exact: true })).toHaveAttribute("aria-current", "page");
+    await expect(page.getByRole("link", { name: "Обзор", exact: true })).toHaveCount(0);
     await expect(page.getByText("Сервис данных: не готов", { exact: true })).toBeVisible();
     await expect(page.getByRole("link", { name: "Настройки", exact: true })).toBeVisible();
   });
@@ -318,19 +327,6 @@ test.describe("application smoke", () => {
     await page.getByRole("link", { name: "Настройки", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Настройки" })).toBeVisible();
     await expect(page).toHaveURL(/\/settings$/);
-  });
-
-  test("overview refresh and header use the same actual API status", async ({ page }) => {
-    await page.goto("/");
-    await expect(page.getByText("Сервис данных: не готов", { exact: true })).toBeVisible();
-    await page.route("**/v1/status", (route) => route.fulfill({ json: { platform: "ready", marketData: "unreachable" } }));
-    await page.getByRole("button", { name: "Обновить состояние" }).click();
-    await expect(page.getByText("Сервис данных: недоступен", { exact: true })).toBeVisible();
-    await expect(page.getByText("недоступен", { exact: true })).toBeVisible();
-    await page.route("**/v1/status", (route) => route.fulfill({ status: 503, json: {} }));
-    await page.getByRole("button", { name: "Обновить состояние" }).click();
-    await expect(page.getByRole("alert")).toContainText("Платформа недоступна (HTTP 503)");
-    await expect(page.getByText("Сервис данных: статус недоступен", { exact: true })).toBeVisible();
   });
 
   test("setups page shows an explicit degraded or empty state", async ({ page }) => {
@@ -364,7 +360,14 @@ test.describe("application smoke", () => {
   test("mobile replay form validates dates and submits the selected algorithm", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/runs");
-    await expect(page.getByRole("checkbox", { name: "BTCUSDT (Trading)" })).toBeChecked();
+    // Instruments live behind a status line; the picker itself opens in a dialog that must fit the narrow screen.
+    await expect(page.getByText("Выбрано: 1 из 1.")).toBeVisible();
+    await page.getByRole("button", { name: "Выбрать инструменты", exact: true }).click();
+    const picker = page.getByRole("dialog");
+    await expect(picker.getByRole("checkbox", { name: "BTCUSDT (Trading)" })).toBeChecked();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await picker.getByRole("button", { name: "Закрыть", exact: true }).click();
+    await expect(picker).toHaveCount(0);
     await page.getByLabel("Начало", { exact: true }).fill("2026-10-10T13:00");
     await page.getByLabel("Конец", { exact: true }).fill("2026-10-10T12:00");
     await page.getByRole("button", { name: "Проверить данные", exact: true }).click();

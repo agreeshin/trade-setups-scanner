@@ -95,9 +95,10 @@ function QualityIntervals({ id, offset, revision, onPage }: { id: number; offset
       pages={Math.max(1, Math.ceil(state.data.total / 50))}
       onPrev={() => onPage(Math.max(0, offset - 50))}
       onNext={() => onPage(offset + 50)}
+      onPage={(next) => onPage((next - 1) * 50)}
       prevDisabled={offset === 0}
       nextDisabled={offset + 50 >= state.data.total}
-      summary={`Интервалов: ${state.data.total}. Страница ${Math.floor(offset / 50) + 1} из ${Math.max(1, Math.ceil(state.data.total / 50))}`}
+      summary={`Интервалов: ${state.data.total}`}
       label="Страницы интервалов качества"
       prevLabel="Предыдущие интервалы"
       nextLabel="Следующие интервалы"

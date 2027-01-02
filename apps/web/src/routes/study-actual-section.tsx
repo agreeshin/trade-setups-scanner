@@ -53,9 +53,9 @@ function ActualSetupsDialog({ actual, onClose, onInvalidated, returnFocus }: { a
         <SetupOutcomesTable label="Сетапы после исследования" setups={visible.setups} />
         {visible.total === 0 && <p className="text-sm text-muted-foreground">{hideGateFailed ? "Нет сетапов, соответствующих фильтру." : "Нет сетапов в периоде."}</p>}
         <Pagination page={Math.floor(offset / STUDY_ACTUAL_PAGE_SIZE) + 1} pages={Math.max(1, Math.ceil(visible.total / STUDY_ACTUAL_PAGE_SIZE))}
-          onPrev={() => setOffset(Math.max(0, offset - STUDY_ACTUAL_PAGE_SIZE))} onNext={() => setOffset(offset + STUDY_ACTUAL_PAGE_SIZE)}
+          onPrev={() => setOffset(Math.max(0, offset - STUDY_ACTUAL_PAGE_SIZE))} onNext={() => setOffset(offset + STUDY_ACTUAL_PAGE_SIZE)} onPage={(next) => setOffset((next - 1) * STUDY_ACTUAL_PAGE_SIZE)}
           prevDisabled={offset === 0} nextDisabled={offset + STUDY_ACTUAL_PAGE_SIZE >= visible.total}
-          summary={`Всего сетапов: ${visible.total}. Страница ${Math.floor(offset / STUDY_ACTUAL_PAGE_SIZE) + 1} из ${Math.max(1, Math.ceil(visible.total / STUDY_ACTUAL_PAGE_SIZE))}`}
+          summary={`Всего сетапов: ${visible.total}`}
           label="Страницы сетапов после исследования" prevLabel="Предыдущая страница сетапов" nextLabel="Следующая страница сетапов" />
       </>}
     </DialogContent>
