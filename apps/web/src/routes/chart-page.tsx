@@ -60,7 +60,7 @@ function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { i
     return row?.parentElement === list ? Array.from(row.parentElement!.children).indexOf(row) : -1;
   }
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
-    <div className="flex shrink-0 items-center justify-between gap-1"><h2 className="text-xs font-medium">Закреплённые</h2><ChartInstrumentPicker instruments={instruments} selected={undefined} add onSelect={(instrument) => { if (!pins.some((pin) => pin.instrumentId === instrument.id)) onPins([...pins, { instrumentId: instrument.id, color: null }]); }} /></div>
+    <div className="flex shrink-0 items-center justify-between gap-1 px-2"><h2 className="text-xs font-medium">Закреплённые</h2><ChartInstrumentPicker instruments={instruments} selected={undefined} add onSelect={(instrument) => { if (!pins.some((pin) => pin.instrumentId === instrument.id)) onPins([...pins, { instrumentId: instrument.id, color: null }]); }} /></div>
     <ol aria-label="Закреплённые инструменты" className="min-h-0 flex-1 gap-0 overflow-y-auto">
       {pins.map((pin, index) => {
         const instrument = instruments.find((item) => item.id === pin.instrumentId);
@@ -104,7 +104,7 @@ function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { i
         </li>;
       })}
     </ol>
-    {pins.length === 0 && <p className="text-xs text-muted-foreground">Добавьте инструмент. Удаление закрепления не удаляет его историю или сохранённый вид.</p>}
+    {pins.length === 0 && <p className="px-2 text-xs text-muted-foreground">Добавьте инструмент. Удаление закрепления не удаляет его историю или сохранённый вид.</p>}
   </div>;
 }
 
