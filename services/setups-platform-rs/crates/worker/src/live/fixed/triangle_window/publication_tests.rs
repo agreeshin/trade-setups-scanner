@@ -1671,7 +1671,13 @@ async fn first_retry_minute_boundary() {
     }
 }
 
-enum RetryCase { Polling, Pending, Cursor, Batch(i64), First(i64) }
+#[tokio::test]
+#[ignore = "isolated PostgreSQL 16 load test"]
+async fn dense_tail_publication() {
+    check_polling_then_recovery(RetryCase::DenseTail).await;
+}
+
+enum RetryCase { Polling, Pending, Cursor, Batch(i64), First(i64), DenseTail }
 
 async fn check_polling_then_recovery(case: RetryCase) {
     use axum::{Json, Router, routing::get};
@@ -1691,7 +1697,8 @@ async fn check_polling_then_recovery(case: RetryCase) {
     assert_eq!(expected.len(), 1);
     let last = window.pop_back().unwrap();
     for event in &window { insert_event(pool, event).await; }
-    let item = CatalogInstrument { id:201, exchange:"fixture".into(), category:"linear".into(), symbol:"POLL".into(), status:"active".into() };
+    let tail = if matches!(case, RetryCase::DenseTail) { 825 } else { 201 };
+    let item = CatalogInstrument { id:tail, exchange:"fixture".into(), category:"linear".into(), symbol:"POLL".into(), status:"active".into() };
     let stop = Arc::new(AtomicBool::new(false));
     let start = if matches!(case, RetryCase::Cursor) { end - 960 } else { end - 60 };
     engine.admit(std::slice::from_ref(&item), start);
@@ -1715,9 +1722,10 @@ async fn check_polling_then_recovery(case: RetryCase) {
             db.close().await;
             return;
         }
-        if let RetryCase::Batch(offset) = case {
+        if matches!(case, RetryCase::Batch(_) | RetryCase::DenseTail) {
+            let offset = if let RetryCase::Batch(offset) = case { offset } else { 0 };
             let mut batch = items.to_vec();
-            for id in 1..=200 {
+            for id in 1..tail {
                 let mut other = items[0].clone();
                 other.id = id;
                 other.symbol = format!("BATCH{id}");
@@ -1727,16 +1735,30 @@ async fn check_polling_then_recovery(case: RetryCase) {
             engine.admit(&batch, start);
             engine.admit_durable(&batch, start, settings, &stop).await.unwrap();
             insert_event(pool, &last).await;
+            if tail == 825 {
+                sqlx::raw_sql("update aggregated_candles set instrument_id=825;
+                    insert into aggregated_candles select i,'5m',t,t+300,70,72,68,70,1,
+                    case when t=last_open-300 then 4 else 5 end,5,jsonb_build_object('highTimeUnix',t,'lowTimeUnix',t),1,now()
+                    from generate_series(1,824)i cross join (select open_time_unix t,max(open_time_unix) over() last_open from aggregated_candles) bars;
+                    create index on aggregated_candles(instrument_id,timeframe,open_time_unix); analyze aggregated_candles").execute(pool).await.unwrap();
+            }
             let resume = Instant::now() + Duration::from_secs(60);
             engine.recovery_resume = Some(resume);
-            engine.recover(&batch, end, settings, &stop, &mut after).await.unwrap();
-            assert_eq!(engine.fresh_cursor, (end, 200));
-            assert!(engine.detectors[0].states[&201].committed_open < end);
+            let started = Instant::now();
+            for last_id in (200..tail).step_by(200) {
+                engine.recover(&batch, end, settings, &stop, &mut after).await.unwrap();
+                assert_eq!(engine.fresh_cursor, (end, last_id));
+                assert!(engine.detectors[0].states[&tail].committed_open < end);
+            }
             engine.recover(&batch, end + offset, settings, &stop, &mut after).await.unwrap();
             assert!(Instant::now() < resume);
             let count = sqlx::query_scalar::<_, i64>("select count(*) from live_setups where symbol='POLL'").fetch_one(pool).await.unwrap();
-            let lag = end - engine.detectors[0].states[&201].committed_open;
-            assert_eq!(engine.fresh_cursor, (end, 201));
+            eprintln!("tail={tail} SQL visible {:?}", started.elapsed());
+            if tail == 825 {
+                assert_eq!(engine.detectors[0].states.values().filter(|s| !s.pending.is_empty()).count(), 824);
+            }
+            let lag = end - engine.detectors[0].states[&tail].committed_open;
+            assert_eq!(engine.fresh_cursor, (end, tail));
             assert_eq!((lag, count), (0, 1), "offset={offset}");
             db.close().await;
             return;
